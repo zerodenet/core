@@ -89,6 +89,16 @@ impl UrlTestRuntime {
         group_id: TargetId,
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<(), EngineError> {
+        // Ready candidate tasks may be polled before their configuration is
+        // published. Do not consume the startup round (or register manual
+        // triggers) until this exact snapshot can accept its probe results.
+        let publication = self.services.snapshot().configuration_publication();
+        tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|stopped| *stopped) => return Ok(()),
+            _ = publication.wait_committed() => {}
+        }
+
         let plan = self.services.snapshot().plan();
         let group = plan
             .target(group_id)

@@ -14,6 +14,8 @@ use zero_engine::{EngineHandle, EngineRuntimeSnapshot};
 #[cfg(feature = "wireguard")]
 #[path = "publication/packet.rs"]
 mod packet;
+#[path = "publication/urltest.rs"]
+mod urltest;
 fn config(inbounds: serde_json::Value) -> RuntimeConfig {
     RuntimeConfig::parse(
         &serde_json::json!({"inbounds":inbounds,

@@ -3,25 +3,58 @@ use std::sync::Arc;
 
 use zero_config::RuntimeConfig;
 use zero_router::RuleSet;
+use zero_runtime::configuration::ConfigurationReconcileNotifications;
 
 use crate::EnginePlan;
 
 /// A lightweight publication fact. Retained ingress services keep no historical
 /// snapshot or native resource alive merely to enforce the candidate gate.
 #[derive(Debug, Clone)]
-pub struct ConfigurationPublication(Arc<AtomicBool>);
+pub struct ConfigurationPublication(Arc<PublicationState>);
+
+#[derive(Debug)]
+struct PublicationState {
+    committed: AtomicBool,
+    changed: ConfigurationReconcileNotifications,
+}
+
 impl ConfigurationPublication {
     pub fn is_committed(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.0.committed.load(Ordering::Acquire)
     }
+
+    /// Wait for this exact publication fact without retaining its snapshot.
+    /// Cancellation drops only this caller's notification subscription.
+    pub async fn wait_committed(&self) {
+        // Subscribe before checking the monotonic fact so a publication between
+        // the check and changed().await remains visible to this exact waiter.
+        let mut changes = self.0.changed.subscribe();
+        while !self.is_committed() {
+            changes
+                .changed()
+                .await
+                .expect("publication sender is retained by this credential");
+        }
+    }
+
     pub(super) fn pending() -> Self {
-        Self(Arc::new(AtomicBool::new(false)))
+        Self::new(false)
     }
+
     pub(super) fn committed() -> Self {
-        Self(Arc::new(AtomicBool::new(true)))
+        Self::new(true)
     }
+
+    fn new(committed: bool) -> Self {
+        Self(Arc::new(PublicationState {
+            committed: AtomicBool::new(committed),
+            changed: ConfigurationReconcileNotifications::default(),
+        }))
+    }
+
     pub(super) fn publish(&self) {
-        self.0.store(true, Ordering::Release);
+        self.0.committed.store(true, Ordering::Release);
+        self.0.changed.publish();
     }
 }
 
@@ -105,6 +138,9 @@ impl EngineRuntimeSnapshot {
             .then(|| (outbound.dial_policy(), outbound.dial_generation()))
     }
 }
+
+#[cfg(test)]
+mod tests;
 
 impl super::Engine {
     pub fn direct_dial_policy(&self, tag: Option<&str>) -> Option<(zero_traits::DialPolicy, u64)> {
