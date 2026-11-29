@@ -240,3 +240,6 @@ mod transitions;
 
 #[path = "reverse/active_graph.rs"]
 mod active_graph;
+
+#[path = "reverse/isolation.rs"]
+mod isolation;

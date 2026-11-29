@@ -26,7 +26,10 @@ mod publication;
 #[cfg(test)]
 use pending_bound::PendingNativeBound;
 mod readiness;
-pub(crate) use observation::{consume_reported_error, preserve_io_kind};
+pub(crate) use observation::{
+    consume_reported_error, observed_failure_identity, observed_failure_released, preserve_io_kind,
+};
+mod isolation;
 pub(super) use pending_bound::pending_preparation_stopped;
 pub(super) use readiness::readiness_stopped;
 pub(crate) use readiness::InboundReady;
@@ -274,10 +277,6 @@ impl InboundTaskAccess {
         self.registrar
             .spawn_tracked(TaskClass::Critical, async move {
                 work.await.map_err(|source| {
-                    #[cfg(test)]
-                    eprintln!(
-                        "actual Source tracked Critical work returned original error: {source:#?}"
-                    );
                     ChannelError::new(Stage::Close, Reason::Io, Impact::Component)
                         .with_source(source)
                 })
@@ -567,6 +566,9 @@ impl InboundOwner {
         }
     }
     fn result(&self) -> Result<(), EngineError> {
+        if let Some(source) = self.unsafe_retained_failure() {
+            return Err(std::io::Error::other(retained(source)).into());
+        }
         match self
             .failure
             .lock()

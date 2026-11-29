@@ -4,6 +4,7 @@ mod business;
 mod cleanup;
 mod construction;
 mod health;
+pub(in crate::component) use health::original_failure_branches;
 mod lifecycle_group;
 mod node_dns;
 mod observations;
@@ -70,6 +71,8 @@ pub struct ComponentSlot {
     pub generation: ResourceGeneration,
     pub recipe: ComponentRecipe,
     dependencies: Arc<[ComponentInstanceId]>,
+    // First scoped fault only; this never acknowledges original close/task debt.
+    faulted: OnceLock<SharedError>,
     lifecycle_group: OnceLock<Arc<[ComponentInstanceId]>>,
     dependency_slots: OnceLock<Arc<[std::sync::Weak<ComponentSlot>]>>,
     legacy_connect_stage: &'static str,
@@ -304,4 +307,4 @@ pub(in crate::component) fn demand_process_endpoint_ordinal(
 
 #[cfg(test)]
 #[path = "tests/resource_fault_supervision.rs"]
-mod resource_fault_supervision_tests;
+pub(in crate::component) mod resource_fault_supervision_tests;

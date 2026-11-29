@@ -14,6 +14,9 @@ impl NativeDatagramGrant {
         if let Some(task) = self.resolution.get() {
             return Ok(task.clone());
         }
+        if self.admission_stopped() {
+            return Err(super::super::super::super::preparing::stopped_preparation());
+        }
         let ResourceDeclaration::DatagramListener {
             destination,
             max_bind_attempts,
@@ -60,7 +63,7 @@ impl NativeDatagramGrant {
                             ChannelError::new(Stage::Prepare, Reason::Io, Impact::Component)
                                 .with_source(e)
                         })?;
-                    if grant.cancel.is_cancelled() {
+                    if grant.admission_stopped() {
                         return Err(ChannelError::new(
                             Stage::Prepare,
                             Reason::Revoked,
@@ -74,7 +77,7 @@ impl NativeDatagramGrant {
                         addresses.clone(),
                     )?;
                     let mut native = grant.native.lock().unwrap();
-                    if grant.cancel.is_cancelled() {
+                    if grant.admission_stopped() {
                         return Err(ChannelError::new(
                             Stage::Prepare,
                             Reason::Revoked,
@@ -105,7 +108,7 @@ impl NativeDatagramGrant {
         &self,
     ) -> Result<(), EngineError> {
         match self.resolved.get() {
-            Some(Ok(())) if !self.cancel.is_cancelled() => Ok(()),
+            Some(Ok(())) if !self.admission_stopped() => Ok(()),
             Some(Err(source)) => Err(std::io::Error::other(retained(source.clone())).into()),
             _ => Err(crate::runtime::inbound_owners::preparing::stopped_preparation()),
         }

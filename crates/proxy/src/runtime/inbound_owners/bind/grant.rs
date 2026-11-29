@@ -28,11 +28,16 @@ pub(super) struct NativeTcpGrant {
     resolution_limit: usize,
     native: AsyncMutex<ControlledTcpListenerOwner>,
     cancel: CancellationToken,
+    source_stop: OnceLock<watch::Receiver<bool>>,
     bound: AtomicBool,
     accepted: Option<zero_platform_tokio::AcceptedTcpTaskReceiver>,
 }
 mod resolution;
 impl NativeTcpGrant {
+    fn admission_stopped(&self) -> bool {
+        self.cancel.is_cancelled() || self.source_stop.get().is_some_and(|stop| *stop.borrow())
+    }
+
     #[cfg(test)]
     pub(super) fn accepted_evidence(&self) -> Option<zero_platform_tokio::AcceptedTcpEvidence> {
         self.native.try_lock().ok()?.accepted_evidence()
@@ -104,6 +109,7 @@ impl NativeTcpGrant {
             accepted,
             cancel,
             bound: AtomicBool::new(false),
+            source_stop: OnceLock::new(),
         })
     }
     pub(super) fn bind_original_budgets(
@@ -112,6 +118,7 @@ impl NativeTcpGrant {
         tasks: &zero_platform_tokio::contract::scope::TaskRegistrar,
         owner: &InboundOwner,
     ) -> Result<(), ChannelError> {
+        let _ = self.source_stop.set(owner.source_stop_receiver());
         let mut native = self
             .native
             .try_lock()
@@ -129,7 +136,7 @@ impl NativeTcpGrant {
         self.accepted.clone()
     }
     pub(super) fn bind(&self) -> Result<ControlledTcpListener, EngineError> {
-        if self.cancel.is_cancelled() {
+        if self.admission_stopped() {
             return Err(super::super::preparing::stopped_preparation());
         }
         if self.needs_resolution()
@@ -144,7 +151,7 @@ impl NativeTcpGrant {
             ));
         }
         let mut native = self.native.try_lock().map_err(|_| {
-            if self.cancel.is_cancelled() {
+            if self.admission_stopped() {
                 super::super::preparing::stopped_preparation()
             } else {
                 self.error(Reason::Revoked, "native listener is already closing")
@@ -163,7 +170,7 @@ impl NativeTcpGrant {
                     self.bound.store(true, Ordering::Release);
                     return Ok(listener);
                 }
-                Err(error) if error.reason == Reason::Revoked && self.cancel.is_cancelled() => {
+                Err(error) if error.reason == Reason::Revoked && self.admission_stopped() => {
                     // The platform's explicit pre-acquisition revocation, not an
                     // OS bind/registration/close error (those retain Reason::Io).
                     return Err(super::super::preparing::stopped_preparation());

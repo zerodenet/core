@@ -2,7 +2,21 @@
 use super::*;
 use zero_platform_tokio::contract::lifecycle::ResourceFailure;
 
+pub(in crate::component) fn original_failure_branches(
+    source: &(dyn std::error::Error + 'static),
+) -> Option<Vec<zero_platform_tokio::contract::RetainedError>> {
+    resources::DeclaredReceiver::source_branches(source)
+}
 impl ComponentSlot {
+    /// The original scoped fault retained by this exact generation.
+    pub fn faulted_failure(&self) -> Option<&SharedError> {
+        self.faulted.get()
+    }
+    pub(in crate::component) fn mark_faulted(&self, source: SharedError) {
+        let _ = self.faulted.set(source);
+        self.revoke();
+    }
+
     pub(in crate::component) fn declared_sources_for_original(
         &self,
     ) -> Option<zero_platform_tokio::contract::lifecycle::DeclaredResourceSources> {
@@ -10,6 +24,16 @@ impl ComponentSlot {
         zero_platform_tokio::contract::component::ResourceAccess::declared_resource_sources(
             live.resources.as_ref(),
         )
+    }
+    pub(in crate::component) fn unsafe_resource_fault(
+        &self,
+    ) -> Option<(
+        zero_platform_tokio::contract::RetainedError,
+        Arc<ResourceFailure>,
+    )> {
+        self.declared_failures
+            .unsafe_failure()
+            .or_else(|| self.protocol_failures.unsafe_failure())
     }
     pub(in crate::component) fn resource_fault(
         &self,

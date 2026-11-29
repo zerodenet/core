@@ -14,6 +14,7 @@ use zero_platform_tokio::contract::{
 };
 mod guard;
 mod identity;
+mod priority;
 mod retirement;
 #[cfg(test)]
 mod test_handoff;

@@ -2,7 +2,7 @@ use super::native::original_no_inbounds;
 use super::*;
 
 #[tokio::test]
-async fn live_primary_fault_reaches_the_supervisor_before_the_original_peer_join() {
+async fn live_primary_fault_is_isolated_before_the_original_peer_join() {
     let proxy = Proxy::new(
         zero_config::RuntimeConfig::parse(r#"{"route":{"final":{"type":"direct"}}}"#).unwrap(),
     )
@@ -13,6 +13,7 @@ async fn live_primary_fault_reaches_the_supervisor_before_the_original_peer_join
         .install_listener("live-fault", &proxy.protocols, 1, state.shutdown_tx.clone())
         .unwrap();
     let owner = installed.owner();
+    let mut source_stop = state.shutdown_tx.subscribe();
     let group = installed.peer_tasks();
     let host = installed.tasks();
     let (mut io, mut remote) = pair().await;
@@ -56,18 +57,20 @@ async fn live_primary_fault_reaches_the_supervisor_before_the_original_peer_join
         .await
         .unwrap();
     fail.send(()).unwrap();
-    let error = timeout(
-        Duration::from_secs(2),
-        crate::runtime::orchestration::lifecycle::run_loop(
-            &proxy,
-            &mut state,
-            std::future::pending(),
-        ),
-    )
+    timeout(Duration::from_secs(2), async {
+        tokio::select! { biased;
+            result = crate::runtime::orchestration::lifecycle::run_loop(
+                &proxy, &mut state, std::future::pending(),
+            ) => panic!("attributed Component fault stopped the original loop: {result:?}"),
+            changed = source_stop.changed() => changed.unwrap(),
+        }
+    })
     .await
-    .unwrap()
-    .unwrap_err();
-    assert!(original_no_inbounds(&error), "original source: {error:?}");
+    .unwrap();
+    assert!(*source_stop.borrow(), "the original Source must be fenced");
+    assert!(crate::runtime::inbound_owners::consume_reported_error(
+        &owner.observer_error(EngineError::NoInbounds)
+    ));
     assert!(binding.observed_join().is_none());
     assert_eq!(
         state.listeners.len(),
@@ -88,6 +91,10 @@ async fn live_primary_fault_reaches_the_supervisor_before_the_original_peer_join
         .unwrap()
         .unwrap()
         .unwrap_err();
+    assert!(
+        original_no_inbounds(&duplicate),
+        "original source: {duplicate:?}"
+    );
     assert!(
         crate::runtime::inbound_owners::consume_reported_error(&duplicate),
         "same actual instance's original fault was already received by the supervisor"

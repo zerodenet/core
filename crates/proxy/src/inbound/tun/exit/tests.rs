@@ -80,9 +80,28 @@ async fn projection(failed: bool) {
     *proxy.tun_info.lock().unwrap() = Some(snapshot(17));
     let projection = proxy.system_tun_exit_projection(true);
     let mut failure_events = proxy.configured_tun_failures.subscribe();
-    let failure = EngineError::InboundTaskExited;
+    let failure = Arc::new(original.observer_error(EngineError::Io(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "original TUN acquisition denied",
+    ))));
     let unrelated = proxy.protocols.allocate_resource_identity().unwrap();
     projection.record(unrelated, Some(&failure));
+    assert!(!*shutdown.borrow());
+    assert_eq!(proxy.tun_info.lock().unwrap().as_ref().unwrap().id, 17);
+    assert!(proxy.tun_last_error.lock().unwrap().is_none());
+    assert!(matches!(
+        failure_events.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+    // A delayed exit from the same component but another generation must not
+    // clear this snapshot, overwrite the error, or cancel its replacement.
+    let stale = ComponentInstanceId {
+        component: original.identity().component,
+        generation: zero_core::component::ResourceGeneration(
+            original.identity().generation.0.wrapping_add(1),
+        ),
+    };
+    projection.record(stale, Some(&failure));
     assert!(!*shutdown.borrow());
     assert_eq!(proxy.tun_info.lock().unwrap().as_ref().unwrap().id, 17);
     assert!(proxy.tun_last_error.lock().unwrap().is_none());
@@ -94,14 +113,29 @@ async fn projection(failed: bool) {
     assert!(*shutdown.borrow());
     assert!(proxy.tun_info.lock().unwrap().is_none());
     assert_eq!(proxy.tun_last_error.lock().unwrap().is_some(), failed);
-    if failed {
-        assert_eq!(failure_events.try_recv().unwrap(), failure.to_string());
+    let event = if failed {
+        let event = failure_events.try_recv().unwrap();
+        assert_eq!(event.instance, original.identity());
+        assert!(Arc::ptr_eq(&event.source, &failure));
+        assert!(matches!(
+            event.source.as_ref(),
+            EngineError::Io(source) if source.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+        assert_eq!(
+            crate::runtime::inbound_owners::observed_failure_identity(&event.source),
+            Some(original.identity())
+        );
+        assert!(!crate::runtime::inbound_owners::observed_failure_released(
+            &event.source
+        ));
+        Some(event)
     } else {
         assert!(matches!(
             failure_events.try_recv(),
             Err(tokio::sync::broadcast::error::TryRecvError::Empty)
         ));
-    }
+        None
+    };
     assert!(
         Arc::ptr_eq(
             &proxy
@@ -129,6 +163,12 @@ async fn projection(failed: bool) {
     assert!(completion.resources_complete().await);
     let terminal = original.terminal().unwrap();
     assert_eq!(terminal.identity(), original.identity());
+    if let Some(event) = event {
+        assert!(Arc::ptr_eq(&event.source, &failure));
+        assert!(crate::runtime::inbound_owners::observed_failure_released(
+            &event.source
+        ));
+    }
     assert_eq!(
         terminal.joined_tasks(),
         0,

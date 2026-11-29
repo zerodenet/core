@@ -301,6 +301,16 @@ impl InboundOwner {
         self.last_accepted_join.lock().unwrap().clone()
     }
 
+    /// Snapshot only of the existing original report; no new task registration
+    /// or exit consumer is installed by this observer.
+    #[cfg(test)]
+    pub(crate) fn original_task_exits_for_test(&self) -> (TaskId, Vec<TaskId>) {
+        (
+            *self.driver.get().expect("original Source driver"),
+            self.report.lock().unwrap().exited_tasks.clone(),
+        )
+    }
+
     /// Observes this same original Source's registrar, without acquiring users.
     #[cfg(test)]
     pub(crate) fn original_scope_for_test(

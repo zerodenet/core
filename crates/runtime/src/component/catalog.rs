@@ -21,6 +21,9 @@ pub use replacement::packet_source::PacketSourceRetirement;
 mod accepted_sources;
 mod restoration;
 mod retirement;
+#[cfg(test)]
+#[path = "tests/scoped_supervision.rs"]
+mod scoped_supervision_tests;
 pub mod supervision;
 #[cfg(test)]
 #[path = "tests/plan.rs"]

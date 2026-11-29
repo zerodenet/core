@@ -1,3 +1,5 @@
+mod stop_deadline;
+
 use super::*;
 use std::{future::Future, task::Poll, time::Duration};
 use tokio::sync::{mpsc, watch};

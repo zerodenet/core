@@ -1,6 +1,10 @@
 //! One inline join consumer, shared by runtime, maintenance and nested callers.
 use super::*;
+mod scoped;
 use crate::component::instance::{ComponentTaskFault, WaitTarget};
+pub use scoped::{
+    safe_component_source, safely_component_scoped, SupervisionFailure, SupervisionFailureKind,
+};
 use std::{
     future::{poll_fn, Future},
     task::Poll,

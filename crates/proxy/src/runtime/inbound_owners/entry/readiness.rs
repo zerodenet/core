@@ -109,6 +109,21 @@ pub(in crate::runtime::inbound_owners) fn readiness_stopped(error: &std::io::Err
         .is_some_and(|source| source.is::<ReadinessStopped>())
 }
 impl InboundOwner {
+    #[cfg(test)]
+    pub(crate) async fn wait_accepted_join_for_test(
+        &self,
+    ) -> zero_platform_tokio::contract::scope::TaskJoined {
+        loop {
+            let changed = self.ready.0.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if let Some(joined) = self.accepted_join_for_test() {
+                return joined;
+            }
+            changed.await;
+        }
+    }
+
     /// Observe the existing first fault without consuming a Scope exit. The
     /// original disposition prevents its eventual JoinSet result being fatal
     /// a second time after the live supervisor has already received it.
@@ -122,9 +137,9 @@ impl InboundOwner {
                 if !consume_reported_error(&error) {
                     return error;
                 }
-                // The same instance's fault has already been delivered. Only
-                // its actual receiver owns that error; no failure history here.
-                return std::future::pending().await;
+                // Keep waiting on this same owner: a later actual Critical
+                // Host fault must still wake and reach supervision after the
+                // first Component fault has been observed.
             }
             changed.await;
         }

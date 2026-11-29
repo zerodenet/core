@@ -2,6 +2,7 @@
 //! Concrete providers must supply stable per-original/phase source identities;
 //! sealing admission alone does not bound independent cleanup errors.
 use super::*;
+mod supervision;
 use std::{error::Error, fmt};
 use zero_platform_tokio::contract::lifecycle::{
     CloseReport, ResourceFailure, ResourceFailurePhase,
@@ -17,7 +18,7 @@ struct Causes {
     first: std::sync::OnceLock<RetainedError>,
     sources: Mutex<Vec<Cause>>,
 }
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum Cause {
     Original(RetainedError),
     Child(Arc<ResourceFailure>),

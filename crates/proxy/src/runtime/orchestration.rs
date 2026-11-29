@@ -24,7 +24,15 @@ pub(in crate::runtime) use reconcile::budget_barrier::{
 mod startup;
 mod state;
 pub(super) mod statistics;
+pub(super) mod supervision;
 #[cfg(test)]
 mod tests;
 
 pub(super) use lifecycle::run_until;
+
+#[cfg(test)]
+pub(in crate::runtime) fn handle_listener_result_for_test(
+    result: Option<Result<Result<(), zero_engine::EngineError>, tokio::task::JoinError>>,
+) -> Result<(), zero_engine::EngineError> {
+    lifecycle::handle_listener_result(result, false, &mut 0)
+}

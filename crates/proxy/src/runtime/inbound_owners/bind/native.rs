@@ -147,6 +147,7 @@ impl NativeBindGrant {
             )
             .and_then(|grant| {
                 grant
+                    .with_source_stop(&source)
                     .with_original_budgets(originals)
                     .with_packet_reads(declarations)
             })

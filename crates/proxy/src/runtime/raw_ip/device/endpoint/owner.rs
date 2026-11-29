@@ -204,18 +204,56 @@ impl EndpointStackOwner {
         deadline: tokio::time::Instant,
     ) -> Result<CloseReport, EngineError> {
         self.revoke();
+        let phase = std::sync::atomic::AtomicU8::new(0);
+        let started = tokio::time::Instant::now();
         let joining = async {
             // A late registration admitted before revoke remains part of the
             // original attempt. Never acknowledge an empty owner ahead of it.
+            tracing::debug!(
+                stage = "raw_ip_stack_build_finish",
+                outcome = "started",
+                ?deadline,
+                "waiting for original stack construction"
+            );
             self.wait_build().await;
+            tracing::debug!(
+                stage = "raw_ip_stack_build_finish",
+                outcome = "returned",
+                "original stack construction finished"
+            );
             let (device, failure) = {
                 let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
                 (state.device.clone(), state.failure.clone())
             };
             if let Some(device) = device {
+                phase.store(1, std::sync::atomic::Ordering::Relaxed);
+                tracing::debug!(
+                    stage = "raw_ip_stack_tcp_stop",
+                    outcome = "started",
+                    ?deadline,
+                    "waiting for original TCP stack shutdown"
+                );
                 device.tcp.shutdown().await;
+                tracing::debug!(
+                    stage = "raw_ip_stack_tcp_stop",
+                    outcome = "returned",
+                    "original TCP stack shutdown returned"
+                );
             }
+            phase.store(2, std::sync::atomic::Ordering::Relaxed);
+            tracing::debug!(
+                stage = "raw_ip_stack_worker_join",
+                outcome = "started",
+                ?deadline,
+                "joining original stack workers"
+            );
             let joined = self.workers.join().await;
+            tracing::debug!(
+                stage = "raw_ip_stack_worker_join",
+                outcome = "returned",
+                successful = joined.is_ok(),
+                "original stack worker join returned"
+            );
             match (failure, joined) {
                 (None, result) => result,
                 (Some(first), Ok(_)) => {
@@ -229,8 +267,41 @@ impl EndpointStackOwner {
         tokio::time::timeout_at(deadline, joining)
             .await
             .map_err(|source| {
-                EngineError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, source))
+                let stage = match phase.load(std::sync::atomic::Ordering::Relaxed) {
+                    0 => "raw_ip_stack_build_finish",
+                    1 => "raw_ip_stack_tcp_stop",
+                    _ => "raw_ip_stack_worker_join",
+                };
+                tracing::warn!(
+                    stage,
+                    outcome = "deadline",
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "original stack cleanup deadline elapsed; no native close proof"
+                );
+                EngineError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    StackStopTimeout { stage, source },
+                ))
             })?
+    }
+}
+#[derive(Debug)]
+struct StackStopTimeout {
+    stage: &'static str,
+    source: tokio::time::error::Elapsed,
+}
+impl std::fmt::Display for StackStopTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "original stack cleanup deadline at {}: {}",
+            self.stage, self.source
+        )
+    }
+}
+impl std::error::Error for StackStopTimeout {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
     }
 }
 struct BuildAttempt<'a>(&'a EndpointStackOwner);

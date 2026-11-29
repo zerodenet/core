@@ -91,7 +91,8 @@ pub struct Proxy {
     pub(crate) tun_info: Arc<std::sync::Mutex<Option<TunInfo>>>,
     pub(crate) tun_last_error: Arc<std::sync::Mutex<Option<String>>>,
     pub(crate) tun_operation_lock: Arc<tokio::sync::Mutex<()>>,
-    pub(crate) configured_tun_failures: tokio::sync::broadcast::Sender<String>,
+    pub(crate) configured_tun_failures:
+        tokio::sync::broadcast::Sender<crate::inbound::tun::completion::ConfiguredTunFailure>,
     orchestration_ready: tokio::sync::watch::Sender<bool>,
     #[cfg(feature = "raw-ip-runtime")]
     device_reconciliation_active: tokio::sync::watch::Sender<bool>,

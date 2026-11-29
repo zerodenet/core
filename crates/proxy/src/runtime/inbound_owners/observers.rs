@@ -117,7 +117,11 @@ impl ListenerObservers {
                         let _ = exit;
                         owner.observe_listener().await
                     };
-                    ObserverResult::SystemTun(result)
+                    // Both runtime feature paths return through the same
+                    // original disposition as live Source supervision. A later
+                    // JoinSet notification must not become an unattributed
+                    // Host failure after that original was already isolated.
+                    ObserverResult::SystemTun(result.map_err(|source| owner.observer_error(source)))
                 });
         }
     }

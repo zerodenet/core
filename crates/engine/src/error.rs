@@ -5,11 +5,16 @@ use zero_config::ConfigError;
 use zero_core::Error as CoreError;
 use zero_error::RuntimeError;
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Debug, Error)]
 pub enum EngineError {
     #[error(transparent)]
     Config(#[from] ConfigError),
-    #[error(transparent)]
+    // Preserve the actual I/O wrapper: its custom payload may be a leaf Host
+    // failure whose own source() is None. Transparent forwarding skips it.
+    #[error("{0}")]
     Io(#[from] io::Error),
     #[error(transparent)]
     Core(#[from] CoreError),

@@ -19,9 +19,14 @@ impl Proxy {
                 return self
                     .protocols
                     .drive_component_supervision(async {
-                        tokio::select! { biased;
-                            failure = self.protocols.component_failure() => Err(failure),
-                            result = work => Ok(result),
+                        let mut work = work;
+                        loop {
+                            tokio::select! { biased;
+                                failure = self.protocols.component_failure() => {
+                                    super::orchestration::supervision::component_failure(self, failure)?;
+                                }
+                                result = &mut work => return Ok(result),
+                            }
                         }
                     })
                     .await;

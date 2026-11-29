@@ -52,7 +52,7 @@ impl NativeTcpGrant {
         if let Some(task) = self.resolution.get() {
             return Ok(task.clone());
         }
-        if self.cancel.is_cancelled() {
+        if self.admission_stopped() {
             return Err(super::super::super::preparing::stopped_preparation());
         }
         let grant = self.clone();
@@ -73,7 +73,7 @@ impl NativeTcpGrant {
                     }
                 };
                 let result = match result {
-                    Ok(addresses) if !grant.cancel.is_cancelled() => {
+                    Ok(addresses) if !grant.admission_stopped() => {
                         let installed = grant
                             .native
                             .lock()
@@ -109,7 +109,7 @@ impl NativeTcpGrant {
     ) -> Result<(), EngineError> {
         match self.resolved.get() {
             Some(Err(source)) => Err(std::io::Error::other(retained(source.clone())).into()),
-            Some(Ok(_)) if !self.cancel.is_cancelled() => Ok(()),
+            Some(Ok(_)) if !self.admission_stopped() => Ok(()),
             _ => Err(super::super::super::preparing::stopped_preparation()),
         }
     }

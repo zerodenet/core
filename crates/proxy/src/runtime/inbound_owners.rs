@@ -13,6 +13,7 @@ mod entry;
 ))]
 pub(in crate::runtime) use entry::Acquisition;
 pub(in crate::runtime) use entry::AcquisitionPause;
+mod isolation;
 mod observers;
 #[cfg(feature = "raw-ip-runtime")]
 mod packet_source;
@@ -38,8 +39,8 @@ pub(crate) use preparing::{preparation_stopped, stopped_preparation, PreparingIn
 mod released_fault;
 use crate::inventory::ProtocolInventory;
 pub(crate) use entry::{
-    consume_reported_error, preserve_io_kind, ClosedInboundReceipt, InboundOwner, InboundReady,
-    InboundTaskAccess, InboundTerminal,
+    consume_reported_error, observed_failure_identity, observed_failure_released, preserve_io_kind,
+    ClosedInboundReceipt, InboundOwner, InboundReady, InboundTaskAccess, InboundTerminal,
 };
 #[cfg(feature = "managed-datagram-runtime")]
 pub(crate) use peer_binding::{HostPeerBinding, JoinedPeer};

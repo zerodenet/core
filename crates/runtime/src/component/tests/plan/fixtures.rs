@@ -17,16 +17,17 @@ use zero_platform_tokio::contract::{
 };
 
 #[derive(Default)]
-pub(super) struct State {
-    pub(super) peer: Mutex<Option<DuplexStream>>,
-    pub(super) task: Mutex<Option<TaskId>>,
-    pub(super) native_id: Mutex<Option<tokio::task::Id>>,
-    pub(super) pending: Notify,
-    pub(super) closed: AtomicBool,
+pub(in crate::component::catalog) struct State {
+    pub(in crate::component::catalog) peer: Mutex<Option<DuplexStream>>,
+    pub(in crate::component::catalog) task: Mutex<Option<TaskId>>,
+    pub(in crate::component::catalog) native_id: Mutex<Option<tokio::task::Id>>,
+    pub(in crate::component::catalog) pending: Notify,
+    pub(in crate::component::catalog) closed: AtomicBool,
 }
 struct Factory {
     state: Arc<State>,
     panic: bool,
+    dependencies: Vec<ComponentId>,
 }
 struct Owner {
     state: Arc<State>,
@@ -40,7 +41,7 @@ impl ComponentFactory for Factory {
         ComponentSpec {
             owner: ResourceOwner::Component,
             roles: vec![],
-            dependencies: vec![],
+            dependencies: self.dependencies.clone(),
             static_identity: Arc::from([]),
             resources: vec![],
             task_limit: self.panic.then(|| NonZeroUsize::new(1).unwrap()),
@@ -106,7 +107,23 @@ impl ResourceLifecycle for Owner {
         Ok(CloseReport::default())
     }
 }
-pub(super) fn slot(id: u64, panic: bool) -> (Arc<ComponentSlot>, Arc<State>) {
+pub(in crate::component::catalog) fn slot(
+    id: u64,
+    panic: bool,
+) -> (Arc<ComponentSlot>, Arc<State>) {
+    bound_slot(id, panic, Arc::from([]))
+}
+pub(in crate::component::catalog) fn dependent_slot(
+    id: u64,
+    donor: zero_core::component::ComponentInstanceId,
+) -> (Arc<ComponentSlot>, Arc<State>) {
+    bound_slot(id, false, Arc::from([donor]))
+}
+fn bound_slot(
+    id: u64,
+    panic: bool,
+    dependencies: Arc<[zero_core::component::ComponentInstanceId]>,
+) -> (Arc<ComponentSlot>, Arc<State>) {
     let state = Arc::new(State::default());
     let mut registry = ComponentRegistry::<()>::default();
     registry
@@ -115,16 +132,23 @@ pub(super) fn slot(id: u64, panic: bool) -> (Arc<ComponentSlot>, Arc<State>) {
             Factory {
                 state: state.clone(),
                 panic,
+                dependencies: dependencies
+                    .iter()
+                    .map(|instance| instance.component)
+                    .collect(),
             },
             |_| Ok(()),
         )
         .unwrap();
+    let recipe = registry.prepare("direct", &()).unwrap();
     (
-        Arc::new(ComponentSlot::new(
+        Arc::new(ComponentSlot::from_bound_recipe(
             ComponentId(id),
             ResourceGeneration(1),
-            registry.prepare("direct", &()).unwrap(),
+            recipe.component_recipe(),
             Default::default(),
+            recipe.legacy_connect_stage(),
+            dependencies,
         )),
         state,
     )

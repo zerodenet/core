@@ -1,6 +1,7 @@
 //! Compatibility state follows the exact original main exit; never a close proof.
 #[cfg(test)]
 mod tests;
+use super::completion::ConfiguredTunFailure;
 use crate::runtime::{Proxy, TunControl, TunInfo};
 use std::sync::{Arc, Mutex, Weak};
 use zero_core::component::ComponentInstanceId;
@@ -10,7 +11,7 @@ pub(crate) struct SystemTunExitProjection {
     control: Weak<Mutex<Option<TunControl>>>,
     info: Weak<Mutex<Option<TunInfo>>>,
     error: Weak<Mutex<Option<String>>>,
-    failures: tokio::sync::broadcast::WeakSender<String>,
+    failures: tokio::sync::broadcast::WeakSender<ConfiguredTunFailure>,
     configured: bool,
 }
 impl Proxy {
@@ -28,7 +29,7 @@ impl SystemTunExitProjection {
     /// The registry's existing listener observer calls this after consuming the
     /// original main exit and classifying an unexpected successful termination.
     /// It retains the original completion/control for external physical cleanup.
-    pub(crate) fn record(&self, original: ComponentInstanceId, failure: Option<&EngineError>) {
+    pub(crate) fn record(&self, original: ComponentInstanceId, failure: Option<&Arc<EngineError>>) {
         let Some(control) = self.control.upgrade() else {
             return;
         };
@@ -46,13 +47,15 @@ impl SystemTunExitProjection {
             }
         }
         if let Some(failure) = failure {
-            let failure = failure.to_string();
             if let Some(error) = self.error.upgrade() {
-                *error.lock().unwrap() = Some(failure.clone());
+                *error.lock().unwrap() = Some(failure.to_string());
             }
             if self.configured {
                 if let Some(failures) = self.failures.upgrade() {
-                    let _ = failures.send(failure);
+                    let _ = failures.send(ConfiguredTunFailure {
+                        instance: original,
+                        source: failure.clone(),
+                    });
                 }
             }
         }

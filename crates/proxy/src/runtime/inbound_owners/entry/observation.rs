@@ -1,5 +1,7 @@
 //! A disposition travels with the existing real supervisor error message.
 use super::*;
+#[cfg(test)]
+mod tests;
 use std::sync::atomic::AtomicU8;
 const UNREPORTED: u8 = 0;
 const PUBLISHED: u8 = 1;
@@ -83,9 +85,44 @@ impl InboundOwner {
         .into()
     }
 }
+/// Read the original supervisor identity without consuming its disposition or
+/// changing the retained source. A tag or current generation is not evidence.
+pub(crate) fn observed_failure_identity(error: &EngineError) -> Option<ComponentInstanceId> {
+    let EngineError::Io(error) = error else {
+        return None;
+    };
+    let observed = error.get_ref()?.downcast_ref::<ObservedInboundError>()?;
+    (observed.identity == observed.disposition.identity).then_some(observed.identity)
+}
+
+/// True only after the same original terminal was physically confirmed and
+/// published by release_closed; consuming a message cannot create this proof.
+pub(crate) fn observed_failure_released(error: &EngineError) -> bool {
+    if !zero_runtime::component::catalog::supervision::safe_component_source(error) {
+        return false;
+    }
+    let EngineError::Io(error) = error else {
+        return false;
+    };
+    let Some(observed) = error
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<ObservedInboundError>())
+    else {
+        return false;
+    };
+    observed.identity == observed.disposition.identity
+        && matches!(
+            observed.disposition.phase.load(Ordering::Acquire),
+            PUBLISHED | COMPLETE
+        )
+}
+
 /// False is the first unreported real failure: the supervisor must retain it.
 /// True acknowledges only this exact host-issued instance's existing message.
 pub(crate) fn consume_reported_error(error: &EngineError) -> bool {
+    if !zero_runtime::component::catalog::supervision::safe_component_source(error) {
+        return false;
+    }
     let EngineError::Io(error) = error else {
         return false;
     };

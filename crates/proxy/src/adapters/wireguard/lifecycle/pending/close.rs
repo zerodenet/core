@@ -33,20 +33,67 @@ impl PeerResources {
                 ))],
             };
         }
+        let started = tokio::time::Instant::now();
+        tracing::debug!(
+            stage = "wireguard_peer_cleanup",
+            outcome = "started",
+            stack_count = self.peer_stacks.len(),
+            ?deadline,
+            "stopping original WireGuard peer resources"
+        );
         self.cancelled.cancel();
         for stack in &self.peer_stacks {
             stack.revoke();
         }
         let mut stacks = Vec::with_capacity(self.peer_stacks.len());
         let mut failures = Vec::new();
-        for stack in &self.peer_stacks {
+        for (peer_stack, stack) in self.peer_stacks.iter().enumerate() {
+            let stack_started = tokio::time::Instant::now();
+            tracing::debug!(
+                stage = "wireguard_peer_stack_stop",
+                outcome = "started",
+                peer_stack,
+                ?deadline,
+                "waiting for original virtual stack cleanup"
+            );
             match stack.stop(deadline).await {
-                Ok(report) => stacks.push(report),
-                Err(error) => failures.push(Arc::new(error)),
+                Ok(report) => {
+                    tracing::debug!(
+                        stage = "wireguard_peer_stack_stop",
+                        outcome = "returned",
+                        peer_stack,
+                        complete = report.is_complete(),
+                        elapsed_ms = stack_started.elapsed().as_millis() as u64,
+                        "original virtual stack cleanup returned"
+                    );
+                    stacks.push(report);
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        stage = "wireguard_peer_stack_stop",
+                        outcome = "failed",
+                        peer_stack,
+                        elapsed_ms = stack_started.elapsed().as_millis() as u64,
+                        error = %error,
+                        "original virtual stack cleanup failed; original receipts remain pending"
+                    );
+                    failures.push(Arc::new(error));
+                }
             }
         }
+        let workers_drained = self.peer_stacks.iter().all(|stack| stack.is_drained());
+        tracing::debug!(
+            stage = "wireguard_peer_cleanup",
+            outcome = "returned",
+            workers_drained,
+            returned_stacks = stacks.len(),
+            expected_stacks = self.peer_stacks.len(),
+            failed_stacks = failures.len(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "original WireGuard peer cleanup pass returned"
+        );
         PendingPeerCloseReport {
-            workers_drained: self.peer_stacks.iter().all(|stack| stack.is_drained()),
+            workers_drained,
             stacks,
             expected_stacks: self.peer_stacks.len(),
             failures,

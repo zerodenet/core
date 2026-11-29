@@ -1,7 +1,7 @@
 use super::*;
 use crate::component::catalog::supervision::testing::TestContext;
 #[path = "plan/fixtures.rs"]
-mod fixtures;
+pub(super) mod fixtures;
 use std::error::Error;
 use tokio::time::{Duration, Instant};
 use zero_platform_tokio::contract::lifecycle::TaskClass;

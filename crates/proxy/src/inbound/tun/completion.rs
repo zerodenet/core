@@ -11,6 +11,13 @@ mod source;
 
 type Source = Arc<dyn std::error::Error + Send + Sync>;
 
+/// A notification about one original Source, never an acknowledgement of cleanup.
+#[derive(Clone, Debug)]
+pub(crate) struct ConfiguredTunFailure {
+    pub(crate) instance: zero_core::component::ComponentInstanceId,
+    pub(crate) source: Arc<zero_engine::EngineError>,
+}
+
 #[derive(Debug)]
 pub(crate) struct TunCompletion {
     #[cfg(feature = "raw-ip-runtime")]

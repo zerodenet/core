@@ -110,10 +110,10 @@ where
                 return Err(failure.into());
             }
             failure = proxy.protocols.component_failure() => {
-                return Err(failure);
+                super::supervision::component_failure(proxy, failure)?;
             }
             failure = proxy.inbound_owners.observe_listener_failure() => {
-                return Err(failure);
+                super::supervision::listener_failure(proxy, failure)?;
             }
             _ = &mut shutdown => {
                 info!(
@@ -208,7 +208,7 @@ where
                         error = %listener_error,
                         "proxy orchestration observed unexpected inbound listener termination"
                     );
-                    return Err(listener_error);
+                    super::supervision::listener_failure(proxy, listener_error)?;
                 }
             }
             result = state.urltests.join_next(), if !state.urltests.is_empty() => {
@@ -233,30 +233,9 @@ where
                 }
             }
             failure = state.configured_tun_failures.recv() => {
-                if let Err(error) = handle_configured_tun_failure(failure) {
-                    error!(
-                        core_instance_id = proxy.core_instance_id(),
-                        config_revision = proxy.config_revision(),
-                        reason = "configured_tun_task_exit",
-                        error = %error,
-                        "proxy orchestration observed configured TUN termination"
-                    );
-                    return Err(error);
-                }
+                super::supervision::configured_tun_failure(proxy, failure)?;
             }
         }
-    }
-}
-
-pub(super) fn handle_configured_tun_failure(
-    result: Result<String, tokio::sync::broadcast::error::RecvError>,
-) -> Result<(), EngineError> {
-    match result {
-        Ok(message) => Err(EngineError::Io(io::Error::other(format!(
-            "configured TUN runtime failed: {message}"
-        )))),
-        Err(tokio::sync::broadcast::error::RecvError::Lagged(_))
-        | Err(tokio::sync::broadcast::error::RecvError::Closed) => Ok(()),
     }
 }
 

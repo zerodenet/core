@@ -55,10 +55,25 @@ impl super::ProtocolInventory {
     ) -> T {
         self.host.components().drive_supervised(work).await
     }
-    pub(crate) async fn component_failure(&self) -> zero_engine::EngineError {
-        zero_engine::EngineError::Io(std::io::Error::other(
-            self.host.components().next_failure().await,
-        ))
+    pub(crate) async fn component_failure(
+        &self,
+    ) -> zero_runtime::component::catalog::supervision::SupervisionFailure {
+        self.host.components().next_supervision_failure().await
+    }
+    pub(crate) fn isolate_source_dependents(
+        &self,
+        instance: zero_core::component::ComponentInstanceId,
+        source: SharedError,
+    ) -> bool {
+        self.host
+            .components()
+            .isolate_source_dependents(instance, source)
+    }
+    pub(crate) fn isolation_failure(
+        &self,
+        instance: zero_core::component::ComponentInstanceId,
+    ) -> Option<SharedError> {
+        self.host.components().get_isolation_failure(instance)
     }
     pub(crate) async fn scan_components(
         &self,

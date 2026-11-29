@@ -3,6 +3,35 @@ use super::*;
 use std::collections::BTreeSet;
 pub(in crate::component) type LoanEdges = BTreeSet<(ComponentInstanceId, ComponentInstanceId)>;
 impl HostAdmission {
+    /// Snapshot real loan edges and fence their transitive consumers atomically
+    /// against concurrent borrow_from; never toggle another transition's freeze.
+    pub(in crate::component) fn fence_component_fault(
+        &self,
+        instance: ComponentInstanceId,
+        declared: &LoanEdges,
+    ) -> BTreeSet<ComponentInstanceId> {
+        let mut view = self.0.write().expect("host admission poisoned");
+        let mut affected = BTreeSet::from([instance]);
+        loop {
+            let before = affected.len();
+            for (consumer, donor) in declared.iter().chain(view.loans.iter()) {
+                if affected.contains(donor) {
+                    affected.insert(*consumer);
+                }
+            }
+            if affected.len() == before {
+                break;
+            }
+        }
+        for id in &affected {
+            view.current.remove(id);
+            view.preparing.remove(id);
+        }
+        drop(view);
+        self.1.notify_waiters();
+        affected
+    }
+
     pub(in crate::component) fn loan_snapshot(&self) -> (u64, LoanEdges) {
         let view = self.0.read().expect("host admission poisoned");
         (view.loan_revision, view.loans.clone())

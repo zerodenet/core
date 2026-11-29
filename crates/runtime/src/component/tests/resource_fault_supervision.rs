@@ -53,7 +53,10 @@ impl ResourceLifecycle for Lifecycle {
         Ok(CloseReport::default())
     }
 }
-fn slot(path: PathBuf, generation: u64) -> (ComponentSlot, Arc<StdMutex<Option<JournalGrant>>>) {
+pub(in crate::component) fn slot(
+    path: PathBuf,
+    generation: u64,
+) -> (ComponentSlot, Arc<StdMutex<Option<JournalGrant>>>) {
     let grant = Arc::new(StdMutex::new(None));
     (
         ComponentSlot::from_recipe(

@@ -172,7 +172,8 @@ impl InboundOwner {
             crate::inbound::tun::exit::SystemTunExitProjection,
         >,
     ) -> Result<(), EngineError> {
-        let result = self.observe_driver().await;
+        #[cfg_attr(not(feature = "raw-ip-runtime"), allow(unused_mut))]
+        let mut result = self.observe_driver().await;
         if result.is_ok() && !self.driver_was_stopping.get().copied().unwrap_or(false) {
             // Preserve the old unexpected-success supervision behavior while
             // this same observer continues to join remaining actual children.
@@ -189,11 +190,28 @@ impl InboundOwner {
         }
         #[cfg(feature = "raw-ip-runtime")]
         if let Some(projection) = projection {
-            let outcome = self.result();
-            projection.record(
-                self.identity(),
-                result.as_ref().err().or(outcome.as_ref().err()),
-            );
+            // Keep the original retained-error Arc/source chain in the event;
+            // the compatibility string is only a status projection.
+            let failure = self.result().err().or_else(|| {
+                // Observer infrastructure failures may have no retained task
+                // failure. Publish that original error too, without dropping
+                // the observer result or reducing it to text.
+                if result.is_err() {
+                    let Err(source) = std::mem::replace(&mut result, Ok(())) else {
+                        unreachable!("checked observer error")
+                    };
+                    let source = Arc::new(source);
+                    result = Err(std::io::Error::other(source.clone()).into());
+                    Some(std::io::Error::other(source).into())
+                } else {
+                    None
+                }
+            });
+            // This shares the original terminal observation disposition: a
+            // queued event can prove retirement only after that same owner
+            // publishes real closure, never by consulting a newer generation.
+            let failure = failure.map(|source| Arc::new(self.observer_error(source)));
+            projection.record(self.identity(), failure.as_ref());
         }
         self.stop();
         {
@@ -206,6 +224,18 @@ impl InboundOwner {
         }
         // Scope completion proves only actual tasks. Retained native and
         // transferred-user owners still require their separate close receipts.
-        result.and(self.result())
+        let retained = self.result();
+        match retained {
+            // A later Critical Host failure joined above must not be hidden by
+            // the driver's earlier safe first fault on the left of Result::and.
+            Err(source)
+                if !zero_runtime::component::catalog::supervision::safe_component_source(
+                    &source,
+                ) =>
+            {
+                Err(source)
+            }
+            retained => result.and(retained),
+        }
     }
 }

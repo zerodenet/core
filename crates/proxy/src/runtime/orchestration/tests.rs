@@ -8,9 +8,8 @@ mod inbound_ready;
 #[cfg(feature = "managed-stream-runtime")]
 mod startup_snapshot;
 
-use super::lifecycle::{
-    handle_configured_tun_failure, handle_listener_result, handle_urltest_result,
-};
+use super::lifecycle::{handle_listener_result, handle_urltest_result};
+mod scoped_supervision;
 
 #[test]
 fn unexpected_clean_listener_exit_is_fatal() {
@@ -62,14 +61,6 @@ fn clean_urltest_exit_is_allowed_during_shutdown() {
     let result = handle_urltest_result(Some(Ok(Ok(()))), true);
 
     assert!(result.is_ok());
-}
-
-#[test]
-fn configured_tun_failure_is_fatal_to_orchestration() {
-    let error = handle_configured_tun_failure(Ok("device read failed".to_owned()))
-        .expect_err("configured TUN failure must fail the runtime");
-
-    assert!(error.to_string().contains("configured TUN runtime failed"));
 }
 
 #[tokio::test]

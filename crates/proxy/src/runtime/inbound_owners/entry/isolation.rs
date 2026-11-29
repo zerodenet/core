@@ -1,0 +1,61 @@
+//! Fault fencing retains the same Source, Scope and native close obligations.
+use super::*;
+
+impl InboundOwner {
+    // Read only the original pending evidence. Keep the first-fault Arc intact,
+    // but never let that Component fault conceal a later Critical Host fault.
+    pub(super) fn unsafe_retained_failure(&self) -> Option<RetainedError> {
+        let resources: Vec<_> = self
+            .report
+            .lock()
+            .expect("inbound close report poisoned")
+            .resource_failures
+            .iter()
+            .map(|failure| failure.source.clone())
+            .collect();
+        // Classification may call a foreign Error::source or inspect another
+        // original receiver. Never keep an owner lock across those callbacks.
+        resources
+            .into_iter()
+            .find(|source| {
+                !zero_runtime::component::catalog::supervision::safely_component_scoped(source)
+            })
+            .or_else(|| {
+                let tasks: Vec<_> = self
+                    .task_failures
+                    .lock()
+                    .expect("inbound task faults poisoned")
+                    .values()
+                    .filter(|failure| failure.class == TaskClass::Critical)
+                    .map(|failure| failure.source.clone())
+                    .collect();
+                tasks
+                    .into_iter()
+                    .find(|source| {
+                        !zero_runtime::component::catalog::supervision::safely_component_scoped(
+                            source,
+                        )
+                    })
+                    .map(Into::into)
+            })
+    }
+
+    pub(in crate::runtime::inbound_owners) fn source_stop_receiver(&self) -> watch::Receiver<bool> {
+        self.shutdown.subscribe()
+    }
+
+    pub(in crate::runtime::inbound_owners) fn isolate_failure(
+        &self,
+        source: Arc<ChannelError>,
+    ) -> bool {
+        if !zero_runtime::component::catalog::supervision::safely_component_scoped(&source) {
+            return false;
+        }
+        self.failure
+            .lock()
+            .expect("inbound failure poisoned")
+            .get_or_insert_with(|| source.into());
+        self.stop();
+        true
+    }
+}

@@ -39,6 +39,7 @@ pub(in crate::runtime::inbound_owners) struct NativeDatagramGrant {
     resolved: std::sync::OnceLock<Result<(), crate::component::instance::SharedError>>,
     native: Mutex<Option<HostDatagramListenerOwner>>,
     cancel: CancellationToken,
+    source_stop: Option<watch::Receiver<bool>>,
     bound: AtomicBool,
     original: std::sync::OnceLock<
         zero_platform_tokio::controlled_datagram::provider::NativeDatagramOrigin,
@@ -46,6 +47,14 @@ pub(in crate::runtime::inbound_owners) struct NativeDatagramGrant {
     scope: Option<zero_platform_tokio::contract::scope::TaskRegistrar>,
 }
 impl NativeDatagramGrant {
+    fn admission_stopped(&self) -> bool {
+        self.cancel.is_cancelled() || self.source_stop.as_ref().is_some_and(|stop| *stop.borrow())
+    }
+    pub(super) fn with_source_stop(mut self, source: &InboundOwner) -> Self {
+        self.source_stop = Some(source.source_stop_receiver());
+        self
+    }
+
     pub(super) fn new(
         identity: ComponentInstanceId,
         declaration: &ResourceDeclaration,
@@ -92,6 +101,7 @@ impl NativeDatagramGrant {
             packet_calls: std::sync::OnceLock::new(),
             identity,
             originals: None,
+            source_stop: None,
             #[cfg(feature = "raw-ip-runtime")]
             packet_reads: None,
             #[cfg(feature = "raw-ip-runtime")]
@@ -145,7 +155,7 @@ impl NativeDatagramGrant {
         zero_platform_tokio::controlled_datagram::provider::NativeDatagramOrigin,
         ChannelError,
     > {
-        if self.cancel.is_cancelled()
+        if self.admission_stopped()
             || !self
                 .scope
                 .as_ref()
@@ -184,7 +194,7 @@ impl NativeDatagramGrant {
         self.bind_after(|| {})
     }
     fn bind_after(&self, acquired: impl FnOnce()) -> Result<GrantedDatagramListener, EngineError> {
-        if self.cancel.is_cancelled() {
+        if self.admission_stopped() {
             return Err(crate::runtime::inbound_owners::preparing::stopped_preparation());
         }
         #[cfg(feature = "raw-ip-runtime")]
@@ -209,7 +219,7 @@ impl NativeDatagramGrant {
                 .map_err(std::io::Error::other)?;
         }
         let mut native = self.native.lock().expect("native datagram owner poisoned");
-        if self.cancel.is_cancelled() {
+        if self.admission_stopped() {
             return Err(crate::runtime::inbound_owners::preparing::stopped_preparation());
         }
         // The unique native ledger was registered before this synchronous call;
