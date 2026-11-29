@@ -49,6 +49,24 @@ impl ProtocolInventory {
         self.devices.actual_packet_flow_sources(previous)
     }
 
+    #[cfg(all(any(test, feature = "test-support"), feature = "wireguard"))]
+    pub(crate) fn test_wg_cleanup_fence(&self) -> crate::WgCleanupFence {
+        crate::WgCleanupFence::from_adapter(
+            self.devices
+                .wireguard
+                .as_ref()
+                .expect("compiled actual WG adapter"),
+        )
+    }
+    #[cfg(all(feature = "wireguard", any(test, feature = "test-support")))]
+    pub(crate) fn test_wg_cleanup_current(
+        &self,
+    ) -> Option<(
+        std::sync::Arc<crate::runtime::raw_ip::EndpointStackOwner>,
+        zero_core::component::ComponentId,
+    )> {
+        crate::WgCleanupFence::current(self.devices.wireguard.as_ref().unwrap())
+    }
     #[cfg(all(test, feature = "wireguard"))]
     pub(crate) fn test_packet_source_origins(
         &self,

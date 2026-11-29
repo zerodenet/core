@@ -1,3 +1,5 @@
+mod error;
+
 use std::io;
 
 use zero_engine::EngineError;
@@ -153,8 +155,8 @@ async fn wait_for_outbound_reconciliation(_proxy: &crate::Proxy) -> Result<(), z
 }
 
 pub(super) fn map_tun_start_error(error: EngineError) -> zero_api::ApiError {
-    if matches!(&error, EngineError::Io(source) if source.kind() == io::ErrorKind::PermissionDenied)
-    {
+    let kind = error::original_io_kind(&error);
+    if kind == Some(io::ErrorKind::PermissionDenied) {
         return zero_api::ApiError {
             code: zero_api::ApiErrorCode::InsufficientOsPrivilege,
             message: TUN_PRIVILEGE_MESSAGE.to_owned(),
@@ -163,7 +165,7 @@ pub(super) fn map_tun_start_error(error: EngineError) -> zero_api::ApiError {
             details: Vec::new(),
         };
     }
-    if matches!(&error, EngineError::Io(source) if source.kind() == io::ErrorKind::InvalidInput) {
+    if kind == Some(io::ErrorKind::InvalidInput) {
         return zero_api::ApiError::new(zero_api::ApiErrorCode::InvalidArgument, error.to_string());
     }
     zero_api::ApiError::new(zero_api::ApiErrorCode::Internal, error.to_string())

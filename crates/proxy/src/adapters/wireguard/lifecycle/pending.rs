@@ -23,6 +23,19 @@ pub(in crate::adapters::wireguard) struct PeerResources {
     // A candidate admission fence, not a native owner or close receipt.
     cancelled: zero_platform_tokio::contract::CancellationToken,
 }
+#[cfg(any(test, feature = "test-support"))]
+impl PeerResources {
+    pub(in crate::adapters::wireguard) fn test_component(
+        &self,
+    ) -> Option<zero_core::component::ComponentId> {
+        self.graph.lock().unwrap().upgrade()?.resource_id()
+    }
+    pub(in crate::adapters::wireguard) fn first_stack(
+        &self,
+    ) -> Option<Arc<crate::runtime::raw_ip::EndpointStackOwner>> {
+        self.peer_stacks.first().cloned()
+    }
+}
 impl PendingLinkedEndpoint {
     pub(super) fn client_peer_count(&self) -> usize {
         self.resources.peer_stacks.len()

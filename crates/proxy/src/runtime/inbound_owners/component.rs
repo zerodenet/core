@@ -158,11 +158,11 @@ impl InboundInstallContext {
             )?;
         }
         let carrier = metadata.as_ref().map(|_| {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             {
                 self.entry.original_listener_address.clone()
             }
-            #[cfg(not(test))]
+            #[cfg(not(any(test, feature = "test-support")))]
             {
                 Arc::new(std::sync::OnceLock::new())
             }

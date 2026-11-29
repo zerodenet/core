@@ -26,7 +26,7 @@ pub(crate) enum NativeListenerView {
     Datagram(zero_platform_tokio::contract::component::GrantedDatagramListener),
 }
 impl NativeListenerView {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
         match self {
             Self::Tcp(view) => view.local_addr(),

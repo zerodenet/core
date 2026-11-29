@@ -6,6 +6,13 @@ impl ComponentSlot {
     /// fence, not native/task close evidence; the ordinary replacement still
     /// confirms this slot. A concurrent initializer makes refresh fail closed.
     pub(in crate::component) fn seal_unbuilt_refresh(&self) -> Result<(), ChannelError> {
+        if let Some(source) = self.faulted_failure() {
+            return Err(invalid(
+                Reason::StalePlan,
+                "cold refresh cannot replace an isolated component generation",
+            )
+            .with_source(source.clone()));
+        }
         self.revoke();
         let _owned = self.owned_start_gate.try_lock().map_err(|_| {
             invalid(

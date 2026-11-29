@@ -19,6 +19,43 @@ struct State {
     failure: Option<Arc<EngineError>>,
 }
 impl EndpointStackOwner {
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn hold_returns(
+        &self,
+    ) -> (
+        zero_platform_tokio::contract::CancellationToken,
+        zero_platform_tokio::contract::CancellationToken,
+    ) {
+        let fence = self.workers.hold_returns();
+        (fence.entered.clone(), fence.release.clone())
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn assert_worker_join_timeout(error: &(dyn std::error::Error + 'static)) {
+        fn has(error: &(dyn std::error::Error + 'static)) -> bool {
+            if let Some(timeout) = error.downcast_ref::<StackStopTimeout>() {
+                return timeout.stage == "raw_ip_stack_worker_join"
+                    && std::error::Error::source(timeout)
+                        .is_some_and(|e| e.is::<tokio::time::error::Elapsed>());
+            }
+            if let Some(EngineError::Io(io)) = error.downcast_ref::<EngineError>() {
+                if has(io) {
+                    return true;
+                }
+            }
+            if let Some(io) = error.downcast_ref::<std::io::Error>() {
+                if io.kind() == std::io::ErrorKind::TimedOut
+                    && io.get_ref().is_some_and(|inner| has(inner))
+                {
+                    return true;
+                }
+            }
+            error.source().is_some_and(has)
+        }
+        assert!(
+            has(error),
+            "expected actual original worker-join timeout cause: {error:?}"
+        );
+    }
     pub(crate) fn driver_witness(
         &self,
     ) -> Option<zero_platform_tokio::contract::scope::TaskJoinWitness> {

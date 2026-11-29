@@ -10,6 +10,8 @@ pub(super) struct NativeView {
 }
 #[cfg(target_os = "macos")]
 mod macos_helper;
+#[cfg(target_os = "macos")]
+pub(in crate::component) use macos_helper::original_failure_branches;
 pub(super) struct Original {
     #[cfg(target_os = "macos")]
     macos: Mutex<macos_helper::MacosState>,

@@ -55,6 +55,22 @@ use zero_platform_tokio::contract::{
     CancellationToken, ChannelError, CloseReason, DeliveryState, Impact, Reason, Stage,
 };
 
+#[cfg(any(test, feature = "test-support"))]
+pub(in crate::component) fn retained_failure_graph(
+    instance: ComponentInstanceId,
+    sources: impl IntoIterator<Item = zero_platform_tokio::contract::RetainedError>,
+) -> zero_platform_tokio::contract::RetainedError {
+    let receiver = resources::DeclaredReceiver::default();
+    for source in sources {
+        receiver.original(instance, source);
+    }
+    receiver
+        .get()
+        .expect("fixture supplied original causes")
+        .source
+        .clone()
+}
+
 pub type SharedError = Arc<ChannelError>;
 pub fn invalid(reason: Reason, message: impl Into<String>) -> ChannelError {
     let mut error = ChannelError::new(Stage::Prepare, reason, Impact::Component)

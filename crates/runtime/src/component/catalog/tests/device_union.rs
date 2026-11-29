@@ -107,6 +107,71 @@ async fn owning_network_restart_describes_all_old_users_before_any_actual_owner_
     catalog.shutdown(deadline()).await.unwrap();
 }
 #[tokio::test]
+async fn faulted_unbuilt_candidate_cannot_refresh_into_a_new_startable_generation() {
+    use std::error::Error;
+    use zero_platform_tokio::contract::{Impact, Stage};
+
+    let catalog = ComponentCatalog::default();
+    let config = config();
+    let mut prepared = catalog
+        .prepare_resource_start(config.clone(), deadline())
+        .await
+        .unwrap();
+    let candidate = prepared.plan().clone();
+    let original = candidate.direct(None).unwrap();
+    let instance = original.instance_id();
+    assert!(!original.has_started());
+    assert!(original.matches_scope_identity(None));
+    assert!(original.original_carrier_owner(0).is_none());
+
+    // This exact never-built generation has already been fenced. A cold
+    // network refresh is not permission to erase its original scoped fault.
+    let mut failure = ChannelError::new(Stage::Prepare, Reason::Io, Impact::Component)
+        .with_source(std::io::Error::other("original cold component fault"));
+    failure.component = Some(instance.component);
+    let source = Arc::new(failure);
+    assert!(catalog.isolate_component_failure(instance, source.clone()));
+    assert!(Arc::ptr_eq(original.faulted_failure().unwrap(), &source));
+
+    let mut prepared_again = false;
+    let error = match prepared
+        .refresh_device_resources(deadline(), |_| {
+            prepared_again = true;
+            Ok(BTreeSet::new())
+        })
+        .await
+    {
+        Err(error) => error,
+        Ok(_) => panic!("cold refresh must not replace an isolated generation"),
+    };
+    assert_eq!(error.reason, Reason::StalePlan);
+    let retained = error
+        .source()
+        .and_then(|cause| cause.downcast_ref::<Arc<ChannelError>>())
+        .expect("refresh rejection must retain the exact original fault Arc");
+    assert!(Arc::ptr_eq(retained, &source));
+    assert!(!prepared_again);
+    assert!(Arc::ptr_eq(prepared.plan(), &candidate));
+    assert!(Arc::ptr_eq(
+        &candidate,
+        &catalog.prepared_candidate(&config).unwrap().unwrap()
+    ));
+    let unchanged = prepared.plan().direct(None).unwrap();
+    assert!(Arc::ptr_eq(&unchanged, &original));
+    assert_eq!(unchanged.instance_id(), instance);
+    assert!(Arc::ptr_eq(unchanged.faulted_failure().unwrap(), &source));
+    assert_eq!(
+        original.start(deadline()).await.unwrap_err().reason,
+        Reason::Revoked
+    );
+    assert!(!original.has_started());
+    assert!(original.matches_scope_identity(None));
+    assert!(original.original_carrier_owner(0).is_none());
+    drop(prepared);
+    catalog.shutdown(deadline()).await.unwrap();
+}
+
+#[tokio::test]
 async fn actual_host_identity_outside_this_resource_pass_is_rejected_and_cannot_fall_back_to_current(
 ) {
     let catalog = ComponentCatalog::default();

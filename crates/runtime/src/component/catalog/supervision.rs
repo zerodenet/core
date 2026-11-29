@@ -12,6 +12,15 @@ use std::{
 use zero_core::component::ComponentInstanceId;
 use zero_platform_tokio::contract::lifecycle::ResourceFailure;
 
+/// Read-only snapshot of the original receiver's retained branches.
+/// This neither consumes acknowledgements nor creates a separate fault ledger.
+#[doc(hidden)]
+pub fn original_failure_branches(
+    source: &(dyn std::error::Error + 'static),
+) -> Option<Vec<zero_platform_tokio::contract::RetainedError>> {
+    crate::component::instance::original_failure_branches(source).map(|(_, branches)| branches)
+}
+
 fn carrier_faults(
     originals: &crate::HostOriginalBudgets,
 ) -> BTreeMap<ComponentInstanceId, Vec<Arc<ResourceFailure>>> {

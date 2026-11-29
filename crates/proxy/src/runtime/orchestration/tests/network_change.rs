@@ -9,6 +9,10 @@ mod doh;
 #[path = "network_change/wireguard.rs"]
 mod wireguard;
 
+async fn poll_once<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
+    std::future::poll_fn(|cx| Poll::Ready(std::pin::Pin::new(&mut *future).poll(cx))).await
+}
+
 #[tokio::test(start_paused = true)]
 async fn failed_network_generation_waits_for_backoff_before_retrying() {
     let serial = Arc::new(Mutex::new(()));
@@ -18,22 +22,14 @@ async fn failed_network_generation_waits_for_backoff_before_retrying() {
     updates.send(2).unwrap();
 
     let mut retry = Box::pin(wait(&serial, &mut changes, 1, Some((2, deadline))));
-    std::future::poll_fn(|cx| {
-        assert!(retry.as_mut().poll(cx).is_pending());
-        Poll::Ready(())
-    })
-    .await;
+    assert!(poll_once(&mut retry).await.is_pending());
     tokio::time::advance(delay).await;
     drop(retry.await);
     assert!(Instant::now() >= deadline);
 
     let later = Instant::now() + delay;
     let mut retry = Box::pin(wait(&serial, &mut changes, 1, Some((2, later))));
-    std::future::poll_fn(|cx| {
-        assert!(retry.as_mut().poll(cx).is_pending());
-        Poll::Ready(())
-    })
-    .await;
+    assert!(poll_once(&mut retry).await.is_pending());
     updates.send(3).unwrap();
     drop(retry.await);
     assert!(Instant::now() < later);
@@ -64,17 +60,9 @@ async fn accepted_apply_keeps_network_replacement_pending_through_ready_and_canc
     });
     accepted.await.unwrap();
     let mut network = Box::pin(wait(&serial, &mut changes, before, None));
-    std::future::poll_fn(|cx| {
-        assert!(network.as_mut().poll(cx).is_pending());
-        Poll::Ready(())
-    })
-    .await;
+    assert!(poll_once(&mut network).await.is_pending());
     egress.invalidate_network();
-    std::future::poll_fn(|cx| {
-        assert!(network.as_mut().poll(cx).is_pending());
-        Poll::Ready(())
-    })
-    .await;
+    assert!(poll_once(&mut network).await.is_pending());
     drop(network);
     assert!(
         !changes.has_changed().unwrap(),
@@ -86,11 +74,7 @@ async fn accepted_apply_keeps_network_replacement_pending_through_ready_and_canc
         "its original generation still owes replacement"
     );
     let mut resumed = Box::pin(wait(&serial, &mut changes, before, None));
-    std::future::poll_fn(|cx| {
-        assert!(resumed.as_mut().poll(cx).is_pending());
-        Poll::Ready(())
-    })
-    .await;
+    assert!(poll_once(&mut resumed).await.is_pending());
     commit.send(()).unwrap();
     applying.await.unwrap();
     let original_gate = resumed.await;
@@ -101,6 +85,87 @@ async fn accepted_apply_keeps_network_replacement_pending_through_ready_and_canc
         .shutdown(Instant::now() + std::time::Duration::from_secs(2))
         .await
         .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_attempt_generation_waits_until_its_original_retry_deadline() {
+    let serial = Arc::new(Mutex::new(()));
+    let egress = zero_platform_tokio::EgressInterfaceControl::default();
+    let mut changes = egress.subscribe_generation();
+    let successful = egress.generation();
+    egress.invalidate_network();
+    // Match reconciliation's actual attempt, leaving the last success intact.
+    let attempted = *changes.borrow_and_update();
+    assert_ne!(attempted, successful);
+    let retry_at = Instant::now() + std::time::Duration::from_secs(1);
+    let mut retry = Box::pin(wait(
+        &serial,
+        &mut changes,
+        successful,
+        Some((attempted, retry_at)),
+    ));
+    assert!(poll_once(&mut retry).await.is_pending());
+    assert!(
+        serial.try_lock().is_ok(),
+        "backoff must not own the apply gate"
+    );
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    let Poll::Ready(gate) = poll_once(&mut retry).await else {
+        panic!("the original retry deadline must admit this same failed generation");
+    };
+    drop(retry);
+    assert!(!changes.has_changed().unwrap());
+    assert_eq!(egress.generation(), attempted);
+    drop(gate);
+    // A separately accepted success (including cold startup) is authoritative
+    // without a pending retry, even if no reconciliation attempted it here.
+    let mut accepted = Box::pin(wait(&serial, &mut changes, attempted, None));
+    assert!(poll_once(&mut accepted).await.is_pending());
+}
+
+#[tokio::test(start_paused = true)]
+async fn new_generation_interrupts_backoff_and_survives_cancelled_gate_wait() {
+    let serial = Arc::new(Mutex::new(()));
+    let held = serial.clone().lock_owned().await;
+    let egress = zero_platform_tokio::EgressInterfaceControl::default();
+    let mut changes = egress.subscribe_generation();
+    let successful = egress.generation();
+    egress.invalidate_network();
+    let attempted = *changes.borrow_and_update();
+    let retry_at = Instant::now() + std::time::Duration::from_secs(1);
+    let mut retry = Box::pin(wait(
+        &serial,
+        &mut changes,
+        successful,
+        Some((attempted, retry_at)),
+    ));
+    assert!(poll_once(&mut retry).await.is_pending());
+    egress.invalidate_network();
+    assert_ne!(egress.generation(), attempted);
+    // The actual watch wake interrupts backoff and reaches the held mutex.
+    assert!(poll_once(&mut retry).await.is_pending());
+    drop(retry);
+    assert!(
+        !changes.has_changed().unwrap(),
+        "the real new-generation wake was consumed"
+    );
+    let mut resumed = Box::pin(wait(
+        &serial,
+        &mut changes,
+        successful,
+        Some((attempted, retry_at)),
+    ));
+    assert!(poll_once(&mut resumed).await.is_pending());
+    drop(held);
+    let Poll::Ready(gate) = poll_once(&mut resumed).await else {
+        panic!("cancelled gate wait must not defer an unattempted generation");
+    };
+    assert!(
+        Instant::now() < retry_at,
+        "new generation must not wait for backoff"
+    );
+    assert!(serial.try_lock().is_err());
+    drop(gate);
 }
 
 #[cfg(feature = "socks5")]

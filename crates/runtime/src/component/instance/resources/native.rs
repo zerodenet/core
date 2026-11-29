@@ -145,6 +145,8 @@ mod metapool;
 mod node_dns;
 mod original_budgets;
 mod packet_device;
+#[cfg(all(feature = "raw-ip-runtime", target_os = "macos"))]
+pub(in crate::component) use packet_device::original_failure_branches;
 mod packet_driver;
 mod prepare;
 #[cfg(any(unix, windows))]

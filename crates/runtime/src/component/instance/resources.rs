@@ -11,6 +11,8 @@ use zero_platform_tokio::contract::{
 mod icmp;
 mod native;
 pub use icmp::{HostIcmpProbeGrant, HostIcmpProbeOwner};
+#[cfg(all(feature = "raw-ip-runtime", target_os = "macos"))]
+pub(in crate::component) use native::original_failure_branches;
 pub(in crate::component) use native::DeclaredReceiver;
 pub use native::HostDatagramListenerOwner;
 pub use native::HostResources;

@@ -163,6 +163,7 @@ zero-grpc = { path = "crates/grpc", optional = true }
 zero-tun = { path = "crates/tun" }
 
 [dev-dependencies]
+zero-proxy = { path = "crates/proxy", default-features = false, features = ["test-support"] }
 rcgen = "0.14"
 socket2 = "0.6"
 tempfile.workspace = true

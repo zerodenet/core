@@ -12,7 +12,7 @@ use zero_api::{
 };
 use zero_platform_tokio::contract::CancellationToken;
 
-#[cfg(all(unix, feature = "wireguard"))]
+#[cfg(all(any(unix, windows), feature = "wireguard"))]
 mod endpoint;
 
 mod budget_diagnostics;

@@ -138,7 +138,9 @@ pub(crate) fn consume_reported_error(error: &EngineError) -> bool {
 fn original_io_kind(source: &EngineError) -> std::io::ErrorKind {
     let mut kind = std::io::ErrorKind::Other;
     let mut current: &(dyn std::error::Error + 'static) = source;
-    loop {
+    // Error::source is foreign code and may cycle. Keep diagnostic kind
+    // recovery finite without replacing or consuming any original node.
+    for _ in 0..64 {
         // Transparent domain wrappers can skip the boxed io::Error in
         // Error::source, including an OS error whose source is None.
         if let Some(EngineError::Io(io)) = current.downcast_ref::<EngineError>() {

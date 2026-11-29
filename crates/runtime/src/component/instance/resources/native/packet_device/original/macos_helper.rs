@@ -280,6 +280,56 @@ impl MacosWork {
         }
     }
 }
+
+/// Preserve both original helper failures for conservative diagnostic walks.
+/// Error::source remains the conventional first cause, not the complete graph.
+pub(in crate::component) fn original_failure_branches(
+    source: &(dyn std::error::Error + 'static),
+) -> Option<(*const (), Vec<zero_platform_tokio::contract::RetainedError>)> {
+    let faults = source
+        .downcast_ref::<HelperFaults>()
+        .or_else(|| {
+            source
+                .downcast_ref::<Arc<HelperFaults>>()
+                .map(AsRef::as_ref)
+        })
+        .or_else(|| {
+            source
+                .downcast_ref::<Box<HelperFaults>>()
+                .map(AsRef::as_ref)
+        })
+        .or_else(|| {
+            source
+                .downcast_ref::<Box<Arc<HelperFaults>>>()
+                .map(|faults| faults.as_ref().as_ref())
+        })
+        .or_else(|| {
+            source
+                .downcast_ref::<Arc<Box<HelperFaults>>>()
+                .map(|faults| faults.as_ref().as_ref())
+        })
+        .or_else(|| {
+            source
+                .downcast_ref::<Box<Box<HelperFaults>>>()
+                .map(|faults| faults.as_ref().as_ref())
+        })
+        .or_else(|| {
+            source
+                .downcast_ref::<Arc<Arc<HelperFaults>>>()
+                .map(|faults| faults.as_ref().as_ref())
+        })?;
+    Some((
+        std::ptr::from_ref(faults).cast(),
+        vec![
+            faults.acquisition.clone().into(),
+            faults.cleanup.clone().into(),
+        ],
+    ))
+}
+
+#[cfg(test)]
+mod tests;
+
 #[derive(Debug)]
 struct HelperFaults {
     acquisition: Arc<ChannelError>,

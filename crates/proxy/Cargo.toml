@@ -9,6 +9,8 @@ repository.workspace = true
 homepage.workspace = true
 
 [features]
+# Original-return fences for cross-crate lifecycle regressions only.
+test-support = []
 default = [
     "managed-datagram-runtime",
     "socks5",

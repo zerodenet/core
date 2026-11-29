@@ -20,6 +20,18 @@ impl std::fmt::Debug for SourceCompletion {
     }
 }
 impl TunCompletion {
+    /// Attach only this retained Source's observation identity/disposition.
+    /// The original source graph (including Host faults) is left unchanged.
+    pub(in crate::inbound::tun) fn observe_start_failure(
+        &self,
+        failure: zero_engine::EngineError,
+    ) -> zero_engine::EngineError {
+        match &self.source {
+            Some(source) => source.original.observer_error(failure),
+            None => failure,
+        }
+    }
+
     pub(in crate::inbound::tun) fn request_source_stop(&self) {
         if let Some(source) = &self.source {
             source.original.request_stop();

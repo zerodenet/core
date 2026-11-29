@@ -67,9 +67,7 @@ fn count_event_type(path: &Path, event_type: &str) -> usize {
 #[tokio::test]
 async fn inbound_apply_keeps_dispatcher_counters_and_status_monitor() {
     let directory = tempfile::tempdir().unwrap();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
+    let port = 0;
     let path = directory.path().join("config.json");
     let sink = directory.path().join("events.jsonl");
     std::fs::write(&path, config_json("events.jsonl", port)).unwrap();
@@ -90,11 +88,13 @@ async fn inbound_apply_keeps_dispatcher_counters_and_status_monitor() {
     let handle = ProxyHandle::new(EngineHandle::new(engine.clone()), proxy.clone())
         .with_config_apply_reconciler(services.clone());
     let running = proxy.spawn();
+    running
+        .wait_ready(tokio::time::Instant::now() + Duration::from_secs(5))
+        .await
+        .expect("application service fixture proxy must be ready");
     engine.emit_warning("preserved-before", "preserved-before");
     wait_for_file_text(&sink, "preserved-before").await;
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let added_port = listener.local_addr().unwrap().port();
-    drop(listener);
+    let added_port = 0;
     let mut candidate: serde_json::Value =
         serde_json::from_str(&config_json("events.jsonl", port)).unwrap();
     candidate["inbounds"]
@@ -147,9 +147,7 @@ async fn inbound_apply_keeps_dispatcher_counters_and_status_monitor() {
 #[tokio::test]
 async fn first_configured_dispatcher_delivers_engine_started_exactly_once() {
     let directory = tempfile::tempdir().unwrap();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
+    let port = 0;
     let config_path = directory.path().join("config.json");
     let first_sink = directory.path().join("first-events.jsonl");
     let replacement_sink = directory.path().join("replacement-events.jsonl");
@@ -169,6 +167,10 @@ async fn first_configured_dispatcher_delivers_engine_started_exactly_once() {
         .unwrap();
     let handle = base_handle.with_config_apply_reconciler(services.clone());
     let running = proxy.spawn();
+    running
+        .wait_ready(tokio::time::Instant::now() + Duration::from_secs(5))
+        .await
+        .expect("application service fixture proxy must be ready");
 
     wait_for_file_text(&first_sink, "engine.started").await;
     assert_eq!(count_event_type(&first_sink, "engine.started"), 1);
@@ -199,9 +201,7 @@ async fn first_configured_dispatcher_delivers_engine_started_exactly_once() {
 #[tokio::test]
 async fn config_apply_rebuilds_event_dispatcher_without_process_restart() {
     let directory = tempfile::tempdir().unwrap();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
+    let port = 0;
     let config_path = directory.path().join("config.json");
     let old_sink = directory.path().join("old-events.jsonl");
     let new_sink = directory.path().join("new-events.jsonl");
@@ -217,6 +217,10 @@ async fn config_apply_rebuilds_event_dispatcher_without_process_restart() {
         .unwrap();
     let handle = base_handle.with_config_apply_reconciler(services.clone());
     let running = proxy.spawn();
+    running
+        .wait_ready(tokio::time::Instant::now() + Duration::from_secs(5))
+        .await
+        .expect("application service fixture proxy must be ready");
 
     engine.emit_warning("before-rebuild", "before-rebuild");
     wait_for_file_text(&old_sink, "before-rebuild").await;
@@ -253,9 +257,7 @@ async fn config_apply_rebuilds_event_dispatcher_without_process_restart() {
 #[tokio::test]
 async fn config_apply_rejects_live_control_listener_or_credential_replacement() {
     let directory = tempfile::tempdir().unwrap();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
+    let port = 0;
     let control_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let control_port = control_listener.local_addr().unwrap().port();
     drop(control_listener);
@@ -272,6 +274,10 @@ async fn config_apply_rejects_live_control_listener_or_credential_replacement() 
         .unwrap();
     let handle = base_handle.with_config_apply_reconciler(services.clone());
     let running = proxy.spawn();
+    running
+        .wait_ready(tokio::time::Instant::now() + Duration::from_secs(5))
+        .await
+        .expect("application service fixture proxy must be ready");
 
     let mut candidate: serde_json::Value =
         serde_json::from_str(&config_json("events.jsonl", port)).unwrap();
@@ -312,9 +318,7 @@ async fn config_apply_registers_complete_webhook_url_in_process() {
     use std::io::{Read, Write};
 
     let directory = tempfile::tempdir().unwrap();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
+    let port = 0;
     let receiver = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let receiver_address = receiver.local_addr().unwrap();
     let request = std::thread::spawn(move || {
@@ -360,6 +364,10 @@ async fn config_apply_registers_complete_webhook_url_in_process() {
         .unwrap();
     let handle = base_handle.with_config_apply_reconciler(services.clone());
     let running = proxy.spawn();
+    running
+        .wait_ready(tokio::time::Instant::now() + Duration::from_secs(5))
+        .await
+        .expect("application service fixture proxy must be ready");
 
     let mut registered: serde_json::Value =
         serde_json::from_str(&config_json("events.jsonl", port)).unwrap();

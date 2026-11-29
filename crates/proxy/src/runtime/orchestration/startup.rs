@@ -1,14 +1,19 @@
 //! Startup preparation and confirmed failure cleanup.
+mod assembly;
 mod dns;
 mod observers;
+#[cfg(all(test, feature = "raw-ip-runtime"))]
+mod tests;
 use super::{logging::log_started, state::OrchestrationState};
 use crate::groups::UrlTestRuntime;
 use crate::runtime::route_runtime::{InboundListenerRuntimeFactory, SharedIngressRuntimeServices};
 use crate::runtime::{listeners, Proxy};
-use std::collections::HashMap;
 use tokio::sync::watch;
 use tracing::{error, info};
 use zero_engine::EngineError;
+
+type TunStart<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), EngineError>> + Send + 'a>>;
 
 impl OrchestrationState {
     #[cfg(test)]
@@ -21,73 +26,31 @@ impl OrchestrationState {
         Ok(state)
     }
 
-    pub(super) fn assemble(proxy: &Proxy) -> Result<Self, EngineError> {
-        let listeners = proxy.inbound_owners.take_listener_observers()?;
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        // Subscribe before capturing: a later direct Engine reload is queued
-        // for reconciliation instead of being lost during startup awaits.
-        let reload_changes = proxy.engine.subscribe_configuration_reconcile();
-        let applied_snapshot = proxy.engine.runtime_snapshot();
-        let source_dir = applied_snapshot
-            .config()
-            .source_dir()
-            .map(|path| path.to_path_buf());
-        let tcp_services = proxy.tcp_runtime_services_for_snapshot(applied_snapshot.clone());
-        let urltest_runtime = UrlTestRuntime::new(tcp_services.clone());
-        let preparing_inbounds =
-            std::sync::Arc::new(crate::runtime::inbound_owners::PreparingInbounds::default());
-        let inbound_runtime_factory = InboundListenerRuntimeFactory::new(
-            SharedIngressRuntimeServices::new(tcp_services),
-            proxy.inbound_owners.clone(),
-        )
-        .with_preparing(preparing_inbounds.clone());
-        let state = Self {
-            preparing_inbounds,
-            #[cfg(feature = "raw-ip-runtime")]
-            egress_updates: proxy.egress_interface.subscribe_generation(),
-            #[cfg(feature = "raw-ip-runtime")]
-            device_generation: proxy.egress_interface.generation(),
-            #[cfg(feature = "raw-ip-runtime")]
-            device_retry_at: None,
-            #[cfg(feature = "raw-ip-runtime")]
-            device_retry_delay: std::time::Duration::from_secs(1),
-            #[cfg(feature = "raw-ip-runtime")]
-            outbound_devices: proxy.protocols.clone(),
-            #[cfg(feature = "raw-ip-runtime")]
-            draining_device_borrowers: false,
-            engine: proxy.engine.clone(),
-            finished: false,
-            orchestration_ready: proxy.orchestration_ready.clone(),
-            shutdown_tx,
-            shutdown_rx,
-            listeners,
-            expected_listener_exits: 0,
-            listener_stops: HashMap::new(),
-            active_inbounds: applied_snapshot
-                .config()
-                .inbounds
-                .iter()
-                .filter(|inbound| {
-                    zero_engine::EndpointAdmission::from_snapshot(&applied_snapshot)
-                        .listener_enabled(&inbound.tag)
-                })
-                .map(|inbound| (inbound.tag.clone(), inbound.clone()))
-                .collect(),
-            urltests: Default::default(),
-            services: proxy.inbound_services.clone(),
-            reload_changes,
-            source_dir,
-            urltest_runtime,
-            inbound_runtime_factory,
-            applied_snapshot,
-            pending_dns_reload: None,
-            configured_tun_failures: proxy.configured_tun_failures.subscribe(),
-        };
-
-        Ok(state)
+    pub(super) async fn start(&mut self, proxy: &Proxy) -> Result<(), EngineError> {
+        self.start_with_tun(proxy, |config| {
+            proxy.reconcile_configured_tun_for_config(config)
+        })
+        .await
     }
 
-    pub(super) async fn start(&mut self, proxy: &Proxy) -> Result<(), EngineError> {
+    async fn start_with_tun<'a, F>(
+        &mut self,
+        proxy: &Proxy,
+        reconcile_tun: impl Fn(std::sync::Arc<zero_config::RuntimeConfig>) -> F + Sync,
+    ) -> Result<(), EngineError>
+    where
+        F: std::future::Future<Output = Result<(), EngineError>> + Send + 'a,
+    {
+        let operation = |config| -> TunStart<'a> { Box::pin(reconcile_tun(config)) };
+        self.start_with_tun_operation(proxy, &operation).await
+    }
+
+    // Keep the large startup state machine monomorphic across injected waits.
+    async fn start_with_tun_operation<'a>(
+        &mut self,
+        proxy: &Proxy,
+        reconcile_tun: &(dyn Fn(std::sync::Arc<zero_config::RuntimeConfig>) -> TunStart<'a> + Sync),
+    ) -> Result<(), EngineError> {
         self.services.shutdown().await?;
         self.services.begin_run().await?;
         self.retire_previous_listeners(proxy).await?;
@@ -98,6 +61,8 @@ impl OrchestrationState {
         let snapshot = self.applied_snapshot.clone();
         let config = snapshot.resource_config().clone();
         proxy.protocols.validate_dial_environment(&config)?;
+        #[cfg(feature = "raw-ip-runtime")]
+        let prepared_network_generation = proxy.egress_interface.generation();
         let components = proxy
             .protocols
             .prepare_device_components(config.clone())
@@ -115,15 +80,32 @@ impl OrchestrationState {
                 .protocols
                 .prepare_resource_start(config.clone(), deadline)
                 .await?;
-            proxy
-                .reconcile_configured_tun_for_config(config.clone())
-                .await?;
-            proxy
-                .protocols
-                .refresh_prepared_device_components(&mut prepared, deadline)
-                .await?;
+            let refresh = match reconcile_tun(config.clone()).await {
+                Ok(()) => true,
+                Err(error) => {
+                    // Only an attributed original Source with a safe retained
+                    // Component cause can degrade. Its actual failed native
+                    // owner remains in Source custody, outside this cold plan.
+                    super::supervision::listener_failure(proxy, error)?;
+                    // Failed preparation/cleanup can also change tunnel routes.
+                    // Refresh only the same never-built component recipes, not
+                    // the failed Source; never start with a stale network fact.
+                    proxy.egress_interface.generation() != prepared_network_generation
+                }
+            };
+            if refresh {
+                // Authorization has a separate budget. The original StopOld
+                // receipt remains held; BuildNew gets a fresh ordinary deadline.
+                proxy
+                    .protocols
+                    .refresh_prepared_device_components(
+                        &mut prepared,
+                        tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+                    )
+                    .await?;
+            }
             prepared
-                .start(deadline)
+                .start(tokio::time::Instant::now() + std::time::Duration::from_secs(5))
                 .await
                 .map_err(std::io::Error::other)?;
         } else {
@@ -187,14 +169,10 @@ impl OrchestrationState {
         #[cfg(feature = "managed-stream-runtime")]
         let prepared_services = proxy.protocols.prepare_inbound_services(&config)?;
         #[cfg(not(feature = "raw-ip-runtime"))]
-        proxy
-            .reconcile_configured_tun_for_config(config.clone())
-            .await?;
+        reconcile_tun(config.clone()).await?;
         #[cfg(feature = "raw-ip-runtime")]
         if config.runtime.tun.is_none() {
-            proxy
-                .reconcile_configured_tun_for_config(config.clone())
-                .await?;
+            reconcile_tun(config.clone()).await?;
         }
         #[cfg(feature = "raw-ip-runtime")]
         let prepared_generation = proxy.egress_interface.generation();

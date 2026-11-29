@@ -19,6 +19,28 @@ pub(super) struct BindReservations {
     pub(super) entries: BTreeMap<String, Arc<InboundOwner>>,
 }
 impl InboundOwnerRegistry {
+    /// Exercise an API-style Source with real native I/O without changing the
+    /// cold candidate's configured-source dependency graph.
+    #[cfg(test)]
+    pub(crate) fn reserve_unconfigured_listener(
+        self: &Arc<Self>,
+        tag: &str,
+        config: &Arc<RuntimeConfig>,
+        protocols: &ProtocolInventory,
+        prepared: PreparedInboundBind,
+        shutdown: watch::Sender<bool>,
+        max_bind_attempts: NonZeroUsize,
+    ) -> Result<InboundBindLease, EngineError> {
+        self.reserve_listener_kind(
+            tag,
+            config,
+            protocols,
+            prepared,
+            shutdown,
+            max_bind_attempts,
+            false,
+        )
+    }
     pub(crate) fn reserve_listener(
         self: &Arc<Self>,
         tag: &str,

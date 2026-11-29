@@ -31,6 +31,13 @@ pub(super) struct DeviceWorkers {
     registration: Mutex<()>,
     driver: std::sync::OnceLock<zero_platform_tokio::contract::scope::TaskJoinWitness>,
 }
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Default)]
+pub(crate) struct ReturnFence {
+    pub(crate) entered: zero_platform_tokio::contract::CancellationToken,
+    pub(crate) release: zero_platform_tokio::contract::CancellationToken,
+}
+
 #[derive(Default)]
 struct ScopeBinding {
     owner: Option<Arc<scoped::ScopedWorkers>>,
@@ -46,6 +53,12 @@ impl DeviceWorkers {
         {
             true
         }
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn hold_returns(&self) -> Arc<ReturnFence> {
+        self.scoped()
+            .expect("actual hosted WG workers")
+            .hold_returns()
     }
     pub(super) fn driver_witness(
         &self,

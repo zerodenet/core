@@ -13,6 +13,8 @@ mod macos_helper;
 mod memory;
 #[cfg(feature = "raw-ip-runtime")]
 mod original;
+#[cfg(all(feature = "raw-ip-runtime", target_os = "macos"))]
+pub(in crate::component) use original::original_failure_branches;
 #[cfg(feature = "raw-ip-runtime")]
 mod view;
 #[cfg(all(

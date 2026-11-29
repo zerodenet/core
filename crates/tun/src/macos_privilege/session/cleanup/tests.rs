@@ -14,6 +14,43 @@ fn original(dedicated: bool) -> (MacosHelperOwner, crate::packet_memory::NativeR
     (owner, read)
 }
 #[test]
+fn stop_does_not_kill_or_reap_the_original_live_authorization_child() {
+    use std::process::{Command, Stdio};
+    let (owner, _read) = original(true);
+    // A real foreground child blocked on its original stdin; no administrator
+    // UI is exercised by this native custody regression.
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "read line"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let original_pid = child.id();
+    let release = child.stdin.take().unwrap();
+    owner.0.epochs[0].lock().unwrap().native.child = Some(child);
+    owner.stop();
+    {
+        let mut epoch = owner.0.epochs[0].lock().unwrap();
+        assert_eq!(epoch.native.child.as_ref().unwrap().id(), original_pid);
+        assert!(epoch
+            .native
+            .child
+            .as_mut()
+            .unwrap()
+            .try_wait()
+            .unwrap()
+            .is_none());
+        assert!(epoch.native.waited.is_none());
+    }
+    assert!(owner.require_closed().is_err());
+    drop(release); // Actual stdin EOF lets the retained Child exit.
+    let mut epoch = owner.0.epochs[0].lock().unwrap();
+    epoch.native.wait_authorization().unwrap();
+    assert_eq!(epoch.native.child.as_ref().unwrap().id(), original_pid);
+    assert!(epoch.native.waited.is_some());
+    // This proves real wait/reap, not helper-exit/transfer/Scope close receipts.
+}
+
+#[test]
 fn non_dedicated_route_duty_retires_its_actual_epoch_zero_control_without_an_initial_actor() {
     let (owner, _read) = original(false);
     let lease = owner.lease_routes().unwrap();

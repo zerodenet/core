@@ -1,6 +1,15 @@
 //! Explicit fixture driver for the same HostedScope consumer as production.
 use super::*;
 
+/// Feed the production receiver and return its original retained cause graph.
+/// This fixture creates no replacement error type or native/Scope close receipt.
+pub fn retained_failure_graph(
+    instance: ComponentInstanceId,
+    sources: impl IntoIterator<Item = zero_platform_tokio::contract::RetainedError>,
+) -> zero_platform_tokio::contract::RetainedError {
+    crate::component::instance::retained_failure_graph(instance, sources)
+}
+
 pub struct TestContext<'a> {
     slots: Vec<&'a ComponentSlot>,
     admission: Arc<crate::component::admission::HostAdmission>,

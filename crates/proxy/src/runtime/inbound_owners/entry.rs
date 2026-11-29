@@ -73,7 +73,7 @@ pub(crate) struct InboundOwner {
     #[cfg(all(feature = "raw-ip-runtime", feature = "datagram-route-runtime"))]
     pub(super) packet_native:
         OnceLock<std::sync::Weak<super::bind::native::udp::NativeDatagramGrant>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) original_listener_address: Arc<OnceLock<std::net::SocketAddr>>,
     #[cfg(test)]
     last_accepted_join: Mutex<Option<zero_platform_tokio::contract::scope::TaskJoined>>,
@@ -369,7 +369,7 @@ impl InboundOwner {
             task_failures: Mutex::default(),
             terminal: OnceLock::new(),
             observation: Arc::new(observation::ObservationDisposition::new(identity)),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             original_listener_address: Arc::new(OnceLock::new()),
             #[cfg(test)]
             last_accepted_join: Mutex::new(None),

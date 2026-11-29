@@ -5,7 +5,10 @@ use zero_platform_tokio::contract::lifecycle::ResourceFailure;
 pub(in crate::component) fn original_failure_branches(
     source: &(dyn std::error::Error + 'static),
 ) -> Option<(*const (), Vec<zero_platform_tokio::contract::RetainedError>)> {
-    resources::DeclaredReceiver::source_branches(source)
+    let branches = resources::DeclaredReceiver::source_branches(source);
+    #[cfg(all(feature = "raw-ip-runtime", target_os = "macos"))]
+    let branches = branches.or_else(|| resources::original_failure_branches(source));
+    branches
 }
 impl ComponentSlot {
     /// The original scoped fault retained by this exact generation.

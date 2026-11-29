@@ -10,6 +10,8 @@ mod startup_snapshot;
 
 use super::lifecycle::{handle_listener_result, handle_urltest_result};
 mod scoped_supervision;
+#[cfg(feature = "wireguard")]
+mod wg_cleanup;
 
 #[test]
 fn unexpected_clean_listener_exit_is_fatal() {

@@ -62,6 +62,19 @@ use zero_core::component::ComponentInstanceId;
 use zero_engine::EngineError;
 use zero_platform_tokio::contract::{lifecycle::DynResourceLifecycle, CancellationToken};
 
+#[cfg(all(any(test, feature = "test-support"), feature = "wireguard"))]
+impl super::Proxy {
+    pub(crate) fn test_original_listener_address(&self, tag: &str) -> std::net::SocketAddr {
+        *self
+            .inbound_owners
+            .owner(tag)
+            .unwrap()
+            .original_listener_address
+            .get()
+            .unwrap()
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct InboundOwnerRegistry {
     entries: Mutex<HashMap<String, Arc<InboundOwner>>>,

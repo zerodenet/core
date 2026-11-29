@@ -17,6 +17,8 @@ pub(super) struct ScopedWorkers {
     registrar: WeakTaskRegistrar,
     cancel: CancellationToken,
     state: Mutex<State>,
+    #[cfg(any(test, feature = "test-support"))]
+    return_fence: Arc<Mutex<Option<Arc<crate::runtime::raw_ip::device::workers::ReturnFence>>>>,
 }
 #[derive(Default)]
 struct State {
@@ -44,6 +46,8 @@ impl ScopedWorkers {
             registrar,
             cancel: CancellationToken::new(),
             state: Mutex::new(State::default()),
+            #[cfg(any(test, feature = "test-support"))]
+            return_fence: Arc::default(),
         }
     }
     pub(super) fn spawn(
@@ -81,12 +85,25 @@ impl ScopedWorkers {
         // No resource lock spans the temporary Scope upgrade or callbacks.
         // If notification unwinds after acceptance, the Pending reservation is
         // retained as Unknown; it cannot refund budget or assert an empty join.
+        #[cfg(any(test, feature = "test-support"))]
+        let return_fence = self.return_fence.clone();
         let registered = self.registrar.spawn_tracked(TaskClass::Critical, async move {
             let running = async move {
                 if gate.wait_registration().await.is_none() { return Ok(()); }
                 future.await
             };
-            tokio::select! { biased; result = running => result, _ = cancelled.cancelled() => Ok(()) }
+            let result = tokio::select! { biased; result = running => result, _ = cancelled.cancelled() => Ok(()) };
+            // The original future has really returned/cancelled. Only tests can
+            // delay this same registered task's return, never issue its ACK.
+            #[cfg(any(test, feature = "test-support"))]
+            {
+                let fence = return_fence.lock().unwrap().clone();
+                if let Some(fence) = fence {
+                    fence.entered.cancel();
+                    fence.release.cancelled().await;
+                }
+            }
+            result
         });
         match registered {
             Ok((id, witness)) => {
@@ -127,6 +144,17 @@ impl ScopedWorkers {
                 Err(first)
             }
         }
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn hold_returns(&self) -> Arc<super::ReturnFence> {
+        let fence = Arc::new(super::ReturnFence::default());
+        assert!(self
+            .return_fence
+            .lock()
+            .unwrap()
+            .replace(fence.clone())
+            .is_none());
+        fence
     }
     pub(super) fn first_failure(&self) -> Option<ChannelError> {
         failure(&self.state.lock().unwrap_or_else(|error| error.into_inner()))

@@ -265,10 +265,11 @@ impl Proxy {
                     clear_matching_tun_info(self, id);
                 }
                 *self.tun_last_error.lock().unwrap() = Some(source.to_string());
-                match closed {
-                    Ok(()) => Err(source),
-                    Err(cleanup) => Err(io::Error::other(StartFailure { source, cleanup }).into()),
-                }
+                let failure = match closed {
+                    Ok(()) => source,
+                    Err(cleanup) => io::Error::other(StartFailure { source, cleanup }).into(),
+                };
+                Err(completion.observe_start_failure(failure))
             }
         }
     }

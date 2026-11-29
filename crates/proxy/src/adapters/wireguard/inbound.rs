@@ -16,6 +16,10 @@ use wireguard::{
 use zero_config::{InboundConfig, InboundProtocolConfig, WireguardSecret};
 use zero_engine::EngineError;
 
+#[cfg(any(test, feature = "test-support"))]
+#[path = "lifecycle/test_support.rs"]
+pub(crate) mod test_support;
+
 mod codec;
 pub(crate) mod cold;
 mod device;

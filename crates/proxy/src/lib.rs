@@ -12,6 +12,10 @@ mod runtime;
 mod transport;
 mod validation;
 
+#[cfg(all(any(test, feature = "test-support"), feature = "wireguard"))]
+#[doc(hidden)]
+pub use adapters::wireguard::inbound::test_support::WgCleanupFence;
+
 pub use inbound::{TunInterfaceOptions, TunRuntimeOptions};
 pub use inventory::ProtocolInventory;
 pub use runtime::{

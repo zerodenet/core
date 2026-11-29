@@ -3,9 +3,12 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::NamedPipeClient as IpcClient;
+#[cfg(unix)]
+use tokio::net::UnixStream as IpcClient;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::UnixStream,
     sync::Notify,
     time::{timeout, Duration},
 };
@@ -72,7 +75,7 @@ impl Fixture {
 }
 
 pub struct Ipc {
-    stream: BufReader<UnixStream>,
+    stream: BufReader<IpcClient>,
     pub task: tokio::task::JoinHandle<std::io::Result<()>>,
     next_id: u64,
 }
@@ -98,7 +101,27 @@ impl Ipc {
         auth: Option<zero_api::AuthContext>,
         budget: Arc<zero_runtime::configuration::ControlBudget>,
     ) -> Self {
-        let (client, server) = UnixStream::pair().unwrap();
+        #[cfg(unix)]
+        let (client, server) = IpcClient::pair().unwrap();
+        #[cfg(windows)]
+        let (client, server) = {
+            use std::sync::atomic::AtomicU64;
+            use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
+            static NEXT_PIPE: AtomicU64 = AtomicU64::new(0);
+            let name = format!(
+                r"\\.\pipe\zero-endpoint-test-{}-{}",
+                std::process::id(),
+                NEXT_PIPE.fetch_add(1, Ordering::Relaxed)
+            );
+            // Retain the actual original server throughout native client open;
+            // no name reservation/drop/rebind window or synthetic duplex exists.
+            let server = ServerOptions::new()
+                .first_pipe_instance(true)
+                .create(&name)
+                .unwrap();
+            let client = ClientOptions::new().open(&name).unwrap();
+            (client, server)
+        };
         let original = budget
             .reserve(zero_runtime::configuration::ControlCharge::Connection)
             .unwrap();
@@ -108,6 +131,8 @@ impl Ipc {
         let task = tokio::spawn(async move {
             let _original = original;
             started.await.map_err(std::io::Error::other)?;
+            #[cfg(windows)]
+            server.connect().await?;
             let stop = zero_platform_tokio::contract::CancellationToken::new();
             match auth {
                 Some(auth) => {
@@ -187,6 +212,9 @@ impl Ipc {
     }
     pub async fn close(mut self) {
         self.stream.get_mut().shutdown().await.unwrap();
+        // Windows named pipes have no client-side half-close: release the actual
+        // client handle before awaiting the server EOF and original cleanup.
+        drop(self.stream);
         timeout(Duration::from_secs(5), self.task)
             .await
             .unwrap()
