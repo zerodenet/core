@@ -7,6 +7,8 @@ use zero_engine::{Engine, ResolvedLeafOutbound, ResolvedOutbound, RouteDecision}
 mod immediate;
 #[path = "urltest_traffic_health/observations.rs"]
 mod observations;
+#[path = "urltest_traffic_health/relay_eof.rs"]
+mod relay_eof;
 #[path = "urltest_traffic_health/wrapped.rs"]
 mod wrapped;
 

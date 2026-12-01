@@ -16,14 +16,20 @@ fn original(path: &std::path::Path, impact: Impact) -> (Arc<ChannelError>, Clean
 }
 #[tokio::test]
 async fn isolated_first_resource_cannot_hide_later_host_after_original_receiver_handoff() {
-    late_host(false).await;
+    late_host(false, 1).await;
 }
 #[tokio::test]
 async fn isolated_first_resource_cannot_hide_later_typed_host_child_after_original_receiver_handoff(
 ) {
-    late_host(true).await;
+    late_host(true, 1).await;
 }
-async fn late_host(typed_child: bool) {
+
+#[tokio::test]
+async fn wide_protocol_cleanup_is_isolated_until_a_real_host_fault_arrives() {
+    late_host(true, 14).await;
+}
+
+async fn late_host(typed_child: bool, component_faults: usize) {
     let directory = tempfile::tempdir().unwrap();
     let state = Arc::new(State::default());
     let mut registry = ComponentRegistry::<()>::default();
@@ -78,6 +84,36 @@ async fn late_host(typed_child: bool) {
             .unwrap()
     };
     assert!(safe_receipt.is_acknowledged());
+    let retain_component_fault = |index| {
+        let (mut source, _) = original(
+            &directory
+                .path()
+                .join(format!("missing-close-source-{index}")),
+            Impact::Component,
+        );
+        for _ in 0..2 {
+            source = Arc::new(
+                ChannelError::new(Stage::Close, Reason::Io, Impact::Component)
+                    .with_source(std::io::Error::other(source)),
+            );
+        }
+        let mut report = CloseReport::default();
+        report.resource_failures.push(Arc::new(
+            zero_platform_tokio::contract::lifecycle::ResourceFailure::new(
+                owner.instance_id(),
+                zero_platform_tokio::contract::lifecycle::ResourceFailurePhase::ProtocolLifecycle,
+                source,
+            ),
+        ));
+        let same = resources
+            .receive_protocol_report(scope, &mut report)
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&same, &canonical));
+    };
+    if component_faults > 1 {
+        retain_component_fault(1);
+    }
     let first = tokio::time::timeout_at(
         end(),
         catalog.drive_supervised(catalog.next_supervision_failure()),
@@ -89,6 +125,19 @@ async fn late_host(typed_child: bool) {
         panic!("original resource required")
     };
     assert!(Arc::ptr_eq(&canonical, &first_resource));
+    if component_faults > 1 {
+        for index in 2..component_faults {
+            retain_component_fault(index);
+        }
+        assert!(safely_component_scoped(canonical.source.as_ref()));
+        let mut observation =
+            Box::pin(catalog.drive_supervised(catalog.next_supervision_failure()));
+        std::future::poll_fn(|cx| {
+            assert!(observation.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+    }
     let (host, host_receipt) = original(&directory.path().join("second-missing"), Impact::Host);
     let late_child = Arc::new(
         zero_platform_tokio::contract::lifecycle::ResourceFailure::new(

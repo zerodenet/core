@@ -106,7 +106,6 @@ pub(super) async fn start(
         )
         .await
         .map_err(map_tun_start_error)?;
-    wait_for_outbound_reconciliation(&proxy).await?;
     Ok(zero_api::CommandResponse::accepted())
 }
 
@@ -174,7 +173,6 @@ pub(super) async fn stop(handle: &ProxyHandle) -> zero_api::ApiResult<zero_api::
     handle.proxy.stop_tun().await.map_err(|error| {
         zero_api::ApiError::new(zero_api::ApiErrorCode::Internal, error.to_string())
     })?;
-    wait_for_outbound_reconciliation(&handle.proxy).await?;
     Ok(zero_api::CommandResponse::accepted())
 }
 

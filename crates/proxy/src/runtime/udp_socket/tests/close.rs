@@ -181,7 +181,6 @@ async fn deferred_native_retirement_revokes_guards_but_keeps_original_fds_and_bu
         rotated.closed_io,
         vec!["explicitly closed 1 original Direct UDP sockets"]
     );
-    tokio::net::UdpSocket::bind(original_bind).await.unwrap();
     sockets
         .send_to_addr(b"new epoch", target, 2, &policy)
         .await

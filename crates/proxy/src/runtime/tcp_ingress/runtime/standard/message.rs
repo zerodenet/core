@@ -14,7 +14,6 @@ use super::super::super::lifecycle::result::{
     finish_route_or_establish_failure,
 };
 use super::super::TcpIngressRuntime;
-use crate::runtime::passive_relay_health::classify_relay_outcome;
 use crate::runtime::pipe::{KernelPipe, TcpPipe, TcpPipeInput};
 use crate::transport::is_block_error;
 
@@ -172,11 +171,7 @@ impl TcpIngressRuntime {
                 if let Some(record) =
                     finish_relay_success(&mut handle, outcome, upstream_endpoint.as_ref())
                 {
-                    self.record_passive_relay_outcome(
-                        &passive_relay_selections,
-                        &session,
-                        classify_relay_outcome(&record, None),
-                    );
+                    self.record_completed_relay(&passive_relay_selections, &session, &record, None);
                 }
                 Ok(())
             }
@@ -188,10 +183,11 @@ impl TcpIngressRuntime {
                     &error,
                     upstream_endpoint.as_ref(),
                 ) {
-                    self.record_passive_relay_outcome(
+                    self.record_completed_relay(
                         &passive_relay_selections,
                         &session,
-                        classify_relay_outcome(&record, Some(&error)),
+                        &record,
+                        Some(&error),
                     );
                 }
                 Err(error)
@@ -200,11 +196,7 @@ impl TcpIngressRuntime {
                 if let Some(record) =
                     finish_relay_idle_timeout(&mut handle, outcome, upstream_endpoint.as_ref())
                 {
-                    self.record_passive_relay_outcome(
-                        &passive_relay_selections,
-                        &session,
-                        classify_relay_outcome(&record, None),
-                    );
+                    self.record_completed_relay(&passive_relay_selections, &session, &record, None);
                 }
                 Ok(())
             }

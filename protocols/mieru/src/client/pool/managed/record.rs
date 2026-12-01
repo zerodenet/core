@@ -112,6 +112,31 @@ impl CarrierRecord {
             let _ = join.wait().await;
         }
     }
+    pub(super) fn registered_with(&self, witness: &TaskJoinWitness) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .join
+            .as_ref()
+            .is_some_and(|actual| actual.same_registration(witness))
+    }
+    pub(super) async fn retire(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<bool, zero_platform_tokio::contract::ChannelError> {
+        let mut complete = true;
+        if let Some(adoption) = self.adoption() {
+            complete &= adoption.retire(deadline).await?.is_complete();
+            if let Some(children) = self.protocols() {
+                complete &= children.wait_returned(deadline).await?;
+                children.reclaim_returned();
+            }
+        }
+        for pending in self.pending() {
+            complete &= pending.retire(deadline).await?.is_complete();
+        }
+        Ok(complete)
+    }
     pub(super) fn adoption(&self) -> Option<CarrierAdoption> {
         self.0.lock().unwrap().adoption.clone()
     }

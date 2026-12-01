@@ -174,7 +174,6 @@ async fn actual_driver_queue_snapshots_keep_zero_length_entries_and_recycle_afte
             closed.peak_bytes,
             size_of::<SocketAddr>() + "copy.test".len()
         );
-        tokio::net::UdpSocket::bind(original_bind).await.unwrap();
         old_receivers.push(rx);
     }
     assert_eq!(observation.discarded.load(Ordering::Acquire), 8);

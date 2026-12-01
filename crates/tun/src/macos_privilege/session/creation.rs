@@ -22,7 +22,29 @@ impl MacosHelperOwner {
         let mut epoch = self.0.epochs[0]
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        epoch.connect()?;
+        let authorization = StartupWait::authorization();
+        epoch.startup_wait = Some(authorization);
+        let result = (|| {
+            epoch.connect(Some(&self.0.stopped))?;
+            // No privileged device request is authorized by a late helper.
+            authorization.poll_timeout(1)?;
+            if self.0.stopped.load(Ordering::Acquire) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            epoch.startup_wait = Some(StartupWait::device());
+            self.create_device(&mut epoch, parent, name)
+        })();
+        // Cleanup and later commands use their own retained operation budgets.
+        epoch.startup_wait = None;
+        result
+    }
+
+    fn create_device(
+        &self,
+        epoch: &mut Epoch,
+        parent: &std::sync::Arc<crate::AdoptedTunOwner>,
+        name: Option<&str>,
+    ) -> io::Result<()> {
         if epoch.create_attempted {
             return Err(io::Error::other("same helper utun request cannot replay"));
         }

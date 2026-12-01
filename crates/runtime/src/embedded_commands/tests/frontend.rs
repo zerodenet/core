@@ -1,5 +1,39 @@
 //! Existing frontend actor and original raw job have independent actual ACKs.
 use super::*;
+
+#[tokio::test]
+async fn concurrent_frontends_share_cold_initialization_without_charging_commands() {
+    let book = book();
+    let owner = book.command_owner();
+    let gate = owner.serial.lock().await;
+    let mut preparing = Box::pin(owner.prepare_frontend());
+    std::future::poll_fn(|cx| {
+        use std::future::Future;
+        assert!(preparing.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    assert_eq!(book.usage().pending_commands, 0);
+    drop(gate);
+    preparing.await.unwrap();
+
+    let gate = owner.serial.lock().await;
+    timeout(Duration::from_secs(1), owner.prepare_frontend())
+        .await
+        .expect("ready frontends must bypass cold initialization")
+        .unwrap();
+    owner
+        .ensure_now(book.limits().messages.pending_commands)
+        .unwrap();
+    assert_eq!(book.usage().pending_commands, 0);
+    drop(gate);
+    owner
+        .shutdown(Instant::now() + Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert!(owner.retirement_complete());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn current_work_drop_keeps_original_raw_and_cleanup_with_the_same_host_receiver() {
     timeout(Duration::from_secs(5), async {

@@ -12,9 +12,22 @@ use std::{
 use tokio::sync::Notify;
 use zero_core::component::ComponentInstanceId;
 use zero_platform_tokio::contract::{
-    network::UpstreamTransport, scope::TaskRegistrar, CancellationToken,
+    network::UpstreamTransport,
+    scope::{TaskJoinWitness, TaskRegistrar},
+    CancellationToken,
 };
 use zero_platform_tokio::controlled_carrier::CarrierGrants;
+
+#[derive(Debug)]
+pub(super) struct CarrierCapacity;
+
+impl std::fmt::Display for CarrierCapacity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("mieru native carrier budget exhausted")
+    }
+}
+
+impl std::error::Error for CarrierCapacity {}
 
 #[derive(Default)]
 pub(crate) enum Ownership {
@@ -147,10 +160,7 @@ impl ManagedState {
             return Err(io::ErrorKind::Interrupted.into());
         }
         if state.records.len() >= self.limit.get() {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "mieru native carrier budget exhausted",
-            ));
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, CarrierCapacity));
         }
         let record = Arc::new(CarrierRecord::new(self.cancel.child_token(), pending_limit));
         state.records.push(record.clone());
@@ -195,20 +205,38 @@ impl ManagedState {
         let mut complete = true;
         for record in records {
             if record.body_finished() {
-                if let Some(adoption) = record.adoption() {
-                    complete &= adoption.retire(deadline).await?.is_complete();
-                    if let Some(children) = record.protocols() {
-                        complete &= children.wait_returned(deadline).await?;
-                        children.reclaim_returned();
-                    }
-                }
-                for pending in record.pending() {
-                    complete &= pending.retire(deadline).await?.is_complete();
-                }
+                complete &= record.retire(deadline).await?;
             }
         }
         self.harvest_closed();
         Ok(complete)
+    }
+    pub(super) async fn retire_idle(
+        &self,
+        witness: &TaskJoinWitness,
+        deadline: tokio::time::Instant,
+    ) -> Result<bool, zero_platform_tokio::contract::ChannelError> {
+        let record = self
+            .state
+            .lock()
+            .unwrap()
+            .records
+            .iter()
+            .find(|record| record.registered_with(witness))
+            .cloned();
+        if let Some(record) = record {
+            if tokio::time::timeout_at(deadline, witness.wait())
+                .await
+                .is_err()
+                || !record.retire(deadline).await?
+            {
+                return Ok(false);
+            }
+            self.harvest_closed();
+            return Ok(record.closed(self.instance));
+        }
+        // Another cleanup observer already settled the original.
+        Ok(true)
     }
     pub(crate) fn physical_unconfirmed(&self) -> bool {
         self.state

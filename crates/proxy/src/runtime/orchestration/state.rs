@@ -16,7 +16,7 @@ pub(super) struct OrchestrationState {
     #[cfg(feature = "raw-ip-runtime")]
     pub(super) device_generation: u64,
     #[cfg(feature = "raw-ip-runtime")]
-    pub(super) device_retry_at: Option<tokio::time::Instant>,
+    pub(super) device_retry_at: Option<(u64, tokio::time::Instant)>,
     #[cfg(feature = "raw-ip-runtime")]
     pub(super) device_retry_delay: std::time::Duration,
     #[cfg(feature = "raw-ip-runtime")]

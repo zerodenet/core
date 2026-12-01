@@ -39,6 +39,7 @@ struct ProbeKey {
     target_tag: String,
     url: String,
     intent: crate::runtime::tcp_dispatch::TcpDispatchIntent,
+    deadline_cap: Option<tokio::time::Instant>,
 }
 
 #[derive(Clone)]
@@ -100,6 +101,7 @@ impl OutboundProbeRuntime {
             request,
             crate::runtime::tcp_dispatch::TcpDispatchIntent::DiagnosticProbe,
             None,
+            None,
         )
         .await
     }
@@ -126,6 +128,7 @@ impl OutboundProbeRuntime {
             request,
             crate::runtime::tcp_dispatch::TcpDispatchIntent::DiagnosticProbe,
             Some(stop),
+            None,
         )
         .await
     }
@@ -134,12 +137,14 @@ impl OutboundProbeRuntime {
         &self,
         target_id: TargetId,
         request: &OutboundProbeRequest,
+        deadline_cap: Option<tokio::time::Instant>,
     ) -> Result<u64, OutboundProbeError> {
         self.probe_target_with_intent(
             target_id,
             request,
             crate::runtime::tcp_dispatch::TcpDispatchIntent::PolicyProbe,
             None,
+            deadline_cap,
         )
         .await
     }
@@ -150,6 +155,7 @@ impl OutboundProbeRuntime {
         request: &OutboundProbeRequest,
         intent: crate::runtime::tcp_dispatch::TcpDispatchIntent,
         stop: Option<&zero_platform_tokio::contract::CancellationToken>,
+        deadline_cap: Option<tokio::time::Instant>,
     ) -> Result<u64, OutboundProbeError> {
         let target_tag = self.target_tag(target_id).ok_or_else(|| {
             OutboundProbeError::new(
@@ -164,6 +170,7 @@ impl OutboundProbeRuntime {
             target_tag,
             url: request.url.clone(),
             intent,
+            deadline_cap,
         };
         // Existing coalesced calls require no second credit. New map entries
         // are bounded before publication, including calls queued for a task.
@@ -180,7 +187,21 @@ impl OutboundProbeRuntime {
         let (future, original) = if let Some(existing) = existing {
             existing
         } else {
-            let reserve = zero_runtime::reserve_probe();
+            let reserve = async {
+                let admission = zero_runtime::reserve_probe();
+                let result = if let Some(deadline) = deadline_cap {
+                    tokio::time::timeout_at(deadline, admission)
+                        .await
+                        .map_err(|_| {
+                            OutboundProbeError::new("probe_timeout", "probe admission timed out")
+                        })?
+                } else {
+                    admission.await
+                };
+                result.map_err(|source| {
+                    OutboundProbeError::new("probe_unavailable", source.to_string())
+                })
+            };
             tokio::pin!(reserve);
             let credit = match stop {
                 Some(stop) => tokio::select! { biased;
@@ -188,8 +209,7 @@ impl OutboundProbeRuntime {
                     credit = &mut reserve => credit,
                 },
                 None => reserve.await,
-            }
-            .map_err(|source| OutboundProbeError::new("probe_unavailable", source.to_string()))?;
+            }?;
             let mut probes = self
                 .shared_probes
                 .lock()
@@ -207,7 +227,14 @@ impl OutboundProbeRuntime {
                 let accepted = original.clone();
                 let future = async move {
                     runtime
-                        .run_accepted_probe(target_id, request, intent, credit, accepted)
+                        .run_accepted_probe(
+                            target_id,
+                            request,
+                            intent,
+                            credit,
+                            accepted,
+                            deadline_cap,
+                        )
                         .await
                 }
                 .boxed()

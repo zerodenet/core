@@ -1,11 +1,10 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use futures_util::stream::{self, StreamExt};
 use tracing::{debug, info, warn};
 use zero_engine::{PolicyProbeCompletedPayload, PolicyProbeMember, TargetId, UrlTestMemberState};
 
-use crate::runtime::outbound_probe::{OutboundProbeRequest, MAX_CONCURRENT_OUTBOUND_PROBES};
+use crate::runtime::outbound_probe::OutboundProbeRequest;
 
 use super::{unix_timestamp_ms, UrlTestRuntime};
 use crate::logging::log_urltest_group_target_changed;
@@ -49,113 +48,94 @@ impl UrlTestRuntime {
             })
             .unwrap_or_default();
 
-        // The shared neutral probe runtime keeps real socket concurrency bounded
-        // across URLTest groups and synchronous diagnostics.
-        let mut probe_results = stream::iter(urltest.members().iter().copied().enumerate())
-            .map(|(index, member_id)| {
-                let previous = previous_members.get(&member_id).cloned();
-                async move {
-                let member = self
-                    .target_tag(member_id)
-                    .unwrap_or_else(|| "<unknown>".to_owned());
-                let effective_chains = self.resolve_target_chains(member_id);
-                let previous = previous.as_ref();
+        let probe_results = self
+            .measure_members(urltest.members(), probe, config_revision)
+            .await;
 
-                match self
-                    .outbound_probe
-                    .probe_target_shared(member_id, probe)
-                    .await
-                {
-                    Ok(latency_ms) => (
-                        index,
+        let mut member_states = Vec::with_capacity(probe_results.len());
+        let mut probe_members = Vec::with_capacity(probe_results.len());
+        let mut inconclusive_members = 0_usize;
+        for (_, member_id, result) in probe_results {
+            let member = self
+                .target_tag(member_id)
+                .unwrap_or_else(|| "<unknown>".to_owned());
+            let effective_chains = self.resolve_target_chains(member_id);
+            let previous = previous_members.get(&member_id);
+
+            let (member_state, probe_member) = match result {
+                Ok(latency_ms) => (
+                    UrlTestMemberState {
+                        member_id,
+                        healthy: true,
+                        latency_ms: Some(latency_ms),
+                        last_checked_unix_ms: Some(started_at_unix_ms),
+                        last_error: None,
+                        effective_chains,
+                    },
+                    PolicyProbeMember {
+                        target_tag: member,
+                        healthy: true,
+                        latency_ms: Some(latency_ms),
+                        error_code: None,
+                        error: None,
+                    },
+                ),
+                Err(error) if error.is_environmental_failure() => {
+                    inconclusive_members += 1;
+                    let healthy = previous.is_some_and(|member| member.healthy);
+                    let latency_ms = previous.and_then(|member| member.latency_ms);
+                    debug!(
+                        group_tag,
+                        outbound_tag = member,
+                        error = %error,
+                        preserved_healthy = healthy,
+                        "urltest probe was inconclusive because local network prerequisites were unavailable"
+                    );
+                    (
                         UrlTestMemberState {
                             member_id,
-                            healthy: true,
-                            latency_ms: Some(latency_ms),
-                            last_checked_unix_ms: Some(started_at_unix_ms),
-                            last_error: None,
+                            healthy,
+                            latency_ms,
+                            last_checked_unix_ms: previous
+                                .and_then(|member| member.last_checked_unix_ms),
+                            last_error: Some(format!("inconclusive: {}", error.message())),
                             effective_chains,
                         },
                         PolicyProbeMember {
                             target_tag: member,
-                            healthy: true,
-                            latency_ms: Some(latency_ms),
-                            error_code: None,
-                            error: None,
+                            healthy,
+                            latency_ms,
+                            error_code: Some("environment_unavailable".to_owned()),
+                            error: Some(error.message().to_owned()),
                         },
-                        false,
-                    ),
-                    Err(error) if error.is_environmental_failure() => {
-                        let healthy = previous.is_some_and(|member| member.healthy);
-                        let latency_ms = previous.and_then(|member| member.latency_ms);
-                        debug!(
-                            group_tag,
-                            outbound_tag = member,
-                            error = %error,
-                            preserved_healthy = healthy,
-                            "urltest probe was inconclusive because local network prerequisites were unavailable"
-                        );
-                        (
-                            index,
-                            UrlTestMemberState {
-                                member_id,
-                                healthy,
-                                latency_ms,
-                                last_checked_unix_ms: previous
-                                    .and_then(|member| member.last_checked_unix_ms),
-                                last_error: Some(format!("inconclusive: {}", error.message())),
-                                effective_chains,
-                            },
-                            PolicyProbeMember {
-                                target_tag: member,
-                                healthy,
-                                latency_ms,
-                                error_code: Some("environment_unavailable".to_owned()),
-                                error: Some(error.message().to_owned()),
-                            },
-                            true,
-                        )
-                    }
-                    Err(error) => {
-                        debug!(
-                            group_tag,
-                            outbound_tag = member,
-                            error = %error,
-                            "urltest probe failed"
-                        );
-                        (
-                            index,
-                            UrlTestMemberState {
-                                member_id,
-                                healthy: false,
-                                latency_ms: None,
-                                last_checked_unix_ms: Some(started_at_unix_ms),
-                                last_error: Some(error.message().to_owned()),
-                                effective_chains,
-                            },
-                            PolicyProbeMember {
-                                target_tag: member,
-                                healthy: false,
-                                latency_ms: None,
-                                error_code: Some(policy_probe_error_code(error.code()).to_owned()),
-                                error: Some(error.message().to_owned()),
-                            },
-                            false,
-                        )
-                    }
+                    )
                 }
+                Err(error) => {
+                    debug!(
+                        group_tag,
+                        outbound_tag = member,
+                        error = %error,
+                        "urltest probe failed"
+                    );
+                    (
+                        UrlTestMemberState {
+                            member_id,
+                            healthy: false,
+                            latency_ms: None,
+                            last_checked_unix_ms: Some(started_at_unix_ms),
+                            last_error: Some(error.message().to_owned()),
+                            effective_chains,
+                        },
+                        PolicyProbeMember {
+                            target_tag: member,
+                            healthy: false,
+                            latency_ms: None,
+                            error_code: Some(policy_probe_error_code(error.code()).to_owned()),
+                            error: Some(error.message().to_owned()),
+                        },
+                    )
                 }
-            })
-            .buffer_unordered(MAX_CONCURRENT_OUTBOUND_PROBES)
-            .collect::<Vec<_>>()
-            .await;
-
-        probe_results.sort_by_key(|(index, _, _, _)| *index);
-        let mut member_states = Vec::with_capacity(probe_results.len());
-        let mut probe_members = Vec::with_capacity(probe_results.len());
-        let mut inconclusive_members = 0_usize;
-        for (_, member_state, probe_member, inconclusive) in probe_results {
-            inconclusive_members += usize::from(inconclusive);
+            };
             member_states.push(member_state);
             probe_members.push(probe_member);
         }

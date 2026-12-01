@@ -38,6 +38,9 @@ mod rpc;
 mod wake;
 use failures::{Failures, Phase};
 
+pub const MACOS_TUN_AUTHORIZATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(35);
+pub const MACOS_TUN_DEVICE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 #[derive(Clone)]
 pub struct MacosHelperOwner(PacketMetadataArc<Session>);
 #[derive(Clone)]
@@ -70,6 +73,7 @@ struct Epoch {
     stage: Stage,
     command: u64,
     create_attempted: bool,
+    startup_wait: Option<StartupWait>,
     shutdown_started: bool,
     local_tool: tool::ChildOriginal,
     local_file: Option<Original>,
@@ -85,6 +89,45 @@ enum Stage {
     SupervisorFd,
     SupervisorAck,
     Ready,
+}
+
+#[derive(Clone, Copy)]
+struct StartupWait {
+    deadline: std::time::Instant,
+    timeout_message: &'static str,
+}
+
+#[cfg(test)]
+#[path = "session/startup_tests.rs"]
+mod startup_tests;
+
+impl StartupWait {
+    fn authorization() -> Self {
+        Self {
+            deadline: std::time::Instant::now() + MACOS_TUN_AUTHORIZATION_TIMEOUT,
+            timeout_message: "waiting for macOS TUN authorization and helper connection timed out",
+        }
+    }
+
+    fn device() -> Self {
+        Self {
+            deadline: std::time::Instant::now() + MACOS_TUN_DEVICE_TIMEOUT,
+            timeout_message: "authorized macOS TUN device acquisition timed out",
+        }
+    }
+
+    fn poll_timeout(self, max_ms: i32) -> io::Result<i32> {
+        let remaining = self
+            .deadline
+            .saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                self.timeout_message,
+            ));
+        }
+        Ok(remaining.as_millis().max(1).min(max_ms as u128) as i32)
+    }
 }
 impl MacosHelperOwner {
     /// Concrete memory only, obtained from the same native provider's grant.
@@ -183,6 +226,7 @@ impl MacosHelperOwner {
                 stage: Stage::Cold,
                 command: 0,
                 create_attempted: false,
+                startup_wait: None,
                 shutdown_started: false,
                 local_tool: tool::ChildOriginal::new(),
                 local_file: None,

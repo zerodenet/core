@@ -100,7 +100,7 @@ impl OrchestrationState {
                 )
                 .await
             {
-                self.device_retry_at = Some(Instant::now() + self.device_retry_delay);
+                self.device_retry_at = Some((generation, Instant::now() + self.device_retry_delay));
                 self.publish_network_recovery(
                     proxy,
                     generation,
@@ -130,7 +130,7 @@ impl OrchestrationState {
             .prepare_restoration(&proxy.tcp_runtime_services_for_snapshot(snapshot.clone()))
             .await;
         if let Err(error) = service_prepare {
-            self.device_retry_at = Some(Instant::now() + self.device_retry_delay);
+            self.device_retry_at = Some((generation, Instant::now() + self.device_retry_delay));
             self.publish_network_recovery(
                 proxy,
                 generation,
@@ -141,7 +141,7 @@ impl OrchestrationState {
             return;
         }
         if let Err(error) = self.services.suspend_for_replacement().await {
-            self.device_retry_at = Some(Instant::now() + self.device_retry_delay);
+            self.device_retry_at = Some((generation, Instant::now() + self.device_retry_delay));
             self.publish_network_recovery(
                 proxy,
                 generation,
@@ -164,7 +164,7 @@ impl OrchestrationState {
                 )
                 .await;
             if let Err(error) = cleanup {
-                self.device_retry_at = Some(Instant::now() + self.device_retry_delay);
+                self.device_retry_at = Some((generation, Instant::now() + self.device_retry_delay));
                 self.publish_network_recovery(
                     proxy,
                     generation,
@@ -221,7 +221,8 @@ impl OrchestrationState {
                     {
                         warn!(%cleanup, "network publication cleanup remains owned");
                     }
-                    self.device_retry_at = Some(Instant::now() + self.device_retry_delay);
+                    self.device_retry_at =
+                        Some((generation, Instant::now() + self.device_retry_delay));
                     self.publish_network_recovery(
                         proxy,
                         generation,
@@ -236,7 +237,8 @@ impl OrchestrationState {
                     .finish_device_publication(snapshot.resource_config())
                     .await
                 {
-                    self.device_retry_at = Some(Instant::now() + self.device_retry_delay);
+                    self.device_retry_at =
+                        Some((generation, Instant::now() + self.device_retry_delay));
                     self.publish_network_recovery(
                         proxy,
                         generation,
@@ -254,7 +256,8 @@ impl OrchestrationState {
                     )
                     .await
                 {
-                    self.device_retry_at = Some(Instant::now() + self.device_retry_delay);
+                    self.device_retry_at =
+                        Some((generation, Instant::now() + self.device_retry_delay));
                     self.publish_network_recovery(
                         proxy,
                         generation,
@@ -303,7 +306,7 @@ impl OrchestrationState {
                 {
                     warn!(%cleanup, "network candidate original cleanup remains owned");
                 }
-                self.device_retry_at = Some(Instant::now() + self.device_retry_delay);
+                self.device_retry_at = Some((generation, Instant::now() + self.device_retry_delay));
                 self.publish_network_recovery(
                     proxy,
                     generation,

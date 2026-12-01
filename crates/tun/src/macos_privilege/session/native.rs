@@ -121,7 +121,12 @@ impl Native {
         self.auth_writer.as_mut().unwrap().close_once()?;
         Ok(())
     }
-    pub(super) fn accept(&mut self, id: u64) -> io::Result<()> {
+    pub(super) fn accept(
+        &mut self,
+        id: u64,
+        wait: Option<StartupWait>,
+        stopped: Option<&AtomicBool>,
+    ) -> io::Result<()> {
         if self.control.is_some() {
             return self.register_control(id);
         }
@@ -132,6 +137,10 @@ impl Native {
             .map(Original::fd)
             .ok_or_else(|| io::Error::other("retained helper listener is unavailable"))?;
         loop {
+            if stopped.is_some_and(|stopped| stopped.load(Ordering::Acquire)) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let timeout = wait.map_or(Ok(100), |wait| wait.poll_timeout(100))?;
             let raw = unsafe { libc::accept(listener, std::ptr::null_mut(), std::ptr::null_mut()) };
             if raw >= 0 {
                 // Store the actual accepted FD before getpeereid/fcntl/pid IO.
@@ -153,7 +162,7 @@ impl Native {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            if unsafe { libc::poll(&mut fd, 1, 100) } < 0 {
+            if unsafe { libc::poll(&mut fd, 1, timeout) } < 0 {
                 let source = io::Error::last_os_error();
                 if source.kind() != io::ErrorKind::Interrupted {
                     return Err(source);

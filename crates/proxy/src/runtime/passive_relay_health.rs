@@ -113,12 +113,37 @@ fn local_establishment_message(message: &str) -> bool {
 }
 
 fn is_early_transport_failure(error: &EngineError) -> bool {
+    if is_unexpected_eof(error) {
+        return true;
+    }
     let message = error.to_string().to_ascii_lowercase();
     message.contains("unexpected eof")
         || message.contains("broken pipe")
         || message.contains("connection reset")
         || message.contains("forcibly closed")
         || message.contains("os error 10054")
+}
+
+pub(crate) fn is_unexpected_eof(error: &EngineError) -> bool {
+    use std::{error::Error, io};
+
+    let EngineError::Io(error) = error else {
+        return false;
+    };
+    let mut source: Option<&(dyn Error + 'static)> = Some(error);
+    while let Some(error) = source {
+        if let Some(io) = error.downcast_ref::<io::Error>() {
+            if io.kind() == io::ErrorKind::UnexpectedEof {
+                return true;
+            }
+            if let Some(inner) = io.get_ref() {
+                source = Some(inner);
+                continue;
+            }
+        }
+        source = error.source();
+    }
+    false
 }
 
 #[cfg(test)]

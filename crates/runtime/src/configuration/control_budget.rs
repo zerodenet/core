@@ -15,6 +15,8 @@ mod connection;
 pub use connection::{ControlConnectionBudget, ControlConnectionCharge, ControlConnectionPermit};
 mod limits;
 pub use limits::{ControlBudgetLimits, ControlMessageLimits};
+mod rejection;
+pub use rejection::ControlBudgetRejection;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ControlBudgetUsage {
     pub connections: usize,
@@ -36,6 +38,20 @@ pub enum ControlCharge {
     ResponseBytes(usize),
     PendingCommand,
     GrpcRequest,
+}
+impl ControlCharge {
+    fn counter(self, used: &mut ControlBudgetUsage) -> (&mut usize, usize) {
+        match self {
+            Self::Connection => (&mut used.connections, 1),
+            Self::Subscription => (&mut used.subscriptions, 1),
+            Self::QueuedEventBytes(bytes) => (&mut used.queued_event_bytes, bytes),
+            Self::PipeWorkspaceBytes(bytes) => (&mut used.pipe_workspace_bytes, bytes),
+            Self::RequestBytes(bytes) => (&mut used.request_bytes, bytes),
+            Self::ResponseBytes(bytes) => (&mut used.response_bytes, bytes),
+            Self::PendingCommand => (&mut used.pending_commands, 1),
+            Self::GrpcRequest => (&mut used.grpc_requests, 1),
+        }
+    }
 }
 #[derive(Debug)]
 struct Pending {
@@ -76,11 +92,9 @@ pub struct ControlBudgetCandidate {
     identity: Arc<()>,
     limits: ControlBudgetLimits,
 }
+const CAPACITY_EXHAUSTED: &str = "root control owner capacity exhausted";
 fn capacity() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::WouldBlock,
-        "root control owner capacity exhausted",
-    )
+    io::Error::new(io::ErrorKind::WouldBlock, CAPACITY_EXHAUSTED)
 }
 fn fits(used: ControlBudgetUsage, limits: ControlBudgetLimits) -> bool {
     used.connections <= limits.connections
@@ -91,6 +105,24 @@ fn fits(used: ControlBudgetUsage, limits: ControlBudgetLimits) -> bool {
         && used.response_bytes <= limits.messages.response_bytes_total
         && used.pending_commands <= limits.messages.pending_commands
         && used.grpc_requests <= limits.messages.grpc_requests
+}
+impl State {
+    fn admit_charge(&self, charge: ControlCharge) -> io::Result<ControlBudgetUsage> {
+        let mut used = self.used;
+        let (counter, cost) = charge.counter(&mut used);
+        *counter = counter
+            .checked_add(cost)
+            .ok_or_else(|| self.charge_rejected(charge))?;
+        if !fits(used, self.limits)
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|pending| !fits(used, pending.limits))
+        {
+            return Err(self.charge_rejected(charge));
+        }
+        Ok(used)
+    }
 }
 impl ControlBudget {
     pub fn command_owner(&self) -> Arc<crate::EmbeddedCommandOwner> {
@@ -137,26 +169,7 @@ impl ControlBudget {
                 "root control admission closed",
             ));
         }
-        let mut used = state.used;
-        let (counter, cost) = match charge {
-            ControlCharge::Connection => (&mut used.connections, 1),
-            ControlCharge::Subscription => (&mut used.subscriptions, 1),
-            ControlCharge::QueuedEventBytes(bytes) => (&mut used.queued_event_bytes, bytes),
-            ControlCharge::PipeWorkspaceBytes(bytes) => (&mut used.pipe_workspace_bytes, bytes),
-            ControlCharge::RequestBytes(bytes) => (&mut used.request_bytes, bytes),
-            ControlCharge::ResponseBytes(bytes) => (&mut used.response_bytes, bytes),
-            ControlCharge::PendingCommand => (&mut used.pending_commands, 1),
-            ControlCharge::GrpcRequest => (&mut used.grpc_requests, 1),
-        };
-        *counter = counter.checked_add(cost).ok_or_else(capacity)?;
-        if !fits(used, state.limits)
-            || state
-                .pending
-                .as_ref()
-                .is_some_and(|pending| !fits(used, pending.limits))
-        {
-            return Err(capacity());
-        }
+        let used = state.admit_charge(charge)?;
         let connection = if matches!(charge, ControlCharge::Connection) {
             let id = state
                 .connection_serial
@@ -282,18 +295,7 @@ impl Drop for ControlBudgetPermit {
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (counter, cost) = match self.charge {
-            ControlCharge::Connection => (&mut state.used.connections, 1),
-            ControlCharge::Subscription => (&mut state.used.subscriptions, 1),
-            ControlCharge::QueuedEventBytes(bytes) => (&mut state.used.queued_event_bytes, bytes),
-            ControlCharge::PipeWorkspaceBytes(bytes) => {
-                (&mut state.used.pipe_workspace_bytes, bytes)
-            }
-            ControlCharge::RequestBytes(bytes) => (&mut state.used.request_bytes, bytes),
-            ControlCharge::ResponseBytes(bytes) => (&mut state.used.response_bytes, bytes),
-            ControlCharge::PendingCommand => (&mut state.used.pending_commands, 1),
-            ControlCharge::GrpcRequest => (&mut state.used.grpc_requests, 1),
-        };
+        let (counter, cost) = self.charge.counter(&mut state.used);
         *counter = counter
             .checked_sub(cost)
             .expect("same root control charge returned once");

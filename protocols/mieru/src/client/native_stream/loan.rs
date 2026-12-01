@@ -20,6 +20,7 @@ struct Control {
     dropped: mpsc::UnboundedSender<(u32, Arc<Status>)>,
     driver: zero_platform_tokio::contract::scope::TaskJoinWitness,
     user: Option<super::super::pool::managed::UserLease>,
+    carrier_lease: Option<Arc<dyn Send + Sync>>,
     work: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
     done: bool,
 }
@@ -63,6 +64,7 @@ impl NativeTcpStream {
             dropped: self.stream.dropped.clone(),
             driver,
             user: Some(self.user.fork()?),
+            carrier_lease: self.stream.clone_keep_alive(),
             work: None,
             done: false,
         };
@@ -122,6 +124,7 @@ impl Control {
         self.done = true;
         self.work = None;
         drop(self.user.take());
+        drop(self.carrier_lease.take());
         CloseReport {
             released_resources: vec!["mieru original logical carrier returned".into()],
             ..Default::default()

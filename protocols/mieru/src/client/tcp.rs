@@ -66,8 +66,7 @@ impl ClientConnection {
             first: Mutex::new(Some(first)),
             opens,
             task,
-            active_streams: std::sync::atomic::AtomicUsize::new(0),
-            pending_opens: std::sync::atomic::AtomicUsize::new(0),
+            activity: Mutex::default(),
             max_streams: 256,
             created_at: std::time::Instant::now(),
         })

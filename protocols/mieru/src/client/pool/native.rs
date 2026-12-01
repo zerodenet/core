@@ -1,5 +1,5 @@
 //! Native TCP uses only its actual owner's granted background prefix.
-use super::{ClientConnection, ClientPool, PoolKey};
+use super::{managed::CarrierCapacity, ClientConnection, ClientPool, PoolKey};
 use std::io;
 use tokio::time::Instant;
 use zero_core::{component::ComponentInstanceId, request::Destination, Address};
@@ -201,44 +201,114 @@ impl ClientPool {
                 })?,
             None => 0,
         };
-        let opening=self.open_with_connection(key, || {
+        let mut connect = || {
             let lease = state.reserve_with_pending_limit(pending_limit);
             let state = state.clone();
-            let upstream=upstream.clone();
-            let grants=grants.clone();
-            let provider=provider.clone();
-            let waiting=waiting.clone();
-            let endpoint=endpoint.clone();
+            let upstream = upstream.clone();
+            let grants = grants.clone();
+            let provider = provider.clone();
+            let waiting = waiting.clone();
+            let endpoint = endpoint.clone();
             let username = username.clone();
             let password = password.clone();
             async move {
-                let lease=lease?;
-                let attempt_cancel=lease.cancellation();
-                if let Some(grants)=&grants {
+                let lease = lease?;
+                let attempt_cancel = lease.cancellation();
+                if let Some(grants) = &grants {
                     if !upstream.binding().prefix.is_empty() {
-                        return connect::BorrowRequest {udp,upstream,provider,waiting,endpoint,username:&username,password:&password,options,deadline}.open(lease,grants).await;
+                        return connect::BorrowRequest {
+                            udp,
+                            upstream,
+                            provider,
+                            waiting,
+                            endpoint,
+                            username: &username,
+                            password: &password,
+                            options,
+                            deadline,
+                        }
+                        .open(lease, grants)
+                        .await;
                     }
                     let candidates = tokio::select! { biased;
                         _=attempt_cancel.cancelled()=>return Err(io::ErrorKind::Interrupted.into()),
                         _=state.scope_cancel.cancelled()=>return Err(io::ErrorKind::Interrupted.into()),
                         result=upstream.resolve_controlled_carrier(endpoint,CarrierContext {session:None,deadline,cancel:attempt_cancel.clone()})=>result.map_err(io::Error::other)?,
                     };
-                    return connect::Request { candidates, username: &username, password: &password, options, deadline, udp, waiting }.open(lease, grants).await;
+                    return connect::Request {
+                        candidates,
+                        username: &username,
+                        password: &password,
+                        options,
+                        deadline,
+                        udp,
+                        waiting,
+                    }
+                    .open(lease, grants)
+                    .await;
                 }
                 #[cfg(test)]
                 {
-                lease.attempting_io();
-                let socket = tokio::select! {biased;
-                    _=attempt_cancel.cancelled()=>return Err(io::ErrorKind::Interrupted.into()),
-                    _=state.scope_cancel.cancelled()=>return Err(io::ErrorKind::Interrupted.into()),
-                    result=upstream.open_stream(endpoint,CarrierContext {session:None,deadline,cancel:attempt_cancel.clone()})=>result.map_err(io::Error::other)?,
-                };
-                ClientConnection::tcp_managed(socket, &username, &password, options, lease).await
+                    lease.attempting_io();
+                    let socket = tokio::select! {biased;
+                        _=attempt_cancel.cancelled()=>return Err(io::ErrorKind::Interrupted.into()),
+                        _=state.scope_cancel.cancelled()=>return Err(io::ErrorKind::Interrupted.into()),
+                        result=upstream.open_stream(endpoint,CarrierContext {session:None,deadline,cancel:attempt_cancel.clone()})=>result.map_err(io::Error::other)?,
+                    };
+                    ClientConnection::tcp_managed(socket, &username, &password, options, lease)
+                        .await
                 }
                 #[cfg(not(test))]
-                {Err(io::Error::new(io::ErrorKind::Unsupported,"Mieru native Stream requires a controlled carrier owner"))}
+                {
+                    Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "Mieru native Stream requires a controlled carrier owner",
+                    ))
+                }
             }
-        });
+        };
+        let opening = async {
+            let error = match self.open_with_connection(key.clone(), &mut connect).await {
+                Err(error)
+                    if error
+                        .get_ref()
+                        .is_some_and(|cause| cause.is::<CarrierCapacity>()) =>
+                {
+                    error
+                }
+                result => return result,
+            };
+            let idle = self
+                .entries
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(other, _)| *other != &key)
+                .find_map(|(_, slot)| slot.take_idle_native(owner));
+            let Some(idle) = idle else {
+                return Err(error);
+            };
+            let witness = idle
+                .task
+                .native_witness()
+                .expect("cached controlled Mieru driver");
+            idle.task.cancel();
+            if !state
+                .retire_idle(&witness, retirement)
+                .await
+                .map_err(io::Error::other)?
+            {
+                return Err(io::Error::new(
+                    if Instant::now() >= retirement {
+                        io::ErrorKind::TimedOut
+                    } else {
+                        io::ErrorKind::WouldBlock
+                    },
+                    "Mieru idle carrier has no completed close receipt",
+                ));
+            }
+            self.open_with_connection(key, &mut connect).await
+        };
         let (stream, connection) = match deadline {
             Some(deadline) => tokio::time::timeout_at(deadline, opening)
                 .await

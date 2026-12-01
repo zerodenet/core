@@ -3,7 +3,7 @@ use super::*;
 impl DeclaredReceiver {
     pub(in crate::component) fn source_branches(
         error: &(dyn Error + 'static),
-    ) -> Option<Vec<RetainedError>> {
+    ) -> Option<(*const (), Vec<RetainedError>)> {
         let causes = error
             .downcast_ref::<Causes>()
             .or_else(|| error.downcast_ref::<Arc<Causes>>().map(AsRef::as_ref))?;
@@ -12,7 +12,8 @@ impl DeclaredReceiver {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        Some(
+        Some((
+            std::ptr::from_ref(causes).cast(),
             sources
                 .into_iter()
                 .map(|cause| match cause {
@@ -23,7 +24,7 @@ impl DeclaredReceiver {
                     Cause::ReportTask { source, .. } => source.into(),
                 })
                 .collect(),
-        )
+        ))
     }
     pub(in crate::component) fn unsafe_failure(
         &self,

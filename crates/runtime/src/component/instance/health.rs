@@ -4,7 +4,7 @@ use zero_platform_tokio::contract::lifecycle::ResourceFailure;
 
 pub(in crate::component) fn original_failure_branches(
     source: &(dyn std::error::Error + 'static),
-) -> Option<Vec<zero_platform_tokio::contract::RetainedError>> {
+) -> Option<(*const (), Vec<zero_platform_tokio::contract::RetainedError>)> {
     resources::DeclaredReceiver::source_branches(source)
 }
 impl ComponentSlot {

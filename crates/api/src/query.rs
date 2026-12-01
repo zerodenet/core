@@ -214,10 +214,21 @@ pub struct TunFamilyEgressSnapshot {
     pub reason: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TunLifecyclePhase {
+    Stopped,
+    Starting,
+    Running,
+    Stopping,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TunStatusSnapshot {
     #[serde(default)]
     pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle_phase: Option<TunLifecyclePhase>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -264,6 +275,9 @@ pub struct TunStatusSnapshot {
     pub ipv6_egress: TunFamilyEgressSnapshot,
     #[serde(default)]
     pub network_generation: u64,
+    /// Last network generation restored by the outbound reconciler, when active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconciled_network_generation: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address_family_policy: Option<String>,
     #[serde(default)]

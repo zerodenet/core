@@ -134,9 +134,9 @@ impl ControlBudgetPermit {
     /// Extend only this same request/response storage reservation. The holder
     /// grows its original buffer only after this atomic admission succeeds.
     pub fn grow(&mut self, additional_bytes: usize) -> io::Result<()> {
-        let (old, request) = match self.charge {
-            ControlCharge::RequestBytes(bytes) => (bytes, true),
-            ControlCharge::ResponseBytes(bytes) => (bytes, false),
+        let (old, byte_charge): (_, fn(usize) -> ControlCharge) = match self.charge {
+            ControlCharge::RequestBytes(bytes) => (bytes, ControlCharge::RequestBytes),
+            ControlCharge::ResponseBytes(bytes) => (bytes, ControlCharge::ResponseBytes),
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -144,39 +144,23 @@ impl ControlBudgetPermit {
                 ))
             }
         };
-        let total = old.checked_add(additional_bytes).ok_or_else(capacity)?;
+        let charge = byte_charge(additional_bytes);
         let mut state = self
             .owner
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let total = old
+            .checked_add(additional_bytes)
+            .ok_or_else(|| state.charge_rejected(charge))?;
         if state.closed {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "root control admission closed",
             ));
         }
-        let mut used = state.used;
-        let counter = if request {
-            &mut used.request_bytes
-        } else {
-            &mut used.response_bytes
-        };
-        *counter = counter.checked_add(additional_bytes).ok_or_else(capacity)?;
-        if !fits(used, state.limits)
-            || state
-                .pending
-                .as_ref()
-                .is_some_and(|pending| !fits(used, pending.limits))
-        {
-            return Err(capacity());
-        }
-        state.used = used;
-        self.charge = if request {
-            ControlCharge::RequestBytes(total)
-        } else {
-            ControlCharge::ResponseBytes(total)
-        };
+        state.used = state.admit_charge(charge)?;
+        self.charge = byte_charge(total);
         Ok(())
     }
 }

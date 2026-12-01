@@ -12,6 +12,55 @@ use zero_config::RuntimeConfig;
 use zero_engine::EngineHandle;
 use zero_proxy::{Proxy, ProxyHandle};
 
+#[tokio::test]
+async fn diagnostic_requires_an_http_status_line_and_accepts_fragmented_responses() {
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+    use tokio::time::timeout;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for valid in [false, true] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut head = [0; 5];
+            socket.read_exact(&mut head).await.unwrap();
+            assert_eq!(&head, b"HEAD ");
+            if valid {
+                socket.write_all(b"HT").await.unwrap();
+                tokio::task::yield_now().await;
+                socket
+                    .write_all(b"TP/1.1 204 No Content\r\n\r\n")
+                    .await
+                    .unwrap();
+            } else {
+                socket.write_all(b"non-HTTP data\r\n").await.unwrap();
+            }
+        }
+    });
+    let config = RuntimeConfig::parse(
+        r#"{
+        "outbounds": [{ "tag": "node", "protocol": { "type": "direct" } }],
+        "route": { "final": { "type": "direct" } }
+    }"#,
+    )
+    .unwrap();
+    let proxy = Proxy::new(config).unwrap();
+    let rejected = proxy
+        .probe_outbound_single("node", &format!("http://{address}/malformed"))
+        .await
+        .unwrap_err();
+    assert!(rejected.to_string().contains("valid HTTP status line"));
+    proxy
+        .probe_outbound_single("node", &format!("http://{address}/valid"))
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn diagnostic_outbound_probe_does_not_mutate_urltest_policy() {
     let listener = TcpListener::bind("127.0.0.1:0")

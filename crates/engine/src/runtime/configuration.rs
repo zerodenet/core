@@ -321,6 +321,9 @@ impl Engine {
             .set_capacity(snapshot.config.runtime.event_log_capacity);
         let publication = snapshot.publication.clone();
         packet_limit.commit();
+        if !Arc::ptr_eq(current.config(), snapshot.config()) {
+            self.outbound_health.clear_relay_eofs();
+        }
         *current = snapshot;
         drop(packet_limit);
         drop(current);

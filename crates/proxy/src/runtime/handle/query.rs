@@ -1,7 +1,41 @@
 use super::model::ProxyHandle;
+use crate::runtime::TunInfo;
+use std::sync::MutexGuard;
+use zero_api::TunLifecyclePhase;
 
 pub(super) mod capabilities;
 mod endpoint;
+
+pub(super) const UNCONFIRMED_TUN_CLEANUP: &str = "previous TUN cleanup remains unconfirmed";
+
+pub(super) fn observe_tun(
+    handle: &ProxyHandle,
+) -> (
+    MutexGuard<'_, Option<TunInfo>>,
+    TunLifecyclePhase,
+    Option<u64>,
+) {
+    let proxy = &handle.proxy;
+    // Startup and the exit projection both lock the control before publishing
+    // or clearing the associated metadata. Retain only the metadata guard.
+    let control = proxy.tun_control.lock().unwrap();
+    let info = proxy.tun_info.lock().unwrap();
+    let phase = match control.as_ref() {
+        None => TunLifecyclePhase::Stopped,
+        Some(control) if *control.shutdown.borrow() => TunLifecyclePhase::Stopping,
+        Some(control) if info.as_ref().is_some_and(|info| info.id == control.id) => {
+            TunLifecyclePhase::Running
+        }
+        Some(_) => TunLifecyclePhase::Starting,
+    };
+    drop(control);
+    #[cfg(feature = "raw-ip-runtime")]
+    let reconciled = (*proxy.device_reconciliation_activity().borrow())
+        .then(|| *proxy.reconciled_device_generations().borrow());
+    #[cfg(not(feature = "raw-ip-runtime"))]
+    let reconciled = None;
+    (info, phase, reconciled)
+}
 
 impl zero_api::QueryService for ProxyHandle {
     fn query(
@@ -40,7 +74,11 @@ impl zero_api::QueryService for ProxyHandle {
             return Ok(zero_api::QueryResponse::Capabilities(capabilities));
         }
         if let zero_api::QueryRequest::TunStatus(_) = &request {
-            let info = self.proxy.tun_info.lock().unwrap();
+            let (info, phase, reconciled_network_generation) = {
+                let (info, phase, reconciled) = observe_tun(self);
+                (info.clone(), phase, reconciled)
+            };
+            let lifecycle_phase = Some(phase);
             tracing::debug!(running = info.is_some(), "querying TUN runtime state");
             let ipv4_egress = tun_family_egress_snapshot(&self.proxy.egress_interface, false);
             let ipv6_egress = tun_family_egress_snapshot(&self.proxy.egress_interface, true);
@@ -54,14 +92,15 @@ impl zero_api::QueryService for ProxyHandle {
             );
             let ipv6_to_ipv4_fallbacks = self.proxy.egress_interface.ipv6_to_ipv4_fallbacks();
             let snap =
-                match info.as_ref() {
+                match info {
                     Some(tun) => zero_api::TunStatusSnapshot {
                         running: true,
-                        name: Some(tun.name.clone()),
-                        addr: Some(tun.addr.clone()),
-                        addresses: tun.addresses.clone(),
+                        lifecycle_phase,
+                        name: Some(tun.name),
+                        addr: Some(tun.addr),
+                        addresses: tun.addresses,
                         mtu: Some(tun.mtu),
-                        tag: Some(tun.tag.clone()),
+                        tag: Some(tun.tag),
                         healthy: tun.healthy,
                         auto_route: tun.auto_route,
                         include_cidrs: tun.include_cidrs.iter().map(ToString::to_string).collect(),
@@ -73,32 +112,30 @@ impl zero_api::QueryService for ProxyHandle {
                         dns_hijacked_queries: tun
                             .dns_hijacked_queries
                             .load(std::sync::atomic::Ordering::Relaxed),
-                        egress_interface: tun.egress_interface.clone(),
-                        egress_interface_v4: tun.egress_interface_v4.clone(),
-                        egress_interface_v6: tun.egress_interface_v6.clone(),
+                        egress_interface: tun.egress_interface,
+                        egress_interface_v4: tun.egress_interface_v4,
+                        egress_interface_v6: tun.egress_interface_v6,
                         ipv4_egress,
                         ipv6_egress,
                         network_generation,
+                        reconciled_network_generation,
                         address_family_policy,
                         ipv6_to_ipv4_fallbacks,
-                        last_error: tun.last_error.clone(),
+                        last_error: tun.last_error,
                         managed_by_config: tun.managed_config.is_some(),
                     },
                     None => zero_api::TunStatusSnapshot {
+                        lifecycle_phase,
                         last_error: self.proxy.tun_last_error.lock().unwrap().clone().or_else(
                             || {
-                                self.proxy
-                                    .tun_control
-                                    .lock()
-                                    .unwrap()
-                                    .as_ref()
-                                    .filter(|control| *control.shutdown.borrow())
-                                    .map(|_| "previous TUN cleanup remains unconfirmed".to_owned())
+                                (phase == TunLifecyclePhase::Stopping)
+                                    .then(|| UNCONFIRMED_TUN_CLEANUP.to_owned())
                             },
                         ),
                         ipv4_egress,
                         ipv6_egress,
                         network_generation,
+                        reconciled_network_generation,
                         address_family_policy,
                         ipv6_to_ipv4_fallbacks,
                         ..Default::default()

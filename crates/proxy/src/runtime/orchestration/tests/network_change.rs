@@ -1,6 +1,36 @@
 use super::*;
 use std::{future::Future, task::Poll};
 
+#[tokio::test(start_paused = true)]
+async fn failed_network_generation_waits_for_backoff_before_retrying() {
+    let serial = Arc::new(Mutex::new(()));
+    let (updates, mut changes) = watch::channel(1);
+    let delay = std::time::Duration::from_secs(1);
+    let deadline = Instant::now() + delay;
+    updates.send(2).unwrap();
+
+    let mut retry = Box::pin(wait(&serial, &mut changes, 1, Some((2, deadline))));
+    std::future::poll_fn(|cx| {
+        assert!(retry.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    tokio::time::advance(delay).await;
+    drop(retry.await);
+    assert!(Instant::now() >= deadline);
+
+    let later = Instant::now() + delay;
+    let mut retry = Box::pin(wait(&serial, &mut changes, 1, Some((2, later))));
+    std::future::poll_fn(|cx| {
+        assert!(retry.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    updates.send(3).unwrap();
+    drop(retry.await);
+    assert!(Instant::now() < later);
+}
+
 #[tokio::test]
 async fn accepted_apply_keeps_network_replacement_pending_through_ready_and_cancelled_wait() {
     let serial = Arc::new(Mutex::new(()));

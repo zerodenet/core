@@ -45,6 +45,11 @@ impl ControlBudgetPermit {
     }
 }
 impl ControlConnectionBudget {
+    /// Identifies this original for diagnostics within the same root owner.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
     pub(super) fn issued(owner: Arc<ControlBudget>, id: u64) -> Self {
         Self {
             owner,

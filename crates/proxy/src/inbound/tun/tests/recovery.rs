@@ -110,6 +110,70 @@ async fn explicit_stop_interrupts_recovery_without_waiting_for_its_timeout() {
     assert!(proxy.tun_control.lock().unwrap().is_none());
 }
 
+#[cfg(feature = "raw-ip-runtime")]
+#[tokio::test]
+async fn ipc_stop_waits_for_tun_cleanup_without_waiting_for_outbound_recovery() {
+    use std::time::Duration;
+    use zero_api::{CommandRequest, CommandService, QueryRequest, QueryResponse, QueryService};
+
+    let proxy = proxy();
+    proxy.set_device_reconciliation_active(true);
+    proxy.egress_interface.invalidate_network();
+    let handle = crate::ProxyHandle::new(
+        zero_engine::EngineHandle::new(proxy.engine().clone()),
+        proxy.clone(),
+    );
+    let (shutdown, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let (_main_tx, main_done) = tokio::sync::oneshot::channel();
+    let (route_tx, route_done) = tokio::sync::oneshot::channel();
+    let (finish_routes, finish) = tokio::sync::oneshot::channel();
+    let completion = super::super::completion::TunCompletion::new(main_done, Some(route_done));
+    completion.install_routes(tokio::spawn(async move {
+        finish.await.unwrap();
+        route_tx.send(Ok(())).unwrap();
+        Ok(())
+    }));
+    *proxy.tun_control.lock().unwrap() = Some(TunControl {
+        id: 7,
+        shutdown,
+        completion,
+        budget_recovery: None,
+        route_recovery: None,
+    });
+
+    let stopped = handle.execute_acknowledged(CommandRequest::TunStop(zero_api::TunStopCommand {}));
+    tokio::pin!(stopped);
+    tokio::select! {
+        result = &mut stopped => panic!("returned before route cleanup: {result:?}"),
+        change = shutdown_rx.changed() => change.unwrap(),
+    }
+    finish_routes.send(()).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(2), stopped)
+        .await
+        .expect("stop must return with outbound recovery still pending")
+        .unwrap();
+    assert!(result.accepted);
+    assert!(proxy.tun_control.lock().unwrap().is_none());
+
+    let QueryResponse::TunStatus(status) = handle
+        .query(QueryRequest::TunStatus(zero_api::TunStatusQuery))
+        .unwrap()
+    else {
+        panic!("expected TUN status");
+    };
+    assert!(!status.running);
+    assert_eq!(
+        status.lifecycle_phase,
+        Some(zero_api::TunLifecyclePhase::Stopped)
+    );
+    assert!(status.last_error.is_none());
+    assert_eq!(status.reconciled_network_generation, Some(0));
+    assert!(status.network_generation > 0);
+    let request = QueryRequest::TunStatus(zero_api::TunStatusQuery);
+    let ipc = serde_json::to_value(handle.control_proxy_query(&request).unwrap()).unwrap();
+    assert_eq!(ipc["tun_status"], serde_json::to_value(status).unwrap());
+}
+
 #[test]
 fn generation_logs_distinguish_notifications_from_changed_route_policy() {
     // Tracing callsite interest is process-wide. Preserve all assertions in an
@@ -241,6 +305,10 @@ async fn stopped_tun_with_unconfirmed_cleanup_reports_consistent_status_and_reap
         panic!("expected TunStatus response");
     };
     assert!(!status.running);
+    assert_eq!(
+        status.lifecycle_phase,
+        Some(zero_api::TunLifecyclePhase::Stopping)
+    );
     assert_eq!(
         status.last_error.as_deref(),
         Some("previous TUN cleanup remains unconfirmed")

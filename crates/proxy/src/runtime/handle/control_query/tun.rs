@@ -1,8 +1,10 @@
 //! The same TunInfo/egress owners; strings, IP networks and errors stay borrowed.
 use super::*;
+use crate::runtime::handle::query::{observe_tun, UNCONFIRMED_TUN_CLEANUP};
 use crate::runtime::TunInfo;
 use serde::ser::{SerializeMap, SerializeSeq};
 use std::sync::{atomic::Ordering, MutexGuard};
+use zero_api::TunLifecyclePhase;
 pub(super) struct Tun<'a> {
     // Inner egress/read observations drop before their outer Tun owner mutex.
     egress: zero_platform_tokio::EgressReadObservation<'a>,
@@ -11,14 +13,12 @@ pub(super) struct Tun<'a> {
     fake_ip: bool,
     dns_queries: u64,
     policy: &'static str,
+    phase: TunLifecyclePhase,
+    reconciled: Option<u64>,
 }
 impl<'a> Tun<'a> {
     pub(super) fn new(handle: &'a ProxyHandle) -> Self {
-        let info = handle
-            .proxy
-            .tun_info
-            .lock()
-            .expect("TUN status lock poisoned");
+        let (info, phase, reconciled) = observe_tun(handle);
         let last = info.is_none().then(|| {
             handle
                 .proxy
@@ -41,6 +41,8 @@ impl<'a> Tun<'a> {
             fake_ip,
             dns_queries,
             policy: policy.as_str(),
+            phase,
+            reconciled,
         }
     }
 }
@@ -90,6 +92,7 @@ impl Serialize for Tun<'_> {
         let mut out = s.serialize_map(None)?;
         let tun = self.info.as_ref();
         out.serialize_entry("running", &tun.is_some())?;
+        out.serialize_entry("lifecycle_phase", &self.phase)?;
         if let Some(tun) = tun {
             out.serialize_entry("name", &tun.name)?;
             out.serialize_entry("addr", &tun.addr)?;
@@ -144,14 +147,21 @@ impl Serialize for Tun<'_> {
             },
         )?;
         out.serialize_entry("network_generation", &self.egress.generation())?;
+        if let Some(reconciled) = self.reconciled {
+            out.serialize_entry("reconciled_network_generation", &reconciled)?;
+        }
         out.serialize_entry("address_family_policy", self.policy)?;
         out.serialize_entry(
             "ipv6_to_ipv4_fallbacks",
             &self.egress.ipv6_to_ipv4_fallbacks(),
         )?;
         let last = tun
-            .and_then(|tun| tun.last_error.as_ref())
-            .or_else(|| self.last.as_ref().and_then(|last| last.as_ref()));
+            .and_then(|tun| tun.last_error.as_deref())
+            .or_else(|| self.last.as_ref().and_then(|last| last.as_deref()))
+            .or_else(|| {
+                (tun.is_none() && self.phase == TunLifecyclePhase::Stopping)
+                    .then_some(UNCONFIRMED_TUN_CLEANUP)
+            });
         if let Some(last) = last {
             out.serialize_entry("last_error", last)?;
         }

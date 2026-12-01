@@ -200,7 +200,10 @@ impl Proxy {
             );
             let owner=lease.start(runtime,shutdown_rx,ingress,Some(self.system_tun_exit_projection(start.managed_config.is_some())))?;
             if !Arc::ptr_eq(&owner,&original){return Err(io::Error::other("System TUN start changed its actual owner").into());}
-            timeout_at(deadline(),owner.wait_ready()).await.map_err(|source|io::Error::new(io::ErrorKind::TimedOut,source))??;
+            let ready_deadline = deadline();
+            #[cfg(target_os="macos")]
+            let ready_deadline = ready_deadline + metadata.macos_authorization_allowance();
+            timeout_at(ready_deadline,owner.wait_ready()).await.map_err(|source|io::Error::new(io::ErrorKind::TimedOut,source))??;
             let route_state=match &routes{
                 Some(routes)=>Some(routes.ready(deadline()).await.map_err(io::Error::other)?),None=>None,
             };

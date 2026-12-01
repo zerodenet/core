@@ -21,8 +21,9 @@ fn only_platform_events_are_debounced() {
 }
 
 #[test]
-fn network_notifications_invalidate_caches_even_after_a_coalesced_link_flap() {
-    assert!(ReconcileTrigger::PlatformEvent.invalidates_network(false));
+fn unchanged_platform_routes_preserve_the_current_generation() {
+    assert!(!ReconcileTrigger::PlatformEvent.invalidates_network(false));
+    assert!(ReconcileTrigger::PlatformEvent.invalidates_network(true));
     assert!(ReconcileTrigger::Manual.invalidates_network(false));
     assert!(!ReconcileTrigger::Watchdog.invalidates_network(false));
     assert!(!ReconcileTrigger::Retry.invalidates_network(false));

@@ -1,9 +1,11 @@
 use zero_core::Session;
 use zero_engine::{
-    EngineError, PassiveRelaySelection, ResolvedOutbound, RouteDecision, RouteTrace,
+    CompletedSessionRecord, EngineError, PassiveRelayOutcome, PassiveRelaySelection,
+    ResolvedOutbound, RouteDecision, RouteTrace,
 };
 
 use crate::logging::log_session_accepted;
+use crate::runtime::passive_relay_health::{classify_relay_outcome, is_unexpected_eof};
 
 use super::model::TcpIngressRuntime;
 
@@ -94,6 +96,35 @@ impl TcpIngressRuntime {
                 session.port,
                 outcome,
             );
+        }
+    }
+
+    pub(in crate::runtime::tcp_ingress) fn record_completed_relay(
+        &self,
+        selections: &[PassiveRelaySelection],
+        session: &Session,
+        record: &CompletedSessionRecord,
+        error: Option<&EngineError>,
+    ) {
+        let outcome = classify_relay_outcome(record, error);
+        self.record_passive_relay_outcome(selections, session, outcome);
+
+        // The encrypted address header alone is not business traffic. An EOF
+        // on a multi-hop relay cannot be charged to one carrier without proof.
+        if outcome == PassiveRelayOutcome::Failure
+            && record.inbound_rx_bytes > 0
+            && record.path.relay_chain.is_empty()
+            && error.is_some_and(is_unexpected_eof)
+        {
+            if let Some(tag) = record.outbound_tag.as_deref() {
+                self.services
+                    .engine()
+                    .record_outbound_relay_eof_in_snapshot(
+                        self.services.snapshot(),
+                        tag,
+                        &record.target,
+                    );
+            }
         }
     }
 }

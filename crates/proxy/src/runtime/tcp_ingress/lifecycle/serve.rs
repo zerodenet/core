@@ -9,7 +9,6 @@ use super::result::{
     finish_blocked, finish_relay_failure, finish_relay_idle_timeout, finish_relay_success,
     finish_route_or_establish_failure,
 };
-use crate::runtime::passive_relay_health::classify_relay_outcome;
 use crate::runtime::pipe::{KernelPipe, TcpPipe, TcpPipeInput};
 use crate::transport::is_block_error;
 
@@ -130,10 +129,11 @@ async fn serve_with_identity_inner<P: InboundProtocol>(
                     &error,
                     upstream_endpoint.as_ref(),
                 ) {
-                    runtime.record_passive_relay_outcome(
+                    runtime.record_completed_relay(
                         &passive_relay_selections,
                         &session,
-                        classify_relay_outcome(&record, Some(&error)),
+                        &record,
+                        Some(&error),
                     );
                 }
                 return Err(error);
@@ -163,10 +163,11 @@ async fn serve_with_identity_inner<P: InboundProtocol>(
                     if let Some(record) =
                         finish_relay_success(&mut handle, outcome, upstream_endpoint.as_ref())
                     {
-                        runtime.record_passive_relay_outcome(
+                        runtime.record_completed_relay(
                             &passive_relay_selections,
                             &session,
-                            classify_relay_outcome(&record, None),
+                            &record,
+                            None,
                         );
                     }
                     Ok(())
@@ -179,10 +180,11 @@ async fn serve_with_identity_inner<P: InboundProtocol>(
                         &error,
                         upstream_endpoint.as_ref(),
                     ) {
-                        runtime.record_passive_relay_outcome(
+                        runtime.record_completed_relay(
                             &passive_relay_selections,
                             &session,
-                            classify_relay_outcome(&record, Some(&error)),
+                            &record,
+                            Some(&error),
                         );
                     }
                     Err(error)
@@ -191,10 +193,11 @@ async fn serve_with_identity_inner<P: InboundProtocol>(
                     if let Some(record) =
                         finish_relay_idle_timeout(&mut handle, outcome, upstream_endpoint.as_ref())
                     {
-                        runtime.record_passive_relay_outcome(
+                        runtime.record_completed_relay(
                             &passive_relay_selections,
                             &session,
-                            classify_relay_outcome(&record, None),
+                            &record,
+                            None,
                         );
                     }
                     Ok(())

@@ -85,6 +85,11 @@ fn absent_tun_borrows_original_last_error_and_preserves_absent_tun_fakeip_defaul
     let (handle, _) = fixture();
     handle.proxy.tun_info.lock().unwrap().take();
     *handle.proxy.tun_last_error.lock().unwrap() = Some("last actual route failure-雪".into());
+    #[cfg(feature = "raw-ip-runtime")]
+    {
+        handle.proxy.set_device_reconciliation_active(true);
+        handle.proxy.publish_reconciled_device_generation(1);
+    }
     assert!(handle.proxy.resolver.fake_ip_enabled());
     let request = QueryRequest::TunStatus(TunStatusQuery);
     let expected = serde_json::to_value(handle.query(request.clone()).unwrap()).unwrap();
@@ -95,6 +100,12 @@ fn absent_tun_borrows_original_last_error_and_preserves_absent_tun_fakeip_defaul
     ));
     let actual = serde_json::to_value(&view).unwrap();
     assert_eq!(actual, expected);
+    assert_eq!(actual["tun_status"]["lifecycle_phase"], "stopped");
+    #[cfg(feature = "raw-ip-runtime")]
+    {
+        assert_eq!(actual["tun_status"]["reconciled_network_generation"], 1);
+        assert_eq!(actual["tun_status"]["network_generation"], 2);
+    }
     assert_eq!(actual["tun_status"]["fake_ip_enabled"], false);
     drop(view);
     assert!(handle.proxy.tun_last_error.try_lock().is_ok());

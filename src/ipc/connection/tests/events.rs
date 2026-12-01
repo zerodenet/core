@@ -10,7 +10,7 @@ use zero_proxy::{Proxy, ProxyHandle};
 use crate::ipc::connection::handle_ipc_connection;
 mod failures;
 
-fn handles() -> (EngineHandle, ProxyHandle) {
+pub(super) fn handles() -> (EngineHandle, ProxyHandle) {
     let proxy = Proxy::new(
         RuntimeConfig::parse(r#"{"route":{"rules":[],"final":{"type":"direct"}}}"#).unwrap(),
     )

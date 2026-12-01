@@ -1,7 +1,7 @@
 //! One retained connection/RPC continuation; no replay of submitted prefixes.
 use super::*;
 impl Epoch {
-    pub(super) fn connect(&mut self) -> io::Result<()> {
+    pub(super) fn connect(&mut self, stopped: Option<&AtomicBool>) -> io::Result<()> {
         if self.stage == Stage::Cold {
             let began = self.native.begin(self.id);
             // A late fallible step after spawn must not replay authorization
@@ -12,7 +12,7 @@ impl Epoch {
             began?;
         }
         if self.stage == Stage::Accept {
-            self.native.accept(self.id)?;
+            self.native.accept(self.id, self.startup_wait, stopped)?;
             self.rpc
                 .begin(&HelperRequest::Hello { nonce: self.id }, None)?;
             self.stage = Stage::Hello;
@@ -115,9 +115,15 @@ impl Epoch {
             },
         ];
         loop {
-            let count = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, -1) };
-            if count >= 0 {
+            let timeout = self
+                .startup_wait
+                .map_or(Ok(-1), |wait| wait.poll_timeout(i32::MAX))?;
+            let count = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout) };
+            if count > 0 {
                 return Ok(());
+            }
+            if count == 0 {
+                continue;
             }
             let source = io::Error::last_os_error();
             if source.kind() != io::ErrorKind::Interrupted {

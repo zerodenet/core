@@ -12,6 +12,7 @@ pub struct DriverDelivery<B> {
     pub joined: TaskJoined,
     pub body: Option<Arc<B>>,
     pub(super) original: Arc<dyn std::any::Any + Send + Sync>,
+    pub(super) reread_after_body_return: bool,
 }
 impl<O: DriverKind, B: Send + Sync + 'static> DriverExitReceiver<O, B> {
     /// Passive observation of the same received original registration. This
@@ -115,11 +116,17 @@ impl<O: DriverKind, B: Send + Sync + 'static> DriverExitReceiver<O, B> {
                 })?;
         }
         record.delivered.store(true, Ordering::Release);
-        let body = record.body.lock().unwrap().current();
+        let (body, reread_after_body_return) = {
+            let state = record.body.lock().unwrap();
+            let body = state.current();
+            let reread = body.is_none() && state.returned();
+            (body, reread)
+        };
         Ok(DriverDelivery {
             joined: received,
             body,
             original: record,
+            reread_after_body_return,
         })
     }
 }
@@ -130,6 +137,7 @@ impl<B> Clone for DriverDelivery<B> {
             joined: self.joined.clone(),
             body: self.body.clone(),
             original: self.original.clone(),
+            reread_after_body_return: self.reread_after_body_return,
         }
     }
 }

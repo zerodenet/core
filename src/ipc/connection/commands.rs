@@ -9,6 +9,7 @@ pub(super) struct ConcurrentCommandTasks {
     budget: Arc<ControlBudget>,
     retained: std::collections::HashMap<tokio::task::Id, CommandCredits>,
     local: zero_runtime::configuration::ControlConnectionBudget,
+    ordered_tail: Option<tokio::sync::watch::Receiver<()>>,
     #[cfg(test)]
     _original: Option<ControlBudgetPermit>,
 }
@@ -76,6 +77,7 @@ impl ConcurrentCommandTasks {
             budget,
             retained: Default::default(),
             local,
+            ordered_tail: None,
             #[cfg(test)]
             _original: None,
         }
@@ -109,6 +111,11 @@ impl ConcurrentCommandTasks {
     pub(super) fn has_tasks(&self) -> bool {
         !self.tasks.is_empty()
     }
+    pub(super) fn has_ordered_work(&self) -> bool {
+        self.ordered_tail
+            .as_ref()
+            .is_some_and(|tail| tail.has_changed().is_ok())
+    }
     pub(super) async fn receive_next(&mut self) {
         if let Some(result) = self.tasks.join_next_with_id().await {
             self.receive(result);
@@ -127,10 +134,20 @@ impl ConcurrentCommandTasks {
         self.try_spawn_owned(future, Vec::new())
     }
 
+    #[cfg(test)]
     pub(super) fn try_spawn_owned(
         &mut self,
         future: impl Future<Output = io::Result<()>> + Send + 'static,
+        retained: Vec<ControlBudgetPermit>,
+    ) -> bool {
+        self.try_spawn_command(future, retained, false)
+    }
+
+    pub(super) fn try_spawn_command(
+        &mut self,
+        future: impl Future<Output = io::Result<()>> + Send + 'static,
         mut retained: Vec<ControlBudgetPermit>,
+        ordered: bool,
     ) -> bool {
         self.reap_finished();
         if self.stop.is_cancelled()
@@ -156,9 +173,25 @@ impl ConcurrentCommandTasks {
         let observation = credits.observation.clone();
         let completion = credits._command.clone();
         let (start, started) = tokio::sync::oneshot::channel();
+        let (previous, settled) = if ordered {
+            let (settled, tail) = tokio::sync::watch::channel(());
+            (self.ordered_tail.replace(tail), Some(settled))
+        } else {
+            (None, None)
+        };
         let original = self.tasks.spawn(async move {
+            // Dropping this sender releases the next mutation only after this
+            // command's original operation and inline custody have settled.
+            let _settled = settled;
             if started.await.is_err() || stop.is_cancelled() {
                 return Ok(());
+            }
+            if let Some(mut previous) = previous {
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => return Ok(()),
+                    _ = previous.changed() => {}
+                }
             }
             let _panic = StopOnPanic(stop.clone());
             // Once this original command has started, its existing operation

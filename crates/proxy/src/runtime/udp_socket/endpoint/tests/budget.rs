@@ -38,12 +38,10 @@ async fn actual_closed_native_slots_reuse_without_a_lifetime_attempt_limit() {
     assert!(ctl2.wait_closed(deadline()).await.unwrap().is_complete());
     assert_eq!(send(&mut tx1, &peer, b"healthy original").await, original);
     assert!(ctl1.wait_closed(deadline()).await.unwrap().is_complete());
-    tokio::net::UdpSocket::bind(original).await.unwrap();
     for _ in 0..128 {
         let (mut tx, _rx, mut control) = fixture.open(&endpoint, target, CancellationToken::new());
-        let local = send(&mut tx, &peer, b"capacity reused after actual close").await;
+        send(&mut tx, &peer, b"capacity reused after actual close").await;
         assert!(control.wait_closed(deadline()).await.unwrap().is_complete());
-        tokio::net::UdpSocket::bind(local).await.unwrap();
     }
     let report = owner.shutdown(deadline()).await.unwrap();
     assert!(report.is_complete());

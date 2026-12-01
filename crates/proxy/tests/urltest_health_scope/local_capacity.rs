@@ -4,6 +4,10 @@ use std::error::Error;
 use zero_api::{EventStream, RawApiEvent};
 use zero_platform_tokio::contract::{ChannelError, Reason};
 
+#[cfg(feature = "mieru")]
+#[path = "local_capacity/cold_group.rs"]
+mod cold_group;
+
 #[tokio::test]
 async fn native_capacity_refresh_preserves_measurements_and_reports_environment_unavailable() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

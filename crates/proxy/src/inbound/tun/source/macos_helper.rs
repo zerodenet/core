@@ -7,6 +7,17 @@ pub(super) struct Helper {
     resources: std::sync::Weak<dyn ResourceAccess>,
 }
 impl SystemTunSourceState {
+    pub(in crate::inbound::tun) fn macos_authorization_allowance(&self) -> std::time::Duration {
+        if self
+            .helper
+            .get()
+            .is_some_and(|helper| helper.driver.is_some())
+        {
+            return zero_tun::MACOS_TUN_AUTHORIZATION_TIMEOUT + zero_tun::MACOS_TUN_DEVICE_TIMEOUT;
+        }
+        std::time::Duration::ZERO
+    }
+
     pub(in crate::inbound::tun) fn install_macos_helper(
         &self,
         prepared: (

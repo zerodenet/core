@@ -25,6 +25,7 @@ use super::protocol::{ipc_error, ipc_ok, IpcRequest};
 
 mod command;
 mod commands;
+mod diagnostics;
 mod events;
 mod frames;
 mod input;

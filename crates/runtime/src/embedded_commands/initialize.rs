@@ -1,5 +1,6 @@
 //! Lazy initialization of this one concrete Host control duty.
 use super::*;
+use std::sync::Weak;
 impl EmbeddedCommandOwner {
     pub(super) async fn ensure(
         self: &Arc<Self>,
@@ -40,24 +41,50 @@ impl EmbeddedCommandOwner {
         self.start_scope(limit)
     }
     pub(super) fn ensure_now(self: &Arc<Self>, limit: usize) -> Result<(), ChannelError> {
+        if self.frontend_ready(limit)? {
+            return Ok(());
+        }
         let _serial = self
             .serial
             .try_lock()
             .map_err(|_| fault(Reason::Capacity))?;
-        {
-            let state = lock(&self.state);
-            if state.closing || state.faulted || state.pause.is_some() {
-                return Err(fault(Reason::Revoked));
-            }
-            if state.tasks.is_some() {
-                return if state.limit == limit {
-                    Ok(())
-                } else {
-                    Err(fault(Reason::Capacity))
-                };
-            }
+        self.start_frontend_if_needed(limit)
+    }
+
+    /// An async frontend can await the one cold initialization before
+    /// transferring its command and request-byte credits to the Host.
+    pub async fn prepare_frontend(self: &Arc<Self>) -> Result<(), ChannelError> {
+        let book = self
+            .book
+            .get()
+            .and_then(Weak::upgrade)
+            .ok_or_else(|| fault(Reason::Revoked))?;
+        if self.frontend_ready(book.limits().messages.pending_commands)? {
+            return Ok(());
         }
-        self.start_scope(limit).map(|_| ())
+        let _serial = self.serial.lock().await;
+        self.start_frontend_if_needed(book.limits().messages.pending_commands)
+    }
+
+    fn frontend_ready(&self, limit: usize) -> Result<bool, ChannelError> {
+        let state = lock(&self.state);
+        if state.closing || state.faulted || state.pause.is_some() {
+            return Err(fault(Reason::Revoked));
+        }
+        if state.starting || state.tasks.is_none() {
+            return Ok(false);
+        }
+        if state.limit != limit {
+            return Err(fault(Reason::Capacity));
+        }
+        Ok(true)
+    }
+
+    fn start_frontend_if_needed(self: &Arc<Self>, limit: usize) -> Result<(), ChannelError> {
+        if !self.frontend_ready(limit)? {
+            self.start_scope(limit)?;
+        }
+        Ok(())
     }
     fn start_scope(self: &Arc<Self>, limit: usize) -> Result<TaskRegistrar, ChannelError> {
         let declared = limit

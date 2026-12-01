@@ -1,5 +1,6 @@
 //! Existing connection work and actual worker/command cleanup share one owner.
 use super::*;
+use std::time::Instant;
 pub(super) async fn handle_ipc_connection_with_auth_until<S>(
     stream: S,
     handle: ProxyHandle,
@@ -11,16 +12,50 @@ pub(super) async fn handle_ipc_connection_with_auth_until<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    run_with_executor(
+        stream,
+        handle,
+        auth_ctx,
+        stop,
+        budget,
+        local,
+        execute_ipc_command,
+    )
+    .await
+}
+
+pub(super) async fn run_with_executor<S, F>(
+    stream: S,
+    handle: ProxyHandle,
+    auth_ctx: AuthContext,
+    stop: CancellationToken,
+    budget: Arc<ControlBudget>,
+    local: zero_runtime::configuration::ControlConnectionBudget,
+    execute: F,
+) -> io::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    F: Fn(
+            ProxyHandle,
+            CommandRequest,
+        ) -> zero_platform_tokio::contract::BoxFuture<
+            'static,
+            zero_api::ApiResult<zero_api::CommandResponse>,
+        > + Clone
+        + Send
+        + Sync
+        + 'static,
+{
     // These original buffering allocations can retain bytes after a cancelled
     // flush or a partial read. Their full capacity stays in the same byte book
     // until all actual buffer/worker owners have returned, even while idle.
     let messages = budget.limits().messages;
     let read_capacity = (messages.request_bytes_total / 4).clamp(1, 8192);
     let write_capacity = (messages.response_bytes_total / 4).clamp(1, 8192);
-    let _read_workspace = budget
+    let read_workspace = budget
         .reserve(ControlCharge::RequestBytes(read_capacity))
         .map_err(input::budget)?;
-    let _write_workspace = budget
+    let write_workspace = budget
         .reserve(ControlCharge::ResponseBytes(write_capacity))
         .map_err(input::budget)?;
     let (reader, writer) = tokio::io::split(stream);
@@ -30,6 +65,10 @@ where
         writer,
     )));
 
+    let diagnostics = diagnostics::SubscriptionDiagnostics {
+        core_instance_id: handle.engine_handle().inner().core_instance_id(),
+        connection_id: local.id(),
+    };
     let mut subscribed = false;
     let mut subscription_charge: Option<ControlBudgetPermit> = None;
     let mut event_jobs = super::events::EventJobs::new();
@@ -118,8 +157,43 @@ where
                             frames::write_response_until(&writer, &resp, &budget, &stop).await?;
                         }
                         Ok(cmd) => {
-                            if command_can_run_concurrently(&cmd) {
+                            let owner = budget.command_owner();
+                            let ready = tokio::select! {
+                                biased;
+                                _ = stop.cancelled() => break,
+                                ready = owner.prepare_frontend() => ready,
+                            };
+                            if let Err(source) = ready {
+                                let error = zero_api::ApiError::new(
+                                    zero_api::ApiErrorCode::Conflict,
+                                    format!("IPC command owner is unavailable: {source}"),
+                                );
+                                command::write_command_after_ack(
+                                    writer.clone(),
+                                    id,
+                                    Err(error),
+                                    &budget,
+                                    &stop,
+                                )
+                                .await?;
+                                continue;
+                            }
+                            let concurrent = command_can_run_concurrently(&cmd);
+                            // Both explicit TUN start and a macOS config apply
+                            // can wait for user authorization. Keep serving
+                            // reads while later mutations retain their order.
+                            let can_authorize_tun = matches!(&cmd, CommandRequest::TunStart(_))
+                                || cfg!(target_os = "macos")
+                                    && matches!(
+                                        &cmd,
+                                        CommandRequest::ConfigApply(_)
+                                            | CommandRequest::ConfigApplyRuntime(_)
+                                    );
+                            let ordered = can_authorize_tun
+                                || (!concurrent && concurrent_commands.has_ordered_work());
+                            if concurrent || ordered {
                                 let command_handle = handle.clone();
+                                let execute = execute.clone();
                                 let response_writer = writer.clone();
                                 let rejected_charge =
                                     budget.reserve(ControlCharge::RequestBytes(
@@ -128,9 +202,9 @@ where
                                 let rejected_id = id.clone();
                                 let response_budget = budget.clone();
                                 let response_stop = stop.clone();
-                                let spawned = concurrent_commands.try_spawn_owned(
+                                let spawned = concurrent_commands.try_spawn_command(
                                     async move {
-                                        let result = execute_ipc_command(command_handle, cmd).await;
+                                        let result = execute(command_handle, cmd).await;
                                         if let Err(error) = command::write_command_after_ack(
                                             response_writer,
                                             id,
@@ -147,6 +221,7 @@ where
                                         Ok(())
                                     },
                                     vec![request_storage.take().unwrap()],
+                                    ordered,
                                 );
                                 if !spawned {
                                     let error = zero_api::ApiError::new(
@@ -193,7 +268,7 @@ where
                                 inline_command = Some(credits);
                                 let written = observation
                                     .scope_with_stop(stop.clone(), async {
-                                        let result = execute_ipc_command(handle.clone(), cmd).await;
+                                        let result = execute(handle.clone(), cmd).await;
                                         command::write_command_after_ack(
                                             writer.clone(),
                                             id,
@@ -229,6 +304,7 @@ where
                     let charge = match budget.reserve(ControlCharge::Subscription) {
                         Ok(charge) => charge,
                         Err(error) => {
+                            diagnostics.rejected("subscription", &error);
                             let resp = ipc_error(id, "resource_exhausted", error.to_string());
                             frames::write_response_until(&writer, &resp, &budget, &stop).await?;
                             continue;
@@ -277,6 +353,7 @@ where
                         ) {
                             Ok((frame, _)) => Some((frame, initial_slot)),
                             Err(error) => {
+                                diagnostics.rejected("initial_snapshot", &error);
                                 let resp = ipc_error(id, "resource_exhausted", error.to_string());
                                 frames::write_response_until(&writer, &resp, &budget, &stop)
                                     .await?;
@@ -289,6 +366,7 @@ where
                     {
                         subscribed = true;
                         subscription_charge = Some(charge);
+                        diagnostics.acquired();
                         let resp = ipc_ok(id, "subscribed");
                         frames::write_response_until(&writer, &resp, &budget, &stop).await?;
                         event_jobs.start(
@@ -307,6 +385,15 @@ where
         io::Result::Ok(())
     };
     let result = super::super::owner::catch_work(work).await;
+    let cleanup_started = subscription_charge.as_ref().map(|_| {
+        let reason = match &result {
+            Err(_) => "handler_panic",
+            Ok(Err(_)) => "handler_error",
+            Ok(Ok(())) if stop.is_cancelled() => "stop_signal",
+            Ok(Ok(())) => "peer_eof",
+        };
+        diagnostics.disconnected(reason)
+    });
     stop.cancel();
     // A polling panic or failed response may leave the accepted Apply alive.
     // This exact original record retains its input and command capacity.
@@ -315,11 +402,29 @@ where
         None => Ok(()),
     };
     drop(inline_command.take());
+    let inline_settled = cleanup_started.map(|_| Instant::now());
     // The event writer drops its actual receiver, waking a full blocking
     // bridge. Join both originals even when an earlier read/write failed.
     let [events, bridge] = event_jobs.join().await;
+    let events_settled = cleanup_started.map(|_| Instant::now());
     let commands = concurrent_commands.cancel_all().await;
     // Actual queue/writer/worker custody has returned before this capacity.
     drop(subscription_charge);
+    if let (Some(started), Some(inline), Some(events)) =
+        (cleanup_started, inline_settled, events_settled)
+    {
+        let subscription_released = Instant::now();
+        // Return the remaining original buffer charges only after the buffers
+        // and their worker handles have been dropped.
+        drop((concurrent_commands, event_jobs, writer, reader));
+        drop((write_workspace, read_workspace));
+        diagnostics.released(
+            started,
+            inline,
+            events,
+            subscription_released,
+            write_capacity,
+        );
+    }
     super::super::owner::finish_caught(result, [inline, events, bridge, commands])
 }

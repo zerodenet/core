@@ -65,6 +65,10 @@ impl MieruLogicalStream {
     pub(crate) fn keep_alive(&mut self, value: Arc<dyn Send + Sync>) {
         self.keepalive = Some(value);
     }
+    #[cfg(feature = "runtime")]
+    pub(crate) fn clone_keep_alive(&self) -> Option<Arc<dyn Send + Sync>> {
+        self.keepalive.clone()
+    }
     pub(crate) fn defer_retirement(&mut self) {
         self.retired = true;
     }

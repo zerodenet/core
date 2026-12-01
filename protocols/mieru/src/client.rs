@@ -20,10 +20,7 @@ use driver::DriverHandle;
 pub use pool::{ClientPool, ClientPoolPolicy, ClientPoolSnapshot, PoolKey};
 use std::{
     io,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc, Mutex,
-    },
+    sync::{Arc, Mutex},
     time::Instant,
 };
 use tokio::sync::{mpsc, oneshot};
@@ -33,10 +30,17 @@ pub struct ClientConnection {
     first: Mutex<Option<MieruLogicalStream>>,
     opens: mpsc::Sender<OpenRequest>,
     task: DriverHandle,
-    active_streams: AtomicUsize,
-    pending_opens: AtomicUsize,
+    activity: Mutex<ConnectionActivity>,
     max_streams: usize,
     created_at: Instant,
+}
+
+#[derive(Default)]
+struct ConnectionActivity {
+    active_streams: usize,
+    pending_opens: usize,
+    #[cfg(feature = "runtime")]
+    retiring: bool,
 }
 
 struct ConnectionLease {
@@ -45,17 +49,15 @@ struct ConnectionLease {
 
 impl Drop for ConnectionLease {
     fn drop(&mut self) {
-        self.connection
-            .active_streams
-            .fetch_sub(1, Ordering::AcqRel);
+        self.connection.activity.lock().unwrap().active_streams -= 1;
     }
 }
 
-struct PendingOpen<'a>(&'a AtomicUsize);
+struct PendingOpen<'a>(&'a Mutex<ConnectionActivity>);
 
 impl Drop for PendingOpen<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        self.0.lock().unwrap().pending_opens -= 1;
     }
 }
 impl Drop for ClientConnection {
@@ -87,14 +89,23 @@ impl ClientConnection {
     pub fn is_closed(&self) -> bool {
         self.task.is_finished() || self.opens.is_closed()
     }
-    pub(crate) fn active_streams(&self) -> usize {
-        self.active_streams.load(Ordering::Acquire)
-    }
-    pub(crate) fn pending_opens(&self) -> usize {
-        self.pending_opens.load(Ordering::Acquire)
+    pub(crate) fn activity(&self) -> (usize, usize) {
+        let activity = self.activity.lock().unwrap();
+        (activity.active_streams, activity.pending_opens)
     }
     pub(crate) fn load(&self) -> usize {
-        self.active_streams().saturating_add(self.pending_opens())
+        let (active, pending) = self.activity();
+        active.saturating_add(pending)
+    }
+    #[cfg(feature = "runtime")]
+    fn fence_idle(&self) -> bool {
+        // Cached Arc clones and logical loans share the admission lock.
+        let mut activity = self.activity.lock().unwrap();
+        if activity.retiring || activity.active_streams != 0 || activity.pending_opens != 0 {
+            return false;
+        }
+        activity.retiring = true;
+        true
     }
     pub(crate) fn max_streams(&self) -> usize {
         self.max_streams
@@ -103,11 +114,18 @@ impl ClientConnection {
         self.created_at.elapsed()
     }
     pub async fn open(self: &Arc<Self>) -> io::Result<MieruLogicalStream> {
-        self.pending_opens.fetch_add(1, Ordering::AcqRel);
-        let pending = PendingOpen(&self.pending_opens);
+        {
+            let mut activity = self.activity.lock().unwrap();
+            #[cfg(feature = "runtime")]
+            if activity.retiring {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            activity.pending_opens += 1;
+        }
+        let pending = PendingOpen(&self.activity);
         let mut stream = self.next().await?;
+        self.activity.lock().unwrap().active_streams += 1;
         drop(pending);
-        self.active_streams.fetch_add(1, Ordering::AcqRel);
         stream.keep_alive(Arc::new(ConnectionLease {
             connection: self.clone(),
         }));

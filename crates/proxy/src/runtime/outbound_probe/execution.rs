@@ -14,6 +14,7 @@ impl OutboundProbeRuntime {
         intent: crate::runtime::tcp_dispatch::TcpDispatchIntent,
         credit: zero_runtime::ProbeAdmission,
         original: Arc<ProbeOriginal>,
+        deadline_cap: Option<tokio::time::Instant>,
     ) -> Result<u64, OutboundProbeError> {
         if original.cancelled.load(Ordering::Acquire) {
             return Err(cancelled_probe());
@@ -33,8 +34,15 @@ impl OutboundProbeRuntime {
         let runtime = self.clone();
         let host = self.services.protocols().runtime_host();
         let config = self.services.snapshot().resource_config().clone();
-        let deadline =
-            tokio::time::Instant::now() + Duration::from_millis(self.probe_deadline().timeout_ms);
+        let now = tokio::time::Instant::now();
+        let deadline = now + Duration::from_millis(self.probe_deadline().timeout_ms);
+        let deadline = deadline_cap.map_or(deadline, |cap| cap.min(deadline));
+        if deadline <= now {
+            return Err(OutboundProbeError::new(
+                "probe_timeout",
+                "probe deadline elapsed",
+            ));
+        }
         let purpose = if intent == crate::runtime::tcp_dispatch::TcpDispatchIntent::PolicyProbe {
             zero_core::request::ServicePurpose::HealthProbe
         } else {
@@ -117,18 +125,7 @@ impl OutboundProbeRuntime {
                 .map_err(EngineError::from)?;
             socket.flush().await.map_err(EngineError::from)?;
 
-            let mut response = [0_u8; 1];
-            let read = socket
-                .read(&mut response)
-                .await
-                .map_err(EngineError::from)?;
-            if read == 0 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "outbound probe target closed without an HTTP response",
-                )
-                .into());
-            }
+            let latency_ms = read_http_probe_response(&mut socket, started_at).await?;
             if intent == crate::runtime::tcp_dispatch::TcpDispatchIntent::PolicyProbe
                 && !result.is_direct
             {
@@ -137,7 +134,7 @@ impl OutboundProbeRuntime {
                     &result.outbound_tag,
                 );
             }
-            Ok(started_at.elapsed().as_millis() as u64)
+            Ok(latency_ms)
         })
         .await
         {
@@ -148,4 +145,56 @@ impl OutboundProbeRuntime {
             )),
         }
     }
+}
+
+async fn read_http_probe_response(
+    socket: &mut (impl tokio::io::AsyncRead + Unpin),
+    started_at: Instant,
+) -> std::io::Result<u64> {
+    use std::io::{Error, ErrorKind};
+
+    let mut line = [0_u8; 1024];
+    let mut used = socket.read(&mut line).await?;
+    if used == 0 {
+        return Err(Error::new(
+            ErrorKind::UnexpectedEof,
+            "outbound probe target closed without an HTTP response",
+        ));
+    }
+    let latency_ms = started_at.elapsed().as_millis() as u64;
+    let mut checked = 0;
+    if line[0] == b'H' {
+        loop {
+            if let Some(end) = line[checked..used].iter().position(|&byte| byte == b'\n') {
+                if is_http_status_line(&line[..checked + end + 1]) {
+                    return Ok(latency_ms);
+                }
+                break;
+            }
+            if used == line.len() {
+                break;
+            }
+            checked = used;
+            let read = socket.read(&mut line[used..]).await?;
+            if read == 0 {
+                break;
+            }
+            used += read;
+        }
+    }
+    Err(Error::new(
+        ErrorKind::InvalidData,
+        "outbound probe target did not return a valid HTTP status line",
+    ))
+}
+
+fn is_http_status_line(line: &[u8]) -> bool {
+    let Some(status) = line.strip_suffix(b"\r\n").and_then(|line| {
+        line.strip_prefix(b"HTTP/1.1 ")
+            .or_else(|| line.strip_prefix(b"HTTP/1.0 "))
+    }) else {
+        return false;
+    };
+    matches!(status, [b'1'..=b'5', b'0'..=b'9', b'0'..=b'9'])
+        || matches!(status, [b'1'..=b'5', b'0'..=b'9', b'0'..=b'9', b' ', ..])
 }

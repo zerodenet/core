@@ -50,6 +50,26 @@ impl Slot {
         self.signal();
     }
 
+    #[cfg(feature = "runtime")]
+    pub(super) fn take_idle_native(
+        &self,
+        owner: zero_core::component::ComponentInstanceId,
+    ) -> Option<Arc<ClientConnection>> {
+        let mut state = self.state.lock().unwrap();
+        let index = state.connections.iter().position(|connection| {
+            !connection.is_closed()
+                && connection
+                    .task
+                    .native_origin()
+                    .is_some_and(|origin| origin.instance() == owner)
+                && connection.fence_idle()
+        })?;
+        let connection = state.connections.swap_remove(index);
+        drop(state);
+        self.signal();
+        Some(connection)
+    }
+
     pub(super) fn connections(
         &self,
         policy: &ClientPoolPolicy,
@@ -161,8 +181,9 @@ impl Slot {
             !connection.is_closed() && connection.age() < policy.max_connection_age
         }) {
             snapshot.connections += 1;
-            snapshot.active_streams += connection.active_streams();
-            snapshot.pending_opens += connection.pending_opens();
+            let (active, pending) = connection.activity();
+            snapshot.active_streams += active;
+            snapshot.pending_opens += pending;
         }
     }
 

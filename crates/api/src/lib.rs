@@ -53,7 +53,7 @@ pub use query::{
     HealthQuery, HealthSnapshot, OutboundDeviceHealthSnapshot, OutboundDeviceHealthState,
     PoliciesQuery, PolicyGetQuery, PrincipalFlowsQuery, QueryRequest, QueryResponse, RuntimeQuery,
     SinkStatusSnapshot, SinksQuery, StatsQuery, TunFamilyEgressAvailability,
-    TunFamilyEgressSnapshot, TunStatusQuery, TunStatusSnapshot,
+    TunFamilyEgressSnapshot, TunLifecyclePhase, TunStatusQuery, TunStatusSnapshot,
 };
 pub use response::{ApiResponse, EnvelopeError, RawResponse};
 pub use sink::{

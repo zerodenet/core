@@ -169,7 +169,7 @@ impl MacosHelperOwner {
                 },
             );
         }
-        epoch.connect()?;
+        epoch.connect(None)?;
         if epoch.rpc.pending() {
             return Err(io::Error::other(
                 "prior command continuation still owns this helper",

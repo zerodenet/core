@@ -32,12 +32,7 @@ async fn deadline_free_logical_close_waits_for_real_barrier_and_preserves_same_p
         let mut byte = [0; 1];
         first.read_exact(&mut byte).await.unwrap();
         assert_eq!(&byte, b"a");
-        let mut second = pool
-            .open_managed_tcp(actual, key, &Default::default(), None)
-            .await
-            .unwrap();
         let original = control.original().clone();
-        assert!(second.original_carrier().unwrap().same_original(&original));
         let driver = original.driver().unwrap().clone();
         assert!(
             !control.try_close().unwrap().is_complete(),
@@ -45,6 +40,16 @@ async fn deadline_free_logical_close_waits_for_real_barrier_and_preserves_same_p
         );
         assert!(control.closed().is_none());
         drop(first);
+        let rejected = pool
+            .open_managed_tcp(
+                actual,
+                key_at("competing-profile", address),
+                &Default::default(),
+                Some(deadline()),
+            )
+            .await;
+        assert_eq!(rejected.err().unwrap().kind(), io::ErrorKind::WouldBlock);
+        assert!(!original.is_retired());
         loop {
             let report = control.try_close().unwrap();
             if report.is_complete() {
@@ -59,6 +64,11 @@ async fn deadline_free_logical_close_waits_for_real_barrier_and_preserves_same_p
         assert!(control.try_close().unwrap().released_resources.is_empty());
         assert!(!driver.is_joined());
         assert!(original.closed().is_none());
+        let mut second = pool
+            .open_managed_tcp(actual, key, &Default::default(), None)
+            .await
+            .unwrap();
+        assert!(second.original_carrier().unwrap().same_original(&original));
         second.write_all(b"b").await.unwrap();
         second.read_exact(&mut byte).await.unwrap();
         assert_eq!(&byte, b"b");

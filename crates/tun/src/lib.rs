@@ -163,7 +163,10 @@ mod macos_privilege;
 #[cfg(all(feature = "device", target_os = "macos"))]
 pub use macos::Utun;
 #[cfg(all(feature = "device", target_os = "macos"))]
-pub use macos_privilege::session::{MacosHelperAccess, MacosHelperContext, MacosHelperLease};
+pub use macos_privilege::session::{
+    MacosHelperAccess, MacosHelperContext, MacosHelperLease, MACOS_TUN_AUTHORIZATION_TIMEOUT,
+    MACOS_TUN_DEVICE_TIMEOUT,
+};
 #[cfg(all(feature = "device", target_os = "macos"))]
 pub use macos_privilege::{run_owned_utun_create_helper, run_utun_create_helper};
 

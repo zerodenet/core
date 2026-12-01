@@ -70,6 +70,17 @@ async fn sealed_census_keeps_original_ack_but_neither_scope_owner_nor_output_bod
         1,
         "receipt/map cannot hold B after real transfer"
     );
+    // Shutdown may read a still-retained registration after its running
+    // receiver has already transferred and released the exact output body.
+    let reread = receiver
+        .receive(id, Instant::now() + Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert!(reread.body.is_none());
+    assert!(witness.matches_joined(&reread.joined));
+    receiver.release_body(&reread).unwrap();
+    assert!(!reread.joined.registration_released());
+    drop(reread);
     drop(receiver);
     drop(owner);
     assert!(

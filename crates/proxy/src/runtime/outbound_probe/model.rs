@@ -27,6 +27,20 @@ impl OutboundProbeError {
         &self.message
     }
 
+    pub(crate) fn lacked_local_admission_capacity(&self) -> bool {
+        use zero_platform_tokio::contract::{DeliveryState, Reason, Stage};
+
+        self.source
+            .as_deref()
+            .and_then(|source| crate::transport::channel_failure(source))
+            .is_some_and(|failure| {
+                failure.stage == Stage::Prepare
+                    && failure.reason == Reason::Capacity
+                    && failure.delivery == DeliveryState::NotSubmitted
+                    && failure.cleanup_failure_receipt().is_none()
+            })
+    }
+
     /// Failures before the probe can reach the selected outbound do not
     /// provide evidence about that outbound's health.
     pub(crate) fn is_environmental_failure(&self) -> bool {

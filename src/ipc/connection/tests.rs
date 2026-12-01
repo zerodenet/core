@@ -15,7 +15,9 @@ use zero_platform_tokio::contract::CancellationToken;
 #[cfg(all(unix, feature = "wireguard"))]
 mod endpoint;
 
+mod budget_diagnostics;
 mod events;
+mod tun_authorization;
 
 #[test]
 fn outbound_diagnostics_are_the_only_reordered_ipc_commands() {

@@ -64,6 +64,7 @@ impl<O: DriverKind, B: Send + Sync + 'static> DriverExitReceiver<O, B> {
                         (Some(actual), Some(incoming)) => {
                             Weak::ptr_eq(actual, &Arc::downgrade(incoming))
                         }
+                        (Some(_), None) => delivery.reread_after_body_return,
                         (None, None) => true,
                         _ => false,
                     };

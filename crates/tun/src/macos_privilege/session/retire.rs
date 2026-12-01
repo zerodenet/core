@@ -119,7 +119,7 @@ impl MacosHelperOwner {
             // not another helper attempt. Unknown without a late peer stays
             // genuinely owned and keeps this actual blocking duty registered.
             loop {
-                match epoch.connect() {
+                match epoch.connect(None) {
                     Ok(()) => break,
                     Err(source) => {
                         self.0.retain(index, Phase::Shutdown, source);

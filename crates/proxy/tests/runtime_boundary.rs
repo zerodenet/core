@@ -4543,15 +4543,17 @@ fn native_plugin_process_roles_replace_the_last_socket_compatibility_executor() 
 fn outbound_probe_owns_generic_tcp_dispatch_outside_urltest_policy() {
     let urltest = read(&proxy_src().join("groups/urltest.rs"));
     let urltest_refresh = read(&proxy_src().join("groups/urltest/refresh.rs"));
+    let urltest_measure = read(&proxy_src().join("groups/urltest/measure.rs"));
     let outbound_probe = read_module(&proxy_src().join("runtime/outbound_probe.rs"));
     let dispatch_intent = read(&proxy_src().join("runtime/tcp_dispatch/intent.rs"));
     let dispatch_candidate = read(&proxy_src().join("runtime/tcp_dispatch/candidate.rs"));
     let runtime_urltest = read(&proxy_src().join("runtime/listeners/urltest.rs"));
     assert!(urltest.contains("struct UrlTestRuntime"));
     assert!(urltest.contains("OutboundProbeRuntime"));
-    assert!(urltest_refresh.contains("probe_target_shared("));
+    assert!(urltest_measure.contains("probe_target_shared("));
     assert!(!urltest.contains("dispatch_tcp_outbound("));
     assert!(!urltest_refresh.contains("dispatch_tcp_outbound("));
+    assert!(!urltest_measure.contains("dispatch_tcp_outbound("));
     assert!(outbound_probe.contains("dispatch_tcp_outbound("));
     assert!(outbound_probe.contains("TcpDispatchIntent::DiagnosticProbe"));
     assert!(outbound_probe.contains("TcpDispatchIntent::PolicyProbe"));

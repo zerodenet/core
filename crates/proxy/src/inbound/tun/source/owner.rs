@@ -41,6 +41,10 @@ impl ResourceLifecycle for Owner {
             _ = self.shared.cancel.cancelled() => return Err(error(Stage::Prepare, Reason::Revoked)),
             result = timeout_at(deadline, ready) => result.map_err(|source| error(Stage::Prepare, Reason::Timeout).with_source(source))?.map_err(|source| error(Stage::Prepare, Reason::Io).with_source(source))?,
         }
+        // The dedicated helper enforces separate authorization and device
+        // deadlines. Keep the Source waiter alive through both phases.
+        #[cfg(target_os = "macos")]
+        let deadline = deadline + self.shared.metadata.macos_authorization_allowance();
         let grant = tokio::select! {
             _ = self.shared.cancel.cancelled() => return Err(error(Stage::Prepare, Reason::Revoked)),
             result = timeout_at(deadline, self.resources.open_packet_device(self.name.clone(), witness)) => {

@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use tracing::info;
+use tracing::{info, warn};
+use zero_config::OutboundRuntimeKind;
+use zero_core::Address;
 
 use super::{Engine, EngineError, EngineRuntimeSnapshot, TargetId};
 use crate::{UrlTestSelection, UrlTestSelectionReason};
@@ -35,9 +37,41 @@ impl Engine {
 
     fn record_outbound_failure_for_generation(&self, snapshot: &EngineRuntimeSnapshot, tag: &str) {
         if self.outbound_health.record_failure(tag) {
-            for &group in snapshot.plan().urltest_groups() {
-                self.reconcile_urltest_group_health(snapshot, group);
-            }
+            self.reconcile_urltest_groups(snapshot);
+        }
+    }
+
+    /// Record an early EOF from a TCP business relay with one attributable node.
+    pub fn record_outbound_relay_eof_in_snapshot(
+        &self,
+        snapshot: &EngineRuntimeSnapshot,
+        tag: &str,
+        target: &Address,
+    ) {
+        let current = self
+            .runtime_snapshot
+            .read()
+            .expect("runtime snapshot lock poisoned");
+        if !Arc::ptr_eq(current.config(), snapshot.config()) {
+            return;
+        }
+        let plan = snapshot.plan();
+        let is_proxy_node = plan
+            .target_id(tag)
+            .and_then(|id| plan.target(id))
+            .and_then(crate::TargetNode::as_outbound)
+            .is_some_and(|outbound| outbound.runtime_kind() == OutboundRuntimeKind::Proxy);
+        if !is_proxy_node {
+            return;
+        }
+        if let Some(cooldown) = self.outbound_health.record_relay_eof(tag, target) {
+            warn!(
+                event_type = "urltest_outbound_relay_eof_cooldown",
+                outbound_tag = tag,
+                cooldown_seconds = cooldown.as_secs(),
+                "urltest temporarily avoided outbound after early relay EOF across targets"
+            );
+            self.reconcile_urltest_groups(snapshot);
         }
     }
 
@@ -62,8 +96,12 @@ impl Engine {
             .runtime_snapshot
             .read()
             .expect("runtime snapshot lock poisoned");
+        self.reconcile_urltest_groups(&snapshot);
+    }
+
+    fn reconcile_urltest_groups(&self, snapshot: &EngineRuntimeSnapshot) {
         for &group_id in snapshot.plan().urltest_groups() {
-            self.reconcile_urltest_group_health(&snapshot, group_id);
+            self.reconcile_urltest_group_health(snapshot, group_id);
         }
     }
 
@@ -144,7 +182,7 @@ fn reconcile_group_health(
             previous,
             selected,
             selection_reason = "current_unhealthy",
-            "urltest carrier failure changed selected target"
+            "urltest outbound health changed selected target"
         );
         return;
     }

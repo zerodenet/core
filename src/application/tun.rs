@@ -146,6 +146,17 @@ pub async fn execute(
             } else {
                 println!("tun: not running");
             }
+            if let Some(reconciled) = status.reconciled_network_generation {
+                println!(
+                    "outbound recovery: {}, generation={}, reconciled_generation={reconciled}",
+                    if reconciled >= status.network_generation {
+                        "ready"
+                    } else {
+                        "pending"
+                    },
+                    status.network_generation,
+                );
+            }
             Ok(())
         }
         Command::MacosTunCreateHelper {

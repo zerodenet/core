@@ -17,6 +17,7 @@ fn shared_probe_identity_separates_policy_and_diagnostic_intents() {
         target_tag: "node-a".to_owned(),
         url: "https://example.com/generate_204".to_owned(),
         intent,
+        deadline_cap: None,
     };
 
     assert_ne!(
@@ -40,6 +41,7 @@ fn dropping_the_last_shared_probe_waiter_removes_the_pending_entry() {
         target_tag: "node-a".to_owned(),
         url: "https://example.com/generate_204".to_owned(),
         intent: TcpDispatchIntent::DiagnosticProbe,
+        deadline_cap: None,
     };
     let future = async { Ok::<u64, OutboundProbeError>(1) }.boxed().shared();
     let original = Arc::new(ProbeOriginal::default());

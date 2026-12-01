@@ -21,7 +21,7 @@ impl DnsService for NodeDns {
         Box::pin(async move {
             Ok(DnsResolution {
                 addresses: vec![
-                    zero_traits::IpAddress::V4([127, 0, 0, 2]),
+                    zero_traits::IpAddress::V6(std::net::Ipv6Addr::LOCALHOST.octets()),
                     zero_traits::IpAddress::V4([127, 0, 0, 1]),
                 ],
                 generation: self.generation(),
@@ -178,15 +178,17 @@ async fn retry_case(literal: bool, reject_handshake: bool) {
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let good = listener.local_addr().unwrap();
-        // Retain the failing endpoint's actual bound socket. It cannot be stolen
-        // by another fixture and is deliberately not listening: connect refuses.
-        let refused = tokio::net::TcpSocket::new_v4().unwrap();
+        // Keep the IPv6 endpoint reserved throughout the fixture.
+        let refused = tokio::net::TcpSocket::new_v6().unwrap();
         refused
-            .bind(std::net::SocketAddr::from(([127, 0, 0, 2], good.port())))
+            .bind(std::net::SocketAddr::new(
+                std::net::Ipv6Addr::LOCALHOST.into(),
+                good.port(),
+            ))
             .unwrap();
         let endpoint = Destination::new(
             if literal {
-                Address::Ipv4([127, 0, 0, 2])
+                Address::Ipv6(std::net::Ipv6Addr::LOCALHOST.octets())
             } else {
                 Address::Domain("retry.node.test".into())
             },
@@ -279,12 +281,17 @@ async fn retry_case(literal: bool, reject_handshake: bool) {
             transfers: Arc::new(Mutex::new(Vec::new())),
             limit: one,
         };
-        // For the protocol-failure negative case the first candidate must accept
-        // TCP, so a fake tagged connect error cannot accidentally satisfy it.
+        // A bound but unconnected TCP socket can silently drop SYNs on macOS.
+        // Give the reserved endpoint an established connection to a different
+        // peer so the attempted tuple receives an actual connection refusal.
+        // The protocol-failure case instead needs the first endpoint to accept.
         let (failed_listener, refused) = if reject_handshake {
             (Some(refused.listen(1).unwrap()), None)
         } else {
-            (None, Some(refused))
+            let sink = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+            let outbound = refused.connect(sink.local_addr().unwrap()).await.unwrap();
+            let (inbound, _) = sink.accept().await.unwrap();
+            (None, Some((outbound, inbound)))
         };
         let result = role
             .connect(

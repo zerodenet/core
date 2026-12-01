@@ -206,8 +206,13 @@ impl Original {
         };
         let io = acquired.map_err(|source| {
             let unknown = matches!(source.outcome, zero_tun::TunAcquisitionOutcome::Unknown(_));
+            let reason = if source.source.kind() == std::io::ErrorKind::TimedOut {
+                Reason::Timeout
+            } else {
+                Reason::Io
+            };
             let mut failure =
-                error(component, Reason::Io, "actual utun acquisition failed").with_source(source);
+                error(component, reason, "actual utun acquisition failed").with_source(source);
             if unknown {
                 failure.delivery = zero_platform_tokio::contract::DeliveryState::Unknown;
             }
