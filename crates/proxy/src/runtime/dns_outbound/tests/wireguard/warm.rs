@@ -93,37 +93,46 @@ async fn exercise(linked: bool, budget: bool) {
         zero_engine::EngineHandle::new(proxy.engine().clone()),
         proxy.clone(),
     );
-    assert!(
+    if budget {
+        assert!(
+            handle
+                .apply_runtime_config_and_wait(candidate.clone(), Duration::from_secs(5))
+                .await
+                .is_err(),
+            "real Pending query refuses replacement before old IO is stopped"
+        );
+        assert_eq!(root.snapshot().limit, old_limit);
+        assert!(!first.task.is_joined() && old_root.closed().is_none());
+        if let Some(source) = &old_source {
+            assert!(source.is_running() && source.terminal_for_test().is_none());
+        }
+        if let Some((front, remote)) = business.as_mut() {
+            live(front, remote).await;
+            assert_eq!(proxy.engine().active_sessions().len(), 1);
+        }
+        answer
+            .send(zero_dns::udp::build_dns_response(
+                &bytes,
+                &[IpAddress::V4([127, 0, 0, 1])],
+            ))
+            .unwrap();
+        assert_eq!(
+            work.await.unwrap().unwrap(),
+            vec![IpAddress::V4([127, 0, 0, 1])]
+        );
+        idle(&proxy, &first.task, queries).await;
+        assert!(
+            !first.task.is_joined() && child.closed().is_none(),
+            "idle DoH is still actual retained custody"
+        );
+    } else {
         handle
             .apply_runtime_config_and_wait(candidate.clone(), Duration::from_secs(5))
             .await
-            .is_err(),
-        "real Pending query refuses replacement before old IO is stopped"
-    );
-    assert_eq!(root.snapshot().limit, old_limit);
-    assert!(!first.task.is_joined() && old_root.closed().is_none());
-    if let Some(source) = &old_source {
-        assert!(source.is_running() && source.terminal_for_test().is_none());
+            .unwrap();
+        assert!(work.await.unwrap().is_err());
+        drop(answer);
     }
-    if let Some((front, remote)) = business.as_mut() {
-        live(front, remote).await;
-        assert_eq!(proxy.engine().active_sessions().len(), 1);
-    }
-    answer
-        .send(zero_dns::udp::build_dns_response(
-            &bytes,
-            &[IpAddress::V4([127, 0, 0, 1])],
-        ))
-        .unwrap();
-    assert_eq!(
-        work.await.unwrap().unwrap(),
-        vec![IpAddress::V4([127, 0, 0, 1])]
-    );
-    idle(&proxy, &first.task, queries).await;
-    assert!(
-        !first.task.is_joined() && child.closed().is_none(),
-        "idle DoH is still actual retained custody"
-    );
     let mut resumed = None;
     if let Some((front, remote)) = business.as_mut() {
         assert!(
@@ -182,10 +191,12 @@ async fn exercise(linked: bool, budget: bool) {
         .await
         .unwrap();
     }
-    handle
-        .apply_runtime_config_and_wait(candidate, Duration::from_secs(5))
-        .await
-        .unwrap();
+    if budget {
+        handle
+            .apply_runtime_config_and_wait(candidate, Duration::from_secs(5))
+            .await
+            .unwrap();
+    }
     returned_driver(warm);
     assert!(old_devices[0].is_closed());
     for task in workers {

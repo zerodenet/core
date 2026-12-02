@@ -195,7 +195,12 @@ impl super::ProtocolInventory {
             .components()
             .discard_device_candidate(config, deadline)
             .await
-            .map_err(|error| std::io::Error::other(error).into())
+            .map_err(std::io::Error::other)?;
+        // A cold adapter candidate can exist without a publication guard.
+        // Release its exact staging only after the Host has confirmed cleanup.
+        #[cfg(feature = "raw-ip-runtime")]
+        self.devices.release_component_resources(config)?;
+        Ok(())
     }
     pub(crate) async fn start_components(
         &self,

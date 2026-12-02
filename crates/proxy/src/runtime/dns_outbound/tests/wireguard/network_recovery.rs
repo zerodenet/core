@@ -184,3 +184,101 @@ async fn standalone_wireguard_network_change_and_failed_reload_rebuild_shared_do
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn rejected_wireguard_candidate_releases_staging_before_tun_generation_recovery() {
+    let mut tls = crate::dns_fixture::TlsDns::new(true).await;
+    let peer = peer::Peer::new(tls.address).await;
+    let (proxy, running) = start_server_mode(&peer, tls.server(true), false).await;
+    zero_dns::test_support::install_doh_ca(&proxy.resolver, "query", tls.certificate.clone())
+        .unwrap();
+
+    let mut old_lookup = query(&proxy, "pending.rejected.wg.test");
+    let (bytes, answer) = tokio::select! {
+        request = tokio::time::timeout_at(end(), tls.requests.recv()) => request.unwrap().unwrap(),
+        result = &mut old_lookup => panic!("DNS failed before the original DoH request: {result:?}"),
+    };
+    let old_doh = pending(&proxy).await;
+    let old_root = proxy
+        .protocols
+        .test_packet_source_origins(proxy.engine().config().as_ref())
+        .remove(0);
+    native_pending(old_doh.original.as_ref().unwrap(), &old_root);
+    let old_revision = proxy.engine().config_revision();
+    let mut candidate = (*proxy.engine().config()).clone();
+    candidate.runtime.carrier_max_total_originals = Some(32);
+    let handle = crate::ProxyHandle::new(
+        zero_engine::EngineHandle::new(proxy.engine().clone()),
+        proxy.clone(),
+    );
+    let error = handle
+        .apply_runtime_config_and_wait(candidate, Duration::from_secs(5))
+        .await
+        .expect_err("a budget edit must reject while the original DoH request is pending");
+    assert!(
+        error.contains("actual DNS query or blocking worker remains live"),
+        "{error}"
+    );
+    assert_eq!(proxy.engine().config_revision(), old_revision);
+    assert!(old_root.closed().is_none() && !old_doh.task.is_joined());
+
+    let expected = [198, 51, 100, 4];
+    answer
+        .send(zero_dns::udp::build_dns_response(
+            &bytes,
+            &[IpAddress::V4(expected)],
+        ))
+        .unwrap();
+    assert_eq!(
+        old_lookup.await.unwrap().unwrap(),
+        [IpAddress::V4(expected)]
+    );
+    tokio::time::timeout_at(end(), async {
+        while zero_dns::test_support::doh_pool_witness(&proxy.resolver, "query")
+            .unwrap()
+            .active_leases
+            != 0
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let mut reconciled = proxy.reconciled_device_generations();
+    let target = proxy.egress_interface.generation() + 1;
+    // Publish at the same point as TUN startup without changing host routes.
+    proxy
+        .egress_interface
+        .replace_tunnel_addresses(["192.0.2.217".parse::<std::net::IpAddr>().unwrap()]);
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        reconciled.wait_for(|g| *g >= target),
+    )
+    .await
+    .expect("recovery must not be blocked by the rejected WireGuard candidate")
+    .unwrap();
+    assert!(old_root.closed().unwrap().matches(&old_root));
+    let joined = old_doh.task.try_joined().unwrap();
+    assert!(old_doh.task.matches_joined(&joined) && joined.registration_released());
+    returned(old_doh.original.as_ref().unwrap());
+    assert_eq!(proxy.engine().config_revision(), old_revision);
+
+    zero_dns::test_support::install_doh_ca(&proxy.resolver, "query", tls.certificate.clone())
+        .unwrap();
+    let fresh_lookup = query(&proxy, "reconciled.rejected.wg.test");
+    answer_doh(&mut tls, expected).await;
+    assert_eq!(
+        fresh_lookup.await.unwrap().unwrap(),
+        [IpAddress::V4(expected)]
+    );
+    let new_root = proxy
+        .protocols
+        .test_packet_source_origins(proxy.engine().config().as_ref())
+        .remove(0);
+    assert!(!new_root.same_original(&old_root));
+    running.shutdown().await.unwrap();
+    assert!(new_root.closed().unwrap().matches(&new_root));
+    peer.close().await;
+    tls.close().await;
+}

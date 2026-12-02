@@ -688,7 +688,7 @@ impl OrchestrationState {
             let discarded = proxy
                 .protocols
                 .discard_cold_components(
-                    rejected.config(),
+                    rejected.resource_config(),
                     tokio::time::Instant::now() + std::time::Duration::from_secs(5),
                 )
                 .await;
