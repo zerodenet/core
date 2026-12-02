@@ -225,15 +225,23 @@ impl OrchestrationState {
                 .await;
             return;
         }
-        // A same-endpoint CA/transport/dependency replacement owns the same
-        // warm DNS loans as a budget edit. The exact candidate determines the
-        // replaced instance intersection; an empty intersection changes nothing.
+        // An ordinary component replacement can retire requests borrowing
+        // the replaced DNS donors. Runtime option edits keep their existing
+        // policy, including budget changes outside the Source budget barrier.
+        let retire_active_dns_queries = !compensating
+            && !budget_changed
+            && self.applied_snapshot.config().runtime == new_snapshot.config().runtime;
         if let Err(error) = self
-            .quiesce_dns_donors_for_reload(proxy, &new_snapshot, &components)
+            .quiesce_dns_donors_for_reload(
+                proxy,
+                &new_snapshot,
+                &components,
+                retire_active_dns_queries,
+            )
             .await
         {
-            // No Source/Host StopOld has run. Preserve the actual old query,
-            // restore only cold admission and discard this exact token/plan.
+            // No Source/Host StopOld has run. Restore admission and discard
+            // this exact token/plan, retaining any unconfirmed original work.
             self.reject_before_start(proxy, &new_snapshot, error.to_string(), true)
                 .await;
             return;

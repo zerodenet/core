@@ -177,9 +177,8 @@ async fn ordinary_taskless_protocol_prefixes_transfer_their_actual_original_to_t
                 assert_eq!(c.accepts.load(Ordering::SeqCst), 1);
                 prior = Some((last, middle, root));
             }
-            // An outbound-only change cannot cancel an in-flight DNS query
-            // on the unchanged resolver profile. The cold replacement stays
-            // fenced until the actual query returns its donated child.
+            // Replace the outbound while an actual DNS query still borrows
+            // its chain. The reload must confirm the old child and donors.
             let (query, request, observed) =
                 querying(&proxy, &mut dns, format!("{protocol}.replacement.test")).await;
             let (child, last, middle, root) = lineage(&observed);
@@ -202,22 +201,11 @@ async fn ordinary_taskless_protocol_prefixes_transfer_their_actual_original_to_t
                 }
                 _ => unreachable!(),
             }
-            let error = handle
-                .apply_runtime_config_and_wait(config.clone(), Duration::from_secs(5))
+            handle
+                .apply_runtime_config_and_wait(config, Duration::from_secs(10))
                 .await
-                .unwrap_err();
-            assert!(
-                error.contains("actual DNS query or blocking worker remains live"),
-                "{error}"
-            );
-            assert!(!observed.task.is_joined());
-            assert!(child.closed().is_none());
-            assert!(
-                last.closed().is_none() && middle.closed().is_none() && root.closed().is_none()
-            );
-
-            query.abort();
-            assert!(query.await.unwrap_err().is_cancelled());
+                .unwrap();
+            assert!(query.await.unwrap().is_err());
             drop(request);
             let joined = observed.task.wait_registration_released().await;
             assert!(observed.task.matches_joined(&joined) && joined.registration_released());
@@ -225,10 +213,6 @@ async fn ordinary_taskless_protocol_prefixes_transfer_their_actual_original_to_t
                 .closed()
                 .expect("the cancelled query returned its actual child");
             assert!(returned.matches(&child) && !returned.had_native_acquisition());
-            handle
-                .apply_runtime_config_and_wait(config, Duration::from_secs(10))
-                .await
-                .unwrap();
             for donor in [&last, &middle] {
                 assert!(donor.driver().unwrap().is_joined());
                 assert!(donor.closed().unwrap().matches(donor));

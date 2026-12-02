@@ -118,15 +118,14 @@ async fn ordinary_total_budget_replacement_rejects_pending_dns_then_retires_idle
 }
 
 #[tokio::test]
-async fn ordinary_same_endpoint_ca_replacement_rejects_pending_dns_then_retires_idle_same_doh_before_new_native(
-) {
+async fn ordinary_same_endpoint_ca_replacement_retires_pending_dns_before_new_native() {
     tokio::time::timeout(Duration::from_secs(25),async {
         let remote=Remote::new("h2").await;
         let mut tls=crate::dns_fixture::TlsDns::new(true).await;
         let (proxy,running)=start(&remote,"h2",tls.server(true)).await;
         zero_dns::test_support::install_doh_ca(&proxy.resolver,"query",tls.certificate.clone()).unwrap();
         let mut first=query(&proxy,"pending.actual.ca.test");
-        let (bytes,answer)=tokio::select! {
+        let (_, pending_answer) = tokio::select! {
             request=tokio::time::timeout_at(deadline(),tls.requests.recv())=>request.unwrap().unwrap(),
             result=&mut first=>panic!("original DoH failed before actual Pending: {result:?}"),
         };
@@ -145,19 +144,16 @@ async fn ordinary_same_endpoint_ca_replacement_rejects_pending_dns_then_retires_
         let zero_config::OutboundProtocolConfig::Vless {tls:carrier_tls,..}=&mut candidate.outbounds[0].protocol else {panic!("actual configured VLESS owner")};
         carrier_tls.as_mut().unwrap().ca_cert_path=Some(replacement_ca.to_str().unwrap().to_owned());
         assert_eq!(candidate.runtime,proxy.engine().config().runtime,"this is a nonbudget same-endpoint material replacement");
-        assert!(handle.apply_runtime_config_and_wait(candidate.clone(),Duration::from_secs(5)).await.is_err(),"active original DNS work must reject CA replacement before StopOld");
-        assert_eq!(root.snapshot().limit,previous_limit);
-        assert!(old.closed().is_none()&&!actual.task.is_joined());
-        answer.send(zero_dns::udp::build_dns_response(&bytes,&[IpAddress::V4([127,0,0,1])])).unwrap();
-        assert_eq!(first.await.unwrap().unwrap(),vec![IpAddress::V4([127,0,0,1])],"Busy must preserve actual old request/wire");
-        tokio::time::timeout_at(deadline(),async {
-            loop {
-                if zero_dns::test_support::doh_pool_witness(&proxy.resolver,"query").unwrap().active_leases==0 {break;}
-                tokio::task::yield_now().await;
-            }
-        }).await.unwrap();
-        assert!(old.closed().is_none()&&!actual.task.is_joined(),"the idle warm driver is still real custody before apply");
-        handle.apply_runtime_config_and_wait(candidate,Duration::from_secs(5)).await.unwrap();
+        assert!(old.closed().is_none() && !actual.task.is_joined());
+        handle
+            .apply_runtime_config_and_wait(candidate, Duration::from_secs(8))
+            .await
+            .unwrap();
+        assert!(
+            first.await.unwrap().is_err(),
+            "the old on-wire query must retire without a DNS reply"
+        );
+        drop(pending_answer);
         assert!(actual.task.try_joined().unwrap().registration_released());actual.task.try_joined().unwrap().result().unwrap();
         returned(child);native_closed(&old);
         assert!(owner.closed().unwrap().matches(&owner)&&owner.users_closed().unwrap().matches(&owner));

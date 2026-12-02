@@ -81,6 +81,7 @@ impl OrchestrationState {
         proxy: &'a Proxy,
         snapshot: &'a Arc<EngineRuntimeSnapshot>,
         components: &'a Arc<ComponentPlan>,
+        retire_active_queries: bool,
     ) -> zero_platform_tokio::contract::BoxFuture<'a, io::Result<()>> {
         Box::pin(async move {
             let replaced = proxy
@@ -91,7 +92,11 @@ impl OrchestrationState {
                 .map_err(io::Error::other)?;
             let resources = self.dns_reload_resources(snapshot)?;
             // Install in the real existing token before the first await.
-            proxy.resolver.prepare_donor_pause(&resources, &replaced)?;
+            proxy.resolver.prepare_donor_pause_for_reload(
+                &resources,
+                &replaced,
+                retire_active_queries,
+            )?;
             let end = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
             proxy
                 .protocols
