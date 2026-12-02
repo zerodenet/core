@@ -1,4 +1,4 @@
-use super::Capacity;
+use super::{Capacity, ProcessMemory};
 use std::{mem::size_of, ptr};
 use windows_sys::Win32::{
     Storage::FileSystem::GetDiskFreeSpaceExW,
@@ -8,7 +8,9 @@ use windows_sys::Win32::{
             PdhOpenQueryW, PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_VALID_DATA, PDH_HQUERY,
             PDH_RAW_COUNTER,
         },
+        ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
         SystemInformation::{GetSystemWindowsDirectoryW, GlobalMemoryStatusEx, MEMORYSTATUSEX},
+        Threading::GetCurrentProcess,
     },
 };
 
@@ -100,4 +102,29 @@ pub(super) fn filesystem() -> Option<Capacity> {
         available,
         "windows_system_volume_visible_to_process",
     )
+}
+
+pub(super) fn process_memory() -> Option<ProcessMemory> {
+    let mut counters = PROCESS_MEMORY_COUNTERS {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: GetCurrentProcess returns a valid pseudo-handle and `counters`
+    // matches `cb` as a writable native output struct.
+    if unsafe {
+        GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            &mut counters,
+            size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        )
+    } == 0
+    {
+        return None;
+    }
+    Some(ProcessMemory {
+        rss_bytes: Some(counters.WorkingSetSize as u64),
+        cgroup_memory_bytes: None,
+        cgroup_memory_limit_bytes: None,
+        basis: "windows_process_working_set",
+    })
 }

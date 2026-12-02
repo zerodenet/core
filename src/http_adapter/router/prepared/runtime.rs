@@ -8,6 +8,7 @@ pub(super) fn handles(request: &QueryRequest) -> bool {
             | QueryRequest::Runtime(_)
             | QueryRequest::Stats(_)
             | QueryRequest::DeviceLoad(_)
+            | QueryRequest::RecentDnsQueries(_)
             | QueryRequest::Diagnostics(_)
             | QueryRequest::ActiveFlows(_)
             | QueryRequest::RecentFlows(_)

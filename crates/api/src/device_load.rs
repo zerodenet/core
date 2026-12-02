@@ -14,6 +14,21 @@ pub struct DeviceLoadSnapshot {
     /// Interfaces visible to the Zero process. Null means capture unavailable.
     /// Interfaces can overlap (for example, a tunnel and its carrier).
     pub network: Option<Vec<DeviceInterfaceLoad>>,
+    /// Memory visible to the running Zero process itself (RSS and optional cgroup).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<ProcessLoad>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessLoad {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rss_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_memory_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_memory_limit_bytes: Option<u64>,
+    #[serde(default)]
+    pub accounting_basis: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

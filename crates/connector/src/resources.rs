@@ -5,13 +5,18 @@ use std::{
     io::{self, Read, Seek, SeekFrom, Write},
     sync::{Arc, Mutex},
 };
+#[cfg(feature = "sink-jsonl")]
 use zero_api::JsonLineEventSink;
 use zero_platform_tokio::file::OriginalFile;
 mod database;
 mod dead_letter;
 mod files;
+#[cfg(feature = "sink-jsonl")]
+mod jsonl_writer;
 pub(crate) use database::OriginalDatabase;
 pub(crate) use dead_letter::RetainedDeadLetter;
+#[cfg(feature = "sink-jsonl")]
+pub(crate) use jsonl_writer::{JsonlRotation, JsonlWriter};
 
 #[derive(Clone, Default)]
 pub(crate) struct DispatcherResources(Arc<Resources>);
@@ -20,7 +25,8 @@ struct Resources {
     capacity: Arc<DispatcherCapacity>,
     files: Mutex<Vec<Arc<Mutex<FileOriginal>>>>,
     databases: Mutex<Vec<Arc<Mutex<OriginalDatabase>>>>,
-    jsonl: Mutex<Vec<Arc<JsonLineEventSink<FileView>>>>,
+    #[cfg(feature = "sink-jsonl")]
+    jsonl: Mutex<Vec<Arc<JsonLineEventSink<JsonlWriter>>>>,
     dead_letters: Mutex<Vec<Arc<RetainedDeadLetter>>>,
     failure: Mutex<Option<Arc<io::Error>>>,
     // At most one completed fault per actual writer/database removed at retirement.
@@ -44,6 +50,7 @@ impl DispatcherResources {
             capacity,
             files: Mutex::new(Vec::new()),
             databases: Mutex::new(Vec::new()),
+            #[cfg(feature = "sink-jsonl")]
             jsonl: Mutex::new(Vec::new()),
             dead_letters: Mutex::new(Vec::new()),
             failure: Mutex::new(None),
@@ -58,9 +65,19 @@ impl DispatcherResources {
     }
     /// Every row is removed only after its own actual native close and returned views.
     pub(crate) fn retirement_complete(&self) -> bool {
+        let jsonl_empty = {
+            #[cfg(feature = "sink-jsonl")]
+            {
+                self.0.jsonl.lock().unwrap().is_empty()
+            }
+            #[cfg(not(feature = "sink-jsonl"))]
+            {
+                true
+            }
+        };
         self.0.files.lock().unwrap().is_empty()
             && self.0.databases.lock().unwrap().is_empty()
-            && self.0.jsonl.lock().unwrap().is_empty()
+            && jsonl_empty
             && self.0.dead_letters.lock().unwrap().is_empty()
     }
     fn available(&self) -> io::Result<()> {
@@ -89,8 +106,8 @@ impl DispatcherResources {
     }
 
     #[cfg(feature = "sink-jsonl")]
-    pub(crate) fn jsonl(&self, file: FileView) -> Arc<JsonLineEventSink<FileView>> {
-        let sink = Arc::new(JsonLineEventSink::new(file));
+    pub(crate) fn jsonl(&self, writer: JsonlWriter) -> Arc<JsonLineEventSink<JsonlWriter>> {
+        let sink = Arc::new(JsonLineEventSink::new(writer));
         self.0.jsonl.lock().unwrap().push(sink.clone());
         sink
     }
@@ -98,23 +115,28 @@ impl DispatcherResources {
     pub(crate) fn close(&self) -> io::Result<()> {
         // The real blocking publishers and original sink workers must already
         // have joined. Arc uniqueness is only view retirement, never native close.
-        let mut sinks = self.0.jsonl.lock().unwrap();
-        let mut held = Vec::new();
-        while let Some(sink) = sinks.pop() {
-            match Arc::try_unwrap(sink) {
-                Ok(sink) => match sink.into_inner_recover() {
-                    Ok(writer) => drop(writer),
-                    Err((writer, error)) => {
-                        drop(writer);
-                        self.retain_retired_failure(io::Error::other(error));
-                    }
-                },
-                Err(sink) => held.push(sink),
+        #[cfg(feature = "sink-jsonl")]
+        let held_jsonl = {
+            let mut sinks = self.0.jsonl.lock().unwrap();
+            let mut held = Vec::new();
+            while let Some(sink) = sinks.pop() {
+                match Arc::try_unwrap(sink) {
+                    Ok(sink) => match sink.into_inner_recover() {
+                        Ok(writer) => drop(writer),
+                        Err((writer, error)) => {
+                            drop(writer);
+                            self.retain_retired_failure(io::Error::other(error));
+                        }
+                    },
+                    Err(sink) => held.push(sink),
+                }
             }
-        }
-        let held_jsonl = !held.is_empty();
-        *sinks = held;
-        drop(sinks);
+            let held_jsonl = !held.is_empty();
+            *sinks = held;
+            held_jsonl
+        };
+        #[cfg(not(feature = "sink-jsonl"))]
+        let held_jsonl = false;
         let mut dead_letters = self.0.dead_letters.lock().unwrap();
         let mut held = Vec::new();
         while let Some(sink) = dead_letters.pop() {

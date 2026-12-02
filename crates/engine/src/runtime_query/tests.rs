@@ -227,6 +227,7 @@ fn device_load_query_and_live_event_use_the_same_latest_snapshot() {
         memory: None,
         filesystem: None,
         network: None,
+        process: None,
     };
     for sampled_at_unix_ms in [1000, 31_000] {
         let snapshot = DeviceLoadSnapshot {
@@ -251,4 +252,108 @@ fn device_load_query_and_live_event_use_the_same_latest_snapshot() {
         );
         compare(&engine, request.clone());
     }
+}
+
+#[test]
+fn recent_dns_queries_filter_and_live_event_share_the_same_records() {
+    use zero_api::{
+        event_type::DNS_QUERY_COMPLETED, DnsQueryFilter, DnsQueryOrigin, DnsQueryOutcome,
+        DnsQueryRecord, EventFilter, EventSource,
+    };
+    let engine = engine();
+    let stream = engine
+        .subscribe(EventFilter {
+            event_types: vec![DNS_QUERY_COMPLETED.into()],
+            ..Default::default()
+        })
+        .unwrap();
+    let base = DnsQueryRecord {
+        query_id: 0,
+        occurred_at_unix_ms: 1000,
+        origin: DnsQueryOrigin::Wire,
+        qname: "example.com".into(),
+        qtype: "A".into(),
+        server_tag: Some("cache".into()),
+        outcome: DnsQueryOutcome::CacheHit,
+        rcode: Some("NOERROR".into()),
+        answers: vec!["93.184.216.34".into()],
+        ttl_secs: Some(60),
+        latency_ms: 1,
+        error: None,
+    };
+    engine.observe_dns_query(base.clone());
+    engine.observe_dns_query(DnsQueryRecord {
+        qname: "missing.example".into(),
+        outcome: DnsQueryOutcome::NxDomain,
+        rcode: Some("NXDOMAIN".into()),
+        answers: Vec::new(),
+        server_tag: None,
+        ..base
+    });
+    let first_event = zero_api::EventStream::try_recv(&stream).expect("first dns event");
+    assert_eq!(first_event.event_type, DNS_QUERY_COMPLETED);
+    assert_eq!(first_event.payload["qname"], "example.com");
+    let second_event = zero_api::EventStream::try_recv(&stream).expect("second dns event");
+    assert_eq!(second_event.payload["outcome"], "nx_domain");
+
+    let all = QueryRequest::RecentDnsQueries(DnsQueryFilter::default());
+    compare(&engine, all.clone());
+    let zero_api::QueryResponse::RecentDnsQueries(rows) = engine.query(all).unwrap() else {
+        panic!("expected recent_dns_queries response");
+    };
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].qname, "missing.example");
+    assert_eq!(rows[1].qname, "example.com");
+
+    let filtered = QueryRequest::RecentDnsQueries(DnsQueryFilter {
+        qname: Some("missing".into()),
+        outcome: Some(DnsQueryOutcome::NxDomain),
+        limit: Some(5),
+    });
+    compare(&engine, filtered.clone());
+    let zero_api::QueryResponse::RecentDnsQueries(rows) = engine.query(filtered).unwrap() else {
+        panic!("expected filtered recent_dns_queries response");
+    };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].qname, "missing.example");
+}
+
+#[test]
+fn stats_tracks_outbound_active_flows_and_since_timestamp() {
+    let engine = engine();
+    let mut session = zero_core::Session::new(
+        1,
+        zero_core::Address::Domain("example.com".into()),
+        443,
+        zero_core::Network::Tcp,
+        zero_core::ProtocolType::new("socks5"),
+    );
+    engine.prepare_session(&mut session, "in").unwrap();
+    session.outbound_tag = Some("direct".into());
+    engine.set_session_outbound(&session);
+
+    let snap = engine.stats_snapshot();
+    assert!(snap.since_unix_ms > 0);
+    let direct = snap
+        .per_outbound
+        .iter()
+        .find(|(tag, _)| tag == "direct")
+        .map(|(_, stats)| *stats)
+        .expect("direct per_outbound entry");
+    assert_eq!(direct.active_flows, 1);
+    compare(&engine, QueryRequest::Stats(Default::default()));
+
+    engine
+        .finish_session(session.id, crate::SessionOutcome::DirectRelayed)
+        .unwrap();
+    let after = engine.stats_snapshot();
+    let direct = after
+        .per_outbound
+        .iter()
+        .find(|(tag, _)| tag == "direct")
+        .map(|(_, stats)| *stats)
+        .expect("direct per_outbound entry after finish");
+    assert_eq!(direct.active_flows, 0);
+    assert_eq!(direct.flows, 1);
+    compare(&engine, QueryRequest::Stats(Default::default()));
 }

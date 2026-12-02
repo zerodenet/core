@@ -359,10 +359,16 @@ fn build_policy_member_snapshot(
             .find(|member| member.member_id == member_id)
     });
 
+    let summary = runtime.and_then(|runtime| runtime.member_latency_summary(member_id));
+
     PolicyMemberSnapshot {
         member_tag: member_tag.to_owned(),
         healthy: member_state.map(|member| member.healthy).unwrap_or(false),
         latency_ms: member_state.and_then(|member| member.latency_ms),
+        latency_min_ms: summary.map(|summary| summary.min_ms),
+        latency_avg_ms: summary.map(|summary| summary.avg_ms),
+        latency_max_ms: summary.map(|summary| summary.max_ms),
+        latency_sample_count: summary.map_or(0, |summary| summary.sample_count),
         last_checked_unix_ms: member_state.and_then(|member| member.last_checked_unix_ms),
         last_error: member_state.and_then(|member| member.last_error.clone()),
         effective_chains: member_state

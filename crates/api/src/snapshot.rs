@@ -160,6 +160,14 @@ pub struct PolicyMemberSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latency_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_min_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_avg_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_max_ms: Option<u64>,
+    #[serde(default)]
+    pub latency_sample_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_checked_unix_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
@@ -342,6 +350,15 @@ pub struct StatsSnapshot {
     /// flows in this engine instance.
     #[serde(default)]
     pub bytes_down: u64,
+    /// Latest sampled global upload throughput in bytes per second.
+    #[serde(default)]
+    pub upload_bps: u64,
+    /// Latest sampled global download throughput in bytes per second.
+    #[serde(default)]
+    pub download_bps: u64,
+    /// UNIX epoch milliseconds when this statistics accounting window started.
+    #[serde(default)]
+    pub since_unix_ms: u64,
     /// Completed-flow attribution by final outbound. Active bytes are exposed
     /// by the global counters and flow snapshots until their outbound result is
     /// final.
@@ -355,6 +372,8 @@ pub struct StatsSnapshot {
 pub struct OutboundTrafficStats {
     #[serde(default)]
     pub flows: u64,
+    #[serde(default)]
+    pub active_flows: u64,
     #[serde(default)]
     pub bytes_up: u64,
     #[serde(default)]

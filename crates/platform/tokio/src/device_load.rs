@@ -45,11 +45,20 @@ impl Capacity {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct ProcessMemory {
+    pub rss_bytes: Option<u64>,
+    pub cgroup_memory_bytes: Option<u64>,
+    pub cgroup_memory_limit_bytes: Option<u64>,
+    pub basis: &'static str,
+}
+
 /// Idle and total CPU time in the same native units.
 pub struct Capture {
     pub cpu: Option<(u64, u64)>,
     pub memory: Option<Capacity>,
     pub filesystem: Option<Capacity>,
+    pub process: Option<ProcessMemory>,
 }
 
 pub fn read() -> Capture {
@@ -58,12 +67,14 @@ pub fn read() -> Capture {
         cpu: native::cpu(),
         memory: native::memory(),
         filesystem: native::filesystem(),
+        process: native::process_memory(),
     };
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     Capture {
         cpu: None,
         memory: None,
         filesystem: None,
+        process: None,
     }
 }
 

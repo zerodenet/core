@@ -23,6 +23,7 @@ enum Kind<'a> {
     Sinks,
     Stats,
     DeviceLoad,
+    RecentDnsQueries(&'a zero_api::DnsQueryFilter),
     Diagnostics,
     Active(&'a zero_api::FlowListQuery),
     Recent(&'a zero_api::FlowListQuery),
@@ -41,6 +42,8 @@ pub struct EngineRuntimeQueryGuard<'a> {
     completed: Option<CompletedQueryGuard<'a>>,
     stats: Option<StatsQueryGuard<'a>>,
     device_load: Option<std::sync::MutexGuard<'a, Option<zero_api::DeviceLoadSnapshot>>>,
+    dns_queries:
+        Option<std::sync::MutexGuard<'a, std::collections::VecDeque<zero_api::DnsQueryRecord>>>,
     sinks: Option<std::sync::MutexGuard<'a, Vec<zero_api::SinkStatus>>>,
     packets: Option<crate::runtime::packet_route::PacketQueryGuard<'a>>,
 }
@@ -107,6 +110,7 @@ impl Engine {
             QueryRequest::Sinks(_) => Kind::Sinks,
             QueryRequest::Stats(_) => Kind::Stats,
             QueryRequest::DeviceLoad(_) => Kind::DeviceLoad,
+            QueryRequest::RecentDnsQueries(filter) => Kind::RecentDnsQueries(filter),
             QueryRequest::Diagnostics(_) => Kind::Diagnostics,
             QueryRequest::ActiveFlows(q) => Kind::Active(q),
             QueryRequest::RecentFlows(q) => Kind::Recent(q),
@@ -142,6 +146,8 @@ impl Engine {
             completed,
             stats,
             device_load: matches!(kind, Kind::DeviceLoad).then(|| self.device_load()),
+            dns_queries: matches!(kind, Kind::RecentDnsQueries(_))
+                .then(|| self.dns_query_history()),
             sinks,
             packets,
         })
@@ -232,6 +238,7 @@ impl Serialize for EngineRuntimeQuery<'_> {
             Kind::Sinks => "sinks",
             Kind::Stats => "stats",
             Kind::DeviceLoad => "device_load",
+            Kind::RecentDnsQueries(_) => "recent_dns_queries",
             Kind::Diagnostics => "diagnostics",
             Kind::Active(_) => "active_flows",
             Kind::Recent(_) => "recent_flows",

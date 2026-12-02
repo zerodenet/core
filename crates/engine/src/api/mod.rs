@@ -101,6 +101,9 @@ fn query_engine(engine: &Engine, request: QueryRequest) -> zero_api::ApiResult<Q
         QueryRequest::Config(_) => Ok(QueryResponse::Config(engine.export_config())),
         QueryRequest::Runtime(_) => Ok(QueryResponse::Runtime(engine.export_runtime())),
         QueryRequest::DeviceLoad(_) => Ok(QueryResponse::DeviceLoad(engine.device_load().clone())),
+        QueryRequest::RecentDnsQueries(filter) => Ok(QueryResponse::RecentDnsQueries(
+            engine.recent_dns_queries(&filter),
+        )),
         QueryRequest::TrafficStat(query) => {
             Ok(QueryResponse::TrafficStat(engine.traffic_snapshot(&query)?))
         }

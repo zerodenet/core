@@ -3,6 +3,8 @@ pub mod capabilities;
 pub mod command;
 pub mod device_load;
 pub use device_load::*;
+pub mod dns;
+pub use dns::*;
 pub mod endpoint;
 pub mod error;
 pub mod event;

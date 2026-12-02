@@ -118,6 +118,7 @@ impl OutboundGroupStateStore {
                         latency_ms: None,
                         last_checked_unix_ms: None,
                         selection: None,
+                        latency_history: Vec::new(),
                         members: members
                             .iter()
                             .map(|member_id| UrlTestMemberState {
@@ -142,18 +143,25 @@ impl OutboundGroupStateStore {
         members: Vec<UrlTestMemberState>,
         selection: UrlTestSelection,
     ) {
-        let next = UrlTestGroupState {
-            selected,
-            latency_ms,
-            last_checked_unix_ms: Some(unix_timestamp_ms()),
-            members,
-            selection: Some(selection),
-        };
+        let now = unix_timestamp_ms();
         let waiters = {
             let mut states = self
                 .urltest
                 .lock()
                 .expect("urltest group state lock poisoned");
+            let prior_history = states
+                .get(&group_id)
+                .map(|state| state.state.latency_history.as_slice())
+                .unwrap_or(&[]);
+            let latency_history = merge_latency_history(prior_history, &members);
+            let next = UrlTestGroupState {
+                selected,
+                latency_ms,
+                last_checked_unix_ms: Some(now),
+                members,
+                selection: Some(selection),
+                latency_history,
+            };
             match states.get_mut(&group_id) {
                 Some(state) => {
                     let waiters = if state.state.selected != selected {
@@ -250,6 +258,82 @@ impl OutboundGroupStateStore {
     }
 }
 
+const LATENCY_WINDOW_CAPACITY: usize = 16;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct LatencySummary {
+    pub(crate) min_ms: u64,
+    pub(crate) avg_ms: u64,
+    pub(crate) max_ms: u64,
+    pub(crate) sample_count: u32,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct LatencyWindow {
+    samples: [u64; LATENCY_WINDOW_CAPACITY],
+    len: u8,
+    cursor: u8,
+    last_checked_unix_ms: Option<u64>,
+}
+
+impl LatencyWindow {
+    fn record(&mut self, latency_ms: u64, checked_unix_ms: Option<u64>) {
+        if checked_unix_ms.is_some() && checked_unix_ms == self.last_checked_unix_ms {
+            return;
+        }
+        self.samples[self.cursor as usize] = latency_ms;
+        self.cursor = ((self.cursor as usize + 1) % LATENCY_WINDOW_CAPACITY) as u8;
+        if (self.len as usize) < LATENCY_WINDOW_CAPACITY {
+            self.len += 1;
+        }
+        self.last_checked_unix_ms = checked_unix_ms;
+    }
+
+    pub(crate) fn summary(&self) -> Option<LatencySummary> {
+        let len = self.len as usize;
+        if len == 0 {
+            return None;
+        }
+        let slice = &self.samples[..len];
+        let mut min_ms = u64::MAX;
+        let mut max_ms = 0u64;
+        let mut sum = 0u128;
+        for &sample in slice {
+            min_ms = min_ms.min(sample);
+            max_ms = max_ms.max(sample);
+            sum += u128::from(sample);
+        }
+        Some(LatencySummary {
+            min_ms,
+            avg_ms: (sum / len as u128) as u64,
+            max_ms,
+            sample_count: len as u32,
+        })
+    }
+}
+
+fn merge_latency_history(
+    prior: &[(TargetId, LatencyWindow)],
+    members: &[UrlTestMemberState],
+) -> Vec<(TargetId, LatencyWindow)> {
+    members
+        .iter()
+        .filter_map(|member| {
+            let mut window = prior
+                .iter()
+                .find(|(id, _)| *id == member.member_id)
+                .map(|(_, window)| *window)
+                .unwrap_or_default();
+            if member.healthy {
+                if let Some(latency_ms) = member.latency_ms {
+                    window.record(latency_ms, member.last_checked_unix_ms);
+                }
+            }
+            (window.len > 0).then_some((member.member_id, window))
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UrlTestGroupState {
     pub selected: TargetId,
@@ -257,6 +341,16 @@ pub struct UrlTestGroupState {
     pub last_checked_unix_ms: Option<u64>,
     pub members: Vec<UrlTestMemberState>,
     pub selection: Option<UrlTestSelection>,
+    pub(crate) latency_history: Vec<(TargetId, LatencyWindow)>,
+}
+
+impl UrlTestGroupState {
+    pub(crate) fn member_latency_summary(&self, member_id: TargetId) -> Option<LatencySummary> {
+        self.latency_history
+            .iter()
+            .find(|(id, _)| *id == member_id)
+            .and_then(|(_, window)| window.summary())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

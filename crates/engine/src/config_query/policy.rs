@@ -136,7 +136,10 @@ impl Serialize for Members<'_, '_> {
                     .iter()
                     .find(|member| member.member_id == *id)
             });
-            out.serialize_element(&Member(self.0, *id, state))?;
+            let summary = self
+                .2
+                .and_then(|runtime| runtime.member_latency_summary(*id));
+            out.serialize_element(&Member(self.0, *id, state, summary))?;
         }
         out.end()
     }
@@ -145,15 +148,18 @@ struct Member<'v, 's>(
     &'v EngineConfigQuery<'s>,
     TargetId,
     Option<&'v UrlTestMemberState>,
+    Option<crate::groups::LatencySummary>,
 );
 impl Serialize for Member<'_, '_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let latency = self.2.and_then(|state| state.latency_ms);
+        let summary = self.3;
         let checked = self.2.and_then(|state| state.last_checked_unix_ms);
         let error = self.2.and_then(|state| state.last_error.as_deref());
         let mut out = serializer.serialize_struct(
             "PolicyMemberSnapshot",
-            3 + usize::from(latency.is_some())
+            4 + usize::from(latency.is_some())
+                + 3 * usize::from(summary.is_some())
                 + usize::from(checked.is_some())
                 + usize::from(error.is_some()),
         )?;
@@ -162,6 +168,15 @@ impl Serialize for Member<'_, '_> {
         if let Some(latency) = latency {
             out.serialize_field("latency_ms", &latency)?;
         }
+        if let Some(summary) = summary {
+            out.serialize_field("latency_min_ms", &summary.min_ms)?;
+            out.serialize_field("latency_avg_ms", &summary.avg_ms)?;
+            out.serialize_field("latency_max_ms", &summary.max_ms)?;
+        }
+        out.serialize_field(
+            "latency_sample_count",
+            &summary.map_or(0, |summary| summary.sample_count),
+        )?;
         if let Some(checked) = checked {
             out.serialize_field("last_checked_unix_ms", &checked)?;
         }

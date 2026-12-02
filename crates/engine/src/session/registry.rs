@@ -148,10 +148,11 @@ impl SessionRegistry {
         outbound_protocol: Option<&str>,
         remote: Option<FlowRemoteEndpoint>,
         relay_chain: Vec<(String, String)>,
-    ) -> Option<ActiveSession> {
+    ) -> Option<(Option<String>, ActiveSession)> {
         let session = self.get(session_id)?;
-        session.update_outbound(outbound_tag, outbound_protocol, remote, relay_chain);
-        Some(session.snapshot_and_mark_emitted())
+        let previous =
+            session.update_outbound(outbound_tag, outbound_protocol, remote, relay_chain);
+        Some((previous, session.snapshot_and_mark_emitted()))
     }
 
     pub fn update_route(&self, session_id: u64, route: FlowRouteObservation) {
@@ -512,11 +513,14 @@ impl ActiveSessionEntry {
         outbound_protocol: Option<&str>,
         remote: Option<FlowRemoteEndpoint>,
         relay_chain: Vec<(String, String)>,
-    ) {
-        *self
-            .outbound_tag
-            .lock()
-            .expect("outbound tag lock poisoned") = outbound_tag.map(ToOwned::to_owned);
+    ) -> Option<String> {
+        let previous = std::mem::replace(
+            &mut *self
+                .outbound_tag
+                .lock()
+                .expect("outbound tag lock poisoned"),
+            outbound_tag.map(ToOwned::to_owned),
+        );
         {
             let mut path = self.path.lock().expect("session path lock poisoned");
             path.outbound_protocol = outbound_protocol.map(ToOwned::to_owned);
@@ -536,6 +540,7 @@ impl ActiveSessionEntry {
             }
         }
         self.bump_revision();
+        previous
     }
 
     fn update_route(&self, route: FlowRouteObservation) {

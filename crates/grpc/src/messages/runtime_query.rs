@@ -35,6 +35,7 @@ impl Record {
             zero_api::QueryRequest::Runtime(_)
                 | zero_api::QueryRequest::Stats(_)
                 | zero_api::QueryRequest::DeviceLoad(_)
+                | zero_api::QueryRequest::RecentDnsQueries(_)
                 | zero_api::QueryRequest::Diagnostics(_)
                 | zero_api::QueryRequest::ActiveFlows(_)
                 | zero_api::QueryRequest::RecentFlows(_)

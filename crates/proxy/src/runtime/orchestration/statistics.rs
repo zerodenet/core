@@ -202,13 +202,13 @@ impl Sampler {
                 let engine = state.engine.clone();
                 let endpoint_due = state.seconds.is_multiple_of(10);
                 let offset = state.endpoint_offset.clone();
-                let device_interval = Duration::from_secs(
-                    engine
-                        .config()
-                        .runtime
-                        .effective_device_load_sample_interval_seconds(),
-                );
-                let device_due = zero_platform_tokio::device_load::SUPPORTED
+                let device_interval_secs = engine
+                    .config()
+                    .runtime
+                    .effective_device_load_sample_interval_seconds();
+                let device_interval = Duration::from_secs(device_interval_secs);
+                let device_due = device_interval_secs > 0
+                    && zero_platform_tokio::device_load::SUPPORTED
                     && state
                         .last_device_sample
                         .is_none_or(|last| tick_at.duration_since(last) >= device_interval);
@@ -218,7 +218,11 @@ impl Sampler {
                 let registered = state.register(move || {
                     if host_due || device_due {
                         let resources = device_due.then(zero_platform_tokio::device_load::read);
-                        let interfaces = zero_platform_tokio::network_statistics::read().ok();
+                        let interfaces = if host_due {
+                            zero_platform_tokio::network_statistics::read().ok()
+                        } else {
+                            None
+                        };
                         let sampled_at = Instant::now();
                         let sampled_at_unix_ms = unix_ms();
                         if host_due {

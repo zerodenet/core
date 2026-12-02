@@ -135,6 +135,8 @@ async fn connector_outbox_survives_sustained_delivery_and_restarts_without_loss(
             path: sink_path.display().to_string(),
             events: vec![event_type::FLOW_COMPLETED.to_owned()],
             source_id: Some("zero-qualification".to_owned()),
+            max_bytes: None,
+            max_files: None,
         }],
         outbox_path: Some(outbox_path.display().to_string()),
         dispatcher: EventDispatcherConfig {

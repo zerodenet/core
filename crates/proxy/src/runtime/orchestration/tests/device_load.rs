@@ -5,6 +5,7 @@ fn capture(cpu: Option<(u64, u64)>) -> Capture {
         cpu,
         memory: None,
         filesystem: None,
+        process: None,
     }
 }
 

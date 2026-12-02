@@ -59,6 +59,31 @@ impl Engine {
         self.event_log.push_generated(event);
     }
 
+    pub(crate) fn dns_query_history(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::VecDeque<zero_api::DnsQueryRecord>> {
+        self.dns_queries.lock()
+    }
+
+    pub fn observe_dns_query(&self, record: zero_api::DnsQueryRecord) {
+        let record = self.dns_queries.push(record);
+        let mut event = zero_api::ApiEvent::new(
+            format!("dns-{}", record.query_id),
+            zero_api::event_type::DNS_QUERY_COMPLETED,
+            record.occurred_at_unix_ms,
+            serde_json::to_value(&record).expect("dns query record serialization"),
+        );
+        event.config_revision = Some(self.config_revision());
+        self.event_log.push_generated(event);
+    }
+
+    pub fn recent_dns_queries(
+        &self,
+        filter: &zero_api::DnsQueryFilter,
+    ) -> Vec<zero_api::DnsQueryRecord> {
+        self.dns_queries.query(filter)
+    }
+
     pub fn stats_snapshot(&self) -> zero_api::StatsSnapshot {
         self.stats.snapshot()
     }
@@ -111,6 +136,7 @@ impl Engine {
     }
 
     pub fn push_stats_sampled(&self) {
+        self.stats.sample_throughput();
         self.event_log.push_stats_sampled(&self.stats_snapshot());
         self.push_traffic_stats_sampled();
     }

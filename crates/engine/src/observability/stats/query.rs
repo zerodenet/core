@@ -34,6 +34,9 @@ impl EngineStats {
             chained_sessions: self.chained_sessions.load(Ordering::Relaxed),
             bytes_up: self.bytes_up.load(Ordering::Relaxed),
             bytes_down: self.bytes_down.load(Ordering::Relaxed),
+            upload_bps: self.upload_bps.load(Ordering::Relaxed),
+            download_bps: self.download_bps.load(Ordering::Relaxed),
+            since_unix_ms: self.since_unix_ms.load(Ordering::Relaxed),
             per_outbound: Vec::new(),
             udp_upstream: UdpUpstreamStats {
                 active_associations: self
@@ -77,6 +80,7 @@ impl StatsQueryGuard<'_> {
                     tag.as_str(),
                     OutboundTrafficStats {
                         flows: entry.flows.load(Ordering::Relaxed),
+                        active_flows: entry.active_flows.load(Ordering::Relaxed),
                         bytes_up: entry.bytes_up.load(Ordering::Relaxed),
                         bytes_down: entry.bytes_down.load(Ordering::Relaxed),
                     },
@@ -89,7 +93,7 @@ impl StatsQueryGuard<'_> {
 impl Serialize for StatsQueryView<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let header = &self.header;
-        let mut out = serializer.serialize_struct("StatsSnapshot", 11)?;
+        let mut out = serializer.serialize_struct("StatsSnapshot", 14)?;
         out.serialize_field("total_started", &header.total_started)?;
         out.serialize_field("active_sessions", &header.active_sessions)?;
         out.serialize_field("completed_sessions", &header.completed_sessions)?;
@@ -99,6 +103,9 @@ impl Serialize for StatsQueryView<'_> {
         out.serialize_field("chained_sessions", &header.chained_sessions)?;
         out.serialize_field("bytes_up", &header.bytes_up)?;
         out.serialize_field("bytes_down", &header.bytes_down)?;
+        out.serialize_field("upload_bps", &header.upload_bps)?;
+        out.serialize_field("download_bps", &header.download_bps)?;
+        out.serialize_field("since_unix_ms", &header.since_unix_ms)?;
         out.serialize_field("per_outbound", &self.rows)?;
         out.serialize_field("udp_upstream", &header.udp_upstream)?;
         out.end()

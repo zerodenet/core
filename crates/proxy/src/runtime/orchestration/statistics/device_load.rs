@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
-use zero_api::{DeviceCapacity, DeviceInterfaceLoad, DeviceLoadSnapshot};
+use zero_api::{DeviceCapacity, DeviceInterfaceLoad, DeviceLoadSnapshot, ProcessLoad};
 use zero_platform_tokio::{
-    device_load::{Capacity, Capture},
+    device_load::{Capacity, Capture, ProcessMemory},
     network_statistics::InterfaceStatistics,
 };
 
@@ -91,6 +91,7 @@ impl Baseline {
             memory: capture.memory.map(capacity),
             filesystem: capture.filesystem.map(capacity),
             network,
+            process: capture.process.map(process_load),
         };
         self.previous = Some(Previous {
             sampled_at: now,
@@ -99,6 +100,15 @@ impl Baseline {
             interfaces,
         });
         snapshot
+    }
+}
+
+fn process_load(value: ProcessMemory) -> ProcessLoad {
+    ProcessLoad {
+        rss_bytes: value.rss_bytes,
+        cgroup_memory_bytes: value.cgroup_memory_bytes,
+        cgroup_memory_limit_bytes: value.cgroup_memory_limit_bytes,
+        accounting_basis: value.basis.into(),
     }
 }
 

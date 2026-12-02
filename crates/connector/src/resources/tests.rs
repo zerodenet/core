@@ -79,6 +79,48 @@ fn dead_letter_preserves_public_envelope_and_jsonl_writer_views_retire_before_cl
     assert!(resources.0.dead_letters.lock().unwrap().is_empty());
 }
 
+#[cfg(feature = "sink-jsonl")]
+#[test]
+fn jsonl_writer_rotates_cleanly_and_retires_original_file_handles() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("events.jsonl");
+    let resources = DispatcherResources::default();
+    let file = resources
+        .open(|| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+        })
+        .unwrap();
+    let writer = JsonlWriter::new(
+        file,
+        resources.clone(),
+        path.clone(),
+        JsonlRotation::from_config(Some(120), Some(2)),
+    )
+    .unwrap();
+    let sink = resources.jsonl(writer);
+    for idx in 0..4 {
+        let event = ApiEvent::new(
+            format!("evt-{idx}"),
+            "dns.query.completed",
+            1000 + idx,
+            serde_json::json!({"qname": format!("host-{idx}.example.com"), "payload": "padding-data-to-exceed-rotation-threshold"}),
+        );
+        sink.publish(&event).unwrap();
+    }
+    drop(sink);
+    resources.close().unwrap();
+    assert!(resources.retirement_complete());
+    let rotated_1 = directory.path().join("events.jsonl.1");
+    let rotated_2 = directory.path().join("events.jsonl.2");
+    assert!(rotated_1.exists(), "first rotated generation must exist");
+    assert!(rotated_2.exists(), "second rotated generation must exist");
+    let line = std::fs::read_to_string(&rotated_1).unwrap();
+    assert!(serde_json::from_str::<serde_json::Value>(line.trim()).is_ok());
+}
+
 #[test]
 fn sqlite_close_busy_retains_the_exact_original_connection_and_error() {
     let resources = DispatcherResources::default();

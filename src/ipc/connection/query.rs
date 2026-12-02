@@ -11,6 +11,7 @@ pub(super) fn handles(request: &zero_api::QueryRequest) -> bool {
             | zero_api::QueryRequest::Sinks(_)
             | zero_api::QueryRequest::Stats(_)
             | zero_api::QueryRequest::DeviceLoad(_)
+            | zero_api::QueryRequest::RecentDnsQueries(_)
             | zero_api::QueryRequest::Diagnostics(_)
             | zero_api::QueryRequest::ActiveFlows(_)
             | zero_api::QueryRequest::RecentFlows(_)

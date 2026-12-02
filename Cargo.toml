@@ -9,7 +9,7 @@ repository.workspace = true
 homepage.workspace = true
 
 [features]
-default = ["full", "status-api"]
+default = ["full", "status-api", "host-network-stats"]
 full = [
     "socks5",
     "http",

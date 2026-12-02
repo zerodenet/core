@@ -1,4 +1,4 @@
-use super::{root_filesystem as root, Capacity};
+use super::{root_filesystem as root, Capacity, ProcessMemory};
 use std::io::{BufRead, BufReader, Read};
 
 fn read_proc(path: &str) -> Option<String> {
@@ -56,4 +56,39 @@ pub(super) fn memory() -> Option<Capacity> {
 
 pub(super) fn filesystem() -> Option<Capacity> {
     root()
+}
+
+pub(super) fn process_memory() -> Option<ProcessMemory> {
+    let rss_bytes = read_proc("/proc/self/statm").and_then(|content| {
+        let mut fields = content.split_whitespace();
+        let _total_pages = fields.next()?;
+        let resident_pages = fields.next()?.parse::<u64>().ok()?;
+        // SAFETY: sysconf takes an integer constant with no pointer arguments.
+        let page_size = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
+        resident_pages.checked_mul(page_size)
+    });
+    let (cgroup_memory_bytes, cgroup_memory_limit_bytes, basis) =
+        if let Some(current) = read_u64("/sys/fs/cgroup/memory.current") {
+            let limit = read_u64("/sys/fs/cgroup/memory.max");
+            (Some(current), limit, "linux_proc_self_statm_and_cgroup_v2")
+        } else if let Some(current) = read_u64("/sys/fs/cgroup/memory/memory.usage_in_bytes") {
+            let limit = read_u64("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+                .filter(|value| *value < (1u64 << 60));
+            (Some(current), limit, "linux_proc_self_statm_and_cgroup_v1")
+        } else {
+            (None, None, "linux_proc_self_statm")
+        };
+    if rss_bytes.is_none() && cgroup_memory_bytes.is_none() {
+        return None;
+    }
+    Some(ProcessMemory {
+        rss_bytes,
+        cgroup_memory_bytes,
+        cgroup_memory_limit_bytes,
+        basis,
+    })
+}
+
+fn read_u64(path: &str) -> Option<u64> {
+    read_proc(path)?.trim().parse::<u64>().ok()
 }

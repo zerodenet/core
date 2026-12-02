@@ -175,6 +175,10 @@ pub enum EventSinkConfig {
         events: Vec<String>,
         #[serde(default)]
         source_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_files: Option<usize>,
     },
     #[serde(rename = "webhook")]
     Webhook {

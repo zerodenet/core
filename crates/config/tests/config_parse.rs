@@ -3704,7 +3704,7 @@ fn device_load_sampling_interval_is_optional_and_bounded() {
             "runtime": {"device_load_sample_interval_seconds": seconds},
         });
         let parsed = RuntimeConfig::parse(&raw.to_string());
-        if (1..=3600).contains(&seconds) {
+        if (0..=3600).contains(&seconds) {
             let config = parsed.unwrap();
             assert_eq!(
                 config
@@ -3723,5 +3723,34 @@ fn device_load_sampling_interval_is_optional_and_bounded() {
                 .to_string()
                 .contains("device_load_sample_interval_seconds"));
         }
+    }
+}
+
+#[test]
+fn jsonl_event_sink_rotation_options_are_validated() {
+    let valid = RuntimeConfig::parse(
+        r#"{
+            "route": {"final": {"type": "direct"}},
+            "api": {
+                "event_sinks": [{
+                    "type": "jsonl",
+                    "tag": "audit",
+                    "path": "events.jsonl",
+                    "events": ["flow.completed", "dns.query.completed"],
+                    "max_bytes": 1048576,
+                    "max_files": 4
+                }]
+            }
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(valid.api.event_sinks.len(), 1);
+
+    for invalid in [
+        r#"{"route":{"final":{"type":"direct"}},"api":{"event_sinks":[{"type":"jsonl","tag":"a","path":"a.jsonl","max_bytes":0}]}}"#,
+        r#"{"route":{"final":{"type":"direct"}},"api":{"event_sinks":[{"type":"jsonl","tag":"a","path":"a.jsonl","max_bytes":1024,"max_files":0}]}}"#,
+        r#"{"route":{"final":{"type":"direct"}},"api":{"event_sinks":[{"type":"jsonl","tag":"a","path":"a.jsonl","max_files":3}]}}"#,
+    ] {
+        assert!(RuntimeConfig::parse(invalid).is_err(), "{invalid}");
     }
 }

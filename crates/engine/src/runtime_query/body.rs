@@ -40,6 +40,18 @@ impl Serialize for Body<'_> {
                 .as_deref()
                 .expect("device load owner")
                 .serialize(s),
+            Kind::RecentDnsQueries(filter) => {
+                let entries = v
+                    .guard
+                    .dns_queries
+                    .as_deref()
+                    .expect("dns query history owner");
+                let mut seq = s.serialize_seq(None)?;
+                for record in crate::observability::filter_dns_queries(entries, filter) {
+                    seq.serialize_element(record)?;
+                }
+                seq.end()
+            }
             Kind::Stats => v
                 .stats
                 .as_ref()

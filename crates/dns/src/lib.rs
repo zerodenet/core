@@ -17,6 +17,10 @@ mod family;
 mod localhost;
 mod message;
 pub mod native;
+mod observation;
+pub use observation::{
+    DnsObservedOrigin, DnsObservedOutcome, DnsQueryObservation, DnsQueryObserver,
+};
 mod outbound;
 mod owned_root;
 use owned_root::OwnedDnsRoot;
@@ -117,6 +121,7 @@ pub struct DnsSystem {
     query_coordinator: QueryCoordinator<Vec<IpAddress>>,
     wire_query_coordinator: QueryCoordinator<DnsWireResponse>,
     outbound_connector: std::sync::RwLock<Option<Arc<dyn DnsOutboundConnector>>>,
+    query_observer: std::sync::RwLock<Option<DnsQueryObserver>>,
     transport_owners: Arc<transport_owners::TransportOwners>,
 }
 
@@ -361,6 +366,7 @@ impl DnsSystem {
             query_coordinator,
             wire_query_coordinator,
             outbound_connector: std::sync::RwLock::new(None),
+            query_observer: std::sync::RwLock::new(None),
         })
     }
 
@@ -659,9 +665,13 @@ impl DnsSystem {
     /// uses this bounded path so an unavailable IPv6 family cannot trigger a
     /// second AAAA attempt before the IPv4 retry.
     pub async fn resolve_direct_ipv4(&self, domain: &str) -> io::Result<Vec<IpAddress>> {
+        let started = std::time::Instant::now();
         let domain = message::normalize_domain(domain)?;
         let (snapshot, config_generation) = self.snapshot_with_generation();
-        match snapshot {
+        let server_tag = snapshot
+            .as_ref()
+            .map(|s| s.selected_server_tag(&domain, DnsQueryRole::Direct));
+        let result = match snapshot {
             Some(snapshot) => {
                 resolve_snapshot_type(&domain, message::TYPE_A, DnsQueryRole::Direct, snapshot)
                     .await
@@ -675,7 +685,16 @@ impl DnsSystem {
                 )
                 .await
             }
-        }
+        };
+        self.emit_observation(observation::from_address_result(
+            DnsObservedOrigin::Internal,
+            domain,
+            "A".to_owned(),
+            server_tag,
+            started,
+            &result,
+        ));
+        result
     }
 
     /// Return the address-family policy applied to real direct-target
@@ -707,9 +726,18 @@ impl DnsSystem {
         domain: &str,
         role: DnsQueryRole,
     ) -> io::Result<Vec<IpAddress>> {
+        let started = std::time::Instant::now();
         let domain = message::normalize_domain(domain)?;
         let (snapshot, config_generation) = self.snapshot_with_generation();
-        match snapshot {
+        let server_tag = snapshot
+            .as_ref()
+            .map(|s| s.selected_server_tag(&domain, role));
+        let origin = if matches!(role, DnsQueryRole::Node | DnsQueryRole::Bootstrap) {
+            DnsObservedOrigin::NodeBootstrap
+        } else {
+            DnsObservedOrigin::Internal
+        };
+        let result = match snapshot {
             Some(mut snapshot) => {
                 snapshot.ensure_query_role(role)?;
                 if matches!(role, DnsQueryRole::Node | DnsQueryRole::Bootstrap) {
@@ -720,10 +748,13 @@ impl DnsSystem {
                     && !localhost::is_localhost(&domain)
                 {
                     if let Some(node) = &self.node_queries {
-                        return node.source.tasks()?.bootstrap(work).await?;
+                        node.source.tasks()?.bootstrap(work).await?
+                    } else {
+                        work.await
                     }
+                } else {
+                    work.await
                 }
-                work.await
             }
             None => {
                 let (ipv4, ipv6) = tokio::join!(
@@ -742,6 +773,33 @@ impl DnsSystem {
                 );
                 combine_address_families(ipv4, ipv6)
             }
+        };
+        self.emit_observation(observation::from_address_result(
+            origin,
+            domain,
+            "A/AAAA".to_owned(),
+            server_tag,
+            started,
+            &result,
+        ));
+        result
+    }
+
+    pub fn set_query_observer(&self, observer: DnsQueryObserver) {
+        *self
+            .query_observer
+            .write()
+            .expect("dns query observer lock poisoned") = Some(observer);
+    }
+
+    fn emit_observation(&self, observation: DnsQueryObservation) {
+        let observer = self
+            .query_observer
+            .read()
+            .expect("dns query observer lock poisoned")
+            .clone();
+        if let Some(observer) = observer {
+            observer(observation);
         }
     }
 
@@ -751,6 +809,7 @@ impl DnsSystem {
         domain: &str,
         query_type: u16,
     ) -> io::Result<Vec<IpAddress>> {
+        let started = std::time::Instant::now();
         if !matches!(query_type, message::TYPE_A | message::TYPE_AAAA) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -759,7 +818,10 @@ impl DnsSystem {
         }
         let domain = message::normalize_domain(domain)?;
         let (snapshot, config_generation) = self.snapshot_with_generation();
-        match snapshot {
+        let server_tag = snapshot
+            .as_ref()
+            .map(|s| s.selected_server_tag(&domain, DnsQueryRole::Default));
+        let result = match snapshot {
             Some(snapshot) => {
                 resolve_snapshot_type(&domain, query_type, DnsQueryRole::Default, snapshot).await
             }
@@ -772,7 +834,16 @@ impl DnsSystem {
                 )
                 .await
             }
-        }
+        };
+        self.emit_observation(observation::from_address_result(
+            DnsObservedOrigin::Internal,
+            domain,
+            observation::qtype_name(query_type),
+            server_tag,
+            started,
+            &result,
+        ));
+        result
     }
 
     pub fn prepare_wire_input(&self, size: usize) -> io::Result<DnsWireInput> {
@@ -813,6 +884,7 @@ impl DnsSystem {
     }
 
     async fn answer_query(&self, query: &[u8]) -> io::Result<DnsWireResponse> {
+        let started = std::time::Instant::now();
         let memory = self.wire_memory()?;
         if self.wire_query_coordinator.ensure_local_open().is_err() {
             return DnsWireResponse::error(query, message::RCODE_SERVFAIL, false, memory.as_ref());
@@ -828,15 +900,30 @@ impl DnsSystem {
                 )
             }
         };
+        let qtype = observation::qtype_name(question.query_type);
         let (snapshot, config_generation) = self.snapshot_with_generation();
         if localhost::is_localhost(&question.domain) {
             let policy = snapshot
                 .as_ref()
                 .map(|snapshot| snapshot.policy.address_family)
                 .unwrap_or_default();
+            let addresses = localhost::addresses(policy);
+            self.emit_observation(DnsQueryObservation {
+                occurred_at_unix_ms: observation::unix_ms(),
+                origin: DnsObservedOrigin::Wire,
+                qname: question.domain,
+                qtype,
+                server_tag: Some("localhost".to_owned()),
+                outcome: DnsObservedOutcome::CacheHit,
+                rcode: Some("NOERROR".to_owned()),
+                answers: observation::format_answers(&addresses),
+                ttl_secs: Some(message::DEFAULT_SYNTHETIC_TTL_SECONDS),
+                latency_ms: observation::elapsed_ms(started),
+                error: None,
+            });
             return DnsWireResponse::addresses(
                 query,
-                &localhost::addresses(policy),
+                &addresses,
                 message::DEFAULT_SYNTHETIC_TTL_SECONDS,
                 memory.as_ref(),
             );
@@ -868,24 +955,67 @@ impl DnsSystem {
             if !allocator.is_excluded(&question.domain) {
                 if question.query_type == message::TYPE_A {
                     return match allocator.alloc_ipv4(&question.domain).await {
-                        Ok(Some(address)) => DnsWireResponse::addresses(
-                            query,
-                            &[address],
-                            allocator.ttl_seconds(),
-                            memory.as_ref(),
-                        ),
-                        Ok(None) => DnsWireResponse::error(
-                            query,
-                            message::RCODE_SERVFAIL,
-                            false,
-                            memory.as_ref(),
-                        ),
+                        Ok(Some(address)) => {
+                            self.emit_observation(DnsQueryObservation {
+                                occurred_at_unix_ms: observation::unix_ms(),
+                                origin: DnsObservedOrigin::Wire,
+                                qname: question.domain,
+                                qtype,
+                                server_tag: Some("fake_ip".to_owned()),
+                                outcome: DnsObservedOutcome::FakeIp,
+                                rcode: Some("NOERROR".to_owned()),
+                                answers: observation::format_answers(&[address]),
+                                ttl_secs: Some(allocator.ttl_seconds()),
+                                latency_ms: observation::elapsed_ms(started),
+                                error: None,
+                            });
+                            DnsWireResponse::addresses(
+                                query,
+                                &[address],
+                                allocator.ttl_seconds(),
+                                memory.as_ref(),
+                            )
+                        }
+                        Ok(None) => {
+                            self.emit_observation(DnsQueryObservation {
+                                occurred_at_unix_ms: observation::unix_ms(),
+                                origin: DnsObservedOrigin::Wire,
+                                qname: question.domain,
+                                qtype,
+                                server_tag: Some("fake_ip".to_owned()),
+                                outcome: DnsObservedOutcome::Error,
+                                rcode: Some("SERVFAIL".to_owned()),
+                                answers: Vec::new(),
+                                ttl_secs: None,
+                                latency_ms: observation::elapsed_ms(started),
+                                error: Some("fake-ip pool exhausted".to_owned()),
+                            });
+                            DnsWireResponse::error(
+                                query,
+                                message::RCODE_SERVFAIL,
+                                false,
+                                memory.as_ref(),
+                            )
+                        }
                         Err(error) => {
                             tracing::error!(
                                 %error,
                                 domain = %question.domain,
                                 "failed to persist Fake-IP mapping; returning SERVFAIL"
                             );
+                            self.emit_observation(DnsQueryObservation {
+                                occurred_at_unix_ms: observation::unix_ms(),
+                                origin: DnsObservedOrigin::Wire,
+                                qname: question.domain,
+                                qtype,
+                                server_tag: Some("fake_ip".to_owned()),
+                                outcome: DnsObservedOutcome::Error,
+                                rcode: Some("SERVFAIL".to_owned()),
+                                answers: Vec::new(),
+                                ttl_secs: None,
+                                latency_ms: observation::elapsed_ms(started),
+                                error: Some(error.to_string()),
+                            });
                             DnsWireResponse::error(
                                 query,
                                 message::RCODE_SERVFAIL,
@@ -897,6 +1027,19 @@ impl DnsSystem {
                 }
                 if question.query_type == message::TYPE_AAAA {
                     if !allocator.ipv6_enabled() {
+                        self.emit_observation(DnsQueryObservation {
+                            occurred_at_unix_ms: observation::unix_ms(),
+                            origin: DnsObservedOrigin::Wire,
+                            qname: question.domain,
+                            qtype,
+                            server_tag: Some("fake_ip".to_owned()),
+                            outcome: DnsObservedOutcome::FakeIp,
+                            rcode: Some("NOERROR".to_owned()),
+                            answers: Vec::new(),
+                            ttl_secs: Some(allocator.ttl_seconds()),
+                            latency_ms: observation::elapsed_ms(started),
+                            error: None,
+                        });
                         return DnsWireResponse::addresses(
                             query,
                             &[],
@@ -905,24 +1048,67 @@ impl DnsSystem {
                         );
                     }
                     return match allocator.alloc_ipv6(&question.domain).await {
-                        Ok(Some(address)) => DnsWireResponse::addresses(
-                            query,
-                            &[address],
-                            allocator.ttl_seconds(),
-                            memory.as_ref(),
-                        ),
-                        Ok(None) => DnsWireResponse::error(
-                            query,
-                            message::RCODE_SERVFAIL,
-                            false,
-                            memory.as_ref(),
-                        ),
+                        Ok(Some(address)) => {
+                            self.emit_observation(DnsQueryObservation {
+                                occurred_at_unix_ms: observation::unix_ms(),
+                                origin: DnsObservedOrigin::Wire,
+                                qname: question.domain,
+                                qtype,
+                                server_tag: Some("fake_ip".to_owned()),
+                                outcome: DnsObservedOutcome::FakeIp,
+                                rcode: Some("NOERROR".to_owned()),
+                                answers: observation::format_answers(&[address]),
+                                ttl_secs: Some(allocator.ttl_seconds()),
+                                latency_ms: observation::elapsed_ms(started),
+                                error: None,
+                            });
+                            DnsWireResponse::addresses(
+                                query,
+                                &[address],
+                                allocator.ttl_seconds(),
+                                memory.as_ref(),
+                            )
+                        }
+                        Ok(None) => {
+                            self.emit_observation(DnsQueryObservation {
+                                occurred_at_unix_ms: observation::unix_ms(),
+                                origin: DnsObservedOrigin::Wire,
+                                qname: question.domain,
+                                qtype,
+                                server_tag: Some("fake_ip".to_owned()),
+                                outcome: DnsObservedOutcome::Error,
+                                rcode: Some("SERVFAIL".to_owned()),
+                                answers: Vec::new(),
+                                ttl_secs: None,
+                                latency_ms: observation::elapsed_ms(started),
+                                error: Some("fake-ip ipv6 pool exhausted".to_owned()),
+                            });
+                            DnsWireResponse::error(
+                                query,
+                                message::RCODE_SERVFAIL,
+                                false,
+                                memory.as_ref(),
+                            )
+                        }
                         Err(error) => {
                             tracing::error!(
                                 %error,
                                 domain = %question.domain,
                                 "failed to persist IPv6 Fake-IP mapping; returning SERVFAIL"
                             );
+                            self.emit_observation(DnsQueryObservation {
+                                occurred_at_unix_ms: observation::unix_ms(),
+                                origin: DnsObservedOrigin::Wire,
+                                qname: question.domain,
+                                qtype,
+                                server_tag: Some("fake_ip".to_owned()),
+                                outcome: DnsObservedOutcome::Error,
+                                rcode: Some("SERVFAIL".to_owned()),
+                                answers: Vec::new(),
+                                ttl_secs: None,
+                                latency_ms: observation::elapsed_ms(started),
+                                error: Some(error.to_string()),
+                            });
                             DnsWireResponse::error(
                                 query,
                                 message::RCODE_SERVFAIL,
@@ -953,6 +1139,26 @@ impl DnsSystem {
                 )
                 .await?
             {
+                let parsed = message::parse_response(query, &cached).ok();
+                self.emit_observation(DnsQueryObservation {
+                    occurred_at_unix_ms: observation::unix_ms(),
+                    origin: DnsObservedOrigin::Wire,
+                    qname: question.domain,
+                    qtype,
+                    server_tag: Some("cache".to_owned()),
+                    outcome: DnsObservedOutcome::CacheHit,
+                    rcode: parsed
+                        .as_ref()
+                        .map(|p| observation::rcode_name(p.response_code))
+                        .or_else(|| Some("NOERROR".to_owned())),
+                    answers: parsed
+                        .as_ref()
+                        .map(|p| observation::format_answers(&p.addresses))
+                        .unwrap_or_default(),
+                    ttl_secs: parsed.and_then(|p| p.min_ttl_seconds),
+                    latency_ms: observation::elapsed_ms(started),
+                    error: None,
+                });
                 return Ok(cached);
             }
         }
@@ -1075,10 +1281,47 @@ impl DnsSystem {
                         }
                     }
                 }
+                let server_tag = snapshot
+                    .as_ref()
+                    .map(|s| s.selected_server_tag(&question.domain, DnsQueryRole::Default));
+                let outcome = match parsed.response_code {
+                    message::RCODE_NOERROR => DnsObservedOutcome::UpstreamAnswer,
+                    message::RCODE_NXDOMAIN => DnsObservedOutcome::NxDomain,
+                    _ => DnsObservedOutcome::Error,
+                };
+                self.emit_observation(DnsQueryObservation {
+                    occurred_at_unix_ms: observation::unix_ms(),
+                    origin: DnsObservedOrigin::Wire,
+                    qname: question.domain,
+                    qtype,
+                    server_tag,
+                    outcome,
+                    rcode: Some(observation::rcode_name(parsed.response_code)),
+                    answers: observation::format_answers(&parsed.addresses),
+                    ttl_secs: parsed.min_ttl_seconds,
+                    latency_ms: observation::elapsed_ms(started),
+                    error: None,
+                });
                 Ok(response)
             }
             Err(error) => {
+                let server_tag = snapshot
+                    .as_ref()
+                    .map(|s| s.selected_server_tag(&question.domain, DnsQueryRole::Default));
                 tracing::warn!(%error, domain = %question.domain, "DNS query failed; returning SERVFAIL");
+                self.emit_observation(DnsQueryObservation {
+                    occurred_at_unix_ms: observation::unix_ms(),
+                    origin: DnsObservedOrigin::Wire,
+                    qname: question.domain,
+                    qtype,
+                    server_tag,
+                    outcome: DnsObservedOutcome::Error,
+                    rcode: Some("SERVFAIL".to_owned()),
+                    answers: Vec::new(),
+                    ttl_secs: None,
+                    latency_ms: observation::elapsed_ms(started),
+                    error: Some(error.to_string()),
+                });
                 DnsWireResponse::error(query, message::RCODE_SERVFAIL, false, memory.as_ref())
             }
         }
@@ -1100,32 +1343,108 @@ impl DnsResolver for DnsSystem {
     type Error = io::Error;
 
     async fn resolve(&self, domain: &str) -> Result<Vec<IpAddress>, Self::Error> {
+        let started = std::time::Instant::now();
         self.query_coordinator.ensure_local_open()?;
         let (snapshot, config_generation) = self.snapshot_with_generation();
         let snapshot = match snapshot {
             Some(s) => s,
             None => {
-                return self
+                let result = self
                     .resolve_system_coordinated(domain, DnsQueryRole::Default, config_generation)
                     .await;
+                self.emit_observation(observation::from_address_result(
+                    DnsObservedOrigin::Internal,
+                    domain.to_owned(),
+                    "A/AAAA".to_owned(),
+                    None,
+                    started,
+                    &result,
+                ));
+                return result;
             }
         };
 
         let domain = message::normalize_domain(domain)?;
         if localhost::is_localhost(&domain) {
-            return resolve_snapshot(&domain, DnsQueryRole::Default, snapshot).await;
+            let result = resolve_snapshot(&domain, DnsQueryRole::Default, snapshot).await;
+            self.emit_observation(observation::from_address_result(
+                DnsObservedOrigin::Internal,
+                domain,
+                "A/AAAA".to_owned(),
+                Some("localhost".to_owned()),
+                started,
+                &result,
+            ));
+            return result;
         }
 
         // Fake IP path: return synthetic IP instead of real resolution.
         if let Some(alloc) = &snapshot.fake_ip {
             if !alloc.is_excluded(&domain) {
-                let addresses =
-                    allocate_fake_addresses(alloc, &domain, snapshot.policy.address_family).await?;
-                return Ok(addresses);
+                let result =
+                    allocate_fake_addresses(alloc, &domain, snapshot.policy.address_family).await;
+                let (outcome, rcode, answers, error) = match &result {
+                    Ok(ips) => (
+                        DnsObservedOutcome::FakeIp,
+                        Some("NOERROR".to_owned()),
+                        observation::format_answers(ips),
+                        None,
+                    ),
+                    Err(err) => (
+                        DnsObservedOutcome::Error,
+                        Some("SERVFAIL".to_owned()),
+                        Vec::new(),
+                        Some(err.to_string()),
+                    ),
+                };
+                self.emit_observation(DnsQueryObservation {
+                    occurred_at_unix_ms: observation::unix_ms(),
+                    origin: DnsObservedOrigin::Internal,
+                    qname: domain,
+                    qtype: "A/AAAA".to_owned(),
+                    server_tag: Some("fake_ip".to_owned()),
+                    outcome,
+                    rcode,
+                    answers,
+                    ttl_secs: Some(alloc.ttl_seconds()),
+                    latency_ms: observation::elapsed_ms(started),
+                    error,
+                });
+                return result;
             }
         }
 
-        resolve_snapshot(&domain, DnsQueryRole::Default, snapshot).await
+        let server_tag = Some(snapshot.selected_server_tag(&domain, DnsQueryRole::Default));
+        let result = resolve_snapshot(&domain, DnsQueryRole::Default, snapshot).await;
+        self.emit_observation(observation::from_address_result(
+            DnsObservedOrigin::Internal,
+            domain,
+            "A/AAAA".to_owned(),
+            server_tag,
+            started,
+            &result,
+        ));
+        result
+    }
+}
+
+impl ResolveSnapshot {
+    fn selected_server_tag(&self, domain: &str, role: DnsQueryRole) -> String {
+        match role {
+            DnsQueryRole::Default => self.dispatcher.select(domain).to_owned(),
+            DnsQueryRole::Direct => self
+                .policy
+                .direct_server
+                .as_deref()
+                .unwrap_or_else(|| self.dispatcher.select(domain))
+                .to_owned(),
+            DnsQueryRole::Node | DnsQueryRole::Bootstrap => self
+                .policy
+                .node_server
+                .as_deref()
+                .unwrap_or_else(|| self.dispatcher.select(domain))
+                .to_owned(),
+        }
     }
 }
 

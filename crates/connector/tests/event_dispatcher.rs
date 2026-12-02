@@ -104,6 +104,8 @@ async fn startup_bootstrap_deduplicates_event_already_in_live_subscription() {
             path: path.display().to_string(),
             events: vec![event_type::ENGINE_STARTED.to_owned()],
             source_id: None,
+            max_bytes: None,
+            max_files: None,
         }],
         ..Default::default()
     };
@@ -156,6 +158,8 @@ async fn dispatcher_writes_matching_events_to_jsonl_sink() {
             path: path.display().to_string(),
             events: Vec::new(),
             source_id: Some("test-source".to_owned()),
+            max_bytes: None,
+            max_files: None,
         }],
         control: Default::default(),
         ..Default::default()
@@ -210,6 +214,8 @@ async fn outbox_only_workset_still_delivers_fact_events() {
             path: events_path.display().to_string(),
             events: Vec::new(),
             source_id: None,
+            max_bytes: None,
+            max_files: None,
         }],
         outbox_path: Some(outbox_path.display().to_string()),
         dispatcher: EventDispatcherConfig {
@@ -264,6 +270,8 @@ async fn outbox_only_workset_makes_progress_for_every_sink() {
             path: path.display().to_string(),
             events: Vec::new(),
             source_id: None,
+            max_bytes: None,
+            max_files: None,
         })
         .collect();
     let dispatcher = spawn_event_dispatcher(
@@ -325,6 +333,8 @@ async fn graceful_shutdown_flushes_ready_deliveries_without_an_outbox() {
                 path: path.display().to_string(),
                 events: Vec::new(),
                 source_id: None,
+                max_bytes: None,
+                max_files: None,
             }],
             ..Default::default()
         },
@@ -376,6 +386,8 @@ async fn dispatcher_pauses_before_outbox_consumes_the_filesystem_reserve() {
                 path: events_path.display().to_string(),
                 events: Vec::new(),
                 source_id: None,
+                max_bytes: None,
+                max_files: None,
             }],
             outbox_path: Some(outbox_path.display().to_string()),
             dispatcher: EventDispatcherConfig {
@@ -470,6 +482,8 @@ async fn dispatcher_backs_off_then_recovers_after_outbox_capacity_returns() {
                 path: events_path.display().to_string(),
                 events: Vec::new(),
                 source_id: None,
+                max_bytes: None,
+                max_files: None,
             }],
             outbox_path: Some(outbox_path.display().to_string()),
             dispatcher: EventDispatcherConfig {
@@ -534,6 +548,8 @@ async fn dispatcher_replays_a_live_queue_gap_and_keeps_a_monotonic_gap_counter()
             path: path.display().to_string(),
             events: Vec::new(),
             source_id: Some("gap-source".to_owned()),
+            max_bytes: None,
+            max_files: None,
         }],
         ..Default::default()
     };
@@ -576,6 +592,8 @@ async fn jsonl_sink_rejects_a_second_live_owner_and_recovers_after_release() {
             path: path.display().to_string(),
             events: Vec::new(),
             source_id: None,
+            max_bytes: None,
+            max_files: None,
         }],
         ..Default::default()
     };
@@ -649,6 +667,8 @@ async fn persistent_outbox_rejects_a_second_live_owner_and_recovers_after_releas
             path: events_path.display().to_string(),
             events: Vec::new(),
             source_id: Some("exclusive-source".to_owned()),
+            max_bytes: None,
+            max_files: None,
         }],
         outbox_path: Some(outbox_path.display().to_string()),
         dispatcher: unreserved_dispatcher_config(),
@@ -708,6 +728,8 @@ async fn dispatcher_compacts_a_large_outbox_and_restarts_without_redelivery() {
             path: events_path.display().to_string(),
             events: Vec::new(),
             source_id: Some("compact-source".to_owned()),
+            max_bytes: None,
+            max_files: None,
         }],
         outbox_path: Some(outbox_path.display().to_string()),
         dispatcher: unreserved_dispatcher_config(),

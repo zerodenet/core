@@ -116,3 +116,54 @@ fn same_view_keeps_its_actual_snapshot_after_a_new_configuration_is_installed() 
         expected
     );
 }
+
+#[test]
+fn policy_member_snapshot_reports_rolling_latency_min_avg_max() {
+    let engine = engine();
+    let snapshot = engine.runtime_snapshot();
+    let id = snapshot.plan().target_id("automatic").unwrap();
+    let a = snapshot.plan().target_id("primary").unwrap();
+    let b = snapshot.plan().target_id("alternate-雪").unwrap();
+    for (checked, latency) in [(100, 20), (200, 50), (300, 80)] {
+        snapshot.update_urltest_state(
+            id,
+            a,
+            Some(latency),
+            vec![UrlTestMemberState {
+                member_id: a,
+                healthy: true,
+                latency_ms: Some(latency),
+                last_checked_unix_ms: Some(checked),
+                last_error: None,
+                effective_chains: vec![vec![id, a]],
+            }],
+            UrlTestSelection {
+                previous: Some(b),
+                selected: a,
+                best: Some(a),
+                current_latency_ms: Some(latency),
+                best_latency_ms: Some(latency),
+                tolerance_ms: 3,
+                switched: false,
+                reason: UrlTestSelectionReason::BetterBeyondTolerance,
+            },
+        );
+    }
+    let request = QueryRequest::Policy(zero_api::PolicyGetQuery {
+        policy_tag: "automatic".into(),
+    });
+    compare(&engine, request.clone());
+    let zero_api::QueryResponse::Policy(policy) = engine.query(request).unwrap() else {
+        panic!("expected policy response");
+    };
+    let primary = policy
+        .url_test_members
+        .iter()
+        .find(|m| m.member_tag == "primary")
+        .unwrap();
+    assert_eq!(primary.latency_ms, Some(80));
+    assert_eq!(primary.latency_min_ms, Some(20));
+    assert_eq!(primary.latency_avg_ms, Some(50));
+    assert_eq!(primary.latency_max_ms, Some(80));
+    assert_eq!(primary.latency_sample_count, 3);
+}

@@ -363,12 +363,94 @@ async fn statistics_owner_publishes_device_load_on_its_original_tick() {
     assert_eq!(snapshot.core_instance_id, engine.core_instance_id());
     assert_eq!(snapshot.window_ms, None);
     assert_eq!(snapshot.cpu_percent, None);
+    assert!(snapshot
+        .process
+        .as_ref()
+        .and_then(|process| process.rss_bytes)
+        .is_some_and(|rss| rss > 0));
     assert_eq!(
         engine
             .query(QueryRequest::DeviceLoad(Default::default()))
             .unwrap(),
         QueryResponse::DeviceLoad(Some(snapshot))
     );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[tokio::test]
+async fn device_load_interval_zero_disables_periodic_sampling() {
+    let owner = Sampler::default();
+    let config = zero_config::RuntimeConfig::parse(
+        r#"{"runtime":{"device_load_sample_interval_seconds":0},"route":{"final":{"type":"direct"}}}"#,
+    )
+    .unwrap();
+    let engine = zero_engine::Engine::new(config).unwrap();
+    let events = engine
+        .subscribe(zero_api::EventFilter {
+            event_types: vec![zero_api::event_type::DEVICE_LOAD_SAMPLED.into()],
+            ..Default::default()
+        })
+        .unwrap();
+    owner.start(engine.clone()).await.unwrap();
+    owner.next_sample().await.unwrap();
+    owner.shutdown().await.unwrap();
+    assert!(events.try_recv().is_none());
+    assert_eq!(
+        zero_api::QueryService::query(
+            &engine,
+            zero_api::QueryRequest::DeviceLoad(Default::default())
+        )
+        .unwrap(),
+        zero_api::QueryResponse::DeviceLoad(None)
+    );
+}
+
+#[tokio::test]
+async fn proxy_dns_queries_flow_to_engine_history_and_live_event_stream() {
+    use zero_api::{
+        event_type::DNS_QUERY_COMPLETED, DnsQueryFilter, DnsQueryOutcome, EventFilter, EventSource,
+        QueryRequest, QueryResponse, QueryService,
+    };
+    let config =
+        zero_config::RuntimeConfig::parse(r#"{"route":{"final":{"type":"direct"}}}"#).unwrap();
+    let proxy = crate::runtime::Proxy::new(config).unwrap();
+    let events = proxy
+        .engine()
+        .subscribe(EventFilter {
+            event_types: vec![DNS_QUERY_COMPLETED.into()],
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Real wire DNS query for localhost exercises the proxy->engine observer
+    // without touching any external network.
+    let mut query = Vec::new();
+    query.extend_from_slice(&[
+        0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ]);
+    query.push(9);
+    query.extend_from_slice(b"localhost");
+    query.push(0);
+    query.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+    let response = proxy.resolver.answer_udp_query(&query).await.unwrap();
+    assert!(!response.is_empty());
+
+    let event = events.try_recv().expect("live dns.query.completed event");
+    assert_eq!(event.event_type, DNS_QUERY_COMPLETED);
+    assert_eq!(event.payload["qname"], "localhost");
+    assert_eq!(event.payload["outcome"], "cache_hit");
+
+    let QueryResponse::RecentDnsQueries(rows) = proxy
+        .engine()
+        .query(QueryRequest::RecentDnsQueries(DnsQueryFilter::default()))
+        .unwrap()
+    else {
+        panic!("expected recent_dns_queries response");
+    };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].qname, "localhost");
+    assert_eq!(rows[0].outcome, DnsQueryOutcome::CacheHit);
+    assert!(!rows[0].answers.is_empty());
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]

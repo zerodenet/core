@@ -19,6 +19,7 @@ pub mod event_type {
     pub const STATS_SCOPES_SAMPLED: &str = "stats.scopes_sampled";
     pub const STATS_HOST_INTERFACES_SAMPLED: &str = "stats.host_interfaces_sampled";
     pub const DEVICE_LOAD_SAMPLED: &str = "stats.device_load_sampled";
+    pub const DNS_QUERY_COMPLETED: &str = "dns.query.completed";
     pub const STATS_SAMPLED: &str = "stats.sampled";
     pub const PACKET_ROUTE_CLOSED: &str = "packet_route.closed";
     pub const ENDPOINT_STATE_CHANGED: &str = "endpoint.state_changed";
@@ -46,6 +47,7 @@ pub mod event_type {
         STATS_SCOPES_SAMPLED,
         STATS_HOST_INTERFACES_SAMPLED,
         DEVICE_LOAD_SAMPLED,
+        DNS_QUERY_COMPLETED,
         PACKET_ROUTE_CLOSED,
         ENDPOINT_STATE_CHANGED,
         ENDPOINT_STATS_SAMPLED,

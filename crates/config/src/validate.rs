@@ -937,9 +937,9 @@ fn validate_runtime(
                 .into(),
         ));
     }
-    if !(1..=3600).contains(&runtime.effective_device_load_sample_interval_seconds()) {
+    if !(0..=3600).contains(&runtime.effective_device_load_sample_interval_seconds()) {
         return Err(ConfigError::InvalidRuntime(
-            "`runtime.device_load_sample_interval_seconds` must be between 1 and 3600".into(),
+            "`runtime.device_load_sample_interval_seconds` must be between 0 and 3600".into(),
         ));
     }
     // Total below one request is a real admission failure, not invalid syntax.

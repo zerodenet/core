@@ -117,19 +117,24 @@ fn build_event_sink(
             path,
             events,
             source_id,
+            max_bytes,
+            max_files,
         } => build_json_line_sink(
-            tag, path, events, source_id, source_dir, resources, children,
+            tag, path, events, source_id, *max_bytes, *max_files, source_dir, resources, children,
         ),
         EventSinkConfig::Webhook { .. } => build_webhook_sink(config, webhook_timeout, network),
     }
 }
 
 #[cfg(feature = "sink-jsonl")]
+#[allow(clippy::too_many_arguments)]
 fn build_json_line_sink(
     tag: &str,
     path: &str,
     events: &[String],
     source_id: &Option<String>,
+    max_bytes: Option<u64>,
+    max_files: Option<usize>,
     source_dir: Option<&Path>,
     resources: &crate::resources::DispatcherResources,
     children: Arc<crate::dispatcher::children::DispatcherChildren>,
@@ -145,6 +150,14 @@ fn build_json_line_sink(
             path: resolved.display().to_string(),
             source,
         })?;
+    let rotation = crate::resources::JsonlRotation::from_config(max_bytes, max_files);
+    let writer =
+        crate::resources::JsonlWriter::new(file, resources.clone(), resolved.clone(), rotation)
+            .map_err(|source| ConnectorError::OpenJsonLineSink {
+                tag: tag.to_owned(),
+                path: resolved.display().to_string(),
+                source,
+            })?;
 
     Ok(ConfiguredEventSink {
         tag: tag.to_owned(),
@@ -152,18 +165,21 @@ fn build_json_line_sink(
         source_id: source_id.clone(),
         sink: Arc::new(BlockingEventSink {
             children,
-            sink: resources.jsonl(file),
+            sink: resources.jsonl(writer),
         }),
         _persistent_lease: Some(persistent_lease),
     })
 }
 
 #[cfg(not(feature = "sink-jsonl"))]
+#[allow(clippy::too_many_arguments)]
 fn build_json_line_sink(
     tag: &str,
     _path: &str,
     _events: &[String],
     _source_id: &Option<String>,
+    _max_bytes: Option<u64>,
+    _max_files: Option<usize>,
     _source_dir: Option<&Path>,
     _resources: &crate::resources::DispatcherResources,
     _children: Arc<crate::dispatcher::children::DispatcherChildren>,

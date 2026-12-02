@@ -170,6 +170,8 @@ async fn ordinary_kernel_installation_preserves_bootstrap_live_and_replay_across
             path: path.display().to_string(),
             events: Vec::new(),
             source_id: None,
+            max_bytes: None,
+            max_files: None,
         }],
         ..Default::default()
     };

@@ -39,6 +39,8 @@ async fn parent_dispatcher_panic_retains_original_sink_and_source_handles_for_se
             path: directory.path().join("events").display().to_string(),
             events: Vec::new(),
             source_id: None,
+            max_bytes: None,
+            max_files: None,
         }],
         dispatcher: zero_config::EventDispatcherConfig {
             max_worker_tasks: Some(4),

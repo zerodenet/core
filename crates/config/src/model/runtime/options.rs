@@ -309,7 +309,8 @@ pub struct RuntimeOptionsConfig {
     pub udp_direct_max_sockets: Option<usize>,
     #[serde(default = "default_udp_upstream_idle_timeout_seconds")]
     pub udp_upstream_idle_timeout_seconds: u64,
-    /// Device-load sampling and event interval in seconds. Omission uses 30.
+    /// Device-load sampling and event interval in seconds. Omission uses 30;
+    /// 0 disables periodic device-load sampling.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_load_sample_interval_seconds: Option<u64>,
     /// Maximum number of runtime events retained for replay.

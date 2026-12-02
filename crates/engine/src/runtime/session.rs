@@ -96,7 +96,7 @@ impl Engine {
             .outbound_tag
             .as_deref()
             .and_then(|tag| self.outbound_protocol_for_tag(tag));
-        let active = self.session_registry.update_outbound(
+        let updated = self.session_registry.update_outbound(
             session.id,
             session.outbound_tag.as_deref(),
             outbound_protocol,
@@ -106,7 +106,9 @@ impl Engine {
             }),
             relay_chain,
         );
-        if let Some(active) = active {
+        if let Some((previous, active)) = updated {
+            self.stats
+                .record_outbound_active_change(previous.as_deref(), active.outbound_tag.as_deref());
             self.event_log.push_flow_routed(&active);
         }
     }
@@ -220,6 +222,8 @@ impl Engine {
             finished.traffic_delta.bytes_down,
         );
         self.stats.record_finish(outcome);
+        self.stats
+            .record_outbound_active_change(record.outbound_tag.as_deref(), None);
         self.stats.record_completed_outbound_traffic(
             record.outbound_tag.as_deref(),
             record.bytes_up,

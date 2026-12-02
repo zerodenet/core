@@ -1,4 +1,4 @@
-use super::{root_filesystem as root, Capacity};
+use super::{root_filesystem as root, Capacity, ProcessMemory};
 use std::{
     mem::{size_of, MaybeUninit},
     ptr,
@@ -107,4 +107,16 @@ pub(super) fn memory() -> Option<Capacity> {
 
 pub(super) fn filesystem() -> Option<Capacity> {
     root()
+}
+
+pub(super) fn process_memory() -> Option<ProcessMemory> {
+    let pid = i32::try_from(std::process::id()).ok()?;
+    let info = libproc::libproc::proc_pid::pidinfo::<libproc::libproc::task_info::TaskInfo>(pid, 0)
+        .ok()?;
+    Some(ProcessMemory {
+        rss_bytes: Some(info.pti_resident_size),
+        cgroup_memory_bytes: None,
+        cgroup_memory_limit_bytes: None,
+        basis: "macos_proc_pidinfo_task_resident_size",
+    })
 }

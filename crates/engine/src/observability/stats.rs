@@ -3,13 +3,14 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use zero_api::{OutboundTrafficStats, StatsSnapshot, UdpUpstreamStats};
 
 mod query;
 pub(crate) use query::{StatsQueryGuard, StatsQueryView};
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct EngineStats {
     total_started: AtomicU64,
     active_sessions: AtomicU64,
@@ -31,8 +32,50 @@ pub struct EngineStats {
     udp_upstream_packets_received: AtomicU64,
     pub(super) bytes_up: Arc<AtomicU64>,
     pub(super) bytes_down: Arc<AtomicU64>,
+    upload_bps: AtomicU64,
+    download_bps: AtomicU64,
+    since_unix_ms: AtomicU64,
+    throughput_baseline: Mutex<Option<(Instant, u64, u64)>>,
     per_outbound: Mutex<HashMap<String, PerOutboundStats>>,
     current_outbounds: Mutex<Option<BTreeSet<String>>>,
+}
+
+impl Default for EngineStats {
+    fn default() -> Self {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .min(u64::MAX as u128) as u64;
+        Self {
+            total_started: AtomicU64::default(),
+            active_sessions: AtomicU64::default(),
+            completed_sessions: AtomicU64::default(),
+            failed_sessions: AtomicU64::default(),
+            blocked_sessions: AtomicU64::default(),
+            direct_sessions: AtomicU64::default(),
+            chained_sessions: AtomicU64::default(),
+            udp_upstream_active_associations: AtomicU64::default(),
+            udp_upstream_created_associations: AtomicU64::default(),
+            udp_upstream_reused_associations: AtomicU64::default(),
+            udp_upstream_closed_associations: AtomicU64::default(),
+            udp_upstream_idle_timeouts: AtomicU64::default(),
+            udp_upstream_dropped_associations: AtomicU64::default(),
+            udp_upstream_failed_association_attempts: AtomicU64::default(),
+            udp_upstream_send_failures: AtomicU64::default(),
+            udp_upstream_recv_failures: AtomicU64::default(),
+            udp_upstream_packets_sent: AtomicU64::default(),
+            udp_upstream_packets_received: AtomicU64::default(),
+            bytes_up: Arc::default(),
+            bytes_down: Arc::default(),
+            upload_bps: AtomicU64::default(),
+            download_bps: AtomicU64::default(),
+            since_unix_ms: AtomicU64::new(now_ms),
+            throughput_baseline: Mutex::new(None),
+            per_outbound: Mutex::new(HashMap::new()),
+            current_outbounds: Mutex::new(None),
+        }
+    }
 }
 
 impl EngineStats {
@@ -66,6 +109,61 @@ impl EngineStats {
     pub fn record_live_traffic(&self, bytes_up: u64, bytes_down: u64) {
         self.bytes_up.fetch_add(bytes_up, Ordering::Relaxed);
         self.bytes_down.fetch_add(bytes_down, Ordering::Relaxed);
+    }
+
+    /// Update global upload/download rates from monotonic byte counters.
+    pub fn sample_throughput(&self) {
+        let now = Instant::now();
+        let up = self.bytes_up.load(Ordering::Relaxed);
+        let down = self.bytes_down.load(Ordering::Relaxed);
+        let mut baseline = self
+            .throughput_baseline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((prev_at, prev_up, prev_down)) = *baseline {
+            let elapsed = now.saturating_duration_since(prev_at);
+            if !elapsed.is_zero() {
+                let secs = elapsed.as_secs_f64();
+                let up_bps = (up.saturating_sub(prev_up) as f64 / secs).round() as u64;
+                let down_bps = (down.saturating_sub(prev_down) as f64 / secs).round() as u64;
+                self.upload_bps.store(up_bps, Ordering::Relaxed);
+                self.download_bps.store(down_bps, Ordering::Relaxed);
+            }
+        }
+        *baseline = Some((now, up, down));
+    }
+
+    /// Adjust live active-flow counts when a session binds to or leaves an outbound.
+    pub fn record_outbound_active_change(&self, previous: Option<&str>, next: Option<&str>) {
+        if previous == next {
+            return;
+        }
+        let current = self
+            .current_outbounds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut map = self
+            .per_outbound
+            .lock()
+            .expect("per-outbound lock poisoned");
+        if let Some(old_tag) = previous {
+            if let Some(entry) = map.get(old_tag) {
+                let _ =
+                    entry
+                        .active_flows
+                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                            Some(n.saturating_sub(1))
+                        });
+            }
+        }
+        if let Some(new_tag) = next {
+            if current.as_ref().is_none_or(|tags| tags.contains(new_tag)) {
+                map.entry(new_tag.to_owned())
+                    .or_default()
+                    .active_flows
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 
     /// Attribute final totals to an outbound after the flow completes.
@@ -105,6 +203,7 @@ impl EngineStats {
                     tag.clone(),
                     OutboundTrafficStats {
                         flows: s.flows.load(Ordering::Relaxed),
+                        active_flows: s.active_flows.load(Ordering::Relaxed),
                         bytes_up: s.bytes_up.load(Ordering::Relaxed),
                         bytes_down: s.bytes_down.load(Ordering::Relaxed),
                     },
@@ -122,6 +221,9 @@ impl EngineStats {
             chained_sessions: self.chained_sessions.load(Ordering::Relaxed),
             bytes_up: self.bytes_up.load(Ordering::Relaxed),
             bytes_down: self.bytes_down.load(Ordering::Relaxed),
+            upload_bps: self.upload_bps.load(Ordering::Relaxed),
+            download_bps: self.download_bps.load(Ordering::Relaxed),
+            since_unix_ms: self.since_unix_ms.load(Ordering::Relaxed),
             per_outbound,
             udp_upstream: UdpUpstreamStats {
                 active_associations: self
@@ -263,6 +365,7 @@ impl SessionOutcome {
 #[derive(Debug, Default)]
 struct PerOutboundStats {
     flows: AtomicU64,
+    active_flows: AtomicU64,
     bytes_up: AtomicU64,
     bytes_down: AtomicU64,
 }

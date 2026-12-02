@@ -1,8 +1,10 @@
 //! Event and statistical observability owned by the engine.
 
+mod dns;
 mod event_log;
 mod stats;
 
+pub(crate) use dns::{filtered_iter as filter_dns_queries, DnsQueryHistory};
 pub use stats::SessionOutcome;
 
 pub(crate) use event_log::{

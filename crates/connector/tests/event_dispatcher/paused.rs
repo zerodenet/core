@@ -9,6 +9,8 @@ fn api(path: &std::path::Path) -> ApiConfig {
             path: path.display().to_string(),
             events: vec![event_type::ENGINE_STARTED.into()],
             source_id: None,
+            max_bytes: None,
+            max_files: None,
         }],
         ..Default::default()
     }

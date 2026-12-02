@@ -36,6 +36,8 @@ async fn blocked(bytes: u32, max_received: usize, event_count: u64, keep_outbox:
             path: delivered.display().to_string(),
             events: vec![],
             source_id: None,
+            max_bytes: None,
+            max_files: None,
         }],
         ..Default::default()
     };

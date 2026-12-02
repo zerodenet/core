@@ -128,10 +128,30 @@ pub(super) fn validate_api(api: &ApiConfig) -> Result<(), ConfigError> {
         }
 
         match sink {
-            EventSinkConfig::JsonLines { path, .. } => {
+            EventSinkConfig::JsonLines {
+                path,
+                max_bytes,
+                max_files,
+                ..
+            } => {
                 if path.trim().is_empty() {
                     return Err(ConfigError::InvalidApi(
                         "`jsonl` event sink requires a non-empty `path`".to_owned(),
+                    ));
+                }
+                if matches!(max_bytes, Some(0)) {
+                    return Err(ConfigError::InvalidApi(
+                        "`jsonl` event sink `max_bytes` must be greater than zero".to_owned(),
+                    ));
+                }
+                if matches!(max_files, Some(0)) {
+                    return Err(ConfigError::InvalidApi(
+                        "`jsonl` event sink `max_files` must be greater than zero".to_owned(),
+                    ));
+                }
+                if max_files.is_some() && max_bytes.is_none() {
+                    return Err(ConfigError::InvalidApi(
+                        "`jsonl` event sink `max_files` requires `max_bytes`".to_owned(),
                     ));
                 }
             }
