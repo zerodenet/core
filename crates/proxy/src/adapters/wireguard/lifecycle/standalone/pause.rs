@@ -9,10 +9,11 @@ impl WireguardAdapter {
     ) -> Result<Vec<crate::runtime::packet_route::host::NativeDeviceFenced>, EngineError> {
         let roots = {
             let current = self
-                .profiles
+                .active
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             current
+                .profiles
                 .values()
                 .filter_map(|profile| profile.graph.as_ref())
                 .map(|root| {

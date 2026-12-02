@@ -39,6 +39,7 @@ impl DeviceHealth {
             last_handshake_age_ms: handshake_age.map(|age| age.as_millis() as u64),
             last_authenticated_packet_age_ms: packet_age.map(|age| age.as_millis() as u64),
             endpoint_resolution_failed: false,
+            diagnostics: None,
         }
     }
 }

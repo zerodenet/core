@@ -29,9 +29,10 @@ impl WireguardAdapter {
         let inbound_identity = super::super::inbound_protocol_identity(&inbound.protocol)
             .ok_or_else(|| invalid("cannot identify retained WireGuard inbound"))?;
         let link = self
-            .linked_endpoints
+            .active
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .linked_endpoints
             .get(tag)
             .filter(|link| {
                 link.listen == inbound.listen

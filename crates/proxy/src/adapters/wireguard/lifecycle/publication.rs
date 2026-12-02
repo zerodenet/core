@@ -7,19 +7,14 @@ impl PreparedWireguardDevices {
         for prepared in self.traffic.drain(..) {
             prepared.publish();
         }
-        let mut active = self
-            .profiles
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        for link in self.next_linked.values() {
+        for link in self.next_active.linked_endpoints.values() {
             link.publish_endpoint_io();
         }
         self.stopped = self.pool.publish_pending(&mut self.staged);
-        *active = std::mem::take(&mut self.next_profiles);
         *self
-            .linked
+            .active
             .lock()
-            .unwrap_or_else(|error| error.into_inner()) = std::mem::take(&mut self.next_linked);
+            .unwrap_or_else(|error| error.into_inner()) = std::mem::take(&mut self.next_active);
         self.published = true;
         // Keep the original PendingEndpoints and fresh staging custody armed.
         // Failure after this synchronous switch must stop only fresh originals.
@@ -60,14 +55,9 @@ impl WireguardAdapter {
     pub(crate) async fn close_devices(&self) -> Result<(), EngineError> {
         self.request_device_shutdown();
         self.pool.close_all().await?;
-        self.profiles
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        self.linked_endpoints
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        active.profiles.clear();
+        active.linked_endpoints.clear();
         Ok(())
     }
 
@@ -84,9 +74,10 @@ impl WireguardAdapter {
                 continue;
             };
             let identity = self
-                .profiles
+                .active
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
+                .profiles
                 .get(&outbound.tag)
                 .filter(|cached| cached.identity == identity)
                 .map_or(identity, |cached| cached.device_identity);

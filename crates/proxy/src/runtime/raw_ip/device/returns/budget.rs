@@ -37,6 +37,15 @@ impl ReturnBudget {
             == (0, 0)
     }
 
+    pub(super) fn usage(&self) -> ((usize, usize), (usize, usize)) {
+        let occupied = *self
+            .0
+            .occupied
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        (occupied, self.0.limits)
+    }
+
     pub(super) fn new(frames: usize, bytes: usize) -> Self {
         Self::with_totals(frames, bytes, Arc::new(PacketReturnTotals::default()))
     }

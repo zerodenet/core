@@ -15,6 +15,19 @@ pub(in crate::runtime::raw_ip::device) struct Logical {
     stopped: AtomicBool,
 }
 impl Carrier {
+    pub(in crate::runtime::raw_ip::device) fn kind(&self) -> zero_api::OutboundDeviceCarrierKind {
+        use zero_api::OutboundDeviceCarrierKind;
+        match self {
+            Self::Existing(_) => OutboundDeviceCarrierKind::DirectNative,
+            Self::Logical(original) if original.stopped.load(Ordering::Acquire) => {
+                OutboundDeviceCarrierKind::ProxiedLogicalStopped
+            }
+            Self::Logical(original) if original.path.get().is_some() => {
+                OutboundDeviceCarrierKind::ProxiedLogical
+            }
+            Self::Logical(_) => OutboundDeviceCarrierKind::ProxiedLogicalPending,
+        }
+    }
     pub(super) fn logical(memory: &PacketDriverMetadataView) -> Result<Self, EngineError> {
         let layout = PacketMetadataArc::<Logical>::layout().map_err(std::io::Error::other)?;
         let credit = memory.reserve(layout).map_err(std::io::Error::other)?;

@@ -99,6 +99,84 @@ fn health_snapshot_accepts_endpoint_resolution_state() {
         zero_api::OutboundDeviceHealthState::EndpointUnresolved
     );
     assert!(result.outbound_devices[0].endpoint_resolution_failed);
+    assert_eq!(result.outbound_devices[0].diagnostics, None);
+    let serialized = serde_json::to_value(&result.outbound_devices[0]).expect("serialize");
+    assert!(
+        serialized.get("diagnostics").is_none(),
+        "absent diagnostics must stay omitted on wire"
+    );
+}
+
+#[test]
+fn health_snapshot_accepts_outbound_device_diagnostics_and_unknown_enum_variants() {
+    let parsed: HealthSnapshot = serde_json::from_value(json!({
+        "outbound_devices": [
+            {
+                "tag": "wg-known",
+                "peer_index": 0,
+                "state": "reachable",
+                "diagnostics": {
+                    "incarnation": 7,
+                    "retired": false,
+                    "closed": false,
+                    "carrier_kind": "direct_native",
+                    "forwarded_queue_used": 3,
+                    "forwarded_queue_capacity": 128,
+                    "return_frames_used": 2,
+                    "return_frames_limit": 256,
+                    "return_bytes_used": 2840,
+                    "return_bytes_limit": 16777216,
+                    "logical_users_quiescent": true,
+                    "packet_returns_quiescent": false,
+                    "udp_quiescent": true,
+                    "tcp_active_connections": 1,
+                    "tcp_control_packets_pending": 0,
+                    "quiescence_blocker": "packet_returns",
+                    "future_diagnostic_metric": 999
+                }
+            },
+            {
+                "tag": "wg-future",
+                "peer_index": 1,
+                "state": "reachable",
+                "diagnostics": {
+                    "carrier_kind": "future_kernel_carrier_v2",
+                    "quiescence_blocker": "future_custom_blocker"
+                }
+            }
+        ]
+    }))
+    .expect("parse diagnostics");
+
+    let known = parsed.outbound_devices[0]
+        .diagnostics
+        .expect("known diagnostics present");
+    assert_eq!(known.incarnation, 7);
+    assert_eq!(
+        known.carrier_kind,
+        zero_api::OutboundDeviceCarrierKind::DirectNative
+    );
+    assert_eq!(known.forwarded_queue_used, 3);
+    assert_eq!(known.forwarded_queue_capacity, 128);
+    assert_eq!(known.return_frames_used, 2);
+    assert_eq!(known.return_bytes_used, 2840);
+    assert_eq!(known.tcp_active_connections, Some(1));
+    assert_eq!(
+        known.quiescence_blocker,
+        Some(zero_api::OutboundDeviceQuiescenceBlocker::PacketReturns)
+    );
+
+    let future = parsed.outbound_devices[1]
+        .diagnostics
+        .expect("future diagnostics present");
+    assert_eq!(
+        future.carrier_kind,
+        zero_api::OutboundDeviceCarrierKind::Unknown
+    );
+    assert_eq!(
+        future.quiescence_blocker,
+        Some(zero_api::OutboundDeviceQuiescenceBlocker::Other)
+    );
 }
 
 #[test]

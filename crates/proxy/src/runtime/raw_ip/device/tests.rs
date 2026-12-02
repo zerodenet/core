@@ -231,3 +231,6 @@ mod recipe;
 
 #[path = "tests/production.rs"]
 mod production;
+
+#[path = "tests/diagnostics.rs"]
+mod diagnostics;

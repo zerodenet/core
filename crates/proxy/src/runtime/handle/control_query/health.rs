@@ -109,6 +109,9 @@ impl Serialize for Row<'_> {
             "endpoint_resolution_failed",
             &facts.endpoint_resolution_failed,
         )?;
+        if let Some(diagnostics) = &facts.diagnostics {
+            out.serialize_entry("diagnostics", diagnostics)?;
+        }
         out.end()
     }
 }

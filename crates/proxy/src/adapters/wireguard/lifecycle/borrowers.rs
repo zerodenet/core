@@ -7,20 +7,18 @@ impl WireguardAdapter {
         &self,
         previous: &RuntimeConfig,
     ) -> Result<Vec<(Arc<SharedRawIpDevice>, CarrierOrigin)>, EngineError> {
-        let links = self
-            .linked_endpoints
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
-        let roots = {
-            let profiles = self
-                .profiles
+        let (links, roots) = {
+            let active = self
+                .active
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            profiles
+            let links = active.linked_endpoints.clone();
+            let roots = active
+                .profiles
                 .iter()
                 .map(|(tag, profile)| (tag.clone(), profile.graph.clone()))
-                .collect::<HashMap<_, _>>()
+                .collect::<HashMap<_, _>>();
+            (links, roots)
         };
         let admission = zero_engine::EndpointAdmission::from_config(previous);
         let mut actual = Vec::new();

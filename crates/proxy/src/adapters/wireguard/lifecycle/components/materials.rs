@@ -39,13 +39,28 @@ impl WireguardAdapter {
         let mut materials = OuterMaterials::new();
         // Pure material references leave all existing owner locks before they
         // can be dropped, validated, or used by the cold protocol projection.
-        let links = self
-            .linked_endpoints
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
+        let (links, roots) = {
+            let active = self
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let links = active
+                .linked_endpoints
+                .values()
+                .cloned()
+                .collect::<Vec<_>>();
+            let roots = active
+                .profiles
+                .values()
+                .filter_map(|profile| {
+                    profile
+                        .graph
+                        .as_ref()
+                        .and_then(WeakStandaloneGraph::upgrade)
+                })
+                .collect::<Vec<_>>();
+            (links, roots)
+        };
         for link in links {
             if let Some(outer) = link
                 .owned_resources()
@@ -54,18 +69,6 @@ impl WireguardAdapter {
                 insert(&mut materials, &outer);
             }
         }
-        let roots = self
-            .profiles
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-            .filter_map(|profile| {
-                profile
-                    .graph
-                    .as_ref()
-                    .and_then(WeakStandaloneGraph::upgrade)
-            })
-            .collect::<Vec<_>>();
         for root in roots {
             if let Some(outer) = &root.outer {
                 insert(&mut materials, outer);

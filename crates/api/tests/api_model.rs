@@ -329,6 +329,8 @@ fn event_type_catalog_lists_current_api_events() {
             event_type::STATS_RESET,
             event_type::STATS_SCOPES_SAMPLED,
             event_type::STATS_HOST_INTERFACES_SAMPLED,
+            event_type::DEVICE_LOAD_SAMPLED,
+            event_type::DNS_QUERY_COMPLETED,
             event_type::PACKET_ROUTE_CLOSED,
             event_type::ENDPOINT_STATE_CHANGED,
             event_type::ENDPOINT_STATS_SAMPLED,

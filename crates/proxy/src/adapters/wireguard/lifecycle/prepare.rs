@@ -176,11 +176,12 @@ impl WireguardAdapter {
         };
         Ok(PreparedWireguardDevices {
             pool: self.pool.clone(),
-            profiles: self.profiles.clone(),
-            next_profiles: profiles,
+            active: self.active.clone(),
+            next_active: ActiveGeneration {
+                profiles,
+                linked_endpoints: linked,
+            },
             staged,
-            linked: self.linked_endpoints.clone(),
-            next_linked: linked,
             traffic,
             pending,
             published: false,

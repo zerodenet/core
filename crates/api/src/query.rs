@@ -168,6 +168,71 @@ pub struct OutboundDeviceHealthSnapshot {
     pub last_authenticated_packet_age_ms: Option<u64>,
     #[serde(default)]
     pub endpoint_resolution_failed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<OutboundDeviceDiagnosticsSnapshot>,
+}
+
+/// Non-blocking point-in-time L3 stack/carrier backpressure and quiescence facts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboundDeviceDiagnosticsSnapshot {
+    #[serde(default)]
+    pub incarnation: u64,
+    #[serde(default)]
+    pub retired: bool,
+    #[serde(default)]
+    pub closed: bool,
+    #[serde(default)]
+    pub carrier_kind: OutboundDeviceCarrierKind,
+    #[serde(default)]
+    pub forwarded_queue_used: usize,
+    #[serde(default)]
+    pub forwarded_queue_capacity: usize,
+    #[serde(default)]
+    pub return_frames_used: usize,
+    #[serde(default)]
+    pub return_frames_limit: usize,
+    #[serde(default)]
+    pub return_bytes_used: u64,
+    #[serde(default)]
+    pub return_bytes_limit: u64,
+    #[serde(default)]
+    pub logical_users_quiescent: bool,
+    #[serde(default)]
+    pub packet_returns_quiescent: bool,
+    #[serde(default)]
+    pub udp_quiescent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_active_connections: Option<usize>,
+    #[serde(default)]
+    pub tcp_control_packets_pending: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiescence_blocker: Option<OutboundDeviceQuiescenceBlocker>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboundDeviceCarrierKind {
+    EndpointShared,
+    DirectNative,
+    ProxiedLogical,
+    ProxiedLogicalPending,
+    ProxiedLogicalStopped,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboundDeviceQuiescenceBlocker {
+    LogicalUsers,
+    PacketReturns,
+    ForwardedPackets,
+    UdpSocketsOrFragments,
+    TcpConnectionsContended,
+    TcpConnectionsOrControl,
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

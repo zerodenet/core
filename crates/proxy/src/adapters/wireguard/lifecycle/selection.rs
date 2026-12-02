@@ -40,9 +40,10 @@ impl WireguardAdapter {
             };
             let device_identity = context.stack_options.identity(device_identity);
             let plan = self
-                .profiles
+                .active
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
+                .profiles
                 .get(&outbound.tag)
                 .filter(|cached| cached.identity == identity)
                 .map(|cached| cached.plan.clone())

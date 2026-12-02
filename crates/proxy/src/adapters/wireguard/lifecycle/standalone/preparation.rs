@@ -134,9 +134,10 @@ impl WireguardAdapter {
                         .cloned()
                 });
             let current = self
-                .profiles
+                .active
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
+                .profiles
                 .get(&outbound.tag)
                 .and_then(|profile| profile.graph.as_ref())
                 .and_then(WeakStandaloneGraph::upgrade)

@@ -76,7 +76,12 @@ impl Peer {
                         });continue;
                     },
                     result=socket.recv_from(&mut bytes)=>{
-                        let (size,source)=result.unwrap();endpoint=Some(source);
+                        let (size,source)=match result {
+                            Ok(packet) => packet,
+                            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => continue,
+                            Err(error) => panic!("wireguard test peer recv_from failed: {error:?}"),
+                        };
+                        endpoint=Some(source);
                         tunnel.receive_datagram(Some(source),&bytes[..size]).unwrap()
                     },
                     response=responses.recv()=>tunnel.send_ip_packet(&response.unwrap()).unwrap(),

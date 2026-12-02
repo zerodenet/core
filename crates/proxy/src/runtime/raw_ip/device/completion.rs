@@ -17,6 +17,8 @@ impl super::SharedRawIpDevice {
     /// failure in this device's persistent owner for subsequent cleanup retries.
     /// This does not certify closure of the carrier's native I/O.
     pub(crate) async fn wait_workers_stopped(&self) -> Result<(), EngineError> {
+        let started = std::time::Instant::now();
+        let before = self.diagnostics_snapshot();
         self.tcp.shutdown().await;
         let workers = self.task.join().await.map(|_| ());
         let carrier = match &self.carrier {
@@ -29,6 +31,26 @@ impl super::SharedRawIpDevice {
                 ))),
             },
         };
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        if workers.is_err() || carrier.is_err() || elapsed_ms >= 500 {
+            let after = self.diagnostics_snapshot();
+            tracing::warn!(
+                incarnation = self.incarnation,
+                elapsed_ms,
+                carrier_kind = ?after.carrier_kind,
+                before_blocker = ?before.quiescence_blocker,
+                after_blocker = ?after.quiescence_blocker,
+                forwarded_queue_used = after.forwarded_queue_used,
+                forwarded_queue_capacity = after.forwarded_queue_capacity,
+                return_frames_used = after.return_frames_used,
+                return_bytes_used = after.return_bytes_used,
+                tcp_active_connections = ?after.tcp_active_connections,
+                tcp_control_packets_pending = after.tcp_control_packets_pending,
+                workers_ok = workers.is_ok(),
+                carrier_ok = carrier.is_ok(),
+                "raw-IP device worker stop diagnostics"
+            );
+        }
         match (workers, carrier) {
             (Ok(()), Ok(())) => Ok(()),
             (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),

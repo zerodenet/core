@@ -38,7 +38,7 @@ use zero_core::Address;
 use zero_engine::EngineError;
 
 use super::{
-    inbound, protocol_identity, udp::WireguardRawIpPlan, CachedProfile, LinkedEndpointMap,
+    inbound, protocol_identity, udp::WireguardRawIpPlan, ActiveGeneration, CachedProfile,
     PendingEndpointMap, WireguardAdapter,
 };
 use crate::{
@@ -48,11 +48,9 @@ use crate::{
 
 pub(crate) struct PreparedWireguardDevices {
     pool: Arc<RawIpDevicePool>,
-    profiles: Arc<Mutex<HashMap<String, CachedProfile>>>,
-    next_profiles: HashMap<String, CachedProfile>,
+    active: Arc<Mutex<ActiveGeneration>>,
+    next_active: ActiveGeneration,
     staged: crate::runtime::raw_ip::StagedRawIpDevices,
-    linked: Arc<Mutex<LinkedEndpointMap>>,
-    next_linked: LinkedEndpointMap,
     pending: Option<PendingEndpoints>,
     traffic: Vec<zero_engine::PreparedEndpointTraffic>,
     published: bool,

@@ -41,11 +41,18 @@ type PendingEndpointMap = Arc<PendingEndpointMapState>;
 pub(crate) struct WireguardAdapter {
     packet_return_totals: std::sync::OnceLock<Arc<crate::runtime::raw_ip::PacketReturnTotals>>,
     pool: Arc<RawIpDevicePool>,
-    profiles: Arc<Mutex<HashMap<String, CachedProfile>>>,
+    active: Arc<Mutex<ActiveGeneration>>,
     inbound_devices: Mutex<InboundDeviceMap>,
-    linked_endpoints: Arc<Mutex<LinkedEndpointMap>>,
     pending_endpoints: PendingEndpointMap,
     cold_graphs: Mutex<Option<lifecycle::ColdGraphs>>,
+}
+
+/// Published active WireGuard outbound profiles and linked inbound endpoints.
+/// Always swapped and cleared atomically under one lock to prevent torn generations.
+#[derive(Default)]
+struct ActiveGeneration {
+    profiles: HashMap<String, CachedProfile>,
+    linked_endpoints: LinkedEndpointMap,
 }
 
 struct CachedProfile {
@@ -155,9 +162,10 @@ impl WireguardAdapter {
         tag: &str,
         listen: &zero_config::ListenConfig,
     ) -> Option<Arc<inbound::LinkedEndpoint>> {
-        self.linked_endpoints
+        self.active
             .lock()
             .unwrap_or_else(|error| error.into_inner())
+            .linked_endpoints
             .get(tag)
             .filter(|link| &link.listen == listen)
             .cloned()
@@ -276,9 +284,10 @@ impl WireguardAdapter {
         };
         let linked = self.linked_endpoint(&inbound.tag, &inbound.listen);
         let currently_linked = self
-            .linked_endpoints
+            .active
             .lock()
             .unwrap_or_else(|error| error.into_inner())
+            .linked_endpoints
             .get(&inbound.tag)
             .cloned();
         match (linked.as_ref(), currently_linked.as_ref()) {

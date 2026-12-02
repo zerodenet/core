@@ -144,10 +144,13 @@ impl SharedRawIpDevice {
         tag: String,
         peer_index: usize,
     ) -> OutboundDeviceHealthSnapshot {
-        self.health
+        let mut snapshot = self
+            .health
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .snapshot(tag, peer_index, self.is_closed())
+            .snapshot(tag, peer_index, self.is_closed());
+        snapshot.diagnostics = Some(self.diagnostics_snapshot());
+        snapshot
     }
 
     #[cfg(test)]

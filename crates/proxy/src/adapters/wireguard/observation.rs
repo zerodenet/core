@@ -117,12 +117,9 @@ impl EndpointObservationCapability for WireguardAdapter {
             incarnations.push(device.incarnation());
         }
         if inbound_live {
-            let linked = self
-                .linked_endpoints
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
             for tag in &binding.inbound_tags {
-                if let Some(link) = linked.get(tag) {
+                if let Some(link) = active.linked_endpoints.get(tag) {
                     incarnations.push(
                         link.io_incarnation
                             .load(std::sync::atomic::Ordering::Acquire),

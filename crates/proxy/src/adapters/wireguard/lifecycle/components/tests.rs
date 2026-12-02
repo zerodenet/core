@@ -253,9 +253,10 @@ async fn production_candidate_owns_cold_invocation_then_installs_only_its_starte
     assert!(Arc::ptr_eq(
         &link,
         adapter
-            .linked_endpoints
+            .active
             .lock()
             .unwrap()
+            .linked_endpoints
             .get("wg-in")
             .unwrap()
     ));
@@ -315,7 +316,7 @@ async fn ordinary_device_preparation_cannot_fall_back_to_private_plain_linked_wo
         .to_string()
         .contains("actual cold component candidate"));
     assert!(adapter.pending_endpoints.lock().unwrap().is_none());
-    assert!(adapter.linked_endpoints.lock().unwrap().is_empty());
+    assert!(adapter.active.lock().unwrap().linked_endpoints.is_empty());
 }
 
 #[cfg(all(feature = "socks5", feature = "shadowsocks"))]

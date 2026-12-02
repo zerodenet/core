@@ -55,9 +55,10 @@ async fn unchanged_candidate_reuses_actual_factory_peer_owners_and_pending_tcp()
     let witnesses = pending.peer_stack(0).unwrap().test_original_witnesses();
     catalog.commit(&config, || Ok(())).unwrap();
     adapter
-        .linked_endpoints
+        .active
         .lock()
         .unwrap()
+        .linked_endpoints
         .insert("wg-in".into(), link.clone());
     guard.published();
     drop(guard);

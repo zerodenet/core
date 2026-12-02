@@ -257,6 +257,9 @@ mod full_transmit;
 #[path = "production/requested_ring.rs"]
 mod requested_ring;
 
+#[path = "production/diagnostics.rs"]
+mod diagnostics;
+
 #[tokio::test]
 async fn strict_packet_canonical_stream_preserves_real_wire_accounting_and_original_close() {
     exercise_mode(false, "packet").await;

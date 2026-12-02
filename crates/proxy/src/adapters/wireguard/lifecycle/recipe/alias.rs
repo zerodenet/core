@@ -180,20 +180,22 @@ impl WireguardAdapter {
         &self,
         config: &zero_config::RuntimeConfig,
     ) -> Vec<zero_platform_tokio::controlled_carrier::CarrierOrigin> {
-        let links = self.linked_endpoints.lock().unwrap().clone();
-        let roots = self
-            .profiles
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(|(tag, profile)| {
-                profile
-                    .graph
-                    .as_ref()
-                    .and_then(|graph| graph.upgrade())
-                    .map(|root| (tag.clone(), root))
-            })
-            .collect::<std::collections::HashMap<_, _>>();
+        let (links, roots) = {
+            let active = self.active.lock().unwrap();
+            let links = active.linked_endpoints.clone();
+            let roots = active
+                .profiles
+                .iter()
+                .filter_map(|(tag, profile)| {
+                    profile
+                        .graph
+                        .as_ref()
+                        .and_then(|graph| graph.upgrade())
+                        .map(|root| (tag.clone(), root))
+                })
+                .collect::<std::collections::HashMap<_, _>>();
+            (links, roots)
+        };
         let mut originals = Vec::new();
         for outbound in &config.outbounds {
             match &outbound.protocol {

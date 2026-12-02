@@ -93,6 +93,9 @@ impl PacketReturns {
     pub(crate) fn defer_notifications(&self) -> zero_tun::packet_memory::PacketRootNotifications {
         self.budget.defer_notifications()
     }
+    pub(crate) fn budget_usage(&self) -> ((usize, usize), (usize, usize)) {
+        self.budget.usage()
+    }
     pub(crate) fn quiescent(&self) -> bool {
         self.budget.quiescent()
             && self

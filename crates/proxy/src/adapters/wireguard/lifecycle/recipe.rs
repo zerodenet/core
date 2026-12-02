@@ -163,9 +163,10 @@ impl LinkedEndpointRecipe {
             .and_then(|pending| pending.graph_for(&static_identity))
             .or_else(|| {
                 adapter
-                    .linked_endpoints
+                    .active
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
+                    .linked_endpoints
                     .get(&inbound.tag)
                     .and_then(|link| PendingLinkedEndpoint::from_ready(link.clone()).ok())
                     .and_then(|pending| pending.graph_for(&static_identity))
@@ -196,9 +197,10 @@ impl LinkedEndpointRecipe {
         };
         let reuse = reused.as_ref().map(Arc::downgrade);
         let io = adapter
-            .linked_endpoints
+            .active
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
+            .linked_endpoints
             .get(&inbound.tag)
             .filter(|link| {
                 // An outer-backed Source names this graph generation in its

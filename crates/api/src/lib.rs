@@ -54,9 +54,10 @@ pub use flow::{
 };
 pub use query::{
     CapabilitiesQuery, ConfigQuery, DeviceLoadQuery, DiagnosticsQuery, FlowFilter, FlowGetQuery,
-    FlowListQuery, HealthQuery, HealthSnapshot, OutboundDeviceHealthSnapshot,
-    OutboundDeviceHealthState, PoliciesQuery, PolicyGetQuery, PrincipalFlowsQuery, QueryRequest,
-    QueryResponse, RuntimeQuery, SinkStatusSnapshot, SinksQuery, StatsQuery,
+    FlowListQuery, HealthQuery, HealthSnapshot, OutboundDeviceCarrierKind,
+    OutboundDeviceDiagnosticsSnapshot, OutboundDeviceHealthSnapshot, OutboundDeviceHealthState,
+    OutboundDeviceQuiescenceBlocker, PoliciesQuery, PolicyGetQuery, PrincipalFlowsQuery,
+    QueryRequest, QueryResponse, RuntimeQuery, SinkStatusSnapshot, SinksQuery, StatsQuery,
     TunFamilyEgressAvailability, TunFamilyEgressSnapshot, TunLifecyclePhase, TunStatusQuery,
     TunStatusSnapshot,
 };

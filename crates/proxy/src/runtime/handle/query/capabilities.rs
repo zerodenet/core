@@ -83,6 +83,8 @@ pub(in crate::runtime::handle) fn visit_codes(
         feature(code);
     }
     feature("dns_query_events_v1");
+    #[cfg(feature = "raw-ip-runtime")]
+    feature("outbound_device_diagnostics_v1");
     if zero_platform_tokio::device_load::SUPPORTED {
         feature("device_load_v1");
         feature("device_load_interval_config_v1");

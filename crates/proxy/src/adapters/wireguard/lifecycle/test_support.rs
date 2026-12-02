@@ -71,8 +71,8 @@ impl WgCleanupFence {
         Arc<crate::runtime::raw_ip::EndpointStackOwner>,
         zero_core::component::ComponentId,
     )> {
-        let linked = adapter.linked_endpoints.lock().unwrap();
-        let mut stacks = linked.values().filter_map(|link| {
+        let active = adapter.active.lock().unwrap();
+        let mut stacks = active.linked_endpoints.values().filter_map(|link| {
             let resources = link.owned_resources.get()?;
             Some((resources.first_stack()?, resources.test_component()?))
         });

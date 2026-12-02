@@ -148,6 +148,9 @@ impl Serialize for Health<'_> {
             "endpoint_resolution_failed",
             &self.facts.endpoint_resolution_failed,
         )?;
+        if let Some(diagnostics) = &self.facts.diagnostics {
+            out.serialize_entry("diagnostics", diagnostics)?;
+        }
         out.end()
     }
 }

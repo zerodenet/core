@@ -57,9 +57,10 @@ impl WireguardAdapter {
             let outbound = &config.outbounds[index];
             let identity = protocol_identity(&outbound.protocol)?;
             Some(
-                self.profiles
+                self.active
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .profiles
                     .get(&outbound.tag)
                     .filter(|cached| cached.identity == identity)
                     .map_or(identity, |cached| cached.device_identity),
