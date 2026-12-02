@@ -79,19 +79,23 @@ fn proxy_exports_network_facts_and_stable_global_limitations() {
         "direct_tcp_trusted_target_candidate_fallback",
         "network_endpoint_catalog_v1",
         "network_endpoint_orchestration_lifecycle_v1",
+        "dns_query_events_v1",
     ];
     #[cfg(feature = "raw-ip-runtime")]
     expected_features.extend([
         "traffic_outbound_inner_role_io_v1",
+        "outbound_device_diagnostics_v1",
         "network_endpoint_device_incarnation_v1",
         "network_endpoint_network_recovery_v1",
         "packet_route_management_v1",
         "raw_ip_local_echo_v1",
         "traffic_packet_route_idle_observation_v1",
     ]);
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    expected_features.extend(["device_load_v1", "device_load_interval_config_v1"]);
     #[cfg(all(
         feature = "host-network-stats",
-        any(target_os = "linux", target_os = "macos")
+        any(target_os = "windows", target_os = "linux", target_os = "macos")
     ))]
     expected_features.push("traffic_host_interface_statistics_v1");
     let mut expected_limitations = vec![
