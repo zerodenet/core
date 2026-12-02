@@ -34,6 +34,30 @@ impl Drop for PreparedDnsGuard<'_> {
     }
 }
 
+async fn start_network_components(
+    proxy: &Proxy,
+    config: &std::sync::Arc<zero_config::RuntimeConfig>,
+    dns: &zero_dns::DnsReloadResources,
+    dns_guard: &mut PreparedDnsGuard<'_>,
+) -> Result<(), EngineError> {
+    let start = proxy
+        .protocols
+        .prepare_resource_start(config.clone(), Instant::now() + Duration::from_secs(5))
+        .await?;
+    // The real StopOld receipts precede DNS retirement. Publish the new
+    // backends before BuildNew can issue lookups against the retired Scope.
+    proxy
+        .resolver
+        .retire_reload_resources(dns, Instant::now() + Duration::from_secs(5))
+        .await?;
+    proxy.resolver.commit_reload_resources(dns)?;
+    dns_guard.disarm();
+    start
+        .start(Instant::now() + Duration::from_secs(5))
+        .await
+        .map_err(|source| std::io::Error::other(source).into())
+}
+
 impl OrchestrationState {
     pub(super) async fn prepare_network_devices(
         &mut self,
@@ -90,17 +114,7 @@ impl OrchestrationState {
             .await?;
 
         if changed_sources.is_empty() {
-            let start_deadline = Instant::now() + Duration::from_secs(5);
-            proxy
-                .protocols
-                .start_components(config.clone(), start_deadline)
-                .await?;
-            proxy
-                .resolver
-                .retire_reload_resources(&dns_token, Instant::now() + Duration::from_secs(5))
-                .await?;
-            proxy.resolver.commit_reload_resources(&dns_token)?;
-            dns_guard.disarm();
+            start_network_components(proxy, config, &dns_token, &mut dns_guard).await?;
 
             // Network replacement keeps the configuration Arc, so ordinary
             // execution still selects the published plan until commit.
@@ -171,17 +185,7 @@ impl OrchestrationState {
                     }
                 }
                 drop(source_retirement);
-                let step_deadline = Instant::now() + Duration::from_secs(5);
-                proxy
-                    .protocols
-                    .start_components(config.clone(), step_deadline)
-                    .await?;
-                proxy
-                    .resolver
-                    .retire_reload_resources(dns_token_ref, Instant::now() + Duration::from_secs(5))
-                    .await?;
-                proxy.resolver.commit_reload_resources(dns_token_ref)?;
-                dns_guard_ref.disarm();
+                start_network_components(proxy, config, dns_token_ref, dns_guard_ref).await?;
                 let services = candidate_services.with_prepared_components()?;
                 proxy
                     .protocols
