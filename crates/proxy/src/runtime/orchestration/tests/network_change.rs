@@ -1,6 +1,14 @@
 use super::*;
 use std::{future::Future, task::Poll};
 
+#[cfg(feature = "dns")]
+#[path = "network_change/doh.rs"]
+mod doh;
+
+#[cfg(feature = "wireguard")]
+#[path = "network_change/wireguard.rs"]
+mod wireguard;
+
 #[tokio::test(start_paused = true)]
 async fn failed_network_generation_waits_for_backoff_before_retrying() {
     let serial = Arc::new(Mutex::new(()));
