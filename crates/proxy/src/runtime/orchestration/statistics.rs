@@ -1,5 +1,7 @@
 //! One retained blocking Scope; the orchestration loop polls the sampler inline.
 //! Cancelling a poll or shutdown waiter retains the original native join.
+mod device_load;
+
 use std::{
     io,
     num::NonZeroUsize,
@@ -7,12 +9,14 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use zero_platform_tokio::contract::{
     scope::{TaskClass, TaskJoinWitness, TaskRegistrationBudget, TaskScope},
     ChannelError,
 };
+
+const TICK_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 pub(in crate::runtime) struct Sampler {
@@ -33,6 +37,8 @@ struct State {
     tick: tokio::time::Interval,
     seconds: u64,
     endpoint_offset: Arc<AtomicUsize>,
+    device_baseline: Arc<Mutex<device_load::Baseline>>,
+    last_device_sample: Option<Instant>,
     pending: Option<TaskJoinWitness>,
     closing: bool,
     closed: bool,
@@ -79,7 +85,7 @@ impl Sampler {
         scope
             .bind_task_budget(self.task_budget.clone())
             .map_err(io::Error::other)?;
-        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        let mut tick = tokio::time::interval(TICK_INTERVAL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         *state = Some(State {
             engine,
@@ -87,6 +93,8 @@ impl Sampler {
             tick,
             seconds: 0,
             endpoint_offset: Arc::default(),
+            device_baseline: Arc::default(),
+            last_device_sample: None,
             pending: None,
             closing: false,
             closed: false,
@@ -176,21 +184,64 @@ impl Sampler {
             }
             let state = state.as_mut().expect("started statistics Scope");
             if state.pending.is_none() {
-                tokio::select! {
+                let tick_at = tokio::select! {
                     _ = &mut changed => continue,
-                    _ = state.tick.tick() => {},
-                }
+                    tick_at = state.tick.tick() => tick_at.into_std(),
+                };
                 if self.stopping.load(Ordering::Acquire) {
                     continue;
                 }
+                let now = Instant::now();
+                // The nominal tick stabilizes the cadence under ordinary scheduler jitter.
+                // After a missed tick, anchor to actual time so no catch-up sample is due.
+                let tick_at = if now.duration_since(tick_at) >= TICK_INTERVAL {
+                    now
+                } else {
+                    tick_at
+                };
                 let engine = state.engine.clone();
                 let endpoint_due = state.seconds.is_multiple_of(10);
                 let offset = state.endpoint_offset.clone();
+                let device_interval = Duration::from_secs(
+                    engine
+                        .config()
+                        .runtime
+                        .effective_device_load_sample_interval_seconds(),
+                );
+                let device_due = zero_platform_tokio::device_load::SUPPORTED
+                    && state
+                        .last_device_sample
+                        .is_none_or(|last| tick_at.duration_since(last) >= device_interval);
+                let device_baseline = device_due.then(|| state.device_baseline.clone());
+                let host_due = cfg!(feature = "host-network-stats")
+                    && zero_platform_tokio::network_statistics::SUPPORTED;
                 let registered = state.register(move || {
-                    #[cfg(feature = "host-network-stats")]
-                    {
-                        sample_host_interfaces(&engine);
-                        engine.push_host_traffic_stats_sampled();
+                    if host_due || device_due {
+                        let resources = device_due.then(zero_platform_tokio::device_load::read);
+                        let interfaces = zero_platform_tokio::network_statistics::read().ok();
+                        let sampled_at = Instant::now();
+                        let sampled_at_unix_ms = unix_ms();
+                        if host_due {
+                            sample_host_interfaces(
+                                &engine,
+                                interfaces.as_deref(),
+                                sampled_at_unix_ms,
+                            );
+                            engine.push_host_traffic_stats_sampled();
+                        }
+                        if let Some((baseline, resources)) = device_baseline.zip(resources) {
+                            baseline
+                                .lock()
+                                .expect("device baseline lock poisoned")
+                                .observe(
+                                    &engine,
+                                    sampled_at_unix_ms,
+                                    sampled_at,
+                                    device_interval,
+                                    resources,
+                                    interfaces,
+                                );
+                        }
                     }
                     engine.push_stats_sampled();
                     engine.push_flow_updates();
@@ -213,6 +264,9 @@ impl Sampler {
                         continue;
                     }
                     return Err(error);
+                }
+                if device_due {
+                    state.last_device_sample = Some(tick_at);
                 }
                 state.seconds = state.seconds.wrapping_add(1);
             }
@@ -261,24 +315,22 @@ impl Sampler {
 #[path = "tests/statistics.rs"]
 mod tests;
 
-#[cfg(feature = "host-network-stats")]
-fn sample_host_interfaces(engine: &zero_engine::Engine) {
-    let Ok(interfaces) = zero_platform_tokio::network_statistics::read() else {
+fn sample_host_interfaces(
+    engine: &zero_engine::Engine,
+    interfaces: Option<&[zero_platform_tokio::network_statistics::InterfaceStatistics]>,
+    sampled_at_unix_ms: u64,
+) {
+    let Some(interfaces) = interfaces else {
         engine.observe_host_interfaces(None);
         return;
     };
-    let sampled = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(u64::MAX as u128) as u64;
     let samples = interfaces
-        .into_iter()
+        .iter()
         .map(|s| zero_engine::HostInterfaceSample {
-            name: s.name,
+            name: s.name.clone(),
             index: s.index,
             accounting_basis: s.accounting_basis,
-            sampled_at_unix_ms: sampled,
+            sampled_at_unix_ms,
             counters: [
                 None,
                 None,
@@ -296,4 +348,12 @@ fn sample_host_interfaces(engine: &zero_engine::Engine) {
         })
         .collect::<Vec<_>>();
     engine.observe_host_interfaces(Some(&samples));
+}
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u64::MAX as u128) as u64
 }

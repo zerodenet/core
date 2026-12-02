@@ -65,6 +65,7 @@ pub struct Engine {
     config_revision: Arc<AtomicU64>,
     stats: Arc<EngineStats>,
     traffic: Arc<crate::observability::traffic::TrafficRegistry>,
+    device_load: Arc<std::sync::Mutex<Option<zero_api::DeviceLoadSnapshot>>>,
     pub(crate) probe_trigger_registry: Arc<ProbeTriggerRegistry>,
     flow_hook: Arc<std::sync::RwLock<Option<Arc<FlowHookChain>>>>,
     flow_completion_sink: Arc<std::sync::RwLock<Option<FlowCompletionSink>>>,
@@ -227,6 +228,7 @@ impl Engine {
             completed_sessions: CompletedSessionHistory::shared(),
             event_log,
             config_revision,
+            device_load: Arc::default(),
             traffic: Arc::new(crate::observability::traffic::TrafficRegistry::new(
                 stats.live_counter_sources().0,
                 stats.live_counter_sources().1,

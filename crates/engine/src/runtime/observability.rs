@@ -41,6 +41,24 @@ impl Engine {
         self.event_log.push_external(event);
     }
 
+    pub(crate) fn device_load(
+        &self,
+    ) -> std::sync::MutexGuard<'_, Option<zero_api::DeviceLoadSnapshot>> {
+        self.device_load.lock().expect("device load lock poisoned")
+    }
+
+    pub fn observe_device_load(&self, snapshot: zero_api::DeviceLoadSnapshot) {
+        let mut event = zero_api::ApiEvent::new(
+            "device-load",
+            zero_api::event_type::DEVICE_LOAD_SAMPLED,
+            snapshot.sampled_at_unix_ms,
+            serde_json::to_value(&snapshot).expect("device load sample serialization"),
+        );
+        event.config_revision = Some(self.config_revision());
+        *self.device_load() = Some(snapshot);
+        self.event_log.push_generated(event);
+    }
+
     pub fn stats_snapshot(&self) -> zero_api::StatsSnapshot {
         self.stats.snapshot()
     }

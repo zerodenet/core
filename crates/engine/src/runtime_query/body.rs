@@ -34,6 +34,12 @@ impl Serialize for Body<'_> {
                 out.serialize_field("principals", principals)?;
                 out.end()
             }
+            Kind::DeviceLoad => v
+                .guard
+                .device_load
+                .as_deref()
+                .expect("device load owner")
+                .serialize(s),
             Kind::Stats => v
                 .stats
                 .as_ref()

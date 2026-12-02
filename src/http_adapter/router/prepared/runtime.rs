@@ -7,6 +7,7 @@ pub(super) fn handles(request: &QueryRequest) -> bool {
             | QueryRequest::PrincipalFlows(_)
             | QueryRequest::Runtime(_)
             | QueryRequest::Stats(_)
+            | QueryRequest::DeviceLoad(_)
             | QueryRequest::Diagnostics(_)
             | QueryRequest::ActiveFlows(_)
             | QueryRequest::RecentFlows(_)

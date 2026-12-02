@@ -162,6 +162,7 @@ pub(super) fn is_discardable_sample<P>(event: &zero_api::ApiEvent<P>) -> bool {
             | event_type::STATS_SAMPLED
             | event_type::STATS_SCOPES_SAMPLED
             | event_type::STATS_HOST_INTERFACES_SAMPLED
+            | event_type::DEVICE_LOAD_SAMPLED
             | event_type::ENDPOINT_STATS_SAMPLED
     )
 }

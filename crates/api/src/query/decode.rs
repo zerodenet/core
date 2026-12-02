@@ -27,6 +27,7 @@ impl<'de> Deserialize<'de> for QueryRequest {
             "config" => Ok(Self::Config(ConfigQuery)),
             "runtime" => Ok(Self::Runtime(RuntimeQuery)),
             "stats" => Ok(Self::Stats(StatsQuery)),
+            "device_load" => Ok(Self::DeviceLoad(DeviceLoadQuery)),
             "traffic_stat" => serde_json::from_value(std::mem::take(inner))
                 .map(Self::TrafficStat)
                 .map_err(D::Error::custom),
@@ -99,6 +100,9 @@ impl<'de> Deserialize<'de> for QueryResponse {
                 .map_err(D::Error::custom),
             "traffic_stats" => serde_json::from_value(std::mem::take(inner))
                 .map(Self::TrafficStats)
+                .map_err(D::Error::custom),
+            "device_load" => serde_json::from_value(std::mem::take(inner))
+                .map(Self::DeviceLoad)
                 .map_err(D::Error::custom),
             "stats" => serde_json::from_value(std::mem::take(inner))
                 .map(Self::Stats)

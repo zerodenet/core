@@ -86,6 +86,7 @@ fn parse(buffer: &[u8]) -> io::Result<Vec<InterfaceStatistics>> {
             let data = header.ifm_data;
             result.push(InterfaceStatistics {
                 name,
+                display_name: None,
                 index: header.ifm_index.into(),
                 accounting_basis:
                     "macos_if_data64_host_interface_rx_queue_drops_tx_drops_unavailable",

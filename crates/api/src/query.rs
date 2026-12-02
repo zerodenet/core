@@ -18,6 +18,7 @@ pub enum QueryRequest {
     Config(ConfigQuery),
     Runtime(RuntimeQuery),
     Stats(StatsQuery),
+    DeviceLoad(DeviceLoadQuery),
     TrafficStat(crate::TrafficGetQuery),
     TrafficStats(crate::TrafficListQuery),
     PrincipalFlows(PrincipalFlowsQuery),
@@ -58,6 +59,7 @@ pub enum QueryResponse {
     Config(crate::ConfigSnapshot),
     Runtime(crate::RuntimeSnapshot),
     Stats(crate::StatsSnapshot),
+    DeviceLoad(Option<crate::DeviceLoadSnapshot>),
     TrafficStat(crate::TrafficSnapshot),
     TrafficStats(crate::TrafficListSnapshot),
     PrincipalFlows(crate::PrincipalFlowsSnapshot),
@@ -93,6 +95,9 @@ pub struct RuntimeQuery;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatsQuery;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceLoadQuery;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrincipalFlowsQuery;

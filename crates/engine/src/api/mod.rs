@@ -100,6 +100,7 @@ fn query_engine(engine: &Engine, request: QueryRequest) -> zero_api::ApiResult<Q
         })),
         QueryRequest::Config(_) => Ok(QueryResponse::Config(engine.export_config())),
         QueryRequest::Runtime(_) => Ok(QueryResponse::Runtime(engine.export_runtime())),
+        QueryRequest::DeviceLoad(_) => Ok(QueryResponse::DeviceLoad(engine.device_load().clone())),
         QueryRequest::TrafficStat(query) => {
             Ok(QueryResponse::TrafficStat(engine.traffic_snapshot(&query)?))
         }

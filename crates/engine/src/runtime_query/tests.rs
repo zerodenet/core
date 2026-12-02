@@ -195,3 +195,60 @@ fn workspace_refusal_leaves_no_guards_or_byte_debt_and_flow_errors_borrow_the_sa
     );
     assert_eq!(missing.into_api_error(), expected_error);
 }
+
+#[test]
+fn device_load_query_and_live_event_use_the_same_latest_snapshot() {
+    use zero_api::{event_type::DEVICE_LOAD_SAMPLED, DeviceLoadSnapshot, EventFilter, EventSource};
+    let engine = engine();
+    let request: QueryRequest =
+        serde_json::from_value(serde_json::json!({"device_load": {}})).unwrap();
+    assert_eq!(
+        serde_json::to_value(&request).unwrap(),
+        serde_json::json!({"device_load": {}})
+    );
+    assert_eq!(
+        engine.query(request.clone()).unwrap(),
+        zero_api::QueryResponse::DeviceLoad(None)
+    );
+    compare(&engine, request.clone());
+
+    let stream = engine
+        .subscribe(EventFilter {
+            event_types: vec![DEVICE_LOAD_SAMPLED.into()],
+            ..Default::default()
+        })
+        .unwrap();
+    let base = DeviceLoadSnapshot {
+        core_instance_id: engine.core_instance_id().into(),
+        sampled_at_unix_ms: 1000,
+        window_ms: Some(30_000),
+        cpu_percent: Some(40.0),
+        cpu_accounting_basis: "fixture".into(),
+        memory: None,
+        filesystem: None,
+        network: None,
+    };
+    for sampled_at_unix_ms in [1000, 31_000] {
+        let snapshot = DeviceLoadSnapshot {
+            sampled_at_unix_ms,
+            ..base.clone()
+        };
+        engine.observe_device_load(snapshot.clone());
+        let event = zero_api::EventStream::try_recv(&stream).expect("live resource sample");
+        assert_eq!(event.event_type, DEVICE_LOAD_SAMPLED);
+        assert_eq!(event.payload, serde_json::to_value(&snapshot).unwrap());
+        let response = engine.query(request.clone()).unwrap();
+        assert_eq!(
+            response,
+            zero_api::QueryResponse::DeviceLoad(Some(snapshot))
+        );
+        assert_eq!(
+            serde_json::from_value::<zero_api::QueryResponse>(
+                serde_json::to_value(&response).unwrap()
+            )
+            .unwrap(),
+            response
+        );
+        compare(&engine, request.clone());
+    }
+}

@@ -3687,3 +3687,41 @@ fn node_dns_detour_preserves_independent_direct_carrier_selection() {
     assert_eq!(dns.policy.node_server.as_deref(), Some("node"));
     assert_eq!(dns.servers["node"].detour(), Some("dns-out"));
 }
+
+#[test]
+fn device_load_sampling_interval_is_optional_and_bounded() {
+    let config = RuntimeConfig::parse(r#"{"route":{"final":{"type":"direct"}}}"#).unwrap();
+    assert_eq!(
+        config
+            .runtime
+            .effective_device_load_sample_interval_seconds(),
+        30
+    );
+
+    for seconds in [0, 1, 3600, 3601] {
+        let raw = serde_json::json!({
+            "route": {"final": {"type": "direct"}},
+            "runtime": {"device_load_sample_interval_seconds": seconds},
+        });
+        let parsed = RuntimeConfig::parse(&raw.to_string());
+        if (1..=3600).contains(&seconds) {
+            let config = parsed.unwrap();
+            assert_eq!(
+                config
+                    .runtime
+                    .effective_device_load_sample_interval_seconds(),
+                seconds
+            );
+            assert_eq!(
+                serde_json::to_value(&config.runtime).unwrap()
+                    ["device_load_sample_interval_seconds"],
+                seconds
+            );
+        } else {
+            assert!(parsed
+                .unwrap_err()
+                .to_string()
+                .contains("device_load_sample_interval_seconds"));
+        }
+    }
+}

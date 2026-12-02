@@ -1,6 +1,8 @@
 pub mod auth;
 pub mod capabilities;
 pub mod command;
+pub mod device_load;
+pub use device_load::*;
 pub mod endpoint;
 pub mod error;
 pub mod event;
@@ -49,11 +51,12 @@ pub use flow::{
     PolicySelectedPayload, RouteDecision, TargetAddress, TrafficStats, WarningPayload,
 };
 pub use query::{
-    CapabilitiesQuery, ConfigQuery, DiagnosticsQuery, FlowFilter, FlowGetQuery, FlowListQuery,
-    HealthQuery, HealthSnapshot, OutboundDeviceHealthSnapshot, OutboundDeviceHealthState,
-    PoliciesQuery, PolicyGetQuery, PrincipalFlowsQuery, QueryRequest, QueryResponse, RuntimeQuery,
-    SinkStatusSnapshot, SinksQuery, StatsQuery, TunFamilyEgressAvailability,
-    TunFamilyEgressSnapshot, TunLifecyclePhase, TunStatusQuery, TunStatusSnapshot,
+    CapabilitiesQuery, ConfigQuery, DeviceLoadQuery, DiagnosticsQuery, FlowFilter, FlowGetQuery,
+    FlowListQuery, HealthQuery, HealthSnapshot, OutboundDeviceHealthSnapshot,
+    OutboundDeviceHealthState, PoliciesQuery, PolicyGetQuery, PrincipalFlowsQuery, QueryRequest,
+    QueryResponse, RuntimeQuery, SinkStatusSnapshot, SinksQuery, StatsQuery,
+    TunFamilyEgressAvailability, TunFamilyEgressSnapshot, TunLifecyclePhase, TunStatusQuery,
+    TunStatusSnapshot,
 };
 pub use response::{ApiResponse, EnvelopeError, RawResponse};
 pub use sink::{

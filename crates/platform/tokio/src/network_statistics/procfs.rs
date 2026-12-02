@@ -46,6 +46,7 @@ pub(super) fn parse(
         }
         result.push(InterfaceStatistics {
             name: name.into(),
+            display_name: None,
             index,
             accounting_basis: "linux_proc_net_dev_rx_drop_includes_missed_host_interface_only",
             rx_bytes: values[0],

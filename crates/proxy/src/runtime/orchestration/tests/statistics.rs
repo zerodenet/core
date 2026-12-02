@@ -342,3 +342,82 @@ async fn shutdown_wakes_a_sample_waiting_for_another_originals_task_credit() {
         assert_eq!(book.usage().charged, 0);
     }).await.unwrap();
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[tokio::test]
+async fn statistics_owner_publishes_device_load_on_its_original_tick() {
+    use zero_api::{DeviceLoadSnapshot, EventFilter, QueryRequest, QueryResponse, QueryService};
+    let owner = Sampler::default();
+    let engine = engine();
+    let events = engine
+        .subscribe(EventFilter {
+            event_types: vec![zero_api::event_type::DEVICE_LOAD_SAMPLED.into()],
+            ..Default::default()
+        })
+        .unwrap();
+    owner.start(engine.clone()).await.unwrap();
+    owner.next_sample().await.unwrap();
+    owner.shutdown().await.unwrap();
+    let event = events.try_recv().expect("device sample on first tick");
+    let snapshot: DeviceLoadSnapshot = serde_json::from_value(event.payload).unwrap();
+    assert_eq!(snapshot.core_instance_id, engine.core_instance_id());
+    assert_eq!(snapshot.window_ms, None);
+    assert_eq!(snapshot.cpu_percent, None);
+    assert_eq!(
+        engine
+            .query(QueryRequest::DeviceLoad(Default::default()))
+            .unwrap(),
+        QueryResponse::DeviceLoad(Some(snapshot))
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[tokio::test]
+async fn device_load_uses_the_committed_interval_on_the_next_original_tick() {
+    let owner = Sampler::default();
+    let engine = engine();
+    let events = engine
+        .subscribe(zero_api::EventFilter {
+            event_types: vec![zero_api::event_type::DEVICE_LOAD_SAMPLED.into()],
+            ..Default::default()
+        })
+        .unwrap();
+    owner.start(engine.clone()).await.unwrap();
+    owner.next_sample().await.unwrap();
+    assert!(events.try_recv().is_some());
+
+    let previous = Instant::now() - Duration::from_secs(10);
+    let tick = async || {
+        {
+            let mut state = owner.state.lock().await;
+            let state = state.as_mut().unwrap();
+            state.last_device_sample = Some(previous);
+            state.tick.reset_immediately();
+        }
+        owner.next_sample().await.unwrap();
+    };
+    tick().await;
+    assert!(
+        events.try_recv().is_none(),
+        "default interval is still in force"
+    );
+
+    let mut config = (*engine.config()).clone();
+    config.runtime.device_load_sample_interval_seconds = Some(5);
+    engine.reload_runtime_config(config).unwrap();
+    tick().await;
+    assert!(
+        events.try_recv().is_some(),
+        "shorter committed interval is due"
+    );
+
+    let mut config = (*engine.config()).clone();
+    config.runtime.device_load_sample_interval_seconds = Some(60);
+    engine.reload_runtime_config(config).unwrap();
+    tick().await;
+    assert!(
+        events.try_recv().is_none(),
+        "longer committed interval defers the next sample"
+    );
+    owner.shutdown().await.unwrap();
+}

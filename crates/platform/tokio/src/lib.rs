@@ -11,6 +11,7 @@ mod tokio_socket;
 pub use tokio_listener::TokioListener;
 use tokio_socket::Storage as TcpStorage;
 mod controlled_listener;
+pub mod device_load;
 pub mod file;
 pub use controlled_listener::{
     AcceptedCaller, AcceptedOrigin, AcceptedPeerScope, AcceptedResource,
@@ -21,7 +22,6 @@ pub use controlled_listener::{
     AcceptedTcpUsers, ControlledTcpListener, ControlledTcpListenerControl,
     ControlledTcpListenerOwner,
 };
-#[cfg(feature = "host-network-stats")]
 pub mod network_statistics;
 use std::io;
 mod icmp;

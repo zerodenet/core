@@ -1,0 +1,86 @@
+//! Read-only resource providers. Scheduling and differencing belong to the caller.
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(windows)]
+mod windows;
+
+#[cfg(target_os = "linux")]
+use linux as native;
+#[cfg(target_os = "macos")]
+use macos as native;
+#[cfg(windows)]
+use windows as native;
+
+pub const SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "macos", windows));
+
+#[cfg(target_os = "linux")]
+pub const CPU_BASIS: &str = "linux_proc_stat_visible_to_process_iowait_idle";
+#[cfg(target_os = "macos")]
+pub const CPU_BASIS: &str = "macos_host_cpu_ticks";
+#[cfg(windows)]
+pub const CPU_BASIS: &str = "windows_pdh_processor_information_total";
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+pub const CPU_BASIS: &str = "unsupported";
+
+#[derive(Clone, Copy)]
+pub struct Capacity {
+    pub used: u64,
+    pub total: u64,
+    pub available: u64,
+    pub basis: &'static str,
+}
+
+impl Capacity {
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    fn new(total: u64, free: u64, available: u64, basis: &'static str) -> Option<Self> {
+        (total > 0 && available <= free).then_some(())?;
+        Some(Self {
+            used: total.checked_sub(free)?,
+            total,
+            available,
+            basis,
+        })
+    }
+}
+
+/// Idle and total CPU time in the same native units.
+pub struct Capture {
+    pub cpu: Option<(u64, u64)>,
+    pub memory: Option<Capacity>,
+    pub filesystem: Option<Capacity>,
+}
+
+pub fn read() -> Capture {
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    return Capture {
+        cpu: native::cpu(),
+        memory: native::memory(),
+        filesystem: native::filesystem(),
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    Capture {
+        cpu: None,
+        memory: None,
+        filesystem: None,
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn root_filesystem() -> Option<Capacity> {
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: fixed NUL-terminated path and writable native output.
+    if unsafe { libc::statvfs(c"/".as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: successful statvfs initialized the result.
+    let stat = unsafe { stat.assume_init() };
+    let unit = stat.f_frsize as u64;
+    Capacity::new(
+        (stat.f_blocks as u64).checked_mul(unit)?,
+        (stat.f_bfree as u64).checked_mul(unit)?,
+        (stat.f_bavail as u64).checked_mul(unit)?,
+        "process_visible_root_filesystem",
+    )
+}

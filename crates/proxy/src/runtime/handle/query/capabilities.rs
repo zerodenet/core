@@ -82,6 +82,10 @@ pub(in crate::runtime::handle) fn visit_codes(
     ] {
         feature(code);
     }
+    if zero_platform_tokio::device_load::SUPPORTED {
+        feature("device_load_v1");
+        feature("device_load_interval_config_v1");
+    }
     if host_sampling() {
         feature("traffic_host_interface_statistics_v1");
     }

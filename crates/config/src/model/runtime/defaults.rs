@@ -91,6 +91,7 @@ impl Default for RuntimeOptionsConfig {
             native_dns_max_h2_drivers: None,
             udp_direct_max_sockets: None,
             udp_upstream_idle_timeout_seconds: default_udp_upstream_idle_timeout_seconds(),
+            device_load_sample_interval_seconds: None,
             event_log_capacity: default_event_log_capacity(),
             event_log_stats_max_bytes: None,
             hysteria2_h3_max_pending_classifications: None,
