@@ -1,7 +1,7 @@
 //! Factual continuity comes from the original authenticated Noise state.
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use gotatun::x25519::{PublicKey, StaticSecret};
+use wireguard::x25519::{PublicKey, StaticSecret};
 use wireguard::{
     runtime::PeerTunnel,
     validation::{validate_outbound, OutboundInput, PeerInput},

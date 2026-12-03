@@ -1,6 +1,6 @@
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use gotatun::x25519::{PublicKey, StaticSecret};
+use wireguard::x25519::{PublicKey, StaticSecret};
 
 fn config(private: u8) -> InboundConfig {
     serde_json::from_value(serde_json::json!({

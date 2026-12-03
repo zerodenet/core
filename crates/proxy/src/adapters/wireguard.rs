@@ -137,7 +137,7 @@ impl ProtocolMetadata for WireguardAdapter {
             protocol: "wireguard",
             feature: "wireguard",
             status: ProtocolCapabilityLevel::Experimental,
-            compatibility_baseline: "gotatun_v0.9.2",
+            compatibility_baseline: "wireguard_v1",
             inbound: ProtocolNetworkCapability::new(
                 ProtocolCapabilityState::experimental(&["authenticated_raw_ip_tcp"]),
                 ProtocolCapabilityState::experimental(&["authenticated_raw_ip_udp"]),

@@ -1,9 +1,9 @@
 //! Actual Packet source, original UDP custody and same-port replacement.
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use gotatun::x25519::{PublicKey, StaticSecret};
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 use tokio::time::Instant;
+use wireguard::x25519::{PublicKey, StaticSecret};
 fn config() -> zero_config::RuntimeConfig {
     zero_config::RuntimeConfig::parse(&serde_json::json!({"inbounds":[{"tag":"wg-standard","listen":{"address":"127.0.0.1","port":0},"protocol":{"type":"wireguard","private_key":STANDARD.encode([81;32]),"addresses":["10.0.0.1/32"],"mtu":1280,"peers":[{"public_key":STANDARD.encode(PublicKey::from(&StaticSecret::from([82;32])).as_bytes()),"allowed_ips":["10.0.0.2/32"]}]}}],"route":{"final":{"type":"direct"}}}).to_string()).unwrap()
 }

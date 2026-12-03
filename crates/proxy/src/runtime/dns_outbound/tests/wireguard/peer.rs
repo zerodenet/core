@@ -1,12 +1,12 @@
 //! External WG peer forwards actual inner UDP/TCP to the held DNS fixture.
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use gotatun::x25519::{PublicKey, StaticSecret};
 use std::net::{Ipv4Addr, SocketAddr};
 use tokio::{
     net::{TcpStream, UdpSocket},
     sync::mpsc,
     task::JoinHandle,
 };
+use wireguard::x25519::{PublicKey, StaticSecret};
 use wireguard::{
     runtime::{PeerTunnel, TunnelAction},
     validation::{validate_outbound, OutboundInput, PeerInput},

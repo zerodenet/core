@@ -1,6 +1,6 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use gotatun::x25519::{PublicKey, StaticSecret};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use wireguard::x25519::{PublicKey, StaticSecret};
 use wireguard::{
     runtime::{PeerTunnel, PreparedInbound, PreparedOutbound, TunnelAction, TunnelError},
     validation::{validate_outbound, InboundInput, InboundPeerInput, OutboundInput, PeerInput},

@@ -5,11 +5,11 @@ use crate::support;
 use std::net::{IpAddr, Ipv4Addr};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use gotatun::x25519::{PublicKey, StaticSecret};
 use tokio::{
     net::UdpSocket,
     time::{sleep, timeout, Duration},
 };
+use wireguard::x25519::{PublicKey, StaticSecret};
 use wireguard::{
     runtime::{PeerTunnel, TunnelAction},
     validation::{validate_outbound, OutboundInput, PeerInput},

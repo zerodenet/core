@@ -5,13 +5,13 @@ mod echo;
 use crate::support;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use gotatun::x25519::{PublicKey, StaticSecret};
 use std::net::{IpAddr, Ipv4Addr};
 use support::{free_udp_port, spawn_engine};
 use tokio::{
     net::UdpSocket,
     time::{sleep, timeout, Duration},
 };
+use wireguard::x25519::{PublicKey, StaticSecret};
 use wireguard::{
     runtime::{PeerTunnel, PreparedInbound, TunnelAction},
     validation::{validate_outbound, InboundInput, InboundPeerInput, OutboundInput, PeerInput},

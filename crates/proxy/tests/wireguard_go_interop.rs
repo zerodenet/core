@@ -8,12 +8,12 @@ use std::{
 };
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use gotatun::x25519::{PublicKey, StaticSecret};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
     time::{sleep, timeout},
 };
+use wireguard::x25519::{PublicKey, StaticSecret};
 use zero_config::RuntimeConfig;
 use zero_core::Address;
 use zero_proxy::Proxy;

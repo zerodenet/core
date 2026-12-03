@@ -1,7 +1,7 @@
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use gotatun::x25519::{PublicKey, StaticSecret};
 use tokio::sync::{mpsc, watch};
+use wireguard::x25519::{PublicKey, StaticSecret};
 
 fn candidate(peers: usize) -> Arc<PendingLinkedEndpoint> {
     let config: zero_config::InboundConfig = serde_json::from_value(serde_json::json!({

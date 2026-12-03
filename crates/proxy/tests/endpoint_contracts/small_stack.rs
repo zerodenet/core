@@ -1,8 +1,8 @@
 //! Exercise real endpoint preparation on the Windows main-thread stack budget.
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use gotatun::x25519::{PublicKey, StaticSecret};
 use serde_json::json;
 use tokio::time::{Duration, Instant};
+use wireguard::x25519::{PublicKey, StaticSecret};
 use zero_api::{CommandRequest, CommandService, EndpointOperationCommand, EndpointRuntimeState};
 use zero_config::RuntimeConfig;
 use zero_proxy::Proxy;

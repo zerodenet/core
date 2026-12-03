@@ -13,11 +13,24 @@ homepage.workspace = true
 default = []
 validation = ["dep:base64", "dep:zeroize"]
 routing = ["validation"]
-runtime = ["routing", "dep:gotatun", "gotatun/zero-owned-packets", "dep:x25519-dalek", "dep:zero-tun"]
+runtime = [
+    "routing",
+    "dep:blake2",
+    "dep:bytes",
+    "dep:chacha20poly1305",
+    "dep:poly1305",
+    "dep:rand",
+    "dep:x25519-dalek",
+    "dep:zero-tun",
+]
 
 [dependencies]
 base64 = { version = "0.22", default-features = false, features = ["alloc"], optional = true }
-gotatun = { version = "=0.9.2", default-features = false, features = ["zeroized-rustcrypto"], optional = true }
+blake2 = { version = "0.10", optional = true }
+bytes = { version = "1", optional = true }
+chacha20poly1305 = { version = "0.10", optional = true }
+poly1305 = { version = "0.8", features = ["zeroize"], optional = true }
+rand = { version = "0.9", optional = true }
 x25519-dalek = { version = "2.0.1", default-features = false, features = ["static_secrets", "zeroize"], optional = true }
 zeroize = { version = "1", default-features = false, features = ["derive"], optional = true }
 zero-traits = { path = "../../crates/traits" }

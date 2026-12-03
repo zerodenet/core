@@ -1,6 +1,6 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use gotatun::x25519::{PublicKey, StaticSecret};
 use serde_json::json;
+use wireguard::x25519::{PublicKey, StaticSecret};
 use zero_api::{
     CommandRequest, EndpointGetQuery, EndpointPersistence, EndpointSetStateCommand,
     EndpointSnapshot, QueryRequest, QueryResponse, QueryService,

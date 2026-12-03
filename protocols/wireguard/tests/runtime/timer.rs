@@ -1,7 +1,7 @@
 use super::*;
 use crate::validation::{validate_outbound, OutboundInput, PeerInput};
+use crate::x25519::{PublicKey, StaticSecret};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use gotatun::x25519::{PublicKey, StaticSecret};
 
 fn tunnel(private: u8, remote: u8) -> PeerTunnel {
     let key = STANDARD.encode([private; 32]);

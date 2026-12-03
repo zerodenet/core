@@ -1,6 +1,6 @@
 use super::*;
+use crate::x25519::{PublicKey, StaticSecret};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use gotatun::x25519::{PublicKey, StaticSecret};
 use zero_tun::packet_memory::{NativeReadGrant, PacketMemoryLimit, PacketReturnTotals};
 fn key(value: u8) -> String {
     STANDARD.encode([value; 32])

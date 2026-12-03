@@ -5,7 +5,6 @@ use crate::{
     ConfigApplyReconciler, ConfigReconcileResult, ProxyHandle,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use gotatun::x25519::{PublicKey, StaticSecret};
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -13,6 +12,7 @@ use std::{
     },
     time::Duration,
 };
+use wireguard::x25519::{PublicKey, StaticSecret};
 use zero_config::{RuntimeConfig, UdpReceiveQueueConfig};
 use zero_engine::{EngineHandle, EngineRuntimeSnapshot};
 

@@ -1,8 +1,5 @@
 use super::{PeerTunnel, TunnelAction, TunnelError};
-use gotatun::{
-    noise::{errors::WireGuardError, TunnResult},
-    packet::WgKind,
-};
+use crate::engine::{TunnResult, WgKind, WireGuardError};
 
 impl PeerTunnel {
     /// Protocol-owned deadline, including sampled jitter and key destruction.

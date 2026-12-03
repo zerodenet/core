@@ -1,8 +1,8 @@
 #![cfg(feature = "wireguard")]
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use gotatun::x25519::{PublicKey, StaticSecret};
 use serde_json::json;
+use wireguard::x25519::{PublicKey, StaticSecret};
 use zero_api::{EndpointGetQuery, QueryRequest, QueryResponse, QueryService};
 use zero_config::RuntimeConfig;
 use zero_engine::EngineHandle;

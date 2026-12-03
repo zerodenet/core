@@ -1,7 +1,7 @@
 //! The original cold device rows, old wire shape and same real response book.
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use gotatun::x25519::{PublicKey, StaticSecret};
+use wireguard::x25519::{PublicKey, StaticSecret};
 use zero_api::{QueryRequest, QueryService};
 use zero_runtime::configuration::{ControlBudget, ControlBudgetLimits, ControlCharge};
 #[test]

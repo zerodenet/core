@@ -9,12 +9,8 @@ use std::{
     time::Instant,
 };
 
-use gotatun::noise::handshake::parse_handshake_anon;
-use gotatun::noise::index_table::IndexTable;
-use gotatun::noise::rate_limiter::RateLimiter;
-use gotatun::noise::TunnResult;
-use gotatun::packet::{Packet, WgKind};
-use gotatun::x25519::{PublicKey, StaticSecret};
+use crate::engine::{parse_handshake_anon, IndexTable, Packet, RateLimiter, TunnResult, WgKind};
+use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
 use super::{
@@ -267,17 +263,11 @@ impl InboundDevice {
                         .ok_or(TunnelError::UnknownPeer)?,
                 )
             }
-            WgKind::HandshakeResp(response) => self
-                .local_indices
-                .get(&response.receiver_idx.get())
-                .copied(),
-            WgKind::CookieReply(cookie) => {
-                self.local_indices.get(&cookie.receiver_idx.get()).copied()
+            WgKind::HandshakeResp(response) => {
+                self.local_indices.get(&response.receiver_idx()).copied()
             }
-            WgKind::Data(data) => self
-                .local_indices
-                .get(&data.header.receiver_idx.get())
-                .copied(),
+            WgKind::CookieReply(cookie) => self.local_indices.get(&cookie.receiver_idx()).copied(),
+            WgKind::Data(data) => self.local_indices.get(&data.receiver_idx()).copied(),
         };
         let is_initiation = matches!(&packet, WgKind::HandshakeInit(_));
         let candidates: Vec<_> = initial_peer

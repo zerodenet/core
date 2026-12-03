@@ -1,8 +1,8 @@
 //! Actual Proxy/Host replacements, not the retired private constructors.
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use gotatun::x25519::{PublicKey, StaticSecret};
 use std::{net::SocketAddr, time::Duration};
+use wireguard::x25519::{PublicKey, StaticSecret};
 use zero_platform_tokio::controlled_carrier::CarrierOrigin;
 
 #[cfg(all(feature = "vmess", feature = "vless", feature = "shadowsocks"))]

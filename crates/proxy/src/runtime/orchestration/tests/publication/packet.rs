@@ -2,8 +2,8 @@
 //! ICMP socket: the post-commit response is the existing local Echo handler.
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use gotatun::x25519::{PublicKey, StaticSecret};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use wireguard::x25519::{PublicKey, StaticSecret};
 use wireguard::{
     runtime::{PeerTunnel, TunnelAction},
     validation::{validate_outbound, OutboundInput, PeerInput},

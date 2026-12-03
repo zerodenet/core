@@ -1,7 +1,7 @@
 //! Endpoint recovery publishes a new generation only after retiring originals.
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use gotatun::x25519::{PublicKey, StaticSecret};
+use wireguard::x25519::{PublicKey, StaticSecret};
 use zero_api::{
     CommandRequest, CommandService, EndpointGetQuery, EndpointPersistence, EndpointRuntimeState,
     EndpointSetStateCommand,

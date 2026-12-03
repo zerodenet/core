@@ -2,7 +2,7 @@
 //! transform chain before entering the original driver's bounded queue.
 mod operation;
 use super::*;
-use gotatun::packet::WgData;
+use crate::engine::WgData;
 pub use operation::OwnedTunnelResult;
 use zero_traits::PacketDeriveError;
 
@@ -151,7 +151,7 @@ impl PeerTunnel {
                 original: Some(packet),
             });
         }
-        let result = self.engine.handle_outgoing_packet(plaintext, None);
+        let result = self.engine.handle_outgoing_packet(plaintext);
         result
             .map(|packet| self.collect_result(TunnResult::WriteToNetwork(packet)))
             .unwrap_or_else(|| Ok(Vec::new()))

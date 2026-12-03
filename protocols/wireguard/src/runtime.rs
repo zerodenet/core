@@ -11,12 +11,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gotatun::noise::index_table::IndexTable;
-use gotatun::noise::rate_limiter::RateLimiter;
-use gotatun::noise::{Tunn, TunnResult};
-use gotatun::packet::{Packet, WgKind};
-use gotatun::tun::MtuWatcher;
-use gotatun::x25519::{PublicKey, StaticSecret};
+use crate::engine::{IndexTable, Packet, RateLimiter, Tunn, TunnResult, WgKind};
+use x25519_dalek::{PublicKey, StaticSecret};
 use zero_traits::PacketBuffer;
 use zeroize::Zeroizing;
 
@@ -220,7 +216,8 @@ impl PeerTunnel {
                 keepalive,
                 index_table,
                 Arc::clone(&rate_limiter),
-            ),
+            )
+            .map_err(|_| TunnelError::Engine)?,
             rate_limiter,
             mtu: usize::from(mtu),
             emitted_data_messages: 0,
@@ -253,7 +250,7 @@ impl PeerTunnel {
         padded.buf_mut().reserve(padded_len);
         padded.buf_mut().extend_from_slice(packet);
         padded.buf_mut().resize(padded_len, 0);
-        let result = self.engine.handle_outgoing_packet(padded, None);
+        let result = self.engine.handle_outgoing_packet(padded);
         result
             .map(|packet| self.collect_result(TunnResult::WriteToNetwork(packet)))
             .unwrap_or_else(|| Ok(Vec::new()))
@@ -322,8 +319,7 @@ impl PeerTunnel {
         };
         let mut actions = self.collect_result(result)?;
         if is_response {
-            let mut mtu = MtuWatcher::new(self.mtu as u16);
-            let queued: Vec<_> = self.engine.get_queued_packets(&mut mtu).collect();
+            let queued = self.engine.drain_queued_packets();
             for (count, packet) in queued.into_iter().enumerate() {
                 if count >= MAX_DRAIN_RESULTS {
                     return Err(TunnelError::DrainLimit);
@@ -357,18 +353,13 @@ impl PeerTunnel {
             }
             TunnResult::WriteToTunnel(packet) if packet.is_empty() => Ok(Vec::new()),
             TunnResult::WriteToTunnel(packet) => {
-                let packet = packet
+                let (packet, source) = packet
                     .try_into_ip()
                     .map_err(|_| TunnelError::InvalidWirePacket)?;
-                let source = packet.source().ok_or(TunnelError::InvalidWirePacket)?;
-                let packet = packet
-                    .try_into_ipvx()
-                    .map_err(|_| TunnelError::InvalidWirePacket)?
-                    .either(
-                        |packet| owned_packet(packet.into_bytes()),
-                        |packet| owned_packet(packet.into_bytes()),
-                    );
-                Ok(vec![TunnelAction::ReceiveIp { packet, source }])
+                Ok(vec![TunnelAction::ReceiveIp {
+                    packet: owned_packet(packet),
+                    source,
+                }])
             }
         }
     }

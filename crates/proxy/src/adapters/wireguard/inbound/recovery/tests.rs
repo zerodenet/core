@@ -1,6 +1,6 @@
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use gotatun::x25519::{PublicKey, StaticSecret};
+use wireguard::x25519::{PublicKey, StaticSecret};
 use zero_config::RuntimeConfig;
 use zero_platform_tokio::contract::component::ResourceDeclaration;
 

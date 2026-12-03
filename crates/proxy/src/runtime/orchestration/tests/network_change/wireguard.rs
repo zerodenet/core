@@ -2,9 +2,9 @@
 async fn wireguard_stale_outer_binding_does_not_stop_the_kernel_during_network_cutover() {
     use crate::runtime::Proxy;
     use base64::{engine::general_purpose::STANDARD, Engine as _};
-    use gotatun::x25519::{PublicKey, StaticSecret};
     use std::time::Duration;
     use tokio::{net::UdpSocket, time::timeout};
+    use wireguard::x25519::{PublicKey, StaticSecret};
     use zero_api::{TrafficDropReason, TrafficGetQuery, TrafficPlane, TrafficScope};
 
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();

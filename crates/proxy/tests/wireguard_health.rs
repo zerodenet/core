@@ -1,7 +1,7 @@
 #![cfg(feature = "wireguard")]
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use gotatun::x25519::{PublicKey, StaticSecret};
+use wireguard::x25519::{PublicKey, StaticSecret};
 use zero_api::{QueryRequest, QueryResponse, QueryService};
 use zero_config::RuntimeConfig;
 use zero_engine::EngineHandle;

@@ -9,4 +9,12 @@ pub mod validation;
 pub mod routing;
 
 #[cfg(feature = "runtime")]
+mod engine;
+
+#[cfg(feature = "runtime")]
 pub mod runtime;
+
+#[cfg(feature = "runtime")]
+pub mod x25519 {
+    pub use x25519_dalek::{PublicKey, StaticSecret};
+}

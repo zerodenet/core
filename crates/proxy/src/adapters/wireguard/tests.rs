@@ -1,5 +1,5 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use gotatun::x25519::{PublicKey, StaticSecret};
+use wireguard::x25519::{PublicKey, StaticSecret};
 use zero_config::OutboundConfig;
 use zero_traits::ProtocolMetadata;
 
@@ -91,7 +91,7 @@ fn wireguard_health_reports_configured_peer_before_device_start() {
     use zero_engine::EngineHandle;
 
     use crate::runtime::{Proxy, ProxyHandle};
-    use gotatun::x25519::{PublicKey, StaticSecret};
+    use wireguard::x25519::{PublicKey, StaticSecret};
     let public_key = STANDARD.encode(PublicKey::from(&StaticSecret::from([2; 32])).as_bytes());
     let config = RuntimeConfig::parse(
         &serde_json::json!({

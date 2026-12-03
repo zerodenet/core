@@ -3,7 +3,6 @@
 use crate::{host, support};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use gotatun::x25519::{PublicKey, StaticSecret};
 use serde_json::{json, Value};
 use std::net::Ipv4Addr;
 use support::{free_port, free_udp_port, spawn_engine, wait_for_listener};
@@ -13,6 +12,7 @@ use tokio::{
     task::JoinSet,
     time::{timeout, Duration},
 };
+use wireguard::x25519::{PublicKey, StaticSecret};
 use zero_api::{CommandRequest, CommandService, EndpointPersistence, EndpointSetStateCommand};
 use zero_config::RuntimeConfig;
 use zero_engine::EngineHandle;

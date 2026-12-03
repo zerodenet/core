@@ -1,8 +1,8 @@
 use super::*;
 use crate::component::catalog::ComponentCatalog;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use gotatun::x25519::{PublicKey, StaticSecret};
 use std::{future::Future, task::Poll};
+use wireguard::x25519::{PublicKey, StaticSecret};
 use zero_platform_tokio::contract::CancellationToken;
 
 fn configuration() -> zero_config::RuntimeConfig {

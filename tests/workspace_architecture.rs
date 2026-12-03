@@ -935,7 +935,6 @@ fn vendor_directory_and_crates_io_patches_are_frozen_to_shrinking_allowlist() {
     // forked dependencies here (especially not to satisfy host close receipts or
     // new protocol integration), and never store first-party crates in `vendor/`.
     const ALLOWED_VENDOR_DIRS: &[&str] = &[
-        "gotatun",
         "h2",
         "openssl-sys-0.9.117-openssl4",
         "quinn",

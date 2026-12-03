@@ -1,10 +1,10 @@
 //! Real established keys; prepared receive has no replay/stats acceptance.
 use super::*;
-fn data(work: &NativeReadGrant, wire: &[u8]) -> gotatun::packet::Packet<gotatun::packet::WgData> {
+fn data(work: &NativeReadGrant, wire: &[u8]) -> crate::engine::WgData {
     let packet = Packet::from_owned_buffer(received(work, wire))
         .unwrap_or_else(|_| panic!("same Root actual native allocation"));
     match packet.try_into_wg().unwrap() {
-        gotatun::packet::WgKind::Data(data) => data,
+        crate::engine::WgKind::Data(data) => data,
         _ => panic!("actual peer returned data"),
     }
 }

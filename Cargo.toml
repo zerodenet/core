@@ -79,7 +79,7 @@ members = [
     "crates/tun",
     "crates/stack",
 ]
-exclude = ["vendor/quinn", "vendor/quinn-proto", "vendor/h2", "vendor/gotatun"]
+exclude = ["vendor/quinn", "vendor/quinn-proto", "vendor/h2"]
 resolver = "2"
 
 [workspace.package]
@@ -171,7 +171,6 @@ tempfile.workspace = true
 zero-platform-tokio = { path = "crates/platform/tokio" }
 
 [patch.crates-io]
-gotatun = { path = "vendor/gotatun" }
 h2 = { path = "vendor/h2" }
 rustls = { path = "vendor/rustls" }
 openssl-sys = { path = "vendor/openssl-sys-0.9.117-openssl4" }

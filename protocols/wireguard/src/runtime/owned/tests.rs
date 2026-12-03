@@ -1,6 +1,6 @@
 use super::*;
+use crate::x25519::{PublicKey, StaticSecret};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use gotatun::x25519::{PublicKey, StaticSecret};
 use std::net::Ipv4Addr;
 use zero_tun::packet_memory::{NativeReadGrant, PacketMemoryLimit, PacketReturnTotals};
 
@@ -270,11 +270,11 @@ fn missing_prepaid_cipher_preserves_same_plaintext_and_first_real_wire_counter()
         .encapsulate_with_session(returned)
         .expect("same original can retry in the actual established session");
     assert_eq!(
-        wire.header.counter.get(),
+        wire.counter(),
         0,
         "admission failure cannot consume a nonce"
     );
-    let wire = wire.into_bytes();
+    let wire = wire.into_packet();
     let actions = client.receive_datagram(source(), wire.as_ref()).unwrap();
     assert!(actions.iter().any(|action| matches!(action,
         TunnelAction::ReceiveIp { packet, .. } if packet.as_ref() == payload.as_slice())));

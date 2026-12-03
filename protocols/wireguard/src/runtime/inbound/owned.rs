@@ -134,17 +134,11 @@ impl InboundDevice {
                     Err(_) => return failed(TunnelError::InvalidWirePacket, None, None, control),
                 }
             }
-            WgKind::HandshakeResp(response) => self
-                .local_indices
-                .get(&response.receiver_idx.get())
-                .copied(),
-            WgKind::CookieReply(cookie) => {
-                self.local_indices.get(&cookie.receiver_idx.get()).copied()
+            WgKind::HandshakeResp(response) => {
+                self.local_indices.get(&response.receiver_idx()).copied()
             }
-            WgKind::Data(data) => self
-                .local_indices
-                .get(&data.header.receiver_idx.get())
-                .copied(),
+            WgKind::CookieReply(cookie) => self.local_indices.get(&cookie.receiver_idx()).copied(),
+            WgKind::Data(data) => self.local_indices.get(&data.receiver_idx()).copied(),
         };
         let initiation = matches!(&packet, WgKind::HandshakeInit(_));
         let candidates = initial

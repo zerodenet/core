@@ -19,7 +19,7 @@ impl PreparedData {
 }
 pub(super) struct PendingData {
     identity: std::sync::Weak<()>,
-    commit: gotatun::noise::PreparedDataCommit,
+    commit: crate::engine::PreparedDataCommit,
 }
 impl PendingData {
     pub(super) fn live(&self) -> bool {
@@ -118,11 +118,8 @@ impl PeerTunnel {
         // These are the same checked IP decoder/truncation steps as the old
         // collect_result. Invalid authenticated IP still consumes replay just
         // as the original protocol did, without any application delivery.
-        let plain = match plain.try_into_ipvx() {
-            Ok(ip) => ip.either(
-                |ip| owned_packet(ip.into_bytes()),
-                |ip| owned_packet(ip.into_bytes()),
-            ),
+        let plain = match plain.try_into_ip() {
+            Ok((ip, _source)) => owned_packet(ip),
             Err(_) => {
                 self.engine
                     .commit_owned_data(commit)

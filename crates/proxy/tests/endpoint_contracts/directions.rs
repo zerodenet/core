@@ -3,7 +3,6 @@
 use crate::{host, support};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use gotatun::x25519::{PublicKey, StaticSecret};
 use serde_json::json;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -16,6 +15,7 @@ use tokio::{
     net::{TcpListener, TcpStream, UdpSocket},
     time::{timeout, Duration},
 };
+use wireguard::x25519::{PublicKey, StaticSecret};
 use zero_api::{
     CommandRequest, CommandService, EndpointDirections, EndpointGetQuery, EndpointPersistence,
     EndpointSetDirectionsCommand, EndpointSetStateCommand, QueryRequest, QueryResponse,
