@@ -37,7 +37,7 @@ pub struct Options {
 }
 
 pub struct PendingH2<B> {
-    receiver: Option<oneshot::Receiver<hyper::client::conn::http2::SendRequest<B>>>,
+    receiver: Option<oneshot::Receiver<super::h2_client::SendRequest<B>>>,
     failure: Arc<Failure>,
     id: TaskId,
     witness: TaskJoinWitness,

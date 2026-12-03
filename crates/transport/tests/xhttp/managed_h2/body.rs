@@ -11,14 +11,15 @@ async fn delegate_rejection_wakes_an_already_pending_response_body_with_the_same
             tokio::runtime::Handle::current(),
             NonZeroUsize::new(1).unwrap(),
         );
-        // ConnTask plus one Pipe/Send. The second original request uses an
-        // actually pending upload body, so Pipe fills the remaining slot and
-        // Send is rejected by the shared active+queued budget.
+        // ConnTask fills the single delegate slot; the first empty GET request
+        // spawns no body pump, while the second POST request with an actually
+        // pending upload body provokes a real executor rejection under the
+        // shared active+queued budget.
         let mut pending = spawn::<Body>(
             carrier,
             &scope.registrar(),
             TaskClass::Auxiliary,
-            options(2, CancellationToken::new()),
+            options(1, CancellationToken::new()),
         )
         .unwrap();
         let server = tokio::spawn(async move {

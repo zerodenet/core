@@ -76,13 +76,9 @@ impl PreparedXhttpTcp {
             TcpVersion::Http1 => PacketMetadataLayout::boxed::<
                 hyper::client::conn::http1::Connection<TokioIo<TcpRelayStream>, Body>,
             >(),
-            TcpVersion::Http2 { .. } => PacketMetadataLayout::boxed::<
-                hyper::client::conn::http2::Connection<
-                    TokioIo<TcpRelayStream>,
-                    Body,
-                    executor::Executor,
-                >,
-            >(),
+            TcpVersion::Http2 { .. } => {
+                PacketMetadataLayout::boxed::<super::super::super::h2_client::Connection>()
+            }
         };
         let driver = memory.reserve(driver_layout).map_err(io::Error::other)?;
         let lease = memory

@@ -85,6 +85,16 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let max_header_bytes = profile.options.server_max_header_bytes;
+    let (stream, half_close) = tokio::select! { biased;
+        _ = cancel.cancelled() => return Ok(()),
+        result = http1::peek_http1_half_close(stream) => match result {
+            Ok(parts) => parts,
+            Err(error) => {
+                tracing::debug!(?error, "scoped XHTTP prefix read failed");
+                return Ok(());
+            }
+        },
+    };
     let policy = http1::ReplyPolicy::default();
     let stream = http1::UploadDrain::new(stream, policy.clone());
     let caller = Caller(executor.caller.clone());
@@ -113,7 +123,7 @@ where
     let mut builder = hyper_util::server::conn::auto::Builder::new(executor.clone());
     builder
         .http1()
-        .half_close(true)
+        .half_close(half_close)
         .max_buf_size((max_header_bytes as usize).max(8192))
         .timer(TokioTimer::new())
         .header_read_timeout(Duration::from_secs(30));

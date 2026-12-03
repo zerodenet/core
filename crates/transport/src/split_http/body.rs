@@ -138,6 +138,7 @@ impl Drop for Body {
 
 pub(super) enum ReceivedBody {
     Http(hyper::body::Incoming),
+    H2(super::h2_client::H2ResponseBody),
     H3(Body),
     OwnedH3(super::xmux::owned::request::PaidResponseBody),
     Guarded(Box<GuardedBody>),
@@ -152,6 +153,9 @@ impl hyper::body::Body for ReceivedBody {
     ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, io::Error>>> {
         match self.get_mut() {
             Self::Http(body) => Pin::new(body)
+                .poll_frame(cx)
+                .map(|frame| frame.map(|f| f.map_err(io::Error::other))),
+            Self::H2(body) => Pin::new(body)
                 .poll_frame(cx)
                 .map(|frame| frame.map(|f| f.map_err(io::Error::other))),
             Self::Guarded(body) => Pin::new(body.as_mut()).poll_frame(cx),

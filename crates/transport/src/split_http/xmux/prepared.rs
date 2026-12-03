@@ -1,8 +1,8 @@
 //! Original HTTP connection futures before selecting a lifecycle executor.
-//! H2 also delegates Task/Pipe/Send futures to the explicit executor, including
+//! H2 also delegates its connection/body futures to the explicit executor, including
 //! during handshake. Returning the outer future does not join those delegates.
-use super::super::{body::Body, client::carrier};
-use hyper_util::rt::{TokioIo, TokioTimer};
+use super::super::{body::Body, client::carrier, h2_client};
+use hyper_util::rt::TokioIo;
 use std::{future::Future, io, pin::Pin, sync::Arc, time::Duration};
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -35,7 +35,11 @@ pub(in crate::split_http) async fn http2<S, E>(
 ) -> io::Result<PreparedConnection>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    E: hyper::rt::bounds::Http2ClientConnExec<Body, TokioIo<S>> + Unpin + Send + Sync + 'static,
+    E: hyper::rt::Executor<Pin<Box<dyn Future<Output = ()> + Send>>>
+        + Clone
+        + Send
+        + Sync
+        + 'static,
 {
     let PreparedH2 { sender, driver } =
         http2_with_body::<S, Body, E>(stream, settings, keepalive, executor, None)
@@ -48,24 +52,28 @@ where
 }
 
 pub(in crate::split_http) struct PreparedH2<B> {
-    pub(in crate::split_http) sender: hyper::client::conn::http2::SendRequest<B>,
-    pub(in crate::split_http) driver: Pin<Box<dyn Future<Output = hyper::Result<()>> + Send>>,
+    pub(in crate::split_http) sender: h2_client::SendRequest<B>,
+    pub(in crate::split_http) driver: Pin<Box<dyn Future<Output = Result<(), h2::Error>> + Send>>,
 }
 
-/// The same original Hyper connection, with the caller's typed request body.
+/// Direct `h2` HTTP/2 connection with explicit executor delegation and caller body type.
 pub(in crate::split_http) async fn http2_with_body<S, B, E>(
     stream: S,
     settings: Option<&[u8]>,
     keepalive: i64,
     executor: E,
     observer: Option<Arc<dyn Fn(h2::Error) + Send + Sync>>,
-) -> hyper::Result<PreparedH2<B>>
+) -> Result<PreparedH2<B>, h2::Error>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     B: hyper::body::Body + Send + Unpin + 'static,
     B::Data: Send,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
-    E: hyper::rt::bounds::Http2ClientConnExec<B, TokioIo<S>> + Unpin + Send + Sync + 'static,
+    E: hyper::rt::Executor<Pin<Box<dyn Future<Output = ()> + Send>>>
+        + Clone
+        + Send
+        + Sync
+        + 'static,
 {
     let period = if keepalive == 0 {
         Some(Duration::from_secs(45))
@@ -74,20 +82,17 @@ where
     } else {
         None
     };
-    let mut builder = hyper::client::conn::http2::Builder::new(executor);
+    let mut builder = h2_client::Builder::new(executor);
     if let Some(observer) = observer {
         builder.connection_error_observer(move |error| observer(error));
     }
     if let Some(settings) = settings {
         builder.peer_application_settings(settings);
     }
-    let (sender, driver) = builder
-        .timer(TokioTimer::new())
+    builder
         .keep_alive_interval(period)
-        .keep_alive_timeout(Duration::from_secs(15))
-        .keep_alive_while_idle(true)
-        .handshake::<_, B>(TokioIo::new(stream))
-        .await?;
+        .keep_alive_timeout(Duration::from_secs(15));
+    let (sender, driver) = builder.handshake::<_, B>(stream).await?;
     Ok(PreparedH2 {
         sender,
         driver: Box::pin(driver),

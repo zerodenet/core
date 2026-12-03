@@ -79,8 +79,15 @@ where
     let (sender, receiver) = mpsc::channel(64);
     let permits = registry.requests.clone();
     let policy = http1::ReplyPolicy::default();
-    let stream = http1::UploadDrain::new(stream, policy.clone());
     let task = tokio::spawn(async move {
+        let (stream, half_close) = match http1::peek_http1_half_close(stream).await {
+            Ok(parts) => parts,
+            Err(error) => {
+                tracing::debug!(?error, "XHTTP HTTP prefix read failed");
+                return;
+            }
+        };
+        let stream = http1::UploadDrain::new(stream, policy.clone());
         let service =
             hyper::service::service_fn(move |mut request: http::Request<hyper::body::Incoming>| {
                 policy.set_packet(false);
@@ -107,7 +114,7 @@ where
         let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
         builder
             .http1()
-            .half_close(true)
+            .half_close(half_close)
             .max_buf_size((max_header_bytes as usize).max(8192))
             .timer(TokioTimer::new())
             .header_read_timeout(Duration::from_secs(30));

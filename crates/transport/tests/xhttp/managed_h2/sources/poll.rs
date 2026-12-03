@@ -122,15 +122,15 @@ async fn actual_hyper_handshake_error_and_original_injected_payload_survive_in_t
         None,
     )
     .await;
-    let hyper = match result {
+    let h2 = match result {
         Err(source) => source,
         Ok(_) => panic!("original preface write must fail"),
     };
     assert!(
         failure.get().is_none(),
-        "only the actual Hyper failure publishes connection failure"
+        "only the actual H2 failure publishes connection failure"
     );
-    let first = failure.connection_error(Stage::Handshake, hyper);
+    let first = failure.connection_error(Stage::Handshake, h2);
     assert!(Arc::ptr_eq(&first, &failure.get().unwrap()));
     let evidence = first
         .source()
@@ -146,17 +146,13 @@ async fn actual_hyper_handshake_error_and_original_injected_payload_survive_in_t
             .unwrap(),
         &payload
     ));
-    let actual = evidence.hyper_source().unwrap();
+    let actual = evidence.h2_source_arc().unwrap();
     let from_chain = evidence
         .source()
         .unwrap()
-        .downcast_ref::<hyper::Error>()
+        .downcast_ref::<h2::Error>()
         .unwrap();
     assert!(std::ptr::eq(actual.as_ref(), from_chain));
-    assert!(
-        evidence.h2_source_arc().is_none(),
-        "no connection task existed to issue the optional h2 observation"
-    );
 }
 
 #[tokio::test]

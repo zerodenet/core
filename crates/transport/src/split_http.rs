@@ -15,6 +15,7 @@ pub use xmux::{
 mod body;
 mod chunked;
 mod client;
+mod h2_client;
 mod http3;
 pub use http3::{accept_xhttp_h3_connection, accept_xhttp_h3_connection_scoped, connect_xhttp_h3};
 mod io;

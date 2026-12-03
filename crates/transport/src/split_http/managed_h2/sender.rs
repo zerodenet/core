@@ -10,19 +10,19 @@ use zero_platform_tokio::contract::{ChannelError, DeliveryState, Reason, Stage};
 
 /// The raw sender cannot escape the shared first-failure observer.
 pub struct Sender<B> {
-    sender: hyper::client::conn::http2::SendRequest<B>,
+    sender: crate::split_http::h2_client::SendRequest<B>,
     failure: Arc<Failure>,
 }
 impl<B> Sender<B> {
     pub(super) fn new(
-        sender: hyper::client::conn::http2::SendRequest<B>,
+        sender: crate::split_http::h2_client::SendRequest<B>,
         failure: Arc<Failure>,
     ) -> Self {
         Self { sender, failure }
     }
     pub async fn ready(&mut self) -> Result<(), Arc<ChannelError>> {
         self.failure
-            .run_hyper(Stage::Handshake, self.sender.ready())
+            .run_h2(Stage::Handshake, self.sender.ready())
             .await
     }
     pub fn failure_evidence(&self) -> &H2ConnectionFailure {
@@ -34,7 +34,9 @@ impl<B> Sender<B> {
         request: http::Request<B>,
     ) -> Result<http::Response<ResponseBody>, Arc<ChannelError>>
     where
-        B: hyper::body::Body + 'static,
+        B: hyper::body::Body + Send + Unpin + 'static,
+        B::Data: Send,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
         if request.method() == http::Method::CONNECT {
             let mut source = self.failure.local(
@@ -50,14 +52,12 @@ impl<B> Sender<B> {
             return Err(source);
         }
         let failure = self.failure.clone();
-        // Construct send_request only after admission, since construction
-        // submits the original request to Hyper before its future is polled.
         if let Some(source) = failure.get() {
             failure.deliver_before_return().await;
             return Err(source);
         }
         let response = failure
-            .run_hyper(Stage::Handshake, self.sender.send_request(request))
+            .run_h2(Stage::Handshake, self.sender.send_request(request))
             .await?;
         Ok(response.map(|body| ResponseBody::new(body, failure)))
     }
@@ -74,7 +74,7 @@ impl<B> Clone for Sender<B> {
 /// Incoming body and failure notifications share the exact connection error Arc.
 /// Each body has its own registered waiter; one AtomicWaker would lose siblings.
 pub struct ResponseBody {
-    body: hyper::body::Incoming,
+    body: crate::split_http::h2_client::H2ResponseBody,
     failure: Arc<Failure>,
     waiting: Pin<Box<dyn Future<Output = Arc<ChannelError>> + Send>>,
     finished: bool,
@@ -83,7 +83,7 @@ impl ResponseBody {
     pub fn failure_evidence(&self) -> &H2ConnectionFailure {
         self.failure.evidence()
     }
-    fn new(body: hyper::body::Incoming, failure: Arc<Failure>) -> Self {
+    fn new(body: crate::split_http::h2_client::H2ResponseBody, failure: Arc<Failure>) -> Self {
         let notified = failure.clone();
         Self {
             body,

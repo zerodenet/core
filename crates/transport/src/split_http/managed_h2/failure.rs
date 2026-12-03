@@ -78,40 +78,29 @@ impl Failure {
         // fatal handshake/outer error or ConnMapErr's connection-level error.
     }
     pub(super) fn observe_h2(&self, original: h2::Error) {
-        let reason = if original.is_io() {
-            Reason::Io
-        } else {
-            Reason::Protocol
-        };
+        let reason = h2_reason(&original);
         self.evidence.record_h2(Arc::new(original));
-        // Only ConnMapErr's connection-level error calls this observer. Normal
+        // Only connection-level H2 failures invoke this observer. Normal
         // RST_STREAM is handled inside h2 and never publishes this failure.
         self.set(self.local(Stage::Receive, reason, self.evidence.clone()));
     }
-    pub(super) fn connection_error(
-        &self,
-        stage: Stage,
-        original: hyper::Error,
-    ) -> Arc<ChannelError> {
-        let reason = hyper_reason(&original);
-        self.evidence.record_hyper(Arc::new(original));
+    pub(super) fn connection_error(&self, stage: Stage, original: h2::Error) -> Arc<ChannelError> {
+        let reason = h2_reason(&original);
+        self.evidence.record_h2(Arc::new(original));
         self.set(self.local(stage, reason, self.evidence.clone()))
     }
-    pub(super) fn request_error(&self, stage: Stage, original: hyper::Error) -> Arc<ChannelError> {
-        let reset = original
-            .source()
-            .and_then(|source| source.downcast_ref::<h2::Error>())
-            .is_some_and(h2::Error::is_reset);
-        let reason = hyper_reason(&original);
+    pub(super) fn request_error(&self, stage: Stage, original: h2::Error) -> Arc<ChannelError> {
+        let reset = original.is_reset();
+        let reason = h2_reason(&original);
         let original = Arc::new(original);
         if let Some(first) = self.get() {
             if !reset {
-                self.evidence.record_hyper(original);
+                self.evidence.record_h2(original);
             }
             return first;
         }
         let evidence = H2ConnectionFailure::default();
-        evidence.record_hyper(original);
+        evidence.record_h2(original);
         let mut error = ChannelError::new(stage, reason, Impact::Session);
         error.component = Some(self.instance.component);
         Arc::new(error.with_source(evidence))
@@ -165,10 +154,10 @@ impl Failure {
         }
         result.map_err(|source| self.local(stage, Reason::Io, source))
     }
-    pub(super) async fn run_hyper<T>(
+    pub(super) async fn run_h2<T>(
         &self,
         stage: Stage,
-        operation: impl Future<Output = hyper::Result<T>>,
+        operation: impl Future<Output = Result<T, h2::Error>>,
     ) -> Result<T, Arc<ChannelError>> {
         let result = tokio::select! {biased;
             source=self.wait()=>{ self.deliver_before_return().await; return Err(source); },
@@ -194,23 +183,12 @@ impl Failure {
     }
 }
 
-fn hyper_reason(source: &hyper::Error) -> Reason {
-    if source.is_timeout() {
-        return Reason::Timeout;
+fn h2_reason(source: &h2::Error) -> Reason {
+    if source.is_io() {
+        Reason::Io
+    } else {
+        Reason::Protocol
     }
-    if let Some(cause) = source.source() {
-        if let Some(h2) = cause.downcast_ref::<h2::Error>() {
-            return if h2.is_io() {
-                Reason::Io
-            } else {
-                Reason::Protocol
-            };
-        }
-        if cause.is::<std::io::Error>() {
-            return Reason::Io;
-        }
-    }
-    Reason::Protocol
 }
 
 /// Preserve every decision field and explicitly expose the same original Arc.

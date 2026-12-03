@@ -13,7 +13,7 @@ use zero_platform_tokio::{
     controlled_carrier::CarrierIo,
 };
 
-type Driver = Pin<Box<dyn Future<Output = hyper::Result<()>> + Send>>;
+type Driver = Pin<Box<dyn Future<Output = Result<(), h2::Error>> + Send>>;
 struct Life {
     inbox: Arc<Inbox>,
     completed: bool,
@@ -40,7 +40,7 @@ pub(super) async fn run<B>(
     io: CarrierIo,
     options: Options,
     failure: Arc<Failure>,
-    handoff: oneshot::Sender<hyper::client::conn::http2::SendRequest<B>>,
+    handoff: oneshot::Sender<crate::split_http::h2_client::SendRequest<B>>,
 ) -> Result<(), ChannelError>
 where
     B: hyper::body::Body + Send + Unpin + 'static,

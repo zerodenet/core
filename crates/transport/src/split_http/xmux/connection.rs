@@ -20,7 +20,7 @@ pub(in crate::split_http) struct DriverLease {
     _driver: Driver,
     // A logical stream still needs its original H2 dispatcher after its XMUX
     // request group rotates. The original lease alone retains no H2 sender.
-    _sender: Option<hyper::client::conn::http2::SendRequest<crate::split_http::body::Body>>,
+    _sender: Option<crate::split_http::h2_client::SendRequest<crate::split_http::body::Body>>,
 }
 enum Driver {
     Legacy(Arc<LegacyDriver>),

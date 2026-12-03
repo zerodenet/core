@@ -90,8 +90,8 @@ async fn completed_h2_dispatcher_releases_wire_delegate_before_original_join() {
                 .body(crate::split_http::body::Body::empty())
                 .unwrap();
             let response = sender.send_request(request).await.unwrap();
-            let crate::split_http::body::ReceivedBody::Http(body) = response.into_body() else {
-                panic!("the actual H2 response must retain its Hyper body");
+            let crate::split_http::body::ReceivedBody::H2(body) = response.into_body() else {
+                panic!("the actual H2 response must retain its H2 body");
             };
             body.collect().await.unwrap();
             observed.wait_for(|pending| *pending).await.unwrap();

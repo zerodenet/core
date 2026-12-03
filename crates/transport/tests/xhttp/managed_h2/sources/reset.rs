@@ -48,30 +48,21 @@ async fn stream_reset_keeps_its_original_hyper_h2_error_and_sibling_succeeds_on_
             .unwrap()
             .downcast_ref::<H2ConnectionFailure>()
             .unwrap();
-        let hyper = local
-            .hyper_source()
-            .expect("the actual typed Hyper request error");
-        let h2 = hyper.source().unwrap().downcast_ref::<h2::Error>().unwrap();
+        let h2 = local
+            .h2_source_arc()
+            .expect("the actual typed H2 request error");
         assert!(h2.is_reset());
         assert_eq!(h2.reason(), Some(h2::Reason::REFUSED_STREAM));
-        assert!(std::ptr::eq(h2, local.h2_source().unwrap()));
+        assert!(std::ptr::eq(h2.as_ref(), local.h2_source().unwrap()));
         assert!(std::ptr::eq(
-            hyper.as_ref(),
-            local
-                .source()
-                .unwrap()
-                .downcast_ref::<hyper::Error>()
-                .unwrap()
+            h2.as_ref(),
+            local.source().unwrap().downcast_ref::<h2::Error>().unwrap()
         ));
         assert!(local.io_source().is_none());
         assert!(pending.failure_evidence().io_source().is_none());
         assert!(
             pending.failure_evidence().h2_source().is_none(),
-            "normal stream reset never invokes the fatal ConnMapErr observer"
-        );
-        assert!(
-            pending.failure_evidence().hyper_source().is_none(),
-            "request-local error is not a whole-carrier failure"
+            "normal stream reset never invokes the fatal connection observer"
         );
         sender.ready().await.unwrap();
         let response = sender.send_request(request(b"")).await.unwrap();

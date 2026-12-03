@@ -6,7 +6,7 @@ pub(in crate::split_http) enum Sender {
     Http3(super::super::http3::client::Sender),
     OwnedHttp3(super::super::xmux::owned::request::Sender),
     Http1(hyper::client::conn::http1::SendRequest<Body>),
-    Http2(hyper::client::conn::http2::SendRequest<Body>),
+    Http2(super::super::h2_client::SendRequest<Body>),
 }
 impl Sender {
     pub(in crate::split_http) fn bind_logical(
@@ -72,7 +72,7 @@ impl Sender {
                 sender
                     .send_request(request)
                     .await
-                    .map(|response| response.map(ReceivedBody::Http))
+                    .map(|response| response.map(ReceivedBody::H2))
                     .map_err(io::Error::other)
             }
         }
@@ -89,12 +89,12 @@ where
 {
     let state = stream.life.clone();
     if h2 {
-        let mut builder = hyper::client::conn::http2::Builder::new(TokioExecutor::new());
+        let mut builder = super::super::h2_client::Builder::new(TokioExecutor::new());
         if let Some(settings) = settings {
             builder.peer_application_settings(settings);
         }
         let (sender, driver) = builder
-            .handshake(TokioIo::new(socket))
+            .handshake::<_, Body>(socket)
             .await
             .map_err(io::Error::other)?;
         stream.tasks.push(

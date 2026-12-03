@@ -13,7 +13,76 @@ use std::{
     },
     task::{Context, Poll},
 };
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+
+pub(super) struct PrefixedStream<S> {
+    inner: S,
+    prefix: Vec<u8>,
+    offset: usize,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.offset < self.prefix.len() {
+            let remaining = &self.prefix[self.offset..];
+            let to_copy = remaining.len().min(buf.remaining());
+            buf.put_slice(&remaining[..to_copy]);
+            self.offset += to_copy;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Peek up to 4 leading bytes to distinguish HTTP/1 `GET ` download connections
+/// (which have no request body and must detect peer read EOF immediately while
+/// idle) from upload/POST or HTTP/2 connections (which keep HTTP/1 half-close).
+pub(super) async fn peek_http1_half_close<S>(mut stream: S) -> io::Result<(PrefixedStream<S>, bool)>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut prefix = Vec::with_capacity(4);
+    let mut buf = [0u8; 4];
+    while prefix.len() < 4 {
+        let remaining = 4 - prefix.len();
+        let n = stream.read(&mut buf[..remaining]).await?;
+        if n == 0 {
+            break;
+        }
+        prefix.extend_from_slice(&buf[..n]);
+    }
+    let half_close = !prefix.starts_with(b"GET ");
+    Ok((
+        PrefixedStream {
+            inner: stream,
+            prefix,
+            offset: 0,
+        },
+        half_close,
+    ))
+}
 
 #[derive(Clone, Default)]
 pub(super) struct ReplyPolicy(Arc<AtomicBool>);

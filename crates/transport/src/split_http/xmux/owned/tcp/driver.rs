@@ -7,18 +7,21 @@ use std::{
 };
 
 type Http1 = hyper::client::conn::http1::Connection<TokioIo<TcpRelayStream>, Body>;
-type Http2 =
-    hyper::client::conn::http2::Connection<TokioIo<TcpRelayStream>, Body, executor::Executor>;
+type Http2 = super::super::super::super::h2_client::Connection;
 
 enum Driver {
     Http1(Box<Http1>),
     Http2(Box<Http2>),
 }
 impl Driver {
-    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<hyper::Result<()>> {
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self {
-            Self::Http1(driver) => Pin::new(&mut **driver).poll(cx),
-            Self::Http2(driver) => Pin::new(&mut **driver).poll(cx),
+            Self::Http1(driver) => Pin::new(&mut **driver)
+                .poll(cx)
+                .map(|result| result.map_err(io::Error::other)),
+            Self::Http2(driver) => Pin::new(&mut **driver)
+                .poll(cx)
+                .map(|result| result.map_err(io::Error::other)),
         }
     }
 }
@@ -55,16 +58,15 @@ pub(super) async fn run(
         }
         TcpVersion::Http2 { keepalive } => {
             let executor = executor::Executor(PacketMetadataArc::downgrade(&state));
-            let mut builder = hyper::client::conn::http2::Builder::new(executor);
+            let mut builder = super::super::super::super::h2_client::Builder::new(executor);
             // Read the authenticated settings from this exact carrier before
-            // moving its IO into Hyper. No extra peer-settings Vec clone.
+            // moving its IO into h2. No extra peer-settings Vec clone.
             if let Some(settings) = io
                 .application_settings()
                 .filter(|settings| settings.protocol == b"h2")
             {
                 builder.peer_application_settings(&settings.peer);
             }
-            builder.timer(hyper_util::rt::TokioTimer::new());
             let period = if keepalive == 0 {
                 Some(std::time::Duration::from_secs(45))
             } else if keepalive > 0 {
@@ -74,14 +76,10 @@ pub(super) async fn run(
             };
             builder
                 .keep_alive_interval(period)
-                .keep_alive_timeout(std::time::Duration::from_secs(15))
-                .keep_alive_while_idle(true);
-            let (sender, driver) = builder
-                .handshake(TokioIo::new(io))
-                .await
-                .map_err(|source| {
-                    failure(Stage::Handshake, Reason::Protocol).with_source(source)
-                })?;
+                .keep_alive_timeout(std::time::Duration::from_secs(15));
+            let (sender, driver) = builder.handshake::<_, Body>(io).await.map_err(|source| {
+                failure(Stage::Handshake, Reason::Protocol).with_source(source)
+            })?;
             (
                 carrier::Sender::Http2(sender),
                 Driver::Http2(Box::new(driver)),
@@ -152,7 +150,7 @@ pub(super) async fn run(
     match result {
         Ok(()) => Ok(()),
         Err(source) => {
-            let source = state.causes.record(1, io::Error::other(source));
+            let source = state.causes.record(1, source);
             Err(failure(Stage::Receive, Reason::Io).with_metadata_source(source))
         }
     }
