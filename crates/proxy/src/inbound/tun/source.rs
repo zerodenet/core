@@ -186,12 +186,16 @@ impl SystemTunSourceOptions {
         &self,
         dns_hijack: bool,
         dns_hijacked_queries: Arc<std::sync::atomic::AtomicU64>,
+        sniff: bool,
+        sniff_override_destination: bool,
     ) -> super::TunIngressOptions {
         super::TunIngressOptions {
             addresses: self.addresses.clone(),
             mtu: self.mtu,
             dns_hijack,
             dns_hijacked_queries,
+            sniff,
+            sniff_override_destination,
             native_io: self.native_io.clone(),
         }
     }

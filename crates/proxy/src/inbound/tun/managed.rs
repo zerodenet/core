@@ -193,7 +193,12 @@ impl Proxy {
                 }
             };
             let dns_hijacked_queries=start.dns_hijacked_queries.clone();
-            let ingress=source.ingress_options(prepared.dns_hijack,dns_hijacked_queries.clone());
+            let (sniff, sniff_override_destination) = start
+                .managed_config
+                .as_ref()
+                .or(config.runtime.tun.as_ref())
+                .map_or((true, true), |tun| (tun.sniff, tun.sniff_override_destination));
+            let ingress=source.ingress_options(prepared.dns_hijack,dns_hijacked_queries.clone(),sniff,sniff_override_destination);
             let runtime=crate::runtime::route_runtime::InboundListenerRuntime::new(
                 crate::runtime::route_runtime::SharedIngressRuntimeServices::new(self.tcp_runtime_services_for_owned_config(&config)?.for_inbound(start.tag.clone())),
                 start.tag.clone(),None,

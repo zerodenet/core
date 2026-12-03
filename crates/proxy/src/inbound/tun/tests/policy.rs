@@ -19,6 +19,8 @@ fn options(addresses: &[(&str, &str)]) -> TunIngressOptions {
         mtu: 1400,
         dns_hijack: true,
         dns_hijacked_queries: Arc::new(AtomicU64::new(0)),
+        sniff: true,
+        sniff_override_destination: true,
         native_io: Arc::new(NoopIoObserver),
     }
 }

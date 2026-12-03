@@ -23,7 +23,7 @@ mod runtime;
 #[cfg(feature = "raw-ip-runtime")]
 pub(crate) use runtime::serve_dns_tcp_owned;
 #[cfg(feature = "raw-ip-runtime")]
-pub(crate) use sniff::sniff_tcp_target;
+pub(crate) use sniff::sniff_tcp_target_with_options;
 #[cfg(feature = "raw-ip-runtime")]
 mod sniff;
 #[cfg(feature = "raw-ip-runtime")]

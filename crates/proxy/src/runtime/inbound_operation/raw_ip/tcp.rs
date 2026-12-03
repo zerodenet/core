@@ -154,15 +154,18 @@ pub(super) async fn accept(
         session.inbound_peer_identity = stream.peer_identity();
         session.transparent_target = true;
         let runtime = runtime_factory.for_connection(Some(source_addr));
-        let sniff = tun.is_some();
+        let sniff_policy = tun
+            .as_ref()
+            .filter(|policy| policy.sniff)
+            .map(|policy| policy.sniff_override_destination);
         let registered = group.spawn_bound(&host, move |binding| async move {
             binding.wait_bound().await.map_err(std::io::Error::other)?;
             let stop = binding.cancellation();
             native.bind_caller(binding).map_err(std::io::Error::other)?;
             let runtime = runtime.with_caller_native(native.registration());
-            let (session, stream) = if sniff {
+            let (session, stream) = if let Some(override_destination) = sniff_policy {
                 tokio::select! { biased;
-                    sniffed = crate::inbound::tun::sniff_tcp_target(session, stream) => sniffed,
+                    sniffed = crate::inbound::tun::sniff_tcp_target_with_options(session, stream, override_destination) => sniffed,
                     _ = stop.cancelled() => return Ok(()),
                 }
             } else {

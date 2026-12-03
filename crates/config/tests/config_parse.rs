@@ -3844,3 +3844,38 @@ fn parses_and_validates_rich_route_conditions() {
         );
     }
 }
+
+#[test]
+fn tun_sniff_options_default_to_enabled_and_can_be_overridden() {
+    let default_cfg = RuntimeConfig::parse(
+        r#"{
+            "runtime": {
+                "tun": { "addr": "10.66.0.1", "auto_route": false, "dns_hijack": false }
+            },
+            "route": { "final": { "type": "direct" } }
+        }"#,
+    )
+    .expect("default tun config");
+    let tun = default_cfg.runtime.tun.expect("tun present");
+    assert!(tun.sniff);
+    assert!(tun.sniff_override_destination);
+
+    let custom_cfg = RuntimeConfig::parse(
+        r#"{
+            "runtime": {
+                "tun": {
+                    "addr": "10.66.0.1",
+                    "auto_route": false,
+                    "dns_hijack": false,
+                    "sniff": false,
+                    "sniff_override_destination": false
+                }
+            },
+            "route": { "final": { "type": "direct" } }
+        }"#,
+    )
+    .expect("custom tun config");
+    let tun = custom_cfg.runtime.tun.expect("tun present");
+    assert!(!tun.sniff);
+    assert!(!tun.sniff_override_destination);
+}

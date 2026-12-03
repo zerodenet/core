@@ -188,6 +188,8 @@ fn configured_tun_fixture() -> (zero_config::TunConfig, TunInfo) {
         dual_stack: false,
         strict_route: true,
         dns_hijack: true,
+        sniff: true,
+        sniff_override_destination: true,
     };
     let route_exclusions = vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))];
     let info = TunInfo {

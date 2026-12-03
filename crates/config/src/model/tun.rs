@@ -40,6 +40,13 @@ pub struct TunConfig {
     pub strict_route: bool,
     #[serde(default = "default_true")]
     pub dns_hijack: bool,
+    /// Enable first-packet protocol and destination sniffing on TUN flows.
+    #[serde(default = "default_true")]
+    pub sniff: bool,
+    /// When sniffing recovers a domain (TLS SNI / HTTP Host), override the
+    /// session target in addition to populating route evaluation metadata.
+    #[serde(default = "default_true")]
+    pub sniff_override_destination: bool,
 }
 
 impl TunConfig {

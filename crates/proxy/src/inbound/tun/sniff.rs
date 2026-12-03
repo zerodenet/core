@@ -12,14 +12,36 @@ mod borrowed;
 #[cfg(all(feature = "udp-runtime", any(test, feature = "raw-ip-runtime")))]
 pub(super) mod udp;
 
-const TARGET_SNIFF_TIMEOUT: Duration = Duration::from_millis(200);
+const WELL_KNOWN_SNIFF_TIMEOUT: Duration = Duration::from_millis(200);
+const ARBITRARY_PORT_SNIFF_TIMEOUT: Duration = Duration::from_millis(50);
 const MAX_TLS_RECORD_LENGTH: usize = 18_432;
 const MAX_CLIENT_HELLO_LENGTH: usize = 65_535;
 const MAX_HTTP_HEADER_LENGTH: usize = 32 * 1024;
+const BITTORRENT_HANDSHAKE_PREFIX: &[u8] = b"\x13BitTorrent protocol";
+const HTTP_METHODS: &[&[u8]] = &[
+    b"GET ",
+    b"POST ",
+    b"PUT ",
+    b"DELETE ",
+    b"HEAD ",
+    b"OPTIONS ",
+    b"PATCH ",
+    b"CONNECT ",
+    b"TRACE ",
+];
 
-pub(crate) async fn sniff_tcp_target<S>(
+#[cfg(test)]
+pub(crate) async fn sniff_tcp_target<S>(session: Session, stream: S) -> (Session, ReplayStream<S>)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    sniff_tcp_target_with_options(session, stream, true).await
+}
+
+pub(crate) async fn sniff_tcp_target_with_options<S>(
     mut session: Session,
     stream: S,
+    override_destination: bool,
 ) -> (Session, ReplayStream<S>)
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -28,44 +50,50 @@ where
         return (session, ReplayStream::new(stream, Vec::new()));
     }
 
-    let protocol = match session.port {
-        443 | 8443 => SniffProtocol::Tls,
-        80 | 8000 | 8080 | 8888 => SniffProtocol::Http,
-        _ => return (session, ReplayStream::new(stream, Vec::new())),
+    let timeout = match session.port {
+        80 | 443 | 8000 | 8080 | 8443 | 8888 => WELL_KNOWN_SNIFF_TIMEOUT,
+        _ => ARBITRARY_PORT_SNIFF_TIMEOUT,
     };
 
     let mut recording = RecordingStream::new(stream);
-    let sniffed = match protocol {
-        SniffProtocol::Tls => {
-            tokio::time::timeout(TARGET_SNIFF_TIMEOUT, peek_tls_target(&mut recording)).await
-        }
-        SniffProtocol::Http => {
-            tokio::time::timeout(TARGET_SNIFF_TIMEOUT, peek_http_target(&mut recording)).await
-        }
-    };
+    let sniffed = tokio::time::timeout(timeout, peek_tcp_target(&mut recording)).await;
     let (stream, prefix) = recording.into_parts();
 
     match sniffed {
-        Ok(Ok(SniffOutcome::Domain { domain, source })) => {
+        Ok(Ok(SniffOutcome::Domain {
+            domain,
+            source,
+            protocol,
+        })) => {
+            session.sniffed_protocol = Some(protocol);
             if let Some(domain) = normalize_sniffed_domain(domain) {
                 tracing::debug!(
                     original_target = ?session.target,
                     sniffed_domain = %domain,
                     source = source.as_str(),
+                    override_destination,
                     "TUN recovered domain from application traffic"
                 );
-                if session.original_target.is_none() {
-                    session.original_target = Some(session.target.clone());
-                }
-                session.direct_target = Some(session.target.clone());
                 if source == TargetHostSource::TlsSni {
                     session.sni = Some(domain.clone());
                 }
-                session.target = Address::Domain(domain);
+                if override_destination {
+                    if session.original_target.is_none() {
+                        session.original_target = Some(session.target.clone());
+                    }
+                    session.direct_target = Some(session.target.clone());
+                    session.target = Address::Domain(domain);
+                } else {
+                    session.route_target = Some(Address::Domain(domain));
+                }
                 session.target_host_source = Some(source);
             }
         }
+        Ok(Ok(SniffOutcome::ProtocolOnly { protocol })) => {
+            session.sniffed_protocol = Some(protocol);
+        }
         Ok(Ok(SniffOutcome::EncryptedClientHello)) => {
+            session.sniffed_protocol = Some("tls");
             tracing::debug!(
                 original_target = ?session.target,
                 "TUN observed ECH and retained deterministic DNS-reverse/IP fallback"
@@ -83,30 +111,109 @@ where
     (session, ReplayStream::new(stream, prefix))
 }
 
-#[derive(Clone, Copy)]
-enum SniffProtocol {
-    Tls,
-    Http,
-}
-
 pub(super) enum SniffOutcome {
     Domain {
         domain: String,
         source: TargetHostSource,
+        protocol: &'static str,
+    },
+    ProtocolOnly {
+        protocol: &'static str,
     },
     EncryptedClientHello,
     None,
 }
 
-async fn peek_tls_target<R>(reader: &mut R) -> io::Result<SniffOutcome>
+async fn peek_tcp_target<R>(reader: &mut R) -> io::Result<SniffOutcome>
 where
     R: AsyncRead + Unpin,
 {
+    let mut initial = [0_u8; 512];
+    let size = reader.read(&mut initial).await?;
+    if size == 0 {
+        return Ok(SniffOutcome::None);
+    }
+    let first = &initial[..size];
+    match first[0] {
+        0x16 => peek_tls_target_from_prefix(reader, first).await,
+        0x13 => peek_bittorrent_from_prefix(reader, first).await,
+        b'S' => peek_ssh_from_prefix(reader, first).await,
+        b'G' | b'P' | b'D' | b'H' | b'O' | b'C' | b'T' => {
+            peek_http_target_from_prefix(reader, first).await
+        }
+        _ => Ok(SniffOutcome::None),
+    }
+}
+
+async fn peek_bittorrent_from_prefix<R>(reader: &mut R, prefix: &[u8]) -> io::Result<SniffOutcome>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut buf = prefix.to_vec();
+    loop {
+        let check_len = buf.len().min(BITTORRENT_HANDSHAKE_PREFIX.len());
+        if buf[..check_len] != BITTORRENT_HANDSHAKE_PREFIX[..check_len] {
+            return Ok(SniffOutcome::None);
+        }
+        if buf.len() >= BITTORRENT_HANDSHAKE_PREFIX.len() {
+            return Ok(SniffOutcome::ProtocolOnly {
+                protocol: "bittorrent",
+            });
+        }
+        let mut chunk = [0_u8; 32];
+        let remaining = BITTORRENT_HANDSHAKE_PREFIX.len() - buf.len();
+        let read = reader.read(&mut chunk[..remaining]).await?;
+        if read == 0 {
+            return Ok(SniffOutcome::None);
+        }
+        buf.extend_from_slice(&chunk[..read]);
+    }
+}
+
+async fn peek_ssh_from_prefix<R>(reader: &mut R, prefix: &[u8]) -> io::Result<SniffOutcome>
+where
+    R: AsyncRead + Unpin,
+{
+    const SSH_PREFIXES: &[&[u8]] = &[b"SSH-2.0-", b"SSH-1.99-"];
+    let mut buf = prefix.to_vec();
+    loop {
+        if SSH_PREFIXES.iter().any(|magic| buf.starts_with(magic)) {
+            return Ok(SniffOutcome::ProtocolOnly { protocol: "ssh" });
+        }
+        let still_possible = SSH_PREFIXES
+            .iter()
+            .any(|magic| buf.len() < magic.len() && magic.starts_with(&buf));
+        if !still_possible {
+            return Ok(SniffOutcome::None);
+        }
+        let mut chunk = [0_u8; 16];
+        let remaining = 9 - buf.len();
+        let read = reader.read(&mut chunk[..remaining]).await?;
+        if read == 0 {
+            return Ok(SniffOutcome::None);
+        }
+        buf.extend_from_slice(&chunk[..read]);
+    }
+}
+
+async fn peek_tls_target_from_prefix<R>(reader: &mut R, prefix: &[u8]) -> io::Result<SniffOutcome>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut buffered = prefix.to_vec();
+    let mut cursor = 0_usize;
     let mut handshake = Vec::new();
     let handshake_length = loop {
-        let mut record_header = [0_u8; 5];
-        reader.read_exact(&mut record_header).await?;
-        if record_header[0] != 0x16 {
+        while buffered.len() - cursor < 5 {
+            let mut chunk = [0_u8; 256];
+            let read = reader.read(&mut chunk).await?;
+            if read == 0 {
+                return Ok(SniffOutcome::None);
+            }
+            buffered.extend_from_slice(&chunk[..read]);
+        }
+        let record_header = &buffered[cursor..cursor + 5];
+        if record_header[0] != 0x16 || record_header[1] != 0x03 || record_header[2] > 0x04 {
             return Ok(SniffOutcome::None);
         }
         let record_length = u16::from_be_bytes([record_header[3], record_header[4]]) as usize;
@@ -116,9 +223,20 @@ where
                 "invalid TLS handshake record length",
             ));
         }
+        cursor += 5;
+
         let previous_length = handshake.len();
         handshake.resize(previous_length + record_length, 0);
-        reader.read_exact(&mut handshake[previous_length..]).await?;
+        let available = buffered.len() - cursor;
+        let copied = available.min(record_length);
+        handshake[previous_length..previous_length + copied]
+            .copy_from_slice(&buffered[cursor..cursor + copied]);
+        cursor += copied;
+        if copied < record_length {
+            reader
+                .read_exact(&mut handshake[previous_length + copied..])
+                .await?;
+        }
 
         if handshake.len() >= 4 {
             if handshake[0] != 0x01 {
@@ -161,12 +279,14 @@ pub(super) fn sniff_tls_handshake(handshake: &[u8]) -> io::Result<SniffOutcome> 
     if parsed.encrypted_client_hello {
         return Ok(SniffOutcome::EncryptedClientHello);
     }
-    Ok(parsed
-        .sni
-        .map_or(SniffOutcome::None, |domain| SniffOutcome::Domain {
+    Ok(match parsed.sni {
+        Some(domain) => SniffOutcome::Domain {
             domain,
             source: TargetHostSource::TlsSni,
-        }))
+            protocol: "tls",
+        },
+        None => SniffOutcome::ProtocolOnly { protocol: "tls" },
+    })
 }
 
 struct ParsedTlsHello {
@@ -224,37 +344,39 @@ fn parse_tls_extensions(extensions: &[u8]) -> ParsedTlsHello {
     }
 }
 
-async fn peek_http_target<R>(reader: &mut R) -> io::Result<SniffOutcome>
+async fn peek_http_target_from_prefix<R>(reader: &mut R, prefix: &[u8]) -> io::Result<SniffOutcome>
 where
     R: AsyncRead + Unpin,
 {
-    let mut headers = Vec::with_capacity(1024);
+    let mut headers = Vec::with_capacity(prefix.len().max(1024));
+    headers.extend_from_slice(prefix);
     let mut chunk = [0_u8; 1024];
     loop {
-        let size = reader.read(&mut chunk).await?;
-        if size == 0 {
-            return Ok(SniffOutcome::None);
-        }
-        headers.extend_from_slice(&chunk[..size]);
         if headers.len() > MAX_HTTP_HEADER_LENGTH {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "HTTP request headers exceed sniffing limit",
             ));
         }
-        if let Some(end) = find_http_header_end(&headers) {
-            return Ok(
-                parse_http_host(&headers[..end]).map_or(SniffOutcome::None, |domain| {
-                    SniffOutcome::Domain {
-                        domain,
-                        source: TargetHostSource::HttpHost,
-                    }
-                }),
-            );
-        }
-        if headers.len() >= 16 && !looks_like_http_request(&headers) {
+        if !could_be_http_method_prefix(&headers) {
             return Ok(SniffOutcome::None);
         }
+        if let Some(end) = find_http_header_end(&headers) {
+            return Ok(match parse_http_request(&headers[..end]) {
+                Some(Some(domain)) => SniffOutcome::Domain {
+                    domain,
+                    source: TargetHostSource::HttpHost,
+                    protocol: "http",
+                },
+                Some(None) => SniffOutcome::ProtocolOnly { protocol: "http" },
+                None => SniffOutcome::None,
+            });
+        }
+        let size = reader.read(&mut chunk).await?;
+        if size == 0 {
+            return Ok(SniffOutcome::None);
+        }
+        headers.extend_from_slice(&chunk[..size]);
     }
 }
 
@@ -265,17 +387,17 @@ fn find_http_header_end(bytes: &[u8]) -> Option<usize> {
         .map(|offset| offset + 4)
 }
 
-fn looks_like_http_request(bytes: &[u8]) -> bool {
-    let Some(space) = bytes.iter().position(|byte| *byte == b' ') else {
-        return false;
-    };
-    space > 0
-        && bytes[..space]
-            .iter()
-            .all(|byte| byte.is_ascii_uppercase() || *byte == b'-')
+fn could_be_http_method_prefix(bytes: &[u8]) -> bool {
+    HTTP_METHODS.iter().any(|method| {
+        if bytes.len() >= method.len() {
+            bytes.starts_with(method)
+        } else {
+            method.starts_with(bytes)
+        }
+    })
 }
 
-fn parse_http_host(headers: &[u8]) -> Option<String> {
+fn parse_http_request(headers: &[u8]) -> Option<Option<String>> {
     let text = std::str::from_utf8(headers).ok()?;
     let mut lines = text.split("\r\n");
     let request_line = lines.next()?;
@@ -296,9 +418,16 @@ fn parse_http_host(headers: &[u8]) -> Option<String> {
         let (name, value) = line.split_once(':')?;
         name.eq_ignore_ascii_case("host").then(|| value.trim())
     });
-    host.or_else(|| absolute_form_authority(target))
-        .and_then(strip_http_port)
-        .map(ToOwned::to_owned)
+    Some(
+        host.or_else(|| absolute_form_authority(target))
+            .and_then(strip_http_port)
+            .map(ToOwned::to_owned),
+    )
+}
+
+#[cfg(test)]
+fn parse_http_host(headers: &[u8]) -> Option<String> {
+    parse_http_request(headers).flatten()
 }
 
 fn absolute_form_authority(target: &str) -> Option<&str> {

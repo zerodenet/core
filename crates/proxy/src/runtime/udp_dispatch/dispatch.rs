@@ -100,6 +100,7 @@ impl UdpDispatch {
         }
         if input.sniffed_host_source == Some(zero_core::TargetHostSource::QuicSni) {
             session.sniffed_sni(true)?;
+            session.sniffed_protocol = Some("quic");
         }
         session.transparent_target = input.transparent_target;
         if let Some(original_target) = input.transparent_original_target {
@@ -107,6 +108,7 @@ impl UdpDispatch {
             session.target_host_source = input.transparent_host_source;
             if input.transparent_host_source == Some(zero_core::TargetHostSource::QuicSni) {
                 session.sniffed_sni(false)?;
+                session.sniffed_protocol = Some("quic");
             }
         }
         if let Some(auth) = input.auth {
