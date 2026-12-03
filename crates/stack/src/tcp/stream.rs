@@ -114,6 +114,9 @@ impl TcpWrite {
                 window: self.receive_buffer.window(),
                 mss: None,
                 window_scale: None,
+                sack_permitted: false,
+                timestamps: self.send_control.outgoing_timestamps(),
+                sack_blocks: &[],
                 payload: &[],
             },
             &self.outbound,
@@ -235,17 +238,25 @@ impl UserTcpStream {
         }
         let (result, reopened) = read.receive_buffer.poll_read(cx, buf, read.mss);
         if reopened {
+            let ack_num = read.rcv_nxt.load(Ordering::Acquire);
+            read.send_control.record_ack_sent(ack_num);
+            let (sack_buf, sack_count) = read
+                .receive_buffer
+                .sack_blocks(ack_num, read.send_control.max_sack_blocks());
             let update = packet::TcpPacketSpec {
                 source: read.src_ip,
                 destination: read.dst_ip,
                 source_port: read.sport,
                 destination_port: read.dport,
                 sequence: read.snd_nxt.load(Ordering::Acquire),
-                acknowledgment: read.rcv_nxt.load(Ordering::Acquire),
+                acknowledgment: ack_num,
                 flags: tcp_flags::ACK,
                 window: read.receive_buffer.window(),
                 mss: None,
                 window_scale: None,
+                sack_permitted: false,
+                timestamps: read.send_control.outgoing_timestamps(),
+                sack_blocks: &sack_buf[..sack_count],
                 payload: &[],
             };
             read.control_packets.try_send_spec(update);
@@ -293,21 +304,30 @@ impl UserTcpStream {
                 return Poll::Pending;
             }
         }
+        let effective_mss = w
+            .mss
+            .min(w.send_control.path_mss())
+            .saturating_sub(w.send_control.option_overhead())
+            .max(1);
         let count = data
             .len()
-            .min(usize::from(w.mss.min(w.send_control.path_mss()).max(1)))
+            .min(usize::from(effective_mss))
             .min(available as usize);
+        let ack_num = w.rcv_nxt.load(Ordering::Acquire);
         let spec = packet::TcpPacketSpec {
             source: w.src_ip,
             destination: w.dst_ip,
             source_port: w.sport,
             destination_port: w.dport,
             sequence: snd_nxt,
-            acknowledgment: w.rcv_nxt.load(Ordering::Acquire),
+            acknowledgment: ack_num,
             flags: tcp_flags::PSH | tcp_flags::ACK,
             window: w.receive_buffer.window(),
             mss: None,
             window_scale: None,
+            sack_permitted: false,
+            timestamps: w.send_control.outgoing_timestamps(),
+            sack_blocks: &[],
             payload: &data[..count],
         };
         let permit = match w.poll_outbound_permit(cx) {
@@ -333,7 +353,9 @@ impl UserTcpStream {
         };
         let sequence_end = snd_nxt.wrapping_add(count as u32);
         w.snd_nxt.store(sequence_end, Ordering::Release);
-        w.send_control.track_segment(sequence_end, packet.clone());
+        w.send_control.record_ack_sent(ack_num);
+        w.send_control
+            .track_segment(snd_nxt, sequence_end, packet.clone());
         w.refresh_persist_packet();
         permit.send_buffer(outgoing);
         Poll::Ready(Ok(count))
@@ -359,6 +381,9 @@ impl Drop for UserTcpStream {
             window: w.receive_buffer.window(),
             mss: None,
             window_scale: None,
+            sack_permitted: false,
+            timestamps: w.send_control.outgoing_timestamps(),
+            sack_blocks: &[],
             payload: &[],
         };
         if w.control_packets.try_send_spec(reset) {
@@ -422,6 +447,9 @@ impl AsyncWrite for UserTcpStream {
             window: w.receive_buffer.window(),
             mss: None,
             window_scale: None,
+            sack_permitted: false,
+            timestamps: w.send_control.outgoing_timestamps(),
+            sack_blocks: &[],
             payload: &[],
         };
         let permit = match w.poll_outbound_permit(cx) {
@@ -447,7 +475,8 @@ impl AsyncWrite for UserTcpStream {
         };
         let sequence_end = snd_nxt.wrapping_add(1);
         w.snd_nxt.store(sequence_end, Ordering::Release);
-        w.send_control.track_segment(sequence_end, packet.clone());
+        w.send_control
+            .track_segment(snd_nxt, sequence_end, packet.clone());
         w.refresh_persist_packet();
         permit.send_buffer(outgoing);
         w.fin_sent.store(true, Ordering::Release);

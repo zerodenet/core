@@ -176,7 +176,9 @@ async fn packet_too_big_reduces_client_tcp_segment_size_for_ipv4_and_ipv6() {
         );
 
         let sent = stream.write(&[0x43; 1_300]).await.unwrap();
-        assert_eq!(sent, path_mtu - 60);
+        // ClientTcpStack <-> UserTcpStack negotiates 12-byte RFC 7323 Timestamps,
+        // so RFC 6691 reduces effective MSS by 12 bytes to stay within `path_mtu`.
+        assert_eq!(sent, path_mtu - 60 - 12);
         let next = next_data_packet(&mut packets).await;
         assert!(next.len() <= path_mtu);
         assert_eq!(packet::parse_tcp(&next).unwrap().payload.len(), sent);

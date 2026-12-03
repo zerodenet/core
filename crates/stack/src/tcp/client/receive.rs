@@ -37,20 +37,28 @@ impl ClientTcpStack {
             return true;
         }
         let peer_window = packet::tcp_window(raw_packet).unwrap_or(0);
+        let opts = packet::tcp_options(raw_packet);
         match conn.state {
             TcpState::SynSent => {
                 let expected_ack = conn.snd_nxt.load(Ordering::Acquire);
                 if !tcp.syn || !tcp.ack_flag || tcp.ack != expected_ack {
                     return true;
                 }
-                conn.rcv_nxt
-                    .store(tcp.seq.wrapping_add(1), Ordering::Release);
-                conn.peer_mss = packet::tcp_mss(raw_packet)
+                let initial_rcv_nxt = tcp.seq.wrapping_add(1);
+                conn.rcv_nxt.store(initial_rcv_nxt, Ordering::Release);
+                conn.peer_mss = opts
+                    .mss
                     .filter(|mss| *mss > 0)
                     .unwrap_or_else(|| default_peer_mss(tcp.src.ip));
-                let peer_ws = packet::tcp_window_scale(raw_packet);
-                conn.send_control
-                    .observe_syn_ack(tcp.ack, peer_window, peer_ws, expected_ack);
+                conn.send_control.observe_syn_ack(
+                    tcp.ack,
+                    peer_window,
+                    opts.window_scale,
+                    opts.sack_permitted,
+                    opts.timestamps,
+                    initial_rcv_nxt,
+                    expected_ack,
+                );
                 conn.state = TcpState::Established;
                 let write = TcpWrite::new(
                     self.outbound.clone(),
@@ -60,33 +68,26 @@ impl ClientTcpStack {
                     conn.peer_mss.min(self.mss),
                 );
                 let stream = UserTcpStream::new(Arc::clone(&conn.receive_buffer), write);
-                let ack = packet::TcpPacketSpec {
-                    source: rev.0,
-                    destination: rev.2,
-                    source_port: rev.1,
-                    destination_port: rev.3,
-                    sequence: expected_ack,
-                    acknowledgment: conn.rcv_nxt.load(Ordering::Acquire),
-                    flags: tcp_flags::ACK,
-                    window: conn.receive_buffer.window(),
-                    mss: None,
-                    window_scale: None,
-                    payload: &[],
-                };
-                self.control_packets
-                    .clone()
-                    .with_observer(conn.observer.clone())
-                    .try_send_spec(ack);
+                self.send_ack(conn, rev);
                 if let Some(waiter) = conn.connect_waiter.take() {
                     let _ = waiter.send(stream);
                 }
             }
             TcpState::Established => {
+                if !conn
+                    .send_control
+                    .validate_and_update_timestamp(tcp.seq, opts.timestamps)
+                {
+                    self.send_ack(conn, rev);
+                    return true;
+                }
                 if tcp.ack_flag {
                     conn.send_control.observe_ack(
                         tcp.ack,
                         peer_window,
                         conn.snd_nxt.load(Ordering::Acquire),
+                        opts.sack_blocks(),
+                        opts.timestamps,
                     );
                 }
                 if tcp.syn {
@@ -107,11 +108,20 @@ impl ClientTcpStack {
                 }
             }
             TcpState::CloseWait => {
+                if !conn
+                    .send_control
+                    .validate_and_update_timestamp(tcp.seq, opts.timestamps)
+                {
+                    self.send_ack(conn, rev);
+                    return true;
+                }
                 if tcp.ack_flag {
                     conn.send_control.observe_ack(
                         tcp.ack,
                         peer_window,
                         conn.snd_nxt.load(Ordering::Acquire),
+                        opts.sack_blocks(),
+                        opts.timestamps,
                     );
                 }
                 if tcp.ack_flag

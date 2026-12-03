@@ -255,6 +255,9 @@ impl ClientTcpStack {
                     window: receive_buffer.syn_window(),
                     mss: Some(self.mss),
                     window_scale: Some(0),
+                    sack_permitted: true,
+                    timestamps: Some((super::retransmission::tcp_timestamp_now(), 0)),
+                    sack_blocks: &[],
                     payload: &[],
                 },
                 &self.outbound,
@@ -288,7 +291,7 @@ impl ClientTcpStack {
             drop(self.remove_connection(&key).await);
             return Err(ClientTcpStackError::OutboundClosed);
         }
-        send_control.track_segment(iss.wrapping_add(1), syn.clone());
+        send_control.track_segment(iss, iss.wrapping_add(1), syn.clone());
         if !self.task_spawner.spawn(run_retransmission_worker(
             Arc::downgrade(&self.connections),
             key,
@@ -507,6 +510,11 @@ impl ClientTcpStack {
     }
 
     fn send_ack(&self, conn: &Conn, rev: ConnKey) {
+        let ack_num = conn.rcv_nxt.load(Ordering::Acquire);
+        conn.send_control.record_ack_sent(ack_num);
+        let (sack_buf, sack_count) = conn
+            .receive_buffer
+            .sack_blocks(ack_num, conn.send_control.max_sack_blocks());
         self.control_packets
             .clone()
             .with_observer(conn.observer.clone())
@@ -516,11 +524,14 @@ impl ClientTcpStack {
                 source_port: rev.1,
                 destination_port: rev.3,
                 sequence: conn.snd_nxt.load(Ordering::Acquire),
-                acknowledgment: conn.rcv_nxt.load(Ordering::Acquire),
+                acknowledgment: ack_num,
                 flags: tcp_flags::ACK,
                 window: conn.receive_buffer.window(),
                 mss: None,
                 window_scale: None,
+                sack_permitted: false,
+                timestamps: conn.send_control.outgoing_timestamps(),
+                sack_blocks: &sack_buf[..sack_count],
                 payload: &[],
             });
     }

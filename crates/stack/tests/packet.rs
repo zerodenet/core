@@ -6,9 +6,10 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use zero_stack::packet::{
-    build_tcp, build_tcp_with_mss, build_tcp_with_options, build_udp, checksum, ip_protocol,
-    parse_tcp, parse_udp, tcp_flags, tcp_mss, tcp_window, tcp_window_scale, IPPROTO_TCP,
-    IPPROTO_UDP,
+    build_tcp, build_tcp_spec, build_tcp_with_mss, build_tcp_with_options, build_udp, checksum,
+    ip_protocol, parse_tcp, parse_udp, tcp_flags, tcp_mss, tcp_options, tcp_sack_permitted,
+    tcp_timestamps, tcp_window, tcp_window_scale, update_tcp_timestamps, TcpPacketSpec,
+    IPPROTO_TCP, IPPROTO_UDP,
 };
 
 #[test]
@@ -305,4 +306,80 @@ fn tcp_window_scale_option_roundtrips_and_clamps_to_rfc7323_max() {
         Some(14),
         "RFC 7323 caps Window Scale shift count at 14"
     );
+}
+
+#[test]
+fn tcp_sack_and_timestamp_options_roundtrip_and_respect_40_byte_budget() {
+    let syn = build_tcp_spec(TcpPacketSpec {
+        source: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+        destination: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+        source_port: 41_100,
+        destination_port: 443,
+        sequence: 1000,
+        acknowledgment: 0,
+        flags: tcp_flags::SYN,
+        window: 65_535,
+        mss: Some(1380),
+        window_scale: Some(3),
+        sack_permitted: true,
+        timestamps: Some((12_345, 0)),
+        sack_blocks: &[],
+        payload: &[],
+    });
+    // 20 IPv4 + 20 TCP base + 20 aligned options (MSS 4 + SACK-Perm 2 + TS 10 + NOP 1 + WS 3).
+    assert_eq!(syn.len(), 60);
+    let opts = tcp_options(&syn);
+    assert_eq!(opts.mss, Some(1380));
+    assert_eq!(opts.window_scale, Some(3));
+    assert!(opts.sack_permitted && tcp_sack_permitted(&syn));
+    assert_eq!(opts.timestamps, Some((12_345, 0)));
+    assert_eq!(tcp_timestamps(&syn), Some((12_345, 0)));
+
+    // With Timestamps (12 bytes), TCP's 40-byte option space fits at most 3 SACK blocks.
+    let four_blocks = [(10, 20), (30, 40), (50, 60), (70, 80)];
+    let mut ack_with_ts = build_tcp_spec(TcpPacketSpec {
+        source: IpAddr::V6(Ipv6Addr::LOCALHOST),
+        destination: IpAddr::V6(Ipv6Addr::LOCALHOST),
+        source_port: 41_101,
+        destination_port: 443,
+        sequence: 2000,
+        acknowledgment: 5,
+        flags: tcp_flags::ACK,
+        window: 8192,
+        mss: None,
+        window_scale: None,
+        sack_permitted: false,
+        timestamps: Some((99_000, 88_000)),
+        sack_blocks: &four_blocks,
+        payload: &[],
+    });
+    assert_eq!(parse_tcp(&ack_with_ts).unwrap().data_off, 60);
+    let opts = tcp_options(&ack_with_ts);
+    assert_eq!(opts.timestamps, Some((99_000, 88_000)));
+    assert_eq!(opts.sack_blocks(), &four_blocks[..3]);
+
+    // In-place timestamp refresh updates TSval/TSecr while keeping checksum valid.
+    assert!(update_tcp_timestamps(&mut ack_with_ts, 99_555, 88_777));
+    assert_eq!(tcp_timestamps(&ack_with_ts), Some((99_555, 88_777)));
+    assert_eq!(tcp_options(&ack_with_ts).sack_blocks(), &four_blocks[..3]);
+
+    // Without Timestamps, all 4 SACK blocks fit (36 option bytes).
+    let ack_no_ts = build_tcp_spec(TcpPacketSpec {
+        source: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+        destination: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+        source_port: 41_102,
+        destination_port: 443,
+        sequence: 2000,
+        acknowledgment: 5,
+        flags: tcp_flags::ACK,
+        window: 8192,
+        mss: None,
+        window_scale: None,
+        sack_permitted: false,
+        timestamps: None,
+        sack_blocks: &four_blocks,
+        payload: &[],
+    });
+    assert_eq!(parse_tcp(&ack_no_ts).unwrap().data_off, 56);
+    assert_eq!(tcp_options(&ack_no_ts).sack_blocks(), &four_blocks);
 }

@@ -11,13 +11,56 @@ pub struct TcpPacketSpec<'a> {
     pub window: u16,
     pub mss: Option<u16>,
     pub window_scale: Option<u8>,
+    pub sack_permitted: bool,
+    pub timestamps: Option<(u32, u32)>,
+    pub sack_blocks: &'a [(u32, u32)],
     pub payload: &'a [u8],
 }
+
+const MAX_TCP_OPTIONS_LEN: usize = 40;
+
+fn align_opt_len(opt_len: &mut usize, target_mod: usize) {
+    while (*opt_len % 4) != target_mod {
+        *opt_len += 1;
+    }
+}
+
 impl TcpPacketSpec<'_> {
+    fn options_len(&self) -> usize {
+        let mut opt_len = 0usize;
+        if self.mss.is_some() {
+            opt_len += 4;
+        }
+        if self.sack_permitted {
+            opt_len += 2;
+        }
+        if self.timestamps.is_some() {
+            align_opt_len(&mut opt_len, 2);
+            opt_len += 10;
+        }
+        if self.window_scale.is_some() {
+            align_opt_len(&mut opt_len, 1);
+            opt_len += 3;
+        }
+        if !self.sack_blocks.is_empty() {
+            let mut candidate = opt_len;
+            align_opt_len(&mut candidate, 2);
+            let remaining = MAX_TCP_OPTIONS_LEN.saturating_sub(candidate);
+            let max_blocks = if remaining >= 10 {
+                (remaining - 2) / 8
+            } else {
+                0
+            };
+            let count = self.sack_blocks.len().min(max_blocks);
+            if count > 0 {
+                opt_len = candidate + 2 + count * 8;
+            }
+        }
+        align_opt_len(&mut opt_len, 0);
+        opt_len
+    }
     fn tcp_header_len(&self) -> usize {
-        20usize
-            + if self.mss.is_some() { 4 } else { 0 }
-            + if self.window_scale.is_some() { 4 } else { 0 }
+        20usize + self.options_len()
     }
     pub fn length(&self) -> Result<usize, PacketDeriveError> {
         let ip = ip_header(self.source, self.destination)?;
@@ -47,20 +90,75 @@ impl TcpPacketSpec<'_> {
         output[offset + 12] = (header / 4) << 4;
         output[offset + 13] = self.flags;
         output[offset + 14..offset + 16].copy_from_slice(&self.window.to_be_bytes());
-        let mut opt_offset = offset + 20;
+        let opt_base = offset + 20;
+        let mut opt_len = 0usize;
         if let Some(mss) = self.mss {
-            output[opt_offset] = 2;
-            output[opt_offset + 1] = 4;
-            output[opt_offset + 2..opt_offset + 4].copy_from_slice(&mss.to_be_bytes());
-            opt_offset += 4;
+            output[opt_base + opt_len] = 2;
+            output[opt_base + opt_len + 1] = 4;
+            output[opt_base + opt_len + 2..opt_base + opt_len + 4]
+                .copy_from_slice(&mss.to_be_bytes());
+            opt_len += 4;
+        }
+        if self.sack_permitted {
+            output[opt_base + opt_len] = 4;
+            output[opt_base + opt_len + 1] = 2;
+            opt_len += 2;
+        }
+        if let Some((tsval, tsecr)) = self.timestamps {
+            while (opt_len % 4) != 2 {
+                output[opt_base + opt_len] = 1;
+                opt_len += 1;
+            }
+            output[opt_base + opt_len] = 8;
+            output[opt_base + opt_len + 1] = 10;
+            output[opt_base + opt_len + 2..opt_base + opt_len + 6]
+                .copy_from_slice(&tsval.to_be_bytes());
+            output[opt_base + opt_len + 6..opt_base + opt_len + 10]
+                .copy_from_slice(&tsecr.to_be_bytes());
+            opt_len += 10;
         }
         if let Some(shift) = self.window_scale {
-            // NOP + Window Scale (RFC 7323 §2.2, shift clamped to 14), 4-byte aligned.
-            output[opt_offset] = 1;
-            output[opt_offset + 1] = 3;
-            output[opt_offset + 2] = 3;
-            output[opt_offset + 3] = shift.min(14);
+            while (opt_len % 4) != 1 {
+                output[opt_base + opt_len] = 1;
+                opt_len += 1;
+            }
+            output[opt_base + opt_len] = 3;
+            output[opt_base + opt_len + 1] = 3;
+            output[opt_base + opt_len + 2] = shift.min(14);
+            opt_len += 3;
         }
+        if !self.sack_blocks.is_empty() {
+            let mut candidate = opt_len;
+            align_opt_len(&mut candidate, 2);
+            let remaining = MAX_TCP_OPTIONS_LEN.saturating_sub(candidate);
+            let max_blocks = if remaining >= 10 {
+                (remaining - 2) / 8
+            } else {
+                0
+            };
+            let count = self.sack_blocks.len().min(max_blocks);
+            if count > 0 {
+                while opt_len < candidate {
+                    output[opt_base + opt_len] = 1;
+                    opt_len += 1;
+                }
+                output[opt_base + opt_len] = 5;
+                output[opt_base + opt_len + 1] = (2 + count * 8) as u8;
+                opt_len += 2;
+                for &(left, right) in &self.sack_blocks[..count] {
+                    output[opt_base + opt_len..opt_base + opt_len + 4]
+                        .copy_from_slice(&left.to_be_bytes());
+                    output[opt_base + opt_len + 4..opt_base + opt_len + 8]
+                        .copy_from_slice(&right.to_be_bytes());
+                    opt_len += 8;
+                }
+            }
+        }
+        while !opt_len.is_multiple_of(4) {
+            output[opt_base + opt_len] = 1;
+            opt_len += 1;
+        }
+        debug_assert_eq!(opt_len + 20, usize::from(header));
         output[offset + usize::from(header)..].copy_from_slice(self.payload);
         let sum = match (self.source, self.destination) {
             (IpAddr::V4(source), IpAddr::V4(destination)) => {

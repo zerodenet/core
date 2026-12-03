@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::task::Waker;
 use std::time::{Duration, Instant};
 
@@ -9,6 +9,18 @@ use tokio::sync::{mpsc, Notify};
 
 use super::{output::CachedPacket, sequence_after, sequence_before};
 use zero_traits::PacketDeriveError;
+
+static TCP_TIMESTAMP_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+pub(super) fn tcp_timestamp_now() -> u32 {
+    let epoch = TCP_TIMESTAMP_EPOCH.get_or_init(Instant::now);
+    // Avoid 0 so a peer echoing our TSval is always distinguishable from TSecr=0.
+    (epoch.elapsed().as_millis() as u32).max(1)
+}
+
+fn ts_before(candidate: u32, reference: u32) -> bool {
+    (candidate.wrapping_sub(reference) as i32) < 0
+}
 
 // This TCP leg only crosses the local TUN device, so its retransmission
 // timers can be substantially tighter than an Internet-facing TCP socket.
@@ -31,6 +43,10 @@ pub(super) struct TcpSendControl {
     snd_una: AtomicU32,
     peer_window: AtomicU32,
     peer_window_scale: AtomicU8,
+    sack_enabled: AtomicBool,
+    timestamps_enabled: AtomicBool,
+    ts_recent: AtomicU32,
+    last_ack_sent: AtomicU32,
     congestion_window: AtomicU32,
     slow_start_threshold: AtomicU32,
     segment_size: u32,
@@ -51,12 +67,14 @@ struct RetransmissionState {
     estimator: RtoEstimator,
     duplicate_acks: u8,
     fast_retransmit_pending: bool,
+    recovery_point: Option<u32>,
     persist_packet: Option<CachedPacket>,
     persist_retry_at: Instant,
     stopped: bool,
 }
 
 struct RetransmissionSegment {
+    sequence_start: u32,
     sequence_end: u32,
     packet: CachedPacket,
     first_sent_at: Instant,
@@ -64,6 +82,8 @@ struct RetransmissionSegment {
     timeout: Duration,
     retransmissions: u8,
     was_retransmitted: bool,
+    sacked: bool,
+    fast_retransmitted: bool,
 }
 
 struct RtoEstimator {
@@ -166,6 +186,10 @@ impl TcpSendControl {
             snd_una: AtomicU32::new(snd_una),
             peer_window: AtomicU32::new(u32::from(peer_window)),
             peer_window_scale: AtomicU8::new(0),
+            sack_enabled: AtomicBool::new(false),
+            timestamps_enabled: AtomicBool::new(false),
+            ts_recent: AtomicU32::new(0),
+            last_ack_sent: AtomicU32::new(0),
             congestion_window: AtomicU32::new(initial_congestion_window),
             slow_start_threshold: AtomicU32::new(u32::MAX),
             segment_size,
@@ -182,6 +206,7 @@ impl TcpSendControl {
                 estimator: RtoEstimator::new(initial_timeout, max_retransmission_timeout),
                 duplicate_acks: 0,
                 fast_retransmit_pending: false,
+                recovery_point: None,
                 persist_packet: None,
                 persist_retry_at: Instant::now() + ZERO_WINDOW_PROBE_INTERVAL,
                 stopped: false,
@@ -195,27 +220,134 @@ impl TcpSendControl {
             .store(shift.min(14), Ordering::Release);
     }
 
+    pub(super) fn enable_sack(&self) {
+        self.sack_enabled.store(true, Ordering::Release);
+    }
+
+    pub(super) fn sack_enabled(&self) -> bool {
+        self.sack_enabled.load(Ordering::Acquire)
+    }
+
+    pub(super) fn enable_timestamps(&self, initial_peer_tsval: u32, initial_rcv_nxt: u32) {
+        self.ts_recent.store(initial_peer_tsval, Ordering::Release);
+        self.last_ack_sent.store(initial_rcv_nxt, Ordering::Release);
+        self.timestamps_enabled.store(true, Ordering::Release);
+    }
+
+    pub(super) fn timestamps_enabled(&self) -> bool {
+        self.timestamps_enabled.load(Ordering::Acquire)
+    }
+
+    /// Bytes reserved by per-segment TCP options (12 bytes for aligned RFC 7323 TSopt).
+    pub(super) fn option_overhead(&self) -> u16 {
+        if self.timestamps_enabled() {
+            12
+        } else {
+            0
+        }
+    }
+
+    /// Maximum SACK blocks that fit in the 40-byte TCP option budget alongside TSopt.
+    pub(super) fn max_sack_blocks(&self) -> usize {
+        if !self.sack_enabled() {
+            0
+        } else if self.timestamps_enabled() {
+            3
+        } else {
+            4
+        }
+    }
+
+    pub(super) fn outgoing_timestamps(&self) -> Option<(u32, u32)> {
+        self.timestamps_enabled()
+            .then(|| (tcp_timestamp_now(), self.ts_recent.load(Ordering::Acquire)))
+    }
+
+    pub(super) fn record_ack_sent(&self, ack: u32) {
+        self.last_ack_sent.store(ack, Ordering::Release);
+    }
+
+    /// RFC 7323 §5.3 PAWS check and §4.3 `TS.Recent` update.
+    /// Returns `false` if the segment fails PAWS and must be dropped with a challenge ACK.
+    pub(super) fn validate_and_update_timestamp(
+        &self,
+        seq: u32,
+        timestamps: Option<(u32, u32)>,
+    ) -> bool {
+        if !self.timestamps_enabled() {
+            return true;
+        }
+        let Some((tsval, _tsecr)) = timestamps else {
+            return true;
+        };
+        let recent = self.ts_recent.load(Ordering::Acquire);
+        if ts_before(tsval, recent) {
+            return false;
+        }
+        // RFC 7323 §4.3: update TS.Recent when SEG.SEQ <= Last.ACK.sent.
+        if !sequence_after(seq, self.last_ack_sent.load(Ordering::Acquire)) {
+            self.ts_recent.store(tsval, Ordering::Release);
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn observe_syn_ack(
         &self,
         acknowledgement: u32,
         raw_window: u16,
         peer_wscale: Option<u8>,
+        peer_sack: bool,
+        peer_timestamps: Option<(u32, u32)>,
+        initial_rcv_nxt: u32,
         snd_nxt: u32,
     ) {
         if let Some(shift) = peer_wscale {
             self.set_peer_window_scale(shift);
         }
+        if peer_sack {
+            self.enable_sack();
+        }
+        if let Some((tsval, _)) = peer_timestamps {
+            self.enable_timestamps(tsval, initial_rcv_nxt);
+        }
         // RFC 7323 §2.2: the window field in SYN and SYN-ACK segments is never scaled.
-        self.observe_ack_with_window(acknowledgement, u32::from(raw_window), snd_nxt);
+        self.observe_ack_with_window(
+            acknowledgement,
+            u32::from(raw_window),
+            snd_nxt,
+            &[],
+            peer_timestamps,
+        );
     }
 
-    pub(super) fn observe_ack(&self, acknowledgement: u32, window: u16, snd_nxt: u32) {
+    pub(super) fn observe_ack(
+        &self,
+        acknowledgement: u32,
+        window: u16,
+        snd_nxt: u32,
+        sack_blocks: &[(u32, u32)],
+        timestamps: Option<(u32, u32)>,
+    ) {
         let shift = u32::from(self.peer_window_scale.load(Ordering::Acquire).min(14));
         let scaled_window = u32::from(window) << shift;
-        self.observe_ack_with_window(acknowledgement, scaled_window, snd_nxt);
+        self.observe_ack_with_window(
+            acknowledgement,
+            scaled_window,
+            snd_nxt,
+            sack_blocks,
+            timestamps,
+        );
     }
 
-    fn observe_ack_with_window(&self, acknowledgement: u32, scaled_window: u32, snd_nxt: u32) {
+    fn observe_ack_with_window(
+        &self,
+        acknowledgement: u32,
+        scaled_window: u32,
+        snd_nxt: u32,
+        sack_blocks: &[(u32, u32)],
+        timestamps: Option<(u32, u32)>,
+    ) {
         let snd_una = self.snd_una.load(Ordering::Acquire);
         let prev_window = self.peer_window.load(Ordering::Acquire);
         if !sequence_before(acknowledgement, snd_una) && !sequence_after(acknowledgement, snd_nxt) {
@@ -224,6 +356,8 @@ impl TcpSendControl {
         } else {
             return;
         }
+
+        let sack_active = self.sack_enabled() && !sack_blocks.is_empty();
 
         if sequence_after(acknowledgement, snd_una) {
             self.grow_congestion_window(acknowledgement.wrapping_sub(snd_una));
@@ -248,40 +382,90 @@ impl TcpSendControl {
                 }
                 retired.push(segment);
             }
-            if let Some(sample) = rtt_sample {
+            if sack_active {
+                apply_sack_blocks(&mut retransmission.segments, sack_blocks);
+            }
+            // RFC 7323 §4.1 RTTM: prefer TSecr sample when Timestamps are negotiated,
+            // which remains valid even across retransmissions (unlike Karn's algorithm).
+            let ts_rtt = self
+                .timestamps_enabled()
+                .then_some(timestamps)
+                .flatten()
+                .and_then(|(_, tsecr)| {
+                    if tsecr == 0 {
+                        return None;
+                    }
+                    let elapsed_ms = tcp_timestamp_now().wrapping_sub(tsecr);
+                    (elapsed_ms <= 60_000).then(|| Duration::from_millis(u64::from(elapsed_ms)))
+                });
+            if let Some(sample) = ts_rtt.or(rtt_sample) {
                 retransmission.estimator.observe(sample);
             }
-            // Forward progress (including partial ACKs) refreshes the next unacknowledged
-            // segment's deadline and clears any pending fast-retransmit trigger.
+            // Forward progress refreshes the next unacknowledged segment's deadline.
             let next_timeout = retransmission.estimator.timeout;
             if let Some(front) = retransmission.segments.front_mut() {
                 front.timeout = next_timeout;
                 front.retry_at = now + next_timeout;
                 front.retransmissions = 0;
             }
-            retransmission.duplicate_acks = 0;
-            retransmission.fast_retransmit_pending = false;
-        } else if acknowledgement == snd_una && scaled_window == prev_window {
-            // RFC 5681 §2: only identical-window ACKs count as duplicate ACKs.
+            // Check whether this ACK exited fast recovery or is a partial ACK during SACK recovery.
+            let still_in_recovery = retransmission
+                .recovery_point
+                .is_some_and(|rp| sequence_before(acknowledgement, rp));
+            if still_in_recovery && self.sack_enabled() {
+                if let Some(target_idx) = next_sack_retransmit_index(
+                    &retransmission.segments,
+                    retransmission.duplicate_acks,
+                    true,
+                ) {
+                    retransmission.fast_retransmit_pending = true;
+                    retransmission.segments[target_idx].retry_at = now;
+                } else {
+                    retransmission.fast_retransmit_pending = false;
+                }
+            } else {
+                retransmission.recovery_point = None;
+                retransmission.duplicate_acks = 0;
+                retransmission.fast_retransmit_pending = false;
+                for seg in &mut retransmission.segments {
+                    seg.fast_retransmitted = false;
+                }
+            }
+        } else if acknowledgement == snd_una && (scaled_window == prev_window || sack_active) {
+            // RFC 5681 §2 + RFC 6675: count identical-window ACKs (and SACK-carrying dupACKs)
+            // as duplicate ACKs, update the SACK scoreboard, and fast-retransmit lost holes.
             let mut retransmission = self
                 .retransmission
                 .lock()
                 .expect("TCP retransmission lock poisoned");
             if !retransmission.segments.is_empty() {
-                retransmission.duplicate_acks = retransmission.duplicate_acks.saturating_add(1);
-                if retransmission.duplicate_acks == 3 {
-                    let outstanding = snd_nxt.wrapping_sub(snd_una);
-                    let threshold = (outstanding / 2).max(self.segment_size.saturating_mul(2));
-                    self.slow_start_threshold
-                        .store(threshold, Ordering::Release);
-                    self.congestion_window.store(
-                        threshold.saturating_add(self.segment_size.saturating_mul(3)),
-                        Ordering::Release,
-                    );
-                    retransmission.fast_retransmit_pending = true;
-                    if let Some(segment) = retransmission.segments.front_mut() {
-                        segment.retry_at = Instant::now();
+                let newly_sacked = if sack_active {
+                    apply_sack_blocks(&mut retransmission.segments, sack_blocks)
+                } else {
+                    false
+                };
+                if scaled_window == prev_window || newly_sacked {
+                    retransmission.duplicate_acks = retransmission.duplicate_acks.saturating_add(1);
+                }
+                let in_recovery = retransmission.recovery_point.is_some();
+                if let Some(target_idx) = next_sack_retransmit_index(
+                    &retransmission.segments,
+                    retransmission.duplicate_acks,
+                    in_recovery,
+                ) {
+                    if !in_recovery {
+                        let outstanding = snd_nxt.wrapping_sub(snd_una);
+                        let threshold = (outstanding / 2).max(self.segment_size.saturating_mul(2));
+                        self.slow_start_threshold
+                            .store(threshold, Ordering::Release);
+                        self.congestion_window.store(
+                            threshold.saturating_add(self.segment_size.saturating_mul(3)),
+                            Ordering::Release,
+                        );
+                        retransmission.recovery_point = Some(snd_nxt);
                     }
+                    retransmission.fast_retransmit_pending = true;
+                    retransmission.segments[target_idx].retry_at = Instant::now();
                 }
             }
         }
@@ -388,7 +572,12 @@ impl TcpSendControl {
         }
     }
 
-    pub(super) fn track_segment(&self, sequence_end: u32, packet: impl Into<CachedPacket>) {
+    pub(super) fn track_segment(
+        &self,
+        sequence_start: u32,
+        sequence_end: u32,
+        packet: impl Into<CachedPacket>,
+    ) {
         let now = Instant::now();
         let mut retransmission = self
             .retransmission
@@ -399,6 +588,7 @@ impl TcpSendControl {
         }
         let timeout = retransmission.estimator.timeout;
         retransmission.segments.push_back(RetransmissionSegment {
+            sequence_start,
             sequence_end,
             packet: packet.into(),
             first_sent_at: now,
@@ -406,6 +596,8 @@ impl TcpSendControl {
             timeout,
             retransmissions: 0,
             was_retransmitted: false,
+            sacked: false,
+            fast_retransmitted: false,
         });
         drop(retransmission);
         self.retransmission_notify.notify_one();
@@ -473,6 +665,19 @@ impl TcpSendControl {
         if retransmission.stopped {
             return RetransmissionWait::Stopped;
         }
+        if retransmission.fast_retransmit_pending && !retransmission.segments.is_empty() {
+            let idx = next_sack_retransmit_index(
+                &retransmission.segments,
+                retransmission.duplicate_acks,
+                retransmission.recovery_point.is_some(),
+            )
+            .unwrap_or(0);
+            return RetransmissionWait::Delay(
+                retransmission.segments[idx]
+                    .retry_at
+                    .saturating_duration_since(now),
+            );
+        }
         match retransmission.segments.front() {
             Some(segment) => {
                 RetransmissionWait::Delay(segment.retry_at.saturating_duration_since(now))
@@ -512,7 +717,7 @@ impl TcpSendControl {
             let Some(packet) = retransmission.persist_packet.clone() else {
                 return RetransmissionResult::Continue;
             };
-            let packet = match packet.outgoing() {
+            let packet = match packet.outgoing_with_timestamps(self.outgoing_timestamps()) {
                 Ok(packet) => packet,
                 Err(PacketDeriveError::Busy) => {
                     retransmission.persist_retry_at = now + OUTBOUND_QUEUE_RETRY_DELAY;
@@ -544,11 +749,23 @@ impl TcpSendControl {
             };
         }
         let is_fast_retransmit = retransmission.fast_retransmit_pending;
+        let target_idx = if is_fast_retransmit {
+            match next_sack_retransmit_index(
+                &retransmission.segments,
+                retransmission.duplicate_acks,
+                retransmission.recovery_point.is_some(),
+            ) {
+                Some(idx) => idx,
+                None => {
+                    retransmission.fast_retransmit_pending = false;
+                    return RetransmissionResult::Continue;
+                }
+            }
+        } else {
+            0
+        };
         {
-            let segment = retransmission
-                .segments
-                .front()
-                .expect("non-empty retransmission queue");
+            let segment = &retransmission.segments[target_idx];
             if segment.retry_at > now {
                 return RetransmissionResult::Continue;
             }
@@ -571,10 +788,13 @@ impl TcpSendControl {
                     .store(self.segment_size, Ordering::Release);
             }
         }
-        let packet = match retransmission.segments[0].packet.outgoing() {
+        let packet = match retransmission.segments[target_idx]
+            .packet
+            .outgoing_with_timestamps(self.outgoing_timestamps())
+        {
             Ok(packet) => packet,
             Err(PacketDeriveError::Busy) => {
-                retransmission.segments[0].retry_at = now + OUTBOUND_QUEUE_RETRY_DELAY;
+                retransmission.segments[target_idx].retry_at = now + OUTBOUND_QUEUE_RETRY_DELAY;
                 return RetransmissionResult::Continue;
             }
             Err(source) => {
@@ -585,12 +805,32 @@ impl TcpSendControl {
         };
         match outbound.try_send_buffer(packet) {
             Ok(()) => {
-                let segment = &mut retransmission.segments[0];
-                segment.was_retransmitted = true;
                 if is_fast_retransmit {
+                    let segment = &mut retransmission.segments[target_idx];
+                    segment.was_retransmitted = true;
+                    segment.fast_retransmitted = true;
                     segment.retry_at = now + segment.timeout;
-                    retransmission.fast_retransmit_pending = false;
+                    let next = next_sack_retransmit_index(
+                        &retransmission.segments,
+                        retransmission.duplicate_acks,
+                        retransmission.recovery_point.is_some(),
+                    );
+                    if let Some(next_idx) = next {
+                        retransmission.segments[next_idx].retry_at = now;
+                        retransmission.fast_retransmit_pending = true;
+                    } else {
+                        retransmission.fast_retransmit_pending = false;
+                    }
                 } else {
+                    // RFC 2018 §5 / RFC 6675 §5.1: RTO clears SACK scoreboard in case
+                    // the peer reneged on SACKed data.
+                    retransmission.recovery_point = None;
+                    for seg in &mut retransmission.segments {
+                        seg.sacked = false;
+                        seg.fast_retransmitted = false;
+                    }
+                    let segment = &mut retransmission.segments[0];
+                    segment.was_retransmitted = true;
                     segment.retransmissions += 1;
                     segment.timeout = clamp_retransmission_timeout(
                         segment.timeout.saturating_mul(2),
@@ -602,7 +842,7 @@ impl TcpSendControl {
             }
             Err(mpsc::error::TrySendError::Full(packet)) => {
                 returned_outputs.push(packet);
-                retransmission.segments[0].retry_at = now + OUTBOUND_QUEUE_RETRY_DELAY;
+                retransmission.segments[target_idx].retry_at = now + OUTBOUND_QUEUE_RETRY_DELAY;
                 RetransmissionResult::Continue
             }
             Err(mpsc::error::TrySendError::Closed(packet)) => {
@@ -653,4 +893,49 @@ impl TcpSendControl {
             .store(SEND_FAILURE_UNREACHABLE, Ordering::Release);
         self.stop();
     }
+}
+
+fn apply_sack_blocks(
+    segments: &mut VecDeque<RetransmissionSegment>,
+    sack_blocks: &[(u32, u32)],
+) -> bool {
+    let mut newly_sacked = false;
+    for seg in segments.iter_mut() {
+        if seg.sacked {
+            continue;
+        }
+        let covered = sack_blocks.iter().any(|&(left, right)| {
+            sequence_after(right, left)
+                && !sequence_before(seg.sequence_start, left)
+                && !sequence_after(seg.sequence_end, right)
+        });
+        if covered {
+            seg.sacked = true;
+            newly_sacked = true;
+        }
+    }
+    newly_sacked
+}
+
+/// RFC 6675 loss detection: return the earliest unsacked, not-yet-fast-retransmitted
+/// segment that qualifies for immediate selective retransmission.
+fn next_sack_retransmit_index(
+    segments: &VecDeque<RetransmissionSegment>,
+    dup_acks: u8,
+    in_recovery: bool,
+) -> Option<usize> {
+    let mut sacked_after = segments.iter().filter(|seg| seg.sacked).count();
+    for (idx, seg) in segments.iter().enumerate() {
+        if seg.sacked {
+            sacked_after = sacked_after.saturating_sub(1);
+            continue;
+        }
+        if seg.fast_retransmitted {
+            continue;
+        }
+        if sacked_after >= 3 || (idx == 0 && dup_acks >= 3) || (in_recovery && sacked_after >= 1) {
+            return Some(idx);
+        }
+    }
+    None
 }

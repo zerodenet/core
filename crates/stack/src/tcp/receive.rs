@@ -29,6 +29,8 @@ struct ReceiveState {
     ooo_ranges: Vec<(usize, usize)>,
     /// Deferred out-of-order FIN offset relative to `rcv_nxt`.
     ooo_fin_offset: Option<usize>,
+    /// Relative start offset of the most recently inserted out-of-order block (RFC 2018 §4).
+    last_ooo_rel: Option<usize>,
     front_offset: usize,
     buffered: usize,
     closed: bool,
@@ -236,6 +238,7 @@ impl TcpReceiveBuffer {
             storage[ring_start..ring_start + first].copy_from_slice(&payload[..first]);
             storage[..payload.len() - first].copy_from_slice(&payload[first..]);
             Self::merge_range(&mut state.ooo_ranges, rel_start, rel_end);
+            state.last_ooo_rel = Some(rel_start);
             return;
         }
         let _ = capacity;
@@ -274,6 +277,7 @@ impl TcpReceiveBuffer {
             }
         }
         state.ooo_chunks.insert(new_start, new_data);
+        state.last_ooo_rel = Some(new_start);
     }
 
     #[cfg(feature = "packet-memory")]
@@ -305,6 +309,7 @@ impl TcpReceiveBuffer {
         capacity: usize,
         initial_adv: usize,
     ) -> usize {
+        state.last_ooo_rel = None;
         let mut total_adv = initial_adv;
         #[cfg(feature = "packet-memory")]
         if state.native.is_some() {
@@ -377,6 +382,7 @@ impl TcpReceiveBuffer {
         state.closed = true;
         state.ooo_chunks.clear();
         state.ooo_fin_offset = None;
+        state.last_ooo_rel = None;
         #[cfg(feature = "packet-memory")]
         state.ooo_ranges.clear();
         let waker = state.reader_waker.take();
@@ -384,6 +390,74 @@ impl TcpReceiveBuffer {
         if let Some(waker) = waker {
             waker.wake();
         }
+    }
+
+    /// Collect up to `max_blocks` (capped at 4) RFC 2018 SACK `(left, right)` sequence
+    /// edges for currently buffered out-of-order segments, placing the most recently
+    /// triggered block first when present.
+    pub(super) fn sack_blocks(&self, rcv_nxt: u32, max_blocks: usize) -> ([(u32, u32); 4], usize) {
+        let mut out = [(0u32, 0u32); 4];
+        let limit = max_blocks.min(4);
+        if limit == 0 {
+            return (out, 0);
+        }
+        let state = self.state.lock().expect("TCP receive buffer lock poisoned");
+        let last_rel = state.last_ooo_rel;
+        let mut count = 0usize;
+        let mut push_block = |s: usize, e: usize| {
+            if count < limit && e > s {
+                out[count] = (
+                    rcv_nxt.wrapping_add(s as u32),
+                    rcv_nxt.wrapping_add(e as u32),
+                );
+                count += 1;
+            }
+        };
+
+        #[cfg(feature = "packet-memory")]
+        if state.native.is_some() {
+            if state.ooo_ranges.is_empty() {
+                return (out, 0);
+            }
+            let primary = last_rel.and_then(|rel| {
+                state
+                    .ooo_ranges
+                    .iter()
+                    .position(|&(s, e)| s <= rel && rel < e)
+            });
+            if let Some(idx) = primary {
+                let (s, e) = state.ooo_ranges[idx];
+                push_block(s, e);
+            }
+            for (idx, &(s, e)) in state.ooo_ranges.iter().enumerate() {
+                if Some(idx) != primary {
+                    push_block(s, e);
+                }
+            }
+            return (out, count);
+        }
+
+        if state.ooo_chunks.is_empty() {
+            return (out, 0);
+        }
+        let primary_key = last_rel.and_then(|rel| {
+            state
+                .ooo_chunks
+                .iter()
+                .find(|(&s, buf)| s <= rel && rel < s + buf.len())
+                .map(|(&s, _)| s)
+        });
+        if let Some(key) = primary_key {
+            if let Some(buf) = state.ooo_chunks.get(&key) {
+                push_block(key, key + buf.len());
+            }
+        }
+        for (&s, buf) in &state.ooo_chunks {
+            if Some(s) != primary_key {
+                push_block(s, s + buf.len());
+            }
+        }
+        (out, count)
     }
 
     /// Unscaled receive window for SYN / SYN-ACK headers (RFC 7323 §2.2).

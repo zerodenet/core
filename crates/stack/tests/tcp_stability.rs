@@ -680,3 +680,428 @@ async fn client_tcp_negotiates_peer_window_scale_for_large_outbound_window() {
     }
     assert_eq!(in_flight, 80 * 1024);
 }
+
+fn client_modern_seg(
+    flags: u8,
+    seq: u32,
+    ack: u32,
+    window: u16,
+    timestamps: Option<(u32, u32)>,
+    sack_blocks: &[(u32, u32)],
+    payload: &[u8],
+) -> Vec<u8> {
+    packet::build_tcp_spec(packet::TcpPacketSpec {
+        source: CLIENT,
+        destination: SERVER,
+        source_port: CLIENT_PORT,
+        destination_port: SERVER_PORT,
+        sequence: seq,
+        acknowledgment: ack,
+        flags,
+        window,
+        mss: None,
+        window_scale: None,
+        sack_permitted: false,
+        timestamps,
+        sack_blocks,
+        payload,
+    })
+}
+
+#[tokio::test]
+async fn receiver_advertises_sack_blocks_with_most_recent_block_first_and_timestamps() {
+    let (tx, mut rx) = mpsc::channel(64);
+    let (tcp, _) = UserNetworkStack::new(tx, 1440).into_parts();
+    let client_isn = 100_000u32;
+
+    let syn = packet::build_tcp_spec(packet::TcpPacketSpec {
+        source: CLIENT,
+        destination: SERVER,
+        source_port: CLIENT_PORT,
+        destination_port: SERVER_PORT,
+        sequence: client_isn,
+        acknowledgment: 0,
+        flags: packet::tcp_flags::SYN,
+        window: 65_535,
+        mss: Some(1380),
+        window_scale: Some(3),
+        sack_permitted: true,
+        timestamps: Some((5_000, 0)),
+        sack_blocks: &[],
+        payload: &[],
+    });
+    tcp.feed(&syn).await;
+    let syn_ack_raw = rx.recv().await.expect("SYN-ACK");
+    let syn_ack = packet::parse_tcp(&syn_ack_raw).unwrap();
+    let syn_ack_opts = packet::tcp_options(&syn_ack_raw);
+    assert!(
+        syn_ack_opts.sack_permitted,
+        "server must echo SACK-Permitted"
+    );
+    let (server_ts0, server_tsecr0) = syn_ack_opts
+        .timestamps
+        .expect("server must echo Timestamps");
+    assert!(server_ts0 > 0);
+    assert_eq!(server_tsecr0, 5_000);
+    let server_nxt = syn_ack.seq.wrapping_add(1);
+    let base = client_isn.wrapping_add(1);
+
+    // Complete handshake.
+    tcp.feed(&client_modern_seg(
+        packet::tcp_flags::ACK,
+        base,
+        server_nxt,
+        8_192,
+        Some((5_010, server_ts0)),
+        &[],
+        &[],
+    ))
+    .await;
+    let (mut stream, _, _) = tcp.accept().await.expect("accepted connection");
+
+    // Feed OOO block A: [base+200 .. base+300]
+    tcp.feed(&client_modern_seg(
+        packet::tcp_flags::ACK,
+        base + 200,
+        server_nxt,
+        8_192,
+        Some((5_020, server_ts0)),
+        &[],
+        &[0xAA; 100],
+    ))
+    .await;
+    let ack1_raw = rx.recv().await.unwrap();
+    let ack1_opts = packet::tcp_options(&ack1_raw);
+    assert_eq!(packet::parse_tcp(&ack1_raw).unwrap().ack, base);
+    assert_eq!(ack1_opts.sack_blocks(), &[(base + 200, base + 300)]);
+    // RFC 7323 §4.3: OOO segment must NOT advance TS.Recent past 5_010.
+    assert_eq!(ack1_opts.timestamps.unwrap().1, 5_010);
+
+    // Feed OOO block B: [base+500 .. base+600] -> RFC 2018 §4 requires block B FIRST!
+    tcp.feed(&client_modern_seg(
+        packet::tcp_flags::ACK,
+        base + 500,
+        server_nxt,
+        8_192,
+        Some((5_030, server_ts0)),
+        &[],
+        &[0xBB; 100],
+    ))
+    .await;
+    let ack2_raw = rx.recv().await.unwrap();
+    let ack2_opts = packet::tcp_options(&ack2_raw);
+    assert_eq!(
+        ack2_opts.sack_blocks(),
+        &[(base + 500, base + 600), (base + 200, base + 300)]
+    );
+
+    // Fill the gaps [0..200] and [300..500] and verify cumulative ACK clears SACK blocks.
+    tcp.feed(&client_modern_seg(
+        packet::tcp_flags::ACK,
+        base,
+        server_nxt,
+        8_192,
+        Some((5_040, server_ts0)),
+        &[],
+        &[0x11; 200],
+    ))
+    .await;
+    let ack3_raw = rx.recv().await.unwrap();
+    assert_eq!(packet::parse_tcp(&ack3_raw).unwrap().ack, base + 300);
+    assert_eq!(
+        packet::tcp_options(&ack3_raw).sack_blocks(),
+        &[(base + 500, base + 600)]
+    );
+    assert_eq!(packet::tcp_options(&ack3_raw).timestamps.unwrap().1, 5_040);
+
+    tcp.feed(&client_modern_seg(
+        packet::tcp_flags::ACK,
+        base + 300,
+        server_nxt,
+        8_192,
+        Some((5_050, server_ts0)),
+        &[],
+        &[0x22; 200],
+    ))
+    .await;
+    let ack4_raw = rx.recv().await.unwrap();
+    assert_eq!(packet::parse_tcp(&ack4_raw).unwrap().ack, base + 600);
+    assert!(packet::tcp_options(&ack4_raw).sack_blocks().is_empty());
+
+    let mut received = vec![0u8; 600];
+    stream.read_exact(&mut received).await.unwrap();
+    assert_eq!(&received[0..200], &[0x11; 200]);
+    assert_eq!(&received[200..300], &[0xAA; 100]);
+    assert_eq!(&received[300..500], &[0x22; 200]);
+    assert_eq!(&received[500..600], &[0xBB; 100]);
+}
+
+#[tokio::test]
+async fn sender_uses_sack_scoreboard_to_retransmit_multiple_holes_skipping_sacked_segments() {
+    let (tx, mut rx) = mpsc::channel(64);
+    let (tcp, _) = UserNetworkStack::new(tx, 1440).into_parts();
+    let client_isn = 110_000u32;
+
+    let syn = packet::build_tcp_spec(packet::TcpPacketSpec {
+        source: CLIENT,
+        destination: SERVER,
+        source_port: CLIENT_PORT,
+        destination_port: SERVER_PORT,
+        sequence: client_isn,
+        acknowledgment: 0,
+        flags: packet::tcp_flags::SYN,
+        window: 65_535,
+        mss: Some(1380),
+        window_scale: Some(2),
+        sack_permitted: true,
+        timestamps: Some((9_000, 0)),
+        sack_blocks: &[],
+        payload: &[],
+    });
+    tcp.feed(&syn).await;
+    let syn_ack_raw = rx.recv().await.unwrap();
+    let syn_ack = packet::parse_tcp(&syn_ack_raw).unwrap();
+    let server_ts0 = packet::tcp_options(&syn_ack_raw).timestamps.unwrap().0;
+    let server_nxt = syn_ack.seq.wrapping_add(1);
+    let client_nxt = client_isn.wrapping_add(1);
+
+    tcp.feed(&client_modern_seg(
+        packet::tcp_flags::ACK,
+        client_nxt,
+        server_nxt,
+        8_192,
+        Some((9_010, server_ts0)),
+        &[],
+        &[],
+    ))
+    .await;
+    let (mut stream, _, _) = tcp.accept().await.unwrap();
+
+    // Server sends 6 segments S0..S5 (100 bytes each).
+    let mut seqs = Vec::new();
+    for idx in 0..6u8 {
+        stream.write_all(&[idx; 100]).await.unwrap();
+        let pkt = rx.recv().await.unwrap();
+        let parsed = packet::parse_tcp(&pkt).unwrap();
+        seqs.push(parsed.seq);
+    }
+    // Simulate S0 (seqs[0]) and S2 (seqs[2]) lost; client received S1, S3, S4, S5.
+    let s1 = (seqs[1], seqs[1] + 100);
+    let s3 = (seqs[3], seqs[3] + 100);
+    let s4 = (seqs[4], seqs[4] + 100);
+    let s5 = (seqs[5], seqs[5] + 100);
+
+    // 3 dupACKs with SACK blocks for S1, S3, S4 -> S0 has 3 SACKed segments above it,
+    // and once recovery starts S2 also has S3..S4 SACKed above it!
+    for (ts, blocks) in [
+        (9_020, vec![s1]),
+        (9_021, vec![s3, s1]),
+        (9_022, vec![(s3.0, s4.1), s1]),
+        (9_023, vec![(s3.0, s5.1), s1]),
+    ] {
+        tcp.feed(&client_modern_seg(
+            packet::tcp_flags::ACK,
+            client_nxt,
+            seqs[0],
+            8_192,
+            Some((ts, server_ts0)),
+            &blocks,
+            &[],
+        ))
+        .await;
+    }
+
+    // Both S0 and S2 must be selectively fast-retransmitted (<100ms, well before 250ms RTO),
+    // and none of S1, S3, S4, S5 may be retransmitted!
+    let mut retransmitted = Vec::new();
+    for _ in 0..2 {
+        let pkt = tokio::time::timeout(Duration::from_millis(120), rx.recv())
+            .await
+            .expect("SACK selective fast retransmit timed out")
+            .expect("outbound open");
+        let parsed = packet::parse_tcp(&pkt).unwrap();
+        assert!(
+            packet::tcp_timestamps(&pkt).is_some(),
+            "retransmitted segment must preserve valid RFC 7323 Timestamps"
+        );
+        retransmitted.push(parsed.seq);
+    }
+    assert_eq!(retransmitted, vec![seqs[0], seqs[2]]);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(60), rx.recv())
+            .await
+            .is_err(),
+        "SACKed segments S1/S3/S4/S5 must not be spuriously retransmitted"
+    );
+}
+
+#[tokio::test]
+async fn paws_drops_stale_timestamp_segment_and_emits_challenge_ack() {
+    let (tx, mut rx) = mpsc::channel(32);
+    let (tcp, _) = UserNetworkStack::new(tx, 1440).into_parts();
+    let client_isn = 120_000u32;
+
+    let syn = packet::build_tcp_spec(packet::TcpPacketSpec {
+        source: CLIENT,
+        destination: SERVER,
+        source_port: CLIENT_PORT,
+        destination_port: SERVER_PORT,
+        sequence: client_isn,
+        acknowledgment: 0,
+        flags: packet::tcp_flags::SYN,
+        window: 65_535,
+        mss: Some(1380),
+        window_scale: None,
+        sack_permitted: false,
+        timestamps: Some((5_000, 0)),
+        sack_blocks: &[],
+        payload: &[],
+    });
+    tcp.feed(&syn).await;
+    let syn_ack_raw = rx.recv().await.unwrap();
+    let syn_ack = packet::parse_tcp(&syn_ack_raw).unwrap();
+    let server_ts0 = packet::tcp_options(&syn_ack_raw).timestamps.unwrap().0;
+    let server_nxt = syn_ack.seq.wrapping_add(1);
+    let base = client_isn.wrapping_add(1);
+
+    tcp.feed(&client_modern_seg(
+        packet::tcp_flags::ACK,
+        base,
+        server_nxt,
+        65_535,
+        Some((5_010, server_ts0)),
+        &[],
+        &[],
+    ))
+    .await;
+    let (mut stream, _, _) = tcp.accept().await.unwrap();
+
+    // Valid segment advances TS.Recent to 5_020.
+    tcp.feed(&client_modern_seg(
+        packet::tcp_flags::PSH | packet::tcp_flags::ACK,
+        base,
+        server_nxt,
+        65_535,
+        Some((5_020, server_ts0)),
+        &[],
+        b"good",
+    ))
+    .await;
+    let ack1 = rx.recv().await.unwrap();
+    assert_eq!(packet::parse_tcp(&ack1).unwrap().ack, base + 4);
+    assert_eq!(packet::tcp_timestamps(&ack1).unwrap().1, 5_020);
+
+    // Stale segment with TSval 5_015 < 5_020 must be dropped by PAWS with challenge ACK.
+    tcp.feed(&client_modern_seg(
+        packet::tcp_flags::PSH | packet::tcp_flags::ACK,
+        base + 4,
+        server_nxt,
+        65_535,
+        Some((5_015, server_ts0)),
+        &[],
+        b"STAL",
+    ))
+    .await;
+    let challenge = rx.recv().await.unwrap();
+    assert_eq!(
+        packet::parse_tcp(&challenge).unwrap().ack,
+        base + 4,
+        "PAWS must not advance rcv_nxt for stale TSval"
+    );
+    assert_eq!(packet::tcp_timestamps(&challenge).unwrap().1, 5_020);
+
+    // Real segment at base+4 with fresh TSval 5_025 is delivered cleanly.
+    tcp.feed(&client_modern_seg(
+        packet::tcp_flags::PSH | packet::tcp_flags::ACK,
+        base + 4,
+        server_nxt,
+        65_535,
+        Some((5_025, server_ts0)),
+        &[],
+        b"next",
+    ))
+    .await;
+    let ack2 = rx.recv().await.unwrap();
+    assert_eq!(packet::parse_tcp(&ack2).unwrap().ack, base + 8);
+
+    let mut received = [0u8; 8];
+    stream.read_exact(&mut received).await.unwrap();
+    assert_eq!(&received, b"goodnext");
+}
+
+#[tokio::test]
+async fn client_tcp_advertises_and_negotiates_sack_and_timestamps() {
+    let (tx, mut rx) = mpsc::channel(64);
+    let client = Arc::new(ClientTcpStack::new(vec![CLIENT], tx, 1440).unwrap());
+
+    let connecting = {
+        let client = client.clone();
+        tokio::spawn(async move {
+            client
+                .connect(CLIENT, SocketAddr::new(SERVER, SERVER_PORT))
+                .await
+        })
+    };
+    let syn_raw = rx.recv().await.unwrap();
+    let syn = packet::parse_tcp(&syn_raw).unwrap();
+    let syn_opts = packet::tcp_options(&syn_raw);
+    assert!(
+        syn_opts.sack_permitted,
+        "ClientTcpStack SYN must advertise SACK-Permitted"
+    );
+    assert_eq!(syn_opts.window_scale, Some(0));
+    let (client_ts0, client_tsecr0) = syn_opts
+        .timestamps
+        .expect("ClientTcpStack SYN must advertise Timestamps");
+    assert!(client_ts0 > 0);
+    assert_eq!(client_tsecr0, 0);
+    let local_port = syn.src.port;
+    let client_nxt = syn.seq.wrapping_add(1);
+
+    // Server echoes SACK-Permitted + Timestamps.
+    let syn_ack = packet::build_tcp_spec(packet::TcpPacketSpec {
+        source: SERVER,
+        destination: CLIENT,
+        source_port: SERVER_PORT,
+        destination_port: local_port,
+        sequence: 80_000,
+        acknowledgment: client_nxt,
+        flags: packet::tcp_flags::SYN | packet::tcp_flags::ACK,
+        window: 65_535,
+        mss: Some(1380),
+        window_scale: Some(4),
+        sack_permitted: true,
+        timestamps: Some((77_000, client_ts0)),
+        sack_blocks: &[],
+        payload: &[],
+    });
+    client.feed(&syn_ack).await;
+    let _stream = connecting.await.unwrap().unwrap();
+    let hs_ack = rx.recv().await.unwrap();
+    assert_eq!(packet::tcp_timestamps(&hs_ack).unwrap().1, 77_000);
+
+    // Server sends an out-of-order segment -> ClientTcpStack dupACK must carry SACK block.
+    let ooo = packet::build_tcp_spec(packet::TcpPacketSpec {
+        source: SERVER,
+        destination: CLIENT,
+        source_port: SERVER_PORT,
+        destination_port: local_port,
+        sequence: 80_101,
+        acknowledgment: client_nxt,
+        flags: packet::tcp_flags::ACK,
+        window: 4096,
+        mss: None,
+        window_scale: None,
+        sack_permitted: false,
+        timestamps: Some((77_010, client_ts0)),
+        sack_blocks: &[],
+        payload: b"outoforder",
+    });
+    client.feed(&ooo).await;
+    let dup_ack = rx.recv().await.unwrap();
+    assert_eq!(packet::parse_tcp(&dup_ack).unwrap().ack, 80_001);
+    assert_eq!(
+        packet::tcp_options(&dup_ack).sack_blocks(),
+        &[(80_101, 80_111)]
+    );
+}

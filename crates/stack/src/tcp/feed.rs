@@ -14,6 +14,31 @@ use super::{
 };
 
 impl UserTcpStack {
+    fn send_conn_ack(&self, conn: &Conn, rev: super::ConnKey) {
+        let ack_num = conn.rcv_nxt.load(Ordering::Acquire);
+        conn.send_control.record_ack_sent(ack_num);
+        let (sack_buf, sack_count) = conn
+            .receive_buffer
+            .sack_blocks(ack_num, conn.send_control.max_sack_blocks());
+        let ack = packet::TcpPacketSpec {
+            source: rev.0,
+            destination: rev.2,
+            source_port: rev.1,
+            destination_port: rev.3,
+            sequence: conn.snd_nxt.load(Ordering::Acquire),
+            acknowledgment: ack_num,
+            flags: tcp_flags::ACK,
+            window: conn.receive_buffer.window(),
+            mss: None,
+            window_scale: None,
+            sack_permitted: false,
+            timestamps: conn.send_control.outgoing_timestamps(),
+            sack_blocks: &sack_buf[..sack_count],
+            payload: &[],
+        };
+        self.send_response(ack);
+    }
+
     /// Feed authenticated IP input with protocol-neutral peer provenance.
     pub async fn feed_with_peer(&self, packet: &[u8], peer_identity: Option<Arc<str>>) {
         if !self.control_packets.ensure_worker() {
@@ -27,8 +52,7 @@ impl UserTcpStack {
             None => return,
         };
         let tcp_window = packet::tcp_window(packet).unwrap_or(0);
-        let advertised_mss = packet::tcp_mss(packet);
-        let advertised_ws = packet::tcp_window_scale(packet);
+        let opts = packet::tcp_options(packet);
         let key = key_from_parsed(&tcp);
         let rev = key_reversed(&key);
 
@@ -55,20 +79,7 @@ impl UserTcpStack {
                     conns.remove(&key);
                 } else if conn.state == TcpState::Established {
                     // Challenge ACK for out-of-window RST without killing the live flow.
-                    let ack = packet::TcpPacketSpec {
-                        source: rev.0,
-                        destination: rev.2,
-                        source_port: rev.1,
-                        destination_port: rev.3,
-                        sequence: conn.snd_nxt.load(Ordering::Acquire),
-                        acknowledgment: conn.rcv_nxt.load(Ordering::Acquire),
-                        flags: tcp_flags::ACK,
-                        window: conn.receive_buffer.window(),
-                        mss: None,
-                        window_scale: None,
-                        payload: &[],
-                    };
-                    self.send_response(ack);
+                    self.send_conn_ack(conn, rev);
                 }
             }
             return;
@@ -115,8 +126,20 @@ impl UserTcpStack {
                     {
                         return;
                     }
-                    conn.send_control
-                        .observe_ack(tcp.ack, tcp_window, expected_ack);
+                    if !conn
+                        .send_control
+                        .validate_and_update_timestamp(tcp.seq, opts.timestamps)
+                    {
+                        self.send_conn_ack(conn, rev);
+                        return;
+                    }
+                    conn.send_control.observe_ack(
+                        tcp.ack,
+                        tcp_window,
+                        expected_ack,
+                        opts.sack_blocks(),
+                        opts.timestamps,
+                    );
                     conn.state = TcpState::Established;
                     tracing::trace!(?key, "user TCP handshake established");
 
@@ -148,47 +171,30 @@ impl UserTcpStack {
 
                     let (needs_ack, _) = accept_client_segment(conn, &tcp);
                     if needs_ack {
-                        let ack = packet::TcpPacketSpec {
-                            source: rev.0,
-                            destination: rev.2,
-                            source_port: rev.1,
-                            destination_port: rev.3,
-                            sequence: conn.snd_nxt.load(Ordering::Acquire),
-                            acknowledgment: conn.rcv_nxt.load(Ordering::Acquire),
-                            flags: tcp_flags::ACK,
-                            window: conn.receive_buffer.window(),
-                            mss: None,
-                            window_scale: None,
-                            payload: &[],
-                        };
-                        self.send_response(ack);
+                        self.send_conn_ack(conn, rev);
                     }
                 }
                 TcpState::Established => {
+                    if !conn
+                        .send_control
+                        .validate_and_update_timestamp(tcp.seq, opts.timestamps)
+                    {
+                        self.send_conn_ack(conn, rev);
+                        return;
+                    }
                     if tcp.ack_flag {
                         conn.send_control.observe_ack(
                             tcp.ack,
                             tcp_window,
                             conn.snd_nxt.load(Ordering::Acquire),
+                            opts.sack_blocks(),
+                            opts.timestamps,
                         );
                     }
                     let (needs_ack, accepted_fin) = accept_client_segment(conn, &tcp);
 
                     if needs_ack {
-                        let ack = packet::TcpPacketSpec {
-                            source: rev.0,
-                            destination: rev.2,
-                            source_port: rev.1,
-                            destination_port: rev.3,
-                            sequence: conn.snd_nxt.load(Ordering::Acquire),
-                            acknowledgment: conn.rcv_nxt.load(Ordering::Acquire),
-                            flags: tcp_flags::ACK,
-                            window: conn.receive_buffer.window(),
-                            mss: None,
-                            window_scale: None,
-                            payload: &[],
-                        };
-                        self.send_response(ack);
+                        self.send_conn_ack(conn, rev);
                     }
                     if accepted_fin
                         && conn.fin_sent.load(Ordering::Acquire)
@@ -200,11 +206,20 @@ impl UserTcpStack {
                     }
                 }
                 TcpState::CloseWait => {
+                    if !conn
+                        .send_control
+                        .validate_and_update_timestamp(tcp.seq, opts.timestamps)
+                    {
+                        self.send_conn_ack(conn, rev);
+                        return;
+                    }
                     if tcp.ack_flag {
                         conn.send_control.observe_ack(
                             tcp.ack,
                             tcp_window,
                             conn.snd_nxt.load(Ordering::Acquire),
+                            opts.sack_blocks(),
+                            opts.timestamps,
                         );
                     }
                     if tcp.ack_flag
@@ -217,20 +232,7 @@ impl UserTcpStack {
                     }
                     // Waiting for proxy to finish.  ACK any retransmitted FINs.
                     if tcp.fin {
-                        let fin_ack = packet::TcpPacketSpec {
-                            source: rev.0,
-                            destination: rev.2,
-                            source_port: rev.1,
-                            destination_port: rev.3,
-                            sequence: conn.snd_nxt.load(Ordering::Acquire),
-                            acknowledgment: conn.rcv_nxt.load(Ordering::Acquire),
-                            flags: tcp_flags::ACK,
-                            window: conn.receive_buffer.window(),
-                            mss: None,
-                            window_scale: None,
-                            payload: &[],
-                        };
-                        self.send_response(fin_ack);
+                        self.send_conn_ack(conn, rev);
                     }
                 }
             }
@@ -264,6 +266,9 @@ impl UserTcpStack {
                 window: 0,
                 mss: None,
                 window_scale: None,
+                sack_permitted: false,
+                timestamps: None,
+                sack_blocks: &[],
                 payload: &[],
             });
             return;
@@ -274,14 +279,15 @@ impl UserTcpStack {
         let iss = next_iss();
         let initial_rcv_nxt = tcp.seq.wrapping_add(1);
         let snd_nxt = Arc::new(AtomicU32::new(iss.wrapping_add(1)));
-        let peer_mss = advertised_mss
+        let peer_mss = opts
+            .mss
             .filter(|mss| *mss > 0)
             .unwrap_or_else(|| default_peer_mss(tcp.src.ip));
         let effective_mss = peer_mss.min(self.mss);
         let send_control = Arc::new(TcpSendControl::new(iss, tcp_window, effective_mss));
         let rcv_nxt = Arc::new(AtomicU32::new(initial_rcv_nxt));
         let fin_sent = Arc::new(AtomicBool::new(false));
-        let (receive_buffer, reply_ws) = if let Some(client_ws) = advertised_ws {
+        let (receive_buffer, reply_ws) = if let Some(client_ws) = opts.window_scale {
             send_control.set_peer_window_scale(client_ws);
             (
                 Arc::new(TcpReceiveBuffer::new_scaled(
@@ -296,8 +302,14 @@ impl UserTcpStack {
                 None,
             )
         };
+        if opts.sack_permitted {
+            send_control.enable_sack();
+        }
+        if let Some((peer_tsval, _)) = opts.timestamps {
+            send_control.enable_timestamps(peer_tsval, initial_rcv_nxt);
+        }
 
-        // SYN-ACK with MSS (and RFC 7323 Window Scale when offered by client).
+        // SYN-ACK with MSS and negotiated RFC 2018 SACK / RFC 7323 WS & Timestamps.
         let syn_ack = match output::CachedPacket::build(
             packet::TcpPacketSpec {
                 source: rev.0,
@@ -310,6 +322,9 @@ impl UserTcpStack {
                 window: receive_buffer.syn_window(),
                 mss: Some(self.mss),
                 window_scale: reply_ws,
+                sack_permitted: opts.sack_permitted,
+                timestamps: send_control.outgoing_timestamps(),
+                sack_blocks: &[],
                 payload: &[],
             },
             &self.outbound,
@@ -340,7 +355,7 @@ impl UserTcpStack {
                 observer: None,
             },
         );
-        send_control.track_segment(iss.wrapping_add(1), syn_ack.clone());
+        send_control.track_segment(iss, iss.wrapping_add(1), syn_ack.clone());
         if !self.task_spawner.spawn(run_retransmission_worker(
             Arc::downgrade(&self.connections),
             key,

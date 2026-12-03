@@ -150,31 +150,115 @@ pub fn tcp_window(packet: &[u8]) -> Option<u16> {
     ]))
 }
 
-/// Return the MSS advertised in a TCP packet, when present.
-pub fn tcp_mss(packet: &[u8]) -> Option<u16> {
-    let transport = transport_header(packet)?;
+/// Parsed TCP header options (single-pass, zero heap allocation).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TcpOptions {
+    pub mss: Option<u16>,
+    pub window_scale: Option<u8>,
+    pub sack_permitted: bool,
+    pub timestamps: Option<(u32, u32)>,
+    sack_blocks: [(u32, u32); 4],
+    sack_block_count: usize,
+}
+
+impl TcpOptions {
+    /// Selective Acknowledgement `(left_edge, right_edge)` blocks (RFC 2018), up to 4.
+    pub fn sack_blocks(&self) -> &[(u32, u32)] {
+        &self.sack_blocks[..self.sack_block_count]
+    }
+}
+
+/// Parse MSS, Window Scale, SACK-Permitted, SACK blocks, and Timestamps from a
+/// complete IP + TCP packet in a single zero-allocation pass.
+pub fn tcp_options(packet: &[u8]) -> TcpOptions {
+    let Some(transport) = transport_header(packet) else {
+        return TcpOptions::default();
+    };
     if transport.protocol != IPPROTO_TCP || transport.end < transport.offset + 20 {
-        return None;
+        return TcpOptions::default();
     }
     let data_offset = usize::from((packet[transport.offset + 12] >> 4) & 0x0f) * 4;
-    if data_offset < 20 || transport.offset + data_offset > transport.end {
-        return None;
+    if data_offset <= 20 || transport.offset + data_offset > transport.end {
+        return TcpOptions::default();
     }
-    parse_tcp_mss(&packet[transport.offset + 20..transport.offset + data_offset])
+    parse_tcp_options(&packet[transport.offset + 20..transport.offset + data_offset])
+}
+
+/// Return the MSS advertised in a TCP packet, when present.
+pub fn tcp_mss(packet: &[u8]) -> Option<u16> {
+    tcp_options(packet).mss
 }
 
 /// Return the RFC 7323 Window Scale shift count (clamped to 14) from a TCP
 /// packet's options, when present.
 pub fn tcp_window_scale(packet: &[u8]) -> Option<u8> {
-    let transport = transport_header(packet)?;
+    tcp_options(packet).window_scale
+}
+
+/// Return whether RFC 2018 SACK-Permitted is advertised in a TCP packet.
+pub fn tcp_sack_permitted(packet: &[u8]) -> bool {
+    tcp_options(packet).sack_permitted
+}
+
+/// Return the RFC 7323 `(TSval, TSecr)` timestamps from a TCP packet, when present.
+pub fn tcp_timestamps(packet: &[u8]) -> Option<(u32, u32)> {
+    tcp_options(packet).timestamps
+}
+
+/// Refresh an existing RFC 7323 Timestamp option `(TSval, TSecr)` in place on a
+/// mutable IP + TCP packet and recompute its TCP checksum.
+pub fn update_tcp_timestamps(packet: &mut [u8], tsval: u32, tsecr: u32) -> bool {
+    let Some(transport) = transport_header(packet) else {
+        return false;
+    };
     if transport.protocol != IPPROTO_TCP || transport.end < transport.offset + 20 {
-        return None;
+        return false;
     }
     let data_offset = usize::from((packet[transport.offset + 12] >> 4) & 0x0f) * 4;
-    if data_offset < 20 || transport.offset + data_offset > transport.end {
-        return None;
+    if data_offset <= 20 || transport.offset + data_offset > transport.end {
+        return false;
     }
-    parse_tcp_window_scale(&packet[transport.offset + 20..transport.offset + data_offset])
+    let opt_start = transport.offset + 20;
+    let opt_end = transport.offset + data_offset;
+    let mut pos = opt_start;
+    let mut updated = false;
+    while pos < opt_end {
+        match packet[pos] {
+            0 => break,
+            1 => pos += 1,
+            8 if pos + 10 <= opt_end && packet[pos + 1] == 10 => {
+                packet[pos + 2..pos + 6].copy_from_slice(&tsval.to_be_bytes());
+                packet[pos + 6..pos + 10].copy_from_slice(&tsecr.to_be_bytes());
+                updated = true;
+                break;
+            }
+            _ if pos + 2 <= opt_end => {
+                let len = packet[pos + 1] as usize;
+                if len < 2 || pos + len > opt_end {
+                    break;
+                }
+                pos += len;
+            }
+            _ => break,
+        }
+    }
+    if !updated {
+        return false;
+    }
+    let tcp_offset = transport.offset;
+    let tcp_end = transport.end;
+    packet[tcp_offset + 16..tcp_offset + 18].fill(0);
+    let sum = match (transport.src, transport.dst) {
+        (IpAddr::V4(src), IpAddr::V4(dst)) => {
+            tcp_checksum_v4(&src, &dst, &packet[tcp_offset..tcp_end])
+        }
+        (IpAddr::V6(src), IpAddr::V6(dst)) => {
+            tcp_checksum_v6(&src, &dst, &packet[tcp_offset..tcp_end])
+        }
+        _ => return false,
+    };
+    packet[tcp_offset + 16..tcp_offset + 18].copy_from_slice(&sum.to_be_bytes());
+    true
 }
 
 /// Parse an IPv4/IPv6 + TCP packet.
@@ -219,39 +303,73 @@ pub fn parse_tcp(packet: &[u8]) -> Option<ParsedTcp<'_>> {
     })
 }
 
-fn parse_tcp_mss(options: &[u8]) -> Option<u16> {
+fn parse_tcp_options(options: &[u8]) -> TcpOptions {
+    let mut parsed = TcpOptions::default();
     let mut offset = 0;
     while offset < options.len() {
         match options[offset] {
             0 => break,
             1 => offset += 1,
             2 if offset + 4 <= options.len() && options[offset + 1] == 4 => {
-                return Some(u16::from_be_bytes([
+                parsed.mss = Some(u16::from_be_bytes([
                     options[offset + 2],
                     options[offset + 3],
                 ]));
+                offset += 4;
             }
-            _ if offset + 2 <= options.len() => {
-                let length = options[offset + 1] as usize;
-                if length < 2 || offset + length > options.len() {
-                    break;
-                }
-                offset += length;
-            }
-            _ => break,
-        }
-    }
-    None
-}
-
-fn parse_tcp_window_scale(options: &[u8]) -> Option<u8> {
-    let mut offset = 0;
-    while offset < options.len() {
-        match options[offset] {
-            0 => break,
-            1 => offset += 1,
             3 if offset + 3 <= options.len() && options[offset + 1] == 3 => {
-                return Some(options[offset + 2].min(14));
+                parsed.window_scale = Some(options[offset + 2].min(14));
+                offset += 3;
+            }
+            4 if offset + 2 <= options.len() && options[offset + 1] == 2 => {
+                parsed.sack_permitted = true;
+                offset += 2;
+            }
+            5 if offset + 2 <= options.len() => {
+                let length = options[offset + 1] as usize;
+                if length < 2 || offset + length > options.len() {
+                    break;
+                }
+                if length >= 10 && (length - 2).is_multiple_of(8) {
+                    let blocks = (length - 2) / 8;
+                    for idx in 0..blocks {
+                        if parsed.sack_block_count >= parsed.sack_blocks.len() {
+                            break;
+                        }
+                        let base = offset + 2 + idx * 8;
+                        let left = u32::from_be_bytes([
+                            options[base],
+                            options[base + 1],
+                            options[base + 2],
+                            options[base + 3],
+                        ]);
+                        let right = u32::from_be_bytes([
+                            options[base + 4],
+                            options[base + 5],
+                            options[base + 6],
+                            options[base + 7],
+                        ]);
+                        parsed.sack_blocks[parsed.sack_block_count] = (left, right);
+                        parsed.sack_block_count += 1;
+                    }
+                }
+                offset += length;
+            }
+            8 if offset + 10 <= options.len() && options[offset + 1] == 10 => {
+                let tsval = u32::from_be_bytes([
+                    options[offset + 2],
+                    options[offset + 3],
+                    options[offset + 4],
+                    options[offset + 5],
+                ]);
+                let tsecr = u32::from_be_bytes([
+                    options[offset + 6],
+                    options[offset + 7],
+                    options[offset + 8],
+                    options[offset + 9],
+                ]);
+                parsed.timestamps = Some((tsval, tsecr));
+                offset += 10;
             }
             _ if offset + 2 <= options.len() => {
                 let length = options[offset + 1] as usize;
@@ -263,7 +381,7 @@ fn parse_tcp_window_scale(options: &[u8]) -> Option<u8> {
             _ => break,
         }
     }
-    None
+    parsed
 }
 
 /// Parse an IPv4/IPv6 + UDP packet.
@@ -512,6 +630,9 @@ pub fn build_tcp_with_window(
         window,
         mss: None,
         window_scale: None,
+        sack_permitted: false,
+        timestamps: None,
+        sack_blocks: &[],
         payload,
     };
     let Ok(length) = specification.length() else {
@@ -594,6 +715,9 @@ pub fn build_tcp_with_options(
         window,
         mss,
         window_scale,
+        sack_permitted: false,
+        timestamps: None,
+        sack_blocks: &[],
         payload: &[],
     };
     let Ok(length) = specification.length() else {
@@ -603,6 +727,18 @@ pub fn build_tcp_with_options(
     specification
         .write_into(&mut packet)
         .expect("same computed TCP options packet length");
+    packet
+}
+
+/// Build an IPv4/IPv6 + TCP packet from an explicit [`TcpPacketSpec`].
+pub fn build_tcp_spec(specification: TcpPacketSpec<'_>) -> Vec<u8> {
+    let Ok(length) = specification.length() else {
+        return Vec::new();
+    };
+    let mut packet = vec![0; length];
+    specification
+        .write_into(&mut packet)
+        .expect("same computed TCP spec length");
     packet
 }
 

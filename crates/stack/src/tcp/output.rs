@@ -46,8 +46,15 @@ impl CachedPacket {
         Ok(true)
     }
     pub(super) fn outgoing(&self) -> Result<PacketBuffer, PacketDeriveError> {
-        match self {
-            Self::Library(bytes) => Ok(bytes.clone().into()),
+        self.outgoing_with_timestamps(None)
+    }
+
+    pub(super) fn outgoing_with_timestamps(
+        &self,
+        timestamps: Option<(u32, u32)>,
+    ) -> Result<PacketBuffer, PacketDeriveError> {
+        let mut packet = match self {
+            Self::Library(bytes) => PacketBuffer::from(bytes.clone()),
             #[cfg(feature = "packet-memory")]
             Self::Owned(original) => {
                 let mut outputs = original.try_derive_owned(&[original.len()])?;
@@ -56,12 +63,16 @@ impl CachedPacket {
                 }
                 let mut packet = outputs.pop().expect("same prepaid outgoing TCP copy");
                 packet.copy_from_slice(original);
-                Ok(PacketBuffer::from_owner(Outgoing {
+                PacketBuffer::from_owner(Outgoing {
                     packet,
                     original: original.clone(),
-                }))
+                })
             }
+        };
+        if let Some((tsval, tsecr)) = timestamps {
+            crate::packet::update_tcp_timestamps(packet.as_mut(), tsval, tsecr);
         }
+        Ok(packet)
     }
 }
 pub(super) fn build_packet(
