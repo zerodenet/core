@@ -119,6 +119,8 @@ pub(super) async fn run_retransmission_worker(
 ) {
     loop {
         let notified = send_control.retransmission_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         match send_control.retransmission_wait(Instant::now()) {
             RetransmissionWait::Stopped => {
                 // A dropped stream stops its worker. Retire the matching entry

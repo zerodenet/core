@@ -6,10 +6,10 @@ use tracing::warn;
 
 use super::{
     accept_client_segment, default_peer_mss, endpoint_to_sockaddr, key_from_parsed, key_reversed,
-    next_iss, output, packet, stack::run_retransmission_worker, stack::ReadyConn, stream::TcpWrite,
-    tcp_flags, Conn, TcpReceiveBuffer, TcpSendControl, TcpState, UserTcpStack, UserTcpStream,
-    MAX_TCP_CONNECTIONS, MAX_TCP_HALF_OPEN_CONNECTIONS, NEXT_CONNECTION_ID,
-    TCP_RECEIVE_BUFFER_BYTES,
+    next_iss, output, packet, rst_sequence_acceptable, stack::run_retransmission_worker,
+    stack::ReadyConn, stream::TcpWrite, tcp_flags, Conn, TcpReceiveBuffer, TcpSendControl,
+    TcpState, UserTcpStack, UserTcpStream, MAX_TCP_CONNECTIONS, MAX_TCP_HALF_OPEN_CONNECTIONS,
+    NEXT_CONNECTION_ID, TCP_RECEIVE_BUFFER_BYTES,
 };
 
 impl UserTcpStack {
@@ -45,13 +45,47 @@ impl UserTcpStack {
             return;
         }
 
-        // ── RST: tear down immediately ──
+        // ── RST: validate sequence (RFC 5961) before tearing down ──
         if tcp.rst {
             if let Some(conn) = conns.get(&key) {
-                conn.send_control.observe_reset();
+                if rst_sequence_acceptable(conn, &tcp) {
+                    conn.send_control.observe_reset();
+                    conns.remove(&key);
+                } else if conn.state == TcpState::Established {
+                    // Challenge ACK for out-of-window RST without killing the live flow.
+                    let ack = packet::TcpPacketSpec {
+                        source: rev.0,
+                        destination: rev.2,
+                        source_port: rev.1,
+                        destination_port: rev.3,
+                        sequence: conn.snd_nxt.load(Ordering::Acquire),
+                        acknowledgment: conn.rcv_nxt.load(Ordering::Acquire),
+                        flags: tcp_flags::ACK,
+                        window: conn.receive_buffer.window(),
+                        mss: None,
+                        payload: &[],
+                    };
+                    self.send_response(ack);
+                }
             }
-            conns.remove(&key);
             return;
+        }
+
+        // Allow a fresh SYN to replace a lingering CloseWait (after our FIN) or
+        // stale SynReceived entry with a different ISN on a reused 4-tuple.
+        if tcp.syn && !tcp.ack_flag {
+            let replace_stale = conns.get(&key).is_some_and(|conn| match conn.state {
+                TcpState::SynReceived => {
+                    tcp.seq.wrapping_add(1) != conn.rcv_nxt.load(Ordering::Acquire)
+                }
+                TcpState::CloseWait => conn.fin_sent.load(Ordering::Acquire),
+                TcpState::SynSent | TcpState::Established => false,
+            });
+            if replace_stale {
+                if let Some(stale) = conns.remove(&key) {
+                    stale.send_control.stop();
+                }
+            }
         }
 
         // ── Existing connection ──

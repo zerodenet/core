@@ -99,13 +99,16 @@ impl TcpWrite {
     }
 
     fn refresh_persist_packet(&self) {
+        // RFC 1122 §4.2.3.6: a 0-byte ACK at `snd_nxt - 1` triggers an immediate
+        // window-update ACK from Windows/Linux/macOS TCP stacks when `peer_window == 0`,
+        // whereas an empty ACK at `snd_nxt` is silently ignored per RFC 793.
         if let Err(source) = self.send_control.set_persist_spec(
             packet::TcpPacketSpec {
                 source: self.src_ip,
                 destination: self.dst_ip,
                 source_port: self.sport,
                 destination_port: self.dport,
-                sequence: self.snd_nxt.load(Ordering::Acquire),
+                sequence: self.snd_nxt.load(Ordering::Acquire).wrapping_sub(1),
                 acknowledgment: self.rcv_nxt.load(Ordering::Acquire),
                 flags: tcp_flags::ACK,
                 window: self.receive_buffer.window(),

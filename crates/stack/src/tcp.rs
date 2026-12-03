@@ -36,7 +36,7 @@ mod tests;
 
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use tracing::warn;
@@ -59,11 +59,25 @@ const TCP_RECEIVE_BUFFER_BYTES: usize = u16::MAX as usize;
 
 // ── ISS generator ─────────────────────────────────────────────────────
 
-static NEXT_ISS: AtomicU32 = AtomicU32::new(1_000_000);
+static NEXT_ISS: OnceLock<AtomicU32> = OnceLock::new();
 static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
 
 fn next_iss() -> u32 {
-    NEXT_ISS.fetch_add(128_000, Ordering::Relaxed)
+    NEXT_ISS
+        .get_or_init(|| AtomicU32::new(rand::random::<u32>()))
+        .fetch_add(128_000, Ordering::Relaxed)
+}
+
+fn rst_sequence_acceptable(conn: &Conn, tcp: &ParsedTcp<'_>) -> bool {
+    match conn.state {
+        TcpState::SynSent => !tcp.ack_flag || tcp.ack == conn.snd_nxt.load(Ordering::Acquire),
+        TcpState::SynReceived | TcpState::Established | TcpState::CloseWait => {
+            let rcv_nxt = conn.rcv_nxt.load(Ordering::Acquire);
+            let window = u32::from(conn.receive_buffer.window().max(1));
+            !sequence_before(tcp.seq, rcv_nxt)
+                && !sequence_after(tcp.seq, rcv_nxt.wrapping_add(window))
+        }
+    }
 }
 
 fn sequence_before(candidate: u32, reference: u32) -> bool {
@@ -148,58 +162,57 @@ impl Drop for Conn {
 }
 
 fn accept_client_segment(conn: &mut Conn, tcp: &ParsedTcp<'_>) -> (bool, bool) {
-    let mut needs_ack = false;
-    let mut accepted_fin = false;
-    let mut accepted_through = conn.rcv_nxt.load(Ordering::Acquire);
+    if tcp.payload.is_empty() && !tcp.fin {
+        return (false, false);
+    }
 
-    if !tcp.payload.is_empty() {
-        let payload_offset = if tcp.seq == accepted_through {
-            Some(0)
-        } else if sequence_before(tcp.seq, accepted_through) {
-            let overlap = accepted_through.wrapping_sub(tcp.seq) as usize;
-            (overlap < tcp.payload.len()).then_some(overlap)
+    let rcv_nxt = conn.rcv_nxt.load(Ordering::Acquire);
+    let (relative_offset, payload, fin) = if tcp.seq == rcv_nxt {
+        (0usize, tcp.payload, tcp.fin)
+    } else if sequence_before(tcp.seq, rcv_nxt) {
+        let overlap = rcv_nxt.wrapping_sub(tcp.seq) as usize;
+        if overlap < tcp.payload.len() {
+            (0usize, &tcp.payload[overlap..], tcp.fin)
+        } else if overlap == tcp.payload.len() && tcp.fin {
+            (0usize, &[][..], true)
         } else {
-            None
-        };
-
-        if let Some(offset) = payload_offset {
-            let payload = &tcp.payload[offset..];
-            if conn.receive_buffer.push(payload) {
-                accepted_through = accepted_through.wrapping_add(payload.len() as u32);
-                conn.rcv_nxt.store(accepted_through, Ordering::Release);
-            } else {
-                // Keep rcv_nxt unchanged so the peer retransmits the segment.
-                if let Some(report) = conn.receive_buffer.rejection_report(Instant::now()) {
-                    warn!(
-                        connection_id = conn.id,
-                        source = ?tcp.src,
-                        destination = ?tcp.dst,
-                        buffered_bytes = report.buffered,
-                        available_bytes = report.available,
-                        payload_bytes = payload.len(),
-                        buffer_closed = report.closed,
-                        suppressed_rejections = report.suppressed,
-                        "tcp receive buffer full, rejecting segment"
-                    );
-                }
-            }
+            // Pure retransmission already below rcv_nxt: send duplicate ACK.
+            return (true, false);
         }
-        needs_ack = true;
+    } else {
+        let gap = tcp.seq.wrapping_sub(rcv_nxt) as usize;
+        if gap > TCP_RECEIVE_BUFFER_BYTES {
+            return (true, false);
+        }
+        (gap, tcp.payload, tcp.fin)
+    };
+
+    let outcome = conn.receive_buffer.ingest(relative_offset, payload, fin);
+    if outcome.rejected_full {
+        if let Some(report) = conn.receive_buffer.rejection_report(Instant::now()) {
+            warn!(
+                connection_id = conn.id,
+                source = ?tcp.src,
+                destination = ?tcp.dst,
+                buffered_bytes = report.buffered,
+                available_bytes = report.available,
+                payload_bytes = payload.len(),
+                buffer_closed = report.closed,
+                suppressed_rejections = report.suppressed,
+                "tcp receive buffer full, rejecting segment"
+            );
+        }
+        return (true, false);
     }
 
-    if tcp.fin {
-        let fin_sequence = tcp.seq.wrapping_add(tcp.payload.len() as u32);
-        if fin_sequence == accepted_through {
-            accepted_through = accepted_through.wrapping_add(1);
-            conn.rcv_nxt.store(accepted_through, Ordering::Release);
-            // Closing the shared buffer makes AsyncRead return EOF after all
-            // accepted bytes are drained, preserving normal half-close.
-            conn.receive_buffer.close();
-            conn.state = TcpState::CloseWait;
-            accepted_fin = true;
-        }
-        needs_ack = true;
+    let mut next_rcv = rcv_nxt.wrapping_add(outcome.advanced as u32);
+    if outcome.accepted_fin {
+        next_rcv = next_rcv.wrapping_add(1);
+        conn.state = TcpState::CloseWait;
+    }
+    if next_rcv != rcv_nxt {
+        conn.rcv_nxt.store(next_rcv, Ordering::Release);
     }
 
-    (needs_ack, accepted_fin)
+    (true, outcome.accepted_fin)
 }

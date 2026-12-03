@@ -1,9 +1,11 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use tokio::io::ReadBuf;
+
+const MAX_OOO_SEGMENTS: usize = 64;
 
 pub(super) struct TcpReceiveBuffer {
     capacity: usize,
@@ -13,12 +15,19 @@ pub(super) struct TcpReceiveBuffer {
 #[derive(Default)]
 struct ReceiveState {
     chunks: VecDeque<Vec<u8>>,
+    /// Library-mode out-of-order segments keyed by relative byte offset (> 0) from `rcv_nxt`.
+    ooo_chunks: BTreeMap<usize, Vec<u8>>,
     #[cfg(feature = "packet-memory")]
     native: Option<zero_packet_memory::NativeReadBuffer>,
     #[cfg(feature = "packet-memory")]
     read_at: usize,
     #[cfg(feature = "packet-memory")]
     write_at: usize,
+    /// Native ring-buffer out-of-order intervals `[start, end)` relative to `write_at`.
+    #[cfg(feature = "packet-memory")]
+    ooo_ranges: Vec<(usize, usize)>,
+    /// Deferred out-of-order FIN offset relative to `rcv_nxt`.
+    ooo_fin_offset: Option<usize>,
     front_offset: usize,
     buffered: usize,
     closed: bool,
@@ -26,6 +35,15 @@ struct ReceiveState {
     released_since_update: usize,
     last_rejection_report: Option<Instant>,
     suppressed_rejections: u64,
+}
+
+pub(super) struct IngestOutcome {
+    /// Total newly contiguous bytes appended to the in-order stream (including merged OOO segments).
+    pub advanced: usize,
+    /// Whether an in-order or newly bridged out-of-order FIN closed the receive stream.
+    pub accepted_fin: bool,
+    /// Whether in-order data was rejected because the receive buffer was full/closed.
+    pub rejected_full: bool,
 }
 
 pub(super) struct ReceiveRejection {
@@ -72,30 +90,268 @@ impl TcpReceiveBuffer {
             .is_some()
     }
 
+    /// Ingest an in-order (`relative_offset == 0`) or out-of-order (`relative_offset > 0`)
+    /// segment and optional FIN flag, maintaining strict receive-window bounds.
+    ///
+    /// In prepaid `packet-memory` mode, out-of-order bytes are written directly into
+    /// the unused tail of the existing `NativeReadBuffer` ring with zero heap payload
+    /// allocations.
+    pub(super) fn ingest(
+        &self,
+        relative_offset: usize,
+        payload: &[u8],
+        fin: bool,
+    ) -> IngestOutcome {
+        let mut state = self.state.lock().expect("TCP receive buffer lock poisoned");
+        if state.closed {
+            return IngestOutcome {
+                advanced: 0,
+                accepted_fin: false,
+                rejected_full: relative_offset == 0 && !payload.is_empty(),
+            };
+        }
+
+        let available = self.capacity.saturating_sub(state.buffered);
+
+        // Trim segment to the advertised receive window (RFC 793 §3.9).
+        if relative_offset > available {
+            return IngestOutcome {
+                advanced: 0,
+                accepted_fin: false,
+                rejected_full: false,
+            };
+        }
+        let max_len = available - relative_offset;
+        let truncated = payload.len() > max_len;
+        let accepted_payload = &payload[..payload.len().min(max_len)];
+        let effective_fin = fin && !truncated;
+
+        if relative_offset == 0 && !payload.is_empty() && accepted_payload.is_empty() {
+            return IngestOutcome {
+                advanced: 0,
+                accepted_fin: false,
+                rejected_full: true,
+            };
+        }
+
+        let mut advanced = 0usize;
+        let mut accepted_fin = false;
+
+        if relative_offset == 0 {
+            if !accepted_payload.is_empty() {
+                Self::write_in_order(&mut state, self.capacity, accepted_payload);
+                advanced += accepted_payload.len();
+            }
+            if effective_fin {
+                state.ooo_fin_offset = Some(advanced);
+            }
+            if advanced > 0 {
+                advanced = Self::drain_contiguous_ooo(&mut state, self.capacity, advanced);
+            }
+        } else {
+            if !accepted_payload.is_empty() {
+                Self::insert_ooo(&mut state, self.capacity, relative_offset, accepted_payload);
+            }
+            if effective_fin {
+                let fin_offset = relative_offset + accepted_payload.len();
+                state.ooo_fin_offset = Some(match state.ooo_fin_offset {
+                    Some(existing) => existing.min(fin_offset),
+                    None => fin_offset,
+                });
+            }
+        }
+
+        if let Some(fin_offset) = state.ooo_fin_offset {
+            if fin_offset <= advanced {
+                state.ooo_fin_offset = None;
+                state.closed = true;
+                state.ooo_chunks.clear();
+                #[cfg(feature = "packet-memory")]
+                state.ooo_ranges.clear();
+                accepted_fin = true;
+            } else if advanced > 0 {
+                state.ooo_fin_offset = Some(fin_offset - advanced);
+            }
+        }
+
+        let waker = if advanced > 0 || accepted_fin {
+            state.reader_waker.take()
+        } else {
+            None
+        };
+        drop(state);
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        IngestOutcome {
+            advanced,
+            accepted_fin,
+            rejected_full: false,
+        }
+    }
+
+    fn write_in_order(state: &mut ReceiveState, capacity: usize, payload: &[u8]) {
+        state.buffered += payload.len();
+        #[cfg(feature = "packet-memory")]
+        if let Some(native) = state.native.as_mut() {
+            let start = state.write_at;
+            let first = payload.len().min(capacity - start);
+            let storage = native.as_mut_bytes();
+            storage[start..start + first].copy_from_slice(&payload[..first]);
+            storage[..payload.len() - first].copy_from_slice(&payload[first..]);
+            state.write_at = (start + payload.len()) % capacity;
+            return;
+        }
+        let _ = capacity;
+        state.chunks.push_back(payload.to_vec());
+    }
+
+    fn insert_ooo(state: &mut ReceiveState, capacity: usize, rel_start: usize, payload: &[u8]) {
+        let rel_end = rel_start + payload.len();
+        #[cfg(feature = "packet-memory")]
+        if let Some(native) = state.native.as_mut() {
+            if state.ooo_ranges.len() >= MAX_OOO_SEGMENTS
+                && !state
+                    .ooo_ranges
+                    .iter()
+                    .any(|&(s, e)| rel_start <= e && s <= rel_end)
+            {
+                return;
+            }
+            let ring_start = (state.write_at + rel_start) % capacity;
+            let first = payload.len().min(capacity - ring_start);
+            let storage = native.as_mut_bytes();
+            storage[ring_start..ring_start + first].copy_from_slice(&payload[..first]);
+            storage[..payload.len() - first].copy_from_slice(&payload[first..]);
+            Self::merge_range(&mut state.ooo_ranges, rel_start, rel_end);
+            return;
+        }
+        let _ = capacity;
+
+        // Deduplicate/merge against existing library-mode OOO chunks.
+        if state.ooo_chunks.len() >= MAX_OOO_SEGMENTS && !state.ooo_chunks.contains_key(&rel_start)
+        {
+            return;
+        }
+        let mut new_start = rel_start;
+        let mut new_data = payload.to_vec();
+        let mut new_end = rel_end;
+        let overlapping: Vec<usize> = state
+            .ooo_chunks
+            .iter()
+            .filter_map(|(&s, buf)| {
+                let e = s + buf.len();
+                (new_start <= e && s <= new_end).then_some(s)
+            })
+            .collect();
+        for s in overlapping {
+            let existing = state.ooo_chunks.remove(&s).unwrap();
+            let e = s + existing.len();
+            if s < new_start {
+                let mut merged = existing[..new_start - s].to_vec();
+                merged.extend_from_slice(&new_data);
+                if e > new_end {
+                    merged.extend_from_slice(&existing[new_end - s..]);
+                    new_end = e;
+                }
+                new_start = s;
+                new_data = merged;
+            } else if e > new_end {
+                new_data.extend_from_slice(&existing[new_end - s..]);
+                new_end = e;
+            }
+        }
+        state.ooo_chunks.insert(new_start, new_data);
+    }
+
+    #[cfg(feature = "packet-memory")]
+    fn merge_range(ranges: &mut Vec<(usize, usize)>, mut start: usize, mut end: usize) {
+        let mut merged = Vec::with_capacity(ranges.len() + 1);
+        let mut inserted = false;
+        for &(s, e) in ranges.iter() {
+            if e < start {
+                merged.push((s, e));
+            } else if end < s {
+                if !inserted {
+                    merged.push((start, end));
+                    inserted = true;
+                }
+                merged.push((s, e));
+            } else {
+                start = start.min(s);
+                end = end.max(e);
+            }
+        }
+        if !inserted {
+            merged.push((start, end));
+        }
+        *ranges = merged;
+    }
+
+    fn drain_contiguous_ooo(
+        state: &mut ReceiveState,
+        capacity: usize,
+        initial_adv: usize,
+    ) -> usize {
+        let mut total_adv = initial_adv;
+        #[cfg(feature = "packet-memory")]
+        if state.native.is_some() {
+            let mut idx = 0;
+            while idx < state.ooo_ranges.len() {
+                let (s, e) = state.ooo_ranges[idx];
+                if s <= total_adv {
+                    total_adv = total_adv.max(e);
+                    idx += 1;
+                } else {
+                    break;
+                }
+            }
+            if idx > 0 {
+                state.ooo_ranges.drain(..idx);
+            }
+            let extra = total_adv - initial_adv;
+            if extra > 0 {
+                state.write_at = (state.write_at + extra) % capacity;
+                state.buffered += extra;
+            }
+            for (s, e) in &mut state.ooo_ranges {
+                *s -= total_adv;
+                *e -= total_adv;
+            }
+            return total_adv;
+        }
+        let _ = capacity;
+
+        while let Some((&s, _)) = state.ooo_chunks.first_key_value() {
+            if s > total_adv {
+                break;
+            }
+            let chunk = state.ooo_chunks.remove(&s).unwrap();
+            let e = s + chunk.len();
+            if e > total_adv {
+                let tail = &chunk[total_adv - s..];
+                state.buffered += tail.len();
+                state.chunks.push_back(tail.to_vec());
+                total_adv = e;
+            }
+        }
+        if !state.ooo_chunks.is_empty() {
+            let shifted: BTreeMap<usize, Vec<u8>> = std::mem::take(&mut state.ooo_chunks)
+                .into_iter()
+                .map(|(s, v)| (s - total_adv, v))
+                .collect();
+            state.ooo_chunks = shifted;
+        }
+        total_adv
+    }
+
+    #[cfg(test)]
     pub(super) fn push(&self, payload: &[u8]) -> bool {
         let mut state = self.state.lock().expect("TCP receive buffer lock poisoned");
         if state.closed || payload.len() > self.capacity.saturating_sub(state.buffered) {
             return false;
         }
-        state.buffered += payload.len();
-        #[cfg(feature = "packet-memory")]
-        if state.native.is_some() {
-            let start = state.write_at;
-            let first = payload.len().min(self.capacity - start);
-            let storage = state
-                .native
-                .as_mut()
-                .expect("same installed actual RX allocation")
-                .as_mut_bytes();
-            storage[start..start + first].copy_from_slice(&payload[..first]);
-            storage[..payload.len() - first].copy_from_slice(&payload[first..]);
-            state.write_at = (start + payload.len()) % self.capacity;
-        } else {
-            // Explicit library receiver, without a Source original binding.
-            state.chunks.push_back(payload.to_vec());
-        }
-        #[cfg(not(feature = "packet-memory"))]
-        state.chunks.push_back(payload.to_vec());
+        Self::write_in_order(&mut state, self.capacity, payload);
         let waker = state.reader_waker.take();
         drop(state);
         if let Some(waker) = waker {
@@ -107,6 +363,10 @@ impl TcpReceiveBuffer {
     pub(super) fn close(&self) {
         let mut state = self.state.lock().expect("TCP receive buffer lock poisoned");
         state.closed = true;
+        state.ooo_chunks.clear();
+        state.ooo_fin_offset = None;
+        #[cfg(feature = "packet-memory")]
+        state.ooo_ranges.clear();
         let waker = state.reader_waker.take();
         drop(state);
         if let Some(waker) = waker {

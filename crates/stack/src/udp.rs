@@ -208,6 +208,8 @@ impl UserUdpStack {
     ) -> Option<(usize, SocketAddress, SocketAddress, Option<Arc<str>>)> {
         loop {
             let notified = self.available.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if let Some(dgram) = self.try_recv_datagram() {
                 let n = dgram.data.len().min(buf.len());
                 buf[..n].copy_from_slice(&dgram.data[..n]);

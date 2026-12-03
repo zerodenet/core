@@ -19,7 +19,8 @@ const NETWORK_INITIAL_RETRANSMISSION_TIMEOUT: Duration = Duration::from_secs(1);
 const NETWORK_MAX_RETRANSMISSION_TIMEOUT: Duration = Duration::from_secs(10);
 const OUTBOUND_QUEUE_RETRY_DELAY: Duration = Duration::from_millis(10);
 const ZERO_WINDOW_PROBE_INTERVAL: Duration = Duration::from_secs(1);
-const MAX_RETRANSMISSIONS: u8 = 5;
+const LOCAL_MAX_RETRANSMISSIONS: u8 = 5;
+const NETWORK_MAX_RETRANSMISSIONS: u8 = 8;
 
 const SEND_FAILURE_NONE: u8 = 0;
 const SEND_FAILURE_TIMED_OUT: u8 = 1;
@@ -34,6 +35,7 @@ pub(super) struct TcpSendControl {
     segment_size: u32,
     path_mss: AtomicU32,
     max_retransmission_timeout: Duration,
+    max_retransmissions: u8,
     peer_reset: AtomicBool,
     send_failure: AtomicU8,
     storage_failure: Mutex<Option<PacketDeriveError>>,
@@ -47,6 +49,7 @@ struct RetransmissionState {
     segments: VecDeque<RetransmissionSegment>,
     estimator: RtoEstimator,
     duplicate_acks: u8,
+    fast_retransmit_pending: bool,
     persist_packet: Option<CachedPacket>,
     persist_retry_at: Instant,
     stopped: bool,
@@ -131,6 +134,7 @@ impl TcpSendControl {
             segment_size,
             INITIAL_RETRANSMISSION_TIMEOUT,
             MAX_RETRANSMISSION_TIMEOUT,
+            LOCAL_MAX_RETRANSMISSIONS,
         )
     }
 
@@ -141,6 +145,7 @@ impl TcpSendControl {
             segment_size,
             NETWORK_INITIAL_RETRANSMISSION_TIMEOUT,
             NETWORK_MAX_RETRANSMISSION_TIMEOUT,
+            NETWORK_MAX_RETRANSMISSIONS,
         )
     }
 
@@ -150,6 +155,7 @@ impl TcpSendControl {
         segment_size: u16,
         initial_timeout: Duration,
         max_retransmission_timeout: Duration,
+        max_retransmissions: u8,
     ) -> Self {
         let segment_size = u32::from(segment_size.max(1));
         let initial_congestion_window = segment_size
@@ -163,6 +169,7 @@ impl TcpSendControl {
             segment_size,
             path_mss: AtomicU32::new(segment_size),
             max_retransmission_timeout,
+            max_retransmissions,
             peer_reset: AtomicBool::new(false),
             send_failure: AtomicU8::new(SEND_FAILURE_NONE),
             storage_failure: Mutex::new(None),
@@ -172,6 +179,7 @@ impl TcpSendControl {
                 segments: VecDeque::new(),
                 estimator: RtoEstimator::new(initial_timeout, max_retransmission_timeout),
                 duplicate_acks: 0,
+                fast_retransmit_pending: false,
                 persist_packet: None,
                 persist_retry_at: Instant::now() + ZERO_WINDOW_PROBE_INTERVAL,
                 stopped: false,
@@ -182,6 +190,7 @@ impl TcpSendControl {
 
     pub(super) fn observe_ack(&self, acknowledgement: u32, window: u16, snd_nxt: u32) {
         let snd_una = self.snd_una.load(Ordering::Acquire);
+        let prev_window = self.peer_window.load(Ordering::Acquire);
         if !sequence_before(acknowledgement, snd_una) && !sequence_after(acknowledgement, snd_nxt) {
             self.snd_una.store(acknowledgement, Ordering::Release);
             self.peer_window.store(u32::from(window), Ordering::Release);
@@ -215,8 +224,18 @@ impl TcpSendControl {
             if let Some(sample) = rtt_sample {
                 retransmission.estimator.observe(sample);
             }
+            // Forward progress (including partial ACKs) refreshes the next unacknowledged
+            // segment's deadline and clears any pending fast-retransmit trigger.
+            let next_timeout = retransmission.estimator.timeout;
+            if let Some(front) = retransmission.segments.front_mut() {
+                front.timeout = next_timeout;
+                front.retry_at = now + next_timeout;
+                front.retransmissions = 0;
+            }
             retransmission.duplicate_acks = 0;
-        } else if acknowledgement == snd_una {
+            retransmission.fast_retransmit_pending = false;
+        } else if acknowledgement == snd_una && u32::from(window) == prev_window {
+            // RFC 5681 §2: only identical-window ACKs count as duplicate ACKs.
             let mut retransmission = self
                 .retransmission
                 .lock()
@@ -232,6 +251,7 @@ impl TcpSendControl {
                         threshold.saturating_add(self.segment_size.saturating_mul(3)),
                         Ordering::Release,
                     );
+                    retransmission.fast_retransmit_pending = true;
                     if let Some(segment) = retransmission.segments.front_mut() {
                         segment.retry_at = Instant::now();
                     }
@@ -456,7 +476,7 @@ impl TcpSendControl {
             .retransmission
             .lock()
             .expect("TCP retransmission lock poisoned");
-        let Some(segment) = retransmission.segments.front_mut() else {
+        if retransmission.segments.is_empty() {
             if self.peer_window.load(Ordering::Acquire) != 0
                 || retransmission.persist_retry_at > now
             {
@@ -495,32 +515,39 @@ impl TcpSendControl {
                     RetransmissionResult::Failed
                 }
             };
-        };
-        if segment.retry_at > now {
-            return RetransmissionResult::Continue;
         }
-        if segment.retransmissions >= MAX_RETRANSMISSIONS {
-            retransmission.stopped = true;
-            retired_segments.extend(retransmission.segments.drain(..));
-            self.send_failure
-                .store(SEND_FAILURE_TIMED_OUT, Ordering::Release);
-            return RetransmissionResult::Failed;
+        let is_fast_retransmit = retransmission.fast_retransmit_pending;
+        {
+            let segment = retransmission
+                .segments
+                .front()
+                .expect("non-empty retransmission queue");
+            if segment.retry_at > now {
+                return RetransmissionResult::Continue;
+            }
+            if !is_fast_retransmit && segment.retransmissions >= self.max_retransmissions {
+                retransmission.stopped = true;
+                retired_segments.extend(retransmission.segments.drain(..));
+                self.send_failure
+                    .store(SEND_FAILURE_TIMED_OUT, Ordering::Release);
+                return RetransmissionResult::Failed;
+            }
+            if !is_fast_retransmit && segment.retransmissions == 0 {
+                let outstanding = segment
+                    .sequence_end
+                    .wrapping_sub(self.snd_una.load(Ordering::Acquire));
+                self.slow_start_threshold.store(
+                    (outstanding / 2).max(self.segment_size.saturating_mul(2)),
+                    Ordering::Release,
+                );
+                self.congestion_window
+                    .store(self.segment_size, Ordering::Release);
+            }
         }
-        if segment.retransmissions == 0 {
-            let outstanding = segment
-                .sequence_end
-                .wrapping_sub(self.snd_una.load(Ordering::Acquire));
-            self.slow_start_threshold.store(
-                (outstanding / 2).max(self.segment_size.saturating_mul(2)),
-                Ordering::Release,
-            );
-            self.congestion_window
-                .store(self.segment_size, Ordering::Release);
-        }
-        let packet = match segment.packet.outgoing() {
+        let packet = match retransmission.segments[0].packet.outgoing() {
             Ok(packet) => packet,
             Err(PacketDeriveError::Busy) => {
-                segment.retry_at = now + OUTBOUND_QUEUE_RETRY_DELAY;
+                retransmission.segments[0].retry_at = now + OUTBOUND_QUEUE_RETRY_DELAY;
                 return RetransmissionResult::Continue;
             }
             Err(source) => {
@@ -531,18 +558,24 @@ impl TcpSendControl {
         };
         match outbound.try_send_buffer(packet) {
             Ok(()) => {
-                segment.retransmissions += 1;
+                let segment = &mut retransmission.segments[0];
                 segment.was_retransmitted = true;
-                segment.timeout = clamp_retransmission_timeout(
-                    segment.timeout.saturating_mul(2),
-                    self.max_retransmission_timeout,
-                );
-                segment.retry_at = now + segment.timeout;
+                if is_fast_retransmit {
+                    segment.retry_at = now + segment.timeout;
+                    retransmission.fast_retransmit_pending = false;
+                } else {
+                    segment.retransmissions += 1;
+                    segment.timeout = clamp_retransmission_timeout(
+                        segment.timeout.saturating_mul(2),
+                        self.max_retransmission_timeout,
+                    );
+                    segment.retry_at = now + segment.timeout;
+                }
                 RetransmissionResult::Continue
             }
             Err(mpsc::error::TrySendError::Full(packet)) => {
                 returned_outputs.push(packet);
-                segment.retry_at = now + OUTBOUND_QUEUE_RETRY_DELAY;
+                retransmission.segments[0].retry_at = now + OUTBOUND_QUEUE_RETRY_DELAY;
                 RetransmissionResult::Continue
             }
             Err(mpsc::error::TrySendError::Closed(packet)) => {

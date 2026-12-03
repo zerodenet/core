@@ -6,6 +6,8 @@ mod client_udp;
 mod tcp_accept_identity;
 #[path = "../tcp_receive_recovery.rs"]
 mod tcp_receive_recovery;
+#[path = "../tcp_stability.rs"]
+mod tcp_stability;
 #[path = "../udp_queue.rs"]
 mod udp_queue;
 

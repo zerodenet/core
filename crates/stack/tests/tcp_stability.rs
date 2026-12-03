@@ -1,0 +1,492 @@
+//! Regression tests for L3 TCP stability hardening:
+//! - Bounded out-of-order segment & deferred FIN reassembly (library + native ring)
+//! - RFC 1122 §4.2.3.6 zero-window persist probe (`seq = snd_nxt - 1`)
+//! - RFC 5681 duplicate-ACK filtering & non-collapsing Fast Retransmit
+//! - `ClientTcpStack` `CloseWait` retirement on final ACK
+//! - RFC 5961 out-of-window RST challenge ACK
+//! - Fresh SYN recovery on a reused 4-tuple
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::mpsc,
+};
+use zero_stack::{packet, ClientTcpStack, UserNetworkStack};
+use zero_traits::TcpStack;
+
+const CLIENT: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+const SERVER: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+const CLIENT_PORT: u16 = 54_321;
+const SERVER_PORT: u16 = 443;
+
+fn client_seg(flags: u8, seq: u32, ack: u32, window: u16, payload: &[u8]) -> Vec<u8> {
+    packet::build_tcp_with_window(
+        CLIENT,
+        SERVER,
+        CLIENT_PORT,
+        SERVER_PORT,
+        seq,
+        ack,
+        flags,
+        window,
+        payload,
+    )
+}
+
+async fn establish_server(
+    tcp: &zero_stack::UserTcpStack,
+    rx: &mut mpsc::Receiver<Vec<u8>>,
+    client_isn: u32,
+    window: u16,
+) -> (zero_stack::UserTcpStream, u32) {
+    tcp.feed(&client_seg(
+        packet::tcp_flags::SYN,
+        client_isn,
+        0,
+        window,
+        &[],
+    ))
+    .await;
+    let syn_ack = rx.recv().await.expect("SYN-ACK");
+    let syn_ack = packet::parse_tcp(&syn_ack).expect("parse SYN-ACK");
+    let server_nxt = syn_ack.seq.wrapping_add(1);
+    tcp.feed(&client_seg(
+        packet::tcp_flags::ACK,
+        client_isn.wrapping_add(1),
+        server_nxt,
+        window,
+        &[],
+    ))
+    .await;
+    let (stream, _, _) = tcp.accept().await.expect("accepted connection");
+    (stream, server_nxt)
+}
+
+#[tokio::test]
+async fn out_of_order_segments_and_deferred_fin_reassemble_without_retransmission() {
+    let (tx, mut rx) = mpsc::channel(64);
+    let (tcp, _) = UserNetworkStack::new(tx, 1440).into_parts();
+    // Exercise u32 sequence wraparound while reassembling out of order.
+    let isn = u32::MAX - 5;
+    let (mut stream, server_nxt) = establish_server(&tcp, &mut rx, isn, 65_535).await;
+    let base = isn.wrapping_add(1); // u32::MAX - 4
+
+    // Arrive in reverse order: seg3+FIN, seg2, seg1 (no retransmission of seg2/seg3!).
+    tcp.feed(&client_seg(
+        packet::tcp_flags::FIN | packet::tcp_flags::ACK,
+        base.wrapping_add(8),
+        server_nxt,
+        65_535,
+        b"ijkl",
+    ))
+    .await;
+    let raw = rx.recv().await.unwrap();
+    let dup1 = packet::parse_tcp(&raw).unwrap();
+    assert_eq!(dup1.ack, base, "OOO segment must ACK current rcv_nxt");
+
+    tcp.feed(&client_seg(
+        packet::tcp_flags::ACK,
+        base.wrapping_add(4),
+        server_nxt,
+        65_535,
+        b"efgh",
+    ))
+    .await;
+    let raw = rx.recv().await.unwrap();
+    let dup2 = packet::parse_tcp(&raw).unwrap();
+    assert_eq!(dup2.ack, base);
+
+    // Bridge the gap with seg1: seg1 + seg2 + seg3 + deferred FIN must all complete at once.
+    tcp.feed(&client_seg(
+        packet::tcp_flags::ACK,
+        base,
+        server_nxt,
+        65_535,
+        b"abcd",
+    ))
+    .await;
+    let raw = rx.recv().await.unwrap();
+    let cumulative = packet::parse_tcp(&raw).unwrap();
+    assert_eq!(
+        cumulative.ack,
+        base.wrapping_add(12 + 1),
+        "cumulative ACK must cover all reassembled bytes plus deferred FIN"
+    );
+
+    let mut received = Vec::new();
+    stream
+        .read_to_end(&mut received)
+        .await
+        .expect("read to EOF");
+    assert_eq!(received, b"abcdefghijkl");
+}
+
+#[cfg(feature = "packet-memory")]
+#[tokio::test]
+async fn prepaid_native_ring_buffer_reassembles_out_of_order_segments_across_wrap() {
+    use zero_packet_memory::{PacketMemoryLimit, PacketReturnTotals};
+    use zero_stack::packet_output::{memory::PacketWireMemory, PacketSender};
+
+    let root = Arc::new(PacketReturnTotals::new_with_transmit(
+        PacketMemoryLimit {
+            frames: 8,
+            bytes: 256 * 1024,
+        },
+        PacketMemoryLimit {
+            frames: 8,
+            bytes: 256 * 1024,
+        },
+        PacketMemoryLimit {
+            frames: 64,
+            bytes: 128 * 1024,
+        },
+    ));
+    let grant = root.native_grant(65_535).unwrap();
+    let (tx, mut rx) = mpsc::channel::<zero_traits::PacketBuffer>(64);
+    let output = PacketSender::from(tx)
+        .with_packet_memory_view(grant.memory_view().unwrap(), PacketWireMemory::Native)
+        .unwrap();
+    let client = Arc::new(
+        ClientTcpStack::new_output_with_task_owner(
+            vec![CLIENT],
+            output,
+            1440,
+            Arc::new(NoopTaskOwner),
+        )
+        .unwrap(),
+    );
+
+    let connecting = {
+        let client = client.clone();
+        tokio::spawn(async move {
+            client
+                .connect(CLIENT, SocketAddr::new(SERVER, SERVER_PORT))
+                .await
+        })
+    };
+    let syn = rx.recv().await.unwrap();
+    let syn = packet::parse_tcp(&syn).unwrap();
+    let local_port = syn.src.port;
+    let client_nxt = syn.seq.wrapping_add(1);
+
+    let from_server = |flags, seq, payload: &[u8]| {
+        packet::build_tcp(
+            SERVER,
+            CLIENT,
+            SERVER_PORT,
+            local_port,
+            seq,
+            client_nxt,
+            flags,
+            payload,
+        )
+    };
+    client
+        .feed(&from_server(
+            packet::tcp_flags::SYN | packet::tcp_flags::ACK,
+            10_000,
+            &[],
+        ))
+        .await;
+    let mut stream = connecting.await.unwrap().unwrap();
+    drop(rx.recv().await.unwrap()); // handshake ACK
+
+    // Advance ring write_at near the end of the 65535-byte native buffer so OOO wraps around.
+    let mut seq = 10_001u32;
+    for _ in 0..64 {
+        client
+            .feed(&from_server(packet::tcp_flags::ACK, seq, &[0x55; 1024]))
+            .await;
+        seq = seq.wrapping_add(1024);
+        drop(rx.recv().await.unwrap());
+        let mut drain = [0u8; 1024];
+        stream.read_exact(&mut drain).await.unwrap();
+        // Drain any window update ACKs.
+        while rx.try_recv().is_ok() {}
+    }
+
+    // Now feed 3 segments out of order spanning the ring wrap boundary!
+    let s1 = b"FIRST-WRAP-PART-";
+    let s2 = b"SECOND-WRAP-PART";
+    let s3 = b"THIRD-WRAP-FINAL";
+    client
+        .feed(&from_server(
+            packet::tcp_flags::ACK,
+            seq.wrapping_add((s1.len() + s2.len()) as u32),
+            s3,
+        ))
+        .await;
+    drop(rx.recv().await.unwrap());
+    client
+        .feed(&from_server(
+            packet::tcp_flags::ACK,
+            seq.wrapping_add(s1.len() as u32),
+            s2,
+        ))
+        .await;
+    drop(rx.recv().await.unwrap());
+    client
+        .feed(&from_server(packet::tcp_flags::ACK, seq, s1))
+        .await;
+    let ack = rx.recv().await.unwrap();
+    assert_eq!(
+        packet::parse_tcp(&ack).unwrap().ack,
+        seq.wrapping_add((s1.len() + s2.len() + s3.len()) as u32)
+    );
+
+    let mut actual = vec![0u8; s1.len() + s2.len() + s3.len()];
+    stream.read_exact(&mut actual).await.unwrap();
+    let mut expected = Vec::new();
+    expected.extend_from_slice(s1);
+    expected.extend_from_slice(s2);
+    expected.extend_from_slice(s3);
+    assert_eq!(actual, expected);
+
+    drop(stream);
+    client.shutdown().await;
+    while rx.try_recv().is_ok() {}
+    drop(client);
+    drop(grant);
+}
+
+#[cfg(feature = "packet-memory")]
+struct NoopTaskOwner;
+
+#[cfg(feature = "packet-memory")]
+impl zero_stack::TcpTaskOwner for NoopTaskOwner {
+    fn spawn(
+        &self,
+        future: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+    ) -> bool {
+        tokio::spawn(future);
+        true
+    }
+}
+
+#[tokio::test]
+async fn zero_window_persist_probe_uses_rfc1122_snd_nxt_minus_one() {
+    let (tx, mut rx) = mpsc::channel(16);
+    let (tcp, _) = UserNetworkStack::new(tx, 1440).into_parts();
+    let (mut stream, server_nxt) = establish_server(&tcp, &mut rx, 20_000, 0).await;
+
+    let probe = tokio::time::timeout(Duration::from_millis(1_300), rx.recv())
+        .await
+        .expect("zero-window probe timed out")
+        .expect("outbound open");
+    let probe = packet::parse_tcp(&probe).expect("parse probe");
+    assert!(probe.ack_flag && probe.payload.is_empty());
+    assert_eq!(
+        probe.seq,
+        server_nxt.wrapping_sub(1),
+        "RFC 1122 zero-window probe must use snd_nxt - 1 so real OS stacks reply"
+    );
+
+    // Reopen window and confirm writer immediately makes progress.
+    tcp.feed(&client_seg(
+        packet::tcp_flags::ACK,
+        20_001,
+        server_nxt,
+        1024,
+        &[],
+    ))
+    .await;
+    stream.write_all(b"ok").await.expect("write after reopen");
+    let data = rx.recv().await.unwrap();
+    assert_eq!(packet::parse_tcp(&data).unwrap().payload, b"ok");
+}
+
+#[tokio::test]
+async fn fast_retransmit_fires_on_three_dup_acks_and_ignores_window_updates() {
+    let (tx, mut rx) = mpsc::channel(64);
+    let (tcp, _) = UserNetworkStack::new(tx, 1440).into_parts();
+    let (mut stream, server_nxt) = establish_server(&tcp, &mut rx, 30_000, 32_768).await;
+
+    // Send 4 segments into the network.
+    for byte in [1u8, 2, 3, 4] {
+        stream.write_all(&[byte; 100]).await.unwrap();
+    }
+    let raw = rx.recv().await.unwrap();
+    let first = packet::parse_tcp(&raw).unwrap();
+    assert_eq!(first.seq, server_nxt);
+    for _ in 0..3 {
+        let _ = rx.recv().await.unwrap();
+    }
+
+    // 3 window-update ACKs (changing window) must NOT trigger fast retransmit.
+    for wnd in [32_700u16, 32_600, 32_500] {
+        tcp.feed(&client_seg(
+            packet::tcp_flags::ACK,
+            30_001,
+            server_nxt,
+            wnd,
+            &[],
+        ))
+        .await;
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(60), rx.recv())
+            .await
+            .is_err(),
+        "window-update ACKs must not trigger false fast retransmit"
+    );
+
+    // 3 identical-window duplicate ACKs must trigger immediate fast retransmit (<100ms, before 250ms RTO).
+    for _ in 0..3 {
+        tcp.feed(&client_seg(
+            packet::tcp_flags::ACK,
+            30_001,
+            server_nxt,
+            32_500,
+            &[],
+        ))
+        .await;
+    }
+    let fast_retx = tokio::time::timeout(Duration::from_millis(100), rx.recv())
+        .await
+        .expect("3 dupACKs did not trigger immediate fast retransmit")
+        .expect("outbound open");
+    let fast_retx = packet::parse_tcp(&fast_retx).unwrap();
+    assert_eq!(fast_retx.seq, first.seq);
+    assert_eq!(fast_retx.payload.len(), 100);
+}
+
+#[tokio::test]
+async fn client_tcp_close_wait_retires_connection_on_final_ack() {
+    let (tx, mut rx) = mpsc::channel(32);
+    let client = Arc::new(ClientTcpStack::new(vec![CLIENT], tx, 1440).unwrap());
+
+    let connecting = {
+        let client = client.clone();
+        tokio::spawn(async move {
+            client
+                .connect(CLIENT, SocketAddr::new(SERVER, SERVER_PORT))
+                .await
+        })
+    };
+    let raw = rx.recv().await.unwrap();
+    let syn = packet::parse_tcp(&raw).unwrap();
+    let local_port = syn.src.port;
+    let client_nxt = syn.seq.wrapping_add(1);
+
+    let from_server = |flags, seq, ack| {
+        packet::build_tcp(
+            SERVER,
+            CLIENT,
+            SERVER_PORT,
+            local_port,
+            seq,
+            ack,
+            flags,
+            &[],
+        )
+    };
+    client
+        .feed(&from_server(
+            packet::tcp_flags::SYN | packet::tcp_flags::ACK,
+            5000,
+            client_nxt,
+        ))
+        .await;
+    let mut stream = connecting.await.unwrap().unwrap();
+    let _ = rx.recv().await.unwrap(); // handshake ACK
+
+    // Peer sends FIN first -> ClientTcpStack enters CloseWait.
+    client
+        .feed(&from_server(
+            packet::tcp_flags::FIN | packet::tcp_flags::ACK,
+            5001,
+            client_nxt,
+        ))
+        .await;
+    let _ = rx.recv().await.unwrap(); // ACK of peer FIN
+    let mut eof = [0u8; 1];
+    assert_eq!(stream.read(&mut eof).await.unwrap(), 0);
+
+    // Local side now sends FIN -> fin_sent = true.
+    stream.shutdown().await.unwrap();
+    let raw = rx.recv().await.unwrap();
+    let fin = packet::parse_tcp(&raw).unwrap();
+    assert!(fin.fin);
+    let final_ack_num = fin.seq.wrapping_add(1);
+
+    // Peer sends final pure ACK (no FIN flag). Connection must immediately retire!
+    let final_ack = from_server(packet::tcp_flags::ACK, 5002, final_ack_num);
+    assert!(client.has_connection(&final_ack).await);
+    client.feed(&final_ack).await;
+    assert!(
+        !client.has_connection(&final_ack).await,
+        "ClientTcpStack leaked CloseWait connection after final ACK"
+    );
+}
+
+#[tokio::test]
+async fn out_of_window_rst_sends_challenge_ack_without_killing_established_connection() {
+    let (tx, mut rx) = mpsc::channel(32);
+    let (tcp, _) = UserNetworkStack::new(tx, 1440).into_parts();
+    let (mut stream, server_nxt) = establish_server(&tcp, &mut rx, 40_000, 65_535).await;
+
+    // Out-of-window RST (seq far behind rcv_nxt) must NOT kill the connection.
+    tcp.feed(&client_seg(packet::tcp_flags::RST, 10_000, 0, 0, &[]))
+        .await;
+    let challenge = tokio::time::timeout(Duration::from_millis(100), rx.recv())
+        .await
+        .expect("out-of-window RST should trigger a challenge ACK")
+        .expect("outbound open");
+    let challenge = packet::parse_tcp(&challenge).unwrap();
+    assert!(challenge.ack_flag && !challenge.rst);
+    assert_eq!(challenge.ack, 40_001);
+
+    // Live data still flows cleanly!
+    tcp.feed(&client_seg(
+        packet::tcp_flags::PSH | packet::tcp_flags::ACK,
+        40_001,
+        server_nxt,
+        65_535,
+        b"alive",
+    ))
+    .await;
+    let mut buf = [0u8; 5];
+    stream.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"alive");
+
+    // In-window RST now tears down the connection cleanly.
+    let _ = rx.recv().await.unwrap(); // ACK of "alive"
+    tcp.feed(&client_seg(packet::tcp_flags::RST, 40_006, 0, 0, &[]))
+        .await;
+    let err = stream.read(&mut buf).await.unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
+}
+
+#[tokio::test]
+async fn fresh_syn_replaces_lingering_close_wait_on_reused_four_tuple() {
+    let (tx, mut rx) = mpsc::channel(32);
+    let (tcp, _) = UserNetworkStack::new(tx, 1440).into_parts();
+    let (mut stream, server_nxt) = establish_server(&tcp, &mut rx, 50_000, 65_535).await;
+
+    // Peer sends FIN, local shuts down (FIN sent), final ACK is lost.
+    tcp.feed(&client_seg(
+        packet::tcp_flags::FIN | packet::tcp_flags::ACK,
+        50_001,
+        server_nxt,
+        65_535,
+        &[],
+    ))
+    .await;
+    let _ = rx.recv().await.unwrap(); // ACK
+    stream.shutdown().await.unwrap();
+    let _ = rx.recv().await.unwrap(); // FIN
+
+    // Client immediately reuses the same 4-tuple with a new SYN.
+    tcp.feed(&client_seg(packet::tcp_flags::SYN, 60_000, 0, 65_535, &[]))
+        .await;
+    let syn_ack = tokio::time::timeout(Duration::from_millis(100), rx.recv())
+        .await
+        .expect("fresh SYN on lingering CloseWait must receive SYN-ACK")
+        .expect("outbound open");
+    let syn_ack = packet::parse_tcp(&syn_ack).unwrap();
+    assert!(syn_ack.syn && syn_ack.ack_flag);
+    assert_eq!(syn_ack.ack, 60_001);
+}

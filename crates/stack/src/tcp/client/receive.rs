@@ -28,8 +28,12 @@ impl ClientTcpStack {
         }
         conn.last_active = Instant::now();
         if tcp.rst {
-            conn.send_control.observe_reset();
-            connections.remove(&key);
+            if super::super::rst_sequence_acceptable(conn, &tcp) {
+                conn.send_control.observe_reset();
+                connections.remove(&key);
+            } else if conn.state == TcpState::Established {
+                self.send_ack(conn, rev);
+            }
             return true;
         }
         let peer_window = packet::tcp_window(raw_packet).unwrap_or(0);
@@ -75,7 +79,7 @@ impl ClientTcpStack {
                     let _ = waiter.send(stream);
                 }
             }
-            TcpState::Established | TcpState::CloseWait => {
+            TcpState::Established => {
                 if tcp.ack_flag {
                     conn.send_control.observe_ack(
                         tcp.ack,
@@ -98,6 +102,26 @@ impl ClientTcpStack {
                 {
                     conn.send_control.stop();
                     connections.remove(&key);
+                }
+            }
+            TcpState::CloseWait => {
+                if tcp.ack_flag {
+                    conn.send_control.observe_ack(
+                        tcp.ack,
+                        peer_window,
+                        conn.snd_nxt.load(Ordering::Acquire),
+                    );
+                }
+                if tcp.ack_flag
+                    && conn.fin_sent.load(Ordering::Acquire)
+                    && tcp.ack == conn.snd_nxt.load(Ordering::Acquire)
+                {
+                    conn.send_control.stop();
+                    connections.remove(&key);
+                    return true;
+                }
+                if tcp.fin || tcp.syn {
+                    self.send_ack(conn, rev);
                 }
             }
             TcpState::SynReceived => {}
