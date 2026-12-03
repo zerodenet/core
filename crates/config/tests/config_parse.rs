@@ -3754,3 +3754,93 @@ fn jsonl_event_sink_rotation_options_are_validated() {
         assert!(RuntimeConfig::parse(invalid).is_err(), "{invalid}");
     }
 }
+
+#[test]
+fn parses_and_validates_rich_route_conditions() {
+    let valid = RuntimeConfig::parse(
+        r#"{
+            "runtime": {
+                "dns": {
+                    "servers": {
+                        "direct-dns": { "type": "udp", "host": "1.1.1.1", "port": 53 }
+                    },
+                    "default_server": "direct-dns",
+                    "dispatch": [
+                        {
+                            "condition": {
+                                "type": "not",
+                                "item": { "type": "domain", "values": ["internal.example"] }
+                            },
+                            "server": "direct-dns"
+                        }
+                    ]
+                }
+            },
+            "route": {
+                "rules": [
+                    {
+                        "condition": { "type": "port", "values": [80, 443, "8000-8080"] },
+                        "action": { "type": "direct" }
+                    },
+                    {
+                        "condition": { "type": "source_ip", "values": ["192.168.1.0/24", "10.0.0.1/32"] },
+                        "action": { "type": "direct" }
+                    },
+                    {
+                        "condition": { "type": "source_port", "values": [5353, "49152-65535"] },
+                        "action": { "type": "direct" }
+                    },
+                    {
+                        "condition": { "type": "network", "values": ["tcp", "udp"] },
+                        "action": { "type": "direct" }
+                    },
+                    {
+                        "condition": { "type": "protocol", "values": ["tls", "http", "quic", "bittorrent"] },
+                        "action": { "type": "reject" }
+                    },
+                    {
+                        "condition": { "type": "process_name", "values": ["qbittorrent.exe", "curl"] },
+                        "action": { "type": "direct" }
+                    },
+                    {
+                        "condition": { "type": "process_path", "values": ["C:\\Program Files\\App\\*", "/usr/bin/curl"] },
+                        "action": { "type": "direct" }
+                    },
+                    {
+                        "condition": { "type": "user", "values": ["alice", "bob"] },
+                        "action": { "type": "direct" }
+                    },
+                    {
+                        "condition": {
+                            "type": "not",
+                            "item": { "type": "port", "values": [443] }
+                        },
+                        "action": { "type": "reject" }
+                    }
+                ],
+                "final": { "type": "direct" }
+            }
+        }"#,
+    )
+    .expect("rich route conditions should parse and validate");
+    assert_eq!(valid.route.rules.len(), 9);
+
+    for invalid in [
+        r#"{"route":{"rules":[{"condition":{"type":"port","values":[0]},"action":{"type":"direct"}}],"final":{"type":"direct"}}}"#,
+        r#"{"route":{"rules":[{"condition":{"type":"port","values":["9000-8000"]},"action":{"type":"direct"}}],"final":{"type":"direct"}}}"#,
+        r#"{"route":{"rules":[{"condition":{"type":"source_ip","values":["not-an-ip"]},"action":{"type":"direct"}}],"final":{"type":"direct"}}}"#,
+        r#"{"route":{"rules":[{"condition":{"type":"source_port","values":[]},"action":{"type":"direct"}}],"final":{"type":"direct"}}}"#,
+        r#"{"route":{"rules":[{"condition":{"type":"network","values":["sctp"]},"action":{"type":"direct"}}],"final":{"type":"direct"}}}"#,
+        r#"{"route":{"rules":[{"condition":{"type":"protocol","values":[""]},"action":{"type":"direct"}}],"final":{"type":"direct"}}}"#,
+        r#"{"route":{"rules":[{"condition":{"type":"process_name","values":[" "]},"action":{"type":"direct"}}],"final":{"type":"direct"}}}"#,
+        r#"{"route":{"rules":[{"condition":{"type":"process_path","values":[]},"action":{"type":"direct"}}],"final":{"type":"direct"}}}"#,
+        r#"{"route":{"rules":[{"condition":{"type":"user","values":[""]},"action":{"type":"direct"}}],"final":{"type":"direct"}}}"#,
+        r#"{"runtime":{"dns":{"servers":{"d":{"type":"udp","host":"1.1.1.1","port":53}},"default_server":"d","dispatch":[{"condition":{"type":"port","values":[443]},"server":"d"}]}},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"runtime":{"dns":{"servers":{"d":{"type":"udp","host":"1.1.1.1","port":53}},"default_server":"d","dispatch":[{"condition":{"type":"not","item":{"type":"process_name","values":["curl"]}},"server":"d"}]}},"route":{"final":{"type":"direct"}}}"#,
+    ] {
+        assert!(
+            RuntimeConfig::parse(invalid).is_err(),
+            "expected config to be rejected: {invalid}"
+        );
+    }
+}

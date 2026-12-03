@@ -129,6 +129,33 @@ impl RuleConditionConfig {
                 Ok(())
             }
             Self::Sni { values } => validate_values("domain", values),
+            Self::Port { values } => validate_port_values("port", values),
+            Self::SourceIp { values } => {
+                if values.is_empty() {
+                    return Err(ConfigError::InvalidRuleCondition(
+                        "`source_ip` condition requires at least one CIDR".to_owned(),
+                    ));
+                }
+                Ok(())
+            }
+            Self::SourcePort { values } => validate_port_values("source_port", values),
+            Self::Network { values } => {
+                validate_values("network", values)?;
+                for value in values {
+                    let normalized = value.trim().to_ascii_lowercase();
+                    if !matches!(normalized.as_str(), "tcp" | "udp" | "icmp") {
+                        return Err(ConfigError::InvalidRuleCondition(format!(
+                            "invalid `network` condition value `{value}`: expected `tcp`, `udp`, or `icmp`"
+                        )));
+                    }
+                }
+                Ok(())
+            }
+            Self::Protocol { values } => validate_values("protocol", values),
+            Self::ProcessName { values } => validate_values("process_name", values),
+            Self::ProcessPath { values } => validate_values("process_path", values),
+            Self::User { values } => validate_values("user", values),
+            Self::Not { item } => item.validate(inbound_tags, rule_set_tags),
             Self::And { items } => {
                 validate_nested_condition("and", items, inbound_tags, rule_set_tags)
             }
@@ -202,6 +229,20 @@ fn validate_nested_condition(
         item.validate(inbound_tags, rule_set_tags)?;
     }
 
+    Ok(())
+}
+
+fn validate_port_values(kind: &str, values: &[crate::PortSpecConfig]) -> Result<(), ConfigError> {
+    if values.is_empty() {
+        return Err(ConfigError::InvalidRuleCondition(format!(
+            "`{kind}` condition requires at least one port or port range"
+        )));
+    }
+    for value in values {
+        value.to_port_range().map_err(|error| {
+            ConfigError::InvalidRuleCondition(format!("invalid `{kind}` value: {error}"))
+        })?;
+    }
     Ok(())
 }
 

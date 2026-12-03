@@ -60,6 +60,69 @@ impl CompiledRegex {
     }
 }
 
+/// Inclusive TCP/UDP port range (`start <= end`, both `1..=65535`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PortRange {
+    pub start: u16,
+    pub end: u16,
+}
+
+impl PortRange {
+    pub fn single(port: u16) -> Result<Self, String> {
+        if port == 0 {
+            return Err("port must be between 1 and 65535".to_owned());
+        }
+        Ok(Self {
+            start: port,
+            end: port,
+        })
+    }
+
+    pub fn new(start: u16, end: u16) -> Result<Self, String> {
+        if start == 0 || end == 0 {
+            return Err("port range bounds must be between 1 and 65535".to_owned());
+        }
+        if start > end {
+            return Err(format!("invalid port range `{start}-{end}`: start > end"));
+        }
+        Ok(Self { start, end })
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if let Some((start, end)) = trimmed.split_once('-') {
+            let start = start
+                .trim()
+                .parse::<u16>()
+                .map_err(|error| format!("invalid port range start `{trimmed}`: {error}"))?;
+            let end = end
+                .trim()
+                .parse::<u16>()
+                .map_err(|error| format!("invalid port range end `{trimmed}`: {error}"))?;
+            Self::new(start, end)
+        } else {
+            let port = trimmed
+                .parse::<u16>()
+                .map_err(|error| format!("invalid port `{trimmed}`: {error}"))?;
+            Self::single(port)
+        }
+    }
+
+    pub const fn contains(self, port: u16) -> bool {
+        port >= self.start && port <= self.end
+    }
+}
+
+impl std::fmt::Display for PortRange {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.start == self.end {
+            write!(formatter, "{}", self.start)
+        } else {
+            write!(formatter, "{}-{}", self.start, self.end)
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuleCondition {
     Inbound(Vec<String>),
@@ -70,6 +133,15 @@ pub enum RuleCondition {
     RuleSet(RuleSetMatcher),
     GeoIp(Vec<String>),
     Sni(Vec<String>),
+    Port(Vec<PortRange>),
+    SourceIp(Vec<IpNet>),
+    SourcePort(Vec<PortRange>),
+    Network(Vec<String>),
+    Protocol(Vec<String>),
+    ProcessName(Vec<String>),
+    ProcessPath(Vec<String>),
+    User(Vec<String>),
+    Not(Box<RuleCondition>),
     And(Vec<RuleCondition>),
     Or(Vec<RuleCondition>),
 }
@@ -77,6 +149,13 @@ pub enum RuleCondition {
 /// Human-readable summary of a [`RuleCondition`], for diagnostics/trace.
 pub fn condition_describe(condition: &RuleCondition) -> String {
     let join = |values: &[String]| values.join(", ");
+    let join_ports = |values: &[PortRange]| {
+        values
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     match condition {
         RuleCondition::Inbound(values) => format!("inbound: {}", join(values)),
         RuleCondition::Domain(values) => format!("domain: {}", join(values)),
@@ -92,6 +171,18 @@ pub fn condition_describe(condition: &RuleCondition) -> String {
         RuleCondition::RuleSet(rule_set) => format!("rule_set: {}", rule_set.tag()),
         RuleCondition::GeoIp(values) => format!("geoip: {}", join(values)),
         RuleCondition::Sni(values) => format!("sni: {}", join(values)),
+        RuleCondition::Port(values) => format!("port: {}", join_ports(values)),
+        RuleCondition::SourceIp(values) => {
+            let networks: Vec<String> = values.iter().map(ToString::to_string).collect();
+            format!("source_ip: {}", networks.join(", "))
+        }
+        RuleCondition::SourcePort(values) => format!("source_port: {}", join_ports(values)),
+        RuleCondition::Network(values) => format!("network: {}", join(values)),
+        RuleCondition::Protocol(values) => format!("protocol: {}", join(values)),
+        RuleCondition::ProcessName(values) => format!("process_name: {}", join(values)),
+        RuleCondition::ProcessPath(values) => format!("process_path: {}", join(values)),
+        RuleCondition::User(values) => format!("user: {}", join(values)),
+        RuleCondition::Not(inner) => format!("not({})", condition_describe(inner)),
         RuleCondition::And(items) => {
             let inner: Vec<String> = items.iter().map(condition_describe).collect();
             format!("and({})", inner.join(", "))
@@ -162,6 +253,62 @@ pub(crate) fn condition_matches(
             .sni
             .map(|sni| patterns.iter().any(|pattern| domain_matches(pattern, sni)))
             .unwrap_or(false),
+        RuleCondition::Port(ranges) => context
+            .port
+            .map(|port| ranges.iter().any(|range| range.contains(port)))
+            .unwrap_or(false),
+        RuleCondition::SourceIp(networks) => context
+            .source_ip
+            .map(|ip| networks.iter().any(|network| network.contains(&ip)))
+            .unwrap_or(false),
+        RuleCondition::SourcePort(ranges) => context
+            .source_port
+            .map(|port| ranges.iter().any(|range| range.contains(port)))
+            .unwrap_or(false),
+        RuleCondition::Network(values) => context
+            .network
+            .map(|network| {
+                values
+                    .iter()
+                    .any(|candidate| candidate.eq_ignore_ascii_case(network))
+            })
+            .unwrap_or(false),
+        RuleCondition::Protocol(values) => context
+            .protocol
+            .map(|protocol| {
+                values
+                    .iter()
+                    .any(|candidate| candidate.eq_ignore_ascii_case(protocol))
+            })
+            .unwrap_or(false),
+        RuleCondition::ProcessName(values) => {
+            let observed = context
+                .process_name
+                .or_else(|| context.process_path.and_then(path_basename));
+            observed
+                .map(|name| {
+                    values
+                        .iter()
+                        .any(|candidate| candidate.trim().eq_ignore_ascii_case(name))
+                })
+                .unwrap_or(false)
+        }
+        RuleCondition::ProcessPath(values) => context
+            .process_path
+            .map(|path| {
+                let normalized = normalize_path(path);
+                values
+                    .iter()
+                    .any(|candidate| path_matches(&normalize_path(candidate), &normalized))
+            })
+            .unwrap_or(false),
+        RuleCondition::User(values) => context
+            .user
+            .map(|user| values.iter().any(|candidate| candidate == user))
+            .unwrap_or(false),
+        RuleCondition::Not(inner) => {
+            !condition_matches(inner, context, geoip_db, rule_query, resolved_ip)
+        }
         RuleCondition::And(conditions) => conditions
             .iter()
             .all(|item| condition_matches(item, context, geoip_db, rule_query, resolved_ip)),
@@ -206,6 +353,7 @@ pub(crate) fn requires_resolved_ip(condition: &RuleCondition) -> bool {
     match condition {
         RuleCondition::Ip(_) | RuleCondition::GeoIp(_) => true,
         RuleCondition::RuleSet(rule_set) => rule_set.requires_destination_ip(),
+        RuleCondition::Not(inner) => requires_resolved_ip(inner),
         RuleCondition::And(conditions) | RuleCondition::Or(conditions) => {
             conditions.iter().any(requires_resolved_ip)
         }
@@ -213,7 +361,33 @@ pub(crate) fn requires_resolved_ip(condition: &RuleCondition) -> bool {
         | RuleCondition::Domain(_)
         | RuleCondition::DomainKeyword(_)
         | RuleCondition::DomainRegex(_)
-        | RuleCondition::Sni(_) => false,
+        | RuleCondition::Sni(_)
+        | RuleCondition::Port(_)
+        | RuleCondition::SourceIp(_)
+        | RuleCondition::SourcePort(_)
+        | RuleCondition::Network(_)
+        | RuleCondition::Protocol(_)
+        | RuleCondition::ProcessName(_)
+        | RuleCondition::ProcessPath(_)
+        | RuleCondition::User(_) => false,
+    }
+}
+
+fn path_basename(path: &str) -> Option<&str> {
+    path.rsplit(['/', '\\']).find(|segment| !segment.is_empty())
+}
+
+fn normalize_path(path: &str) -> String {
+    path.trim().replace('\\', "/").to_ascii_lowercase()
+}
+
+fn path_matches(pattern: &str, actual: &str) -> bool {
+    if let Some(prefix) = pattern.strip_suffix("/*") {
+        actual == prefix || actual.starts_with(&format!("{prefix}/"))
+    } else if let Some(prefix) = pattern.strip_suffix('/') {
+        actual.starts_with(&format!("{prefix}/"))
+    } else {
+        actual == pattern
     }
 }
 

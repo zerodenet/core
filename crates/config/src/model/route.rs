@@ -134,6 +134,23 @@ impl RouteModeConfig {
     }
 }
 
+/// Port selector accepting either a single integer (`443`) or a string range (`"8000-8080"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum PortSpecConfig {
+    Single(u16),
+    Range(String),
+}
+
+impl PortSpecConfig {
+    pub fn to_port_range(&self) -> Result<zero_router::PortRange, String> {
+        match self {
+            Self::Single(port) => zero_router::PortRange::single(*port),
+            Self::Range(raw) => zero_router::PortRange::parse(raw),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", deny_unknown_fields)]
 pub enum RuleConditionConfig {
@@ -153,6 +170,24 @@ pub enum RuleConditionConfig {
     GeoIp { values: Vec<String> },
     #[serde(rename = "sni")]
     Sni { values: Vec<String> },
+    #[serde(rename = "port")]
+    Port { values: Vec<PortSpecConfig> },
+    #[serde(rename = "source_ip")]
+    SourceIp { values: Vec<IpNet> },
+    #[serde(rename = "source_port")]
+    SourcePort { values: Vec<PortSpecConfig> },
+    #[serde(rename = "network")]
+    Network { values: Vec<String> },
+    #[serde(rename = "protocol")]
+    Protocol { values: Vec<String> },
+    #[serde(rename = "process_name")]
+    ProcessName { values: Vec<String> },
+    #[serde(rename = "process_path")]
+    ProcessPath { values: Vec<String> },
+    #[serde(rename = "user")]
+    User { values: Vec<String> },
+    #[serde(rename = "not")]
+    Not { item: Box<RuleConditionConfig> },
     #[serde(rename = "and")]
     And { items: Vec<RuleConditionConfig> },
     #[serde(rename = "or")]

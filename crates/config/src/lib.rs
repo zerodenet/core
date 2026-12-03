@@ -23,7 +23,7 @@ pub use model::{
     LogRateLimit, MaskItemConfig, MaskRangeConfig, MieruTransport, MieruUserConfig, MkcpConfig,
     ModeConfig, NetworkOptionsConfig, NoiseItemConfig, OutboundAddressFamily, OutboundConfig,
     OutboundDialConfig, OutboundGroupConfig, OutboundGroupKind, OutboundProtocolConfig,
-    OutboundRuntimeKind, QuicConfig, QuicParametersConfig, RealityConfig,
+    OutboundRuntimeKind, PortSpecConfig, QuicConfig, QuicParametersConfig, RealityConfig,
     RealityFallbackRateConfig, RealityTargetConfig, ReverseSniffingConfig, RouteActionConfig,
     RouteConfig, RouteModeConfig, RouteRuleConfig, RouteRuleSetConfig, RuleConditionConfig,
     RuleSetConfig, RuleSetFormatConfig, RuleSetSourceType, RuntimeConfig, RuntimeOptionsConfig,

@@ -6,7 +6,7 @@ use zero_core::Address;
 mod condition;
 mod rule_set;
 
-pub use condition::{condition_describe, CompiledRegex, RuleCondition};
+pub use condition::{condition_describe, CompiledRegex, PortRange, RuleCondition};
 pub use rule_set::RuleSetMatcher;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -77,11 +77,7 @@ impl RuleSet {
     }
 
     pub fn decide_ref(&self, address: &Address, sni: Option<&str>) -> &RouteAction {
-        self.decide_ref_with_context(RouteContext {
-            address,
-            sni,
-            inbound_tag: None,
-        })
+        self.decide_ref_with_context(RouteContext::new(address).with_sni(sni))
     }
 
     pub fn decide_ref_with_context(&self, context: RouteContext<'_>) -> &RouteAction {
@@ -132,11 +128,7 @@ impl RuleSet {
     /// (index + condition summary), for `diagnostics.trace_route`.
     /// `matched_rule` is `None` when the decision came from `final_action`.
     pub fn decide_trace(&self, address: &Address, sni: Option<&str>) -> RouteDecision {
-        self.decide_trace_with_context(RouteContext {
-            address,
-            sni,
-            inbound_tag: None,
-        })
+        self.decide_trace_with_context(RouteContext::new(address).with_sni(sni))
     }
 
     pub fn decide_trace_with_context(&self, context: RouteContext<'_>) -> RouteDecision {
@@ -207,6 +199,82 @@ pub struct RouteContext<'a> {
     pub address: &'a Address,
     pub sni: Option<&'a str>,
     pub inbound_tag: Option<&'a str>,
+    pub port: Option<u16>,
+    pub source_ip: Option<IpAddr>,
+    pub source_port: Option<u16>,
+    pub network: Option<&'a str>,
+    pub protocol: Option<&'a str>,
+    pub process_name: Option<&'a str>,
+    pub process_path: Option<&'a str>,
+    pub user: Option<&'a str>,
+}
+
+impl<'a> RouteContext<'a> {
+    pub const fn new(address: &'a Address) -> Self {
+        Self {
+            address,
+            sni: None,
+            inbound_tag: None,
+            port: None,
+            source_ip: None,
+            source_port: None,
+            network: None,
+            protocol: None,
+            process_name: None,
+            process_path: None,
+            user: None,
+        }
+    }
+
+    pub const fn with_sni(mut self, sni: Option<&'a str>) -> Self {
+        self.sni = sni;
+        self
+    }
+
+    pub const fn with_inbound_tag(mut self, inbound_tag: Option<&'a str>) -> Self {
+        self.inbound_tag = inbound_tag;
+        self
+    }
+
+    pub const fn with_port(mut self, port: Option<u16>) -> Self {
+        self.port = port;
+        self
+    }
+
+    pub const fn with_source_ip(mut self, source_ip: Option<IpAddr>) -> Self {
+        self.source_ip = source_ip;
+        self
+    }
+
+    pub const fn with_source_port(mut self, source_port: Option<u16>) -> Self {
+        self.source_port = source_port;
+        self
+    }
+
+    pub const fn with_network(mut self, network: Option<&'a str>) -> Self {
+        self.network = network;
+        self
+    }
+
+    pub const fn with_protocol(mut self, protocol: Option<&'a str>) -> Self {
+        self.protocol = protocol;
+        self
+    }
+
+    pub const fn with_process_name(mut self, process_name: Option<&'a str>) -> Self {
+        self.process_name = process_name;
+        self
+    }
+
+    pub const fn with_process_path(mut self, process_path: Option<&'a str>) -> Self {
+        self.process_path = process_path;
+        self
+    }
+
+    pub const fn with_user(mut self, user: Option<&'a str>) -> Self {
+        self.user = user;
+        self
+    }
 }
 
 /// Ordered, first-match-wins dispatch over the shared domain condition model.
@@ -226,11 +294,7 @@ impl<T> DomainDispatcher<T> {
 
     pub fn select(&self, domain: &str) -> &T {
         let address = Address::Domain(domain.to_owned());
-        let context = RouteContext {
-            address: &address,
-            sni: None,
-            inbound_tag: None,
-        };
+        let context = RouteContext::new(&address);
         let queries = condition::prepare_route_queries(&address, &[]);
         self.rules
             .iter()
@@ -349,18 +413,11 @@ mod tests {
         );
         let address = Address::Domain("example.com".to_owned());
 
-        let matched = router.decide_with_context(RouteContext {
-            address: &address,
-            sni: None,
-            inbound_tag: Some("hk-in"),
-        });
+        let matched =
+            router.decide_with_context(RouteContext::new(&address).with_inbound_tag(Some("hk-in")));
         assert_eq!(matched, RouteAction::Route("hk-lb".to_owned()));
 
-        let missing = router.decide_with_context(RouteContext {
-            address: &address,
-            sni: None,
-            inbound_tag: None,
-        });
+        let missing = router.decide_with_context(RouteContext::new(&address));
         assert_eq!(missing, RouteAction::Direct);
     }
 
@@ -378,18 +435,13 @@ mod tests {
             RouteAction::Direct,
         );
 
-        let matched = router.decide_with_context(RouteContext {
-            address: &Address::Domain("api.example.com".to_owned()),
-            sni: None,
-            inbound_tag: Some("hk-in"),
-        });
+        let address = Address::Domain("api.example.com".to_owned());
+        let matched =
+            router.decide_with_context(RouteContext::new(&address).with_inbound_tag(Some("hk-in")));
         assert_eq!(matched, RouteAction::Route("hk-lb".to_owned()));
 
-        let wrong_inbound = router.decide_with_context(RouteContext {
-            address: &Address::Domain("api.example.com".to_owned()),
-            sni: None,
-            inbound_tag: Some("jp-in"),
-        });
+        let wrong_inbound =
+            router.decide_with_context(RouteContext::new(&address).with_inbound_tag(Some("jp-in")));
         assert_eq!(wrong_inbound, RouteAction::Direct);
     }
 

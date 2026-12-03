@@ -348,6 +348,124 @@ fn route_rules_can_match_inbound_tag_to_group() {
 }
 
 #[test]
+fn route_rules_evaluate_rich_session_conditions() {
+    let config = RuntimeConfig::parse(
+        r#"{
+            "outbounds": [
+                { "tag": "direct", "protocol": { "type": "direct" } },
+                {
+                    "tag": "proxy",
+                    "protocol": {
+                        "type": "socks5",
+                        "server": "127.0.0.1",
+                        "port": 1080
+                    }
+                }
+            ],
+            "route": {
+                "rules": [
+                    {
+                        "condition": {
+                            "type": "and",
+                            "items": [
+                                { "type": "network", "values": ["udp"] },
+                                { "type": "port", "values": [443] },
+                                { "type": "protocol", "values": ["quic"] }
+                            ]
+                        },
+                        "action": { "type": "reject" }
+                    },
+                    {
+                        "condition": {
+                            "type": "process_name",
+                            "values": ["qbittorrent.exe"]
+                        },
+                        "action": { "type": "route", "outbound": "direct" }
+                    },
+                    {
+                        "condition": {
+                            "type": "and",
+                            "items": [
+                                { "type": "source_ip", "values": ["192.168.10.0/24"] },
+                                {
+                                    "type": "not",
+                                    "item": { "type": "port", "values": ["8000-8999"] }
+                                },
+                                { "type": "user", "values": ["alice"] }
+                            ]
+                        },
+                        "action": { "type": "route", "outbound": "proxy" }
+                    }
+                ],
+                "final": { "type": "direct" }
+            }
+        }"#,
+    )
+    .expect("config should parse");
+
+    let engine = Engine::new(config).expect("engine should build");
+    let snapshot = engine.runtime_snapshot();
+    let target = zero_core::Address::Domain("example.com".to_owned());
+
+    let quic_trace = engine
+        .evaluate_route_context_in_snapshot(
+            &snapshot,
+            zero_router::RouteContext::new(&target)
+                .with_network(Some("udp"))
+                .with_port(Some(443))
+                .with_protocol(Some("quic")),
+            &[],
+        )
+        .trace;
+    assert!(matches!(
+        quic_trace.decision,
+        zero_engine::RouteDecision::Reject
+    ));
+
+    let bt_trace = engine
+        .evaluate_route_context_in_snapshot(
+            &snapshot,
+            zero_router::RouteContext::new(&target).with_process_name(Some("qBittorrent.exe")),
+            &[],
+        )
+        .trace;
+    assert!(matches!(
+        bt_trace.decision,
+        zero_engine::RouteDecision::Route(ref tag) if tag == "direct"
+    ));
+
+    let alice_https = engine
+        .evaluate_route_context_in_snapshot(
+            &snapshot,
+            zero_router::RouteContext::new(&target)
+                .with_source_ip(Some(IpAddr::V4(Ipv4Addr::new(192, 168, 10, 42))))
+                .with_port(Some(443))
+                .with_user(Some("alice")),
+            &[],
+        )
+        .trace;
+    assert!(matches!(
+        alice_https.decision,
+        zero_engine::RouteDecision::Route(ref tag) if tag == "proxy"
+    ));
+
+    let alice_port_8080 = engine
+        .evaluate_route_context_in_snapshot(
+            &snapshot,
+            zero_router::RouteContext::new(&target)
+                .with_source_ip(Some(IpAddr::V4(Ipv4Addr::new(192, 168, 10, 42))))
+                .with_port(Some(8080))
+                .with_user(Some("alice")),
+            &[],
+        )
+        .trace;
+    assert!(matches!(
+        alice_port_8080.decision,
+        zero_engine::RouteDecision::Direct
+    ));
+}
+
+#[test]
 fn zero_rule_ir_routes_mixed_domain_and_ip_matchers() {
     let project_dir = temp_test_dir("engine-zero-rule-ir-router");
     let matcher_path = project_dir.join("private.zero.json");

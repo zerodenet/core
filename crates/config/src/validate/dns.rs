@@ -301,7 +301,15 @@ fn validate_dns_condition(
         RuleConditionConfig::Inbound { .. }
         | RuleConditionConfig::Ip { .. }
         | RuleConditionConfig::GeoIp { .. }
-        | RuleConditionConfig::Sni { .. } => {
+        | RuleConditionConfig::Sni { .. }
+        | RuleConditionConfig::Port { .. }
+        | RuleConditionConfig::SourceIp { .. }
+        | RuleConditionConfig::SourcePort { .. }
+        | RuleConditionConfig::Network { .. }
+        | RuleConditionConfig::Protocol { .. }
+        | RuleConditionConfig::ProcessName { .. }
+        | RuleConditionConfig::ProcessPath { .. }
+        | RuleConditionConfig::User { .. } => {
             return Err(ConfigError::InvalidRuleCondition(
                 "condition requires facts unavailable before DNS resolution".to_owned(),
             ));
@@ -318,6 +326,9 @@ fn validate_dns_condition(
             return Err(ConfigError::InvalidRuleCondition(format!(
                 "rule set `{tag}` is CIDR-only and cannot dispatch a pre-resolution DNS query"
             )));
+        }
+        RuleConditionConfig::Not { item } => {
+            validate_dns_condition(item, rule_sets, rule_set_tags)?;
         }
         RuleConditionConfig::And { items } | RuleConditionConfig::Or { items } => {
             for item in items {

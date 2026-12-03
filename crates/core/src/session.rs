@@ -131,6 +131,9 @@ pub struct Session {
     pub down_bps: Option<u64>,
     /// TLS Server Name Indication from ClientHello, if peeked.
     pub sni: Option<String>,
+    /// Application protocol identified by first-packet sniffing (e.g. `"tls"`, `"http"`,
+    /// `"quic"`, `"bittorrent"`, `"ssh"`).
+    pub sniffed_protocol: Option<&'static str>,
     /// Client's source IP, if available from the inbound listener.
     pub source_ip: Option<Address>,
     /// Client's source port, if available.
@@ -173,6 +176,7 @@ impl Session {
             up_bps: None,
             down_bps: None,
             sni: None,
+            sniffed_protocol: None,
             source_ip: None,
             source_port: None,
             inbound_local: None,

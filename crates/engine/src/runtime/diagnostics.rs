@@ -18,11 +18,12 @@ impl Engine {
             Err(_) => Address::Domain(target.to_owned()),
         };
         let snapshot = self.runtime_snapshot();
-        let decision = snapshot.router.decide_trace_with_context(RouteContext {
-            address: &address,
-            sni: None,
-            inbound_tag,
-        });
+        let decision = snapshot.router.decide_trace_with_context(
+            RouteContext::new(&address)
+                .with_inbound_tag(inbound_tag)
+                .with_port((port != 0).then_some(port))
+                .with_network((!protocol.is_empty()).then_some(protocol)),
+        );
         let matched_rule = decision.matched_rule.map(
             |matched| serde_json::json!({"index": matched.index, "condition": matched.condition}),
         );

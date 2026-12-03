@@ -79,11 +79,7 @@ fn unresolved_domain_can_be_rechecked_against_resolved_ip_rules() {
         RouteAction::Route("proxy".to_owned()),
     );
     let address = Address::Domain("domestic.example".to_owned());
-    let context = RouteContext {
-        address: &address,
-        sni: None,
-        inbound_tag: None,
-    };
+    let context = RouteContext::new(&address);
 
     assert_eq!(
         ruleset.decide_with_context(context),
@@ -120,11 +116,7 @@ fn rule_set_query_keeps_domain_and_resolved_ip_facts_together() {
     let address = Address::Domain("unlisted.example".to_owned());
 
     let trace = ruleset.decide_trace_with_context_and_resolved_ips(
-        RouteContext {
-            address: &address,
-            sni: None,
-            inbound_tag: None,
-        },
+        RouteContext::new(&address),
         &[IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3))],
     );
 
@@ -149,17 +141,103 @@ fn and_conditions_use_one_resolved_ip_at_a_time() {
 
     assert_eq!(
         ruleset.decide_with_context_and_resolved_ips(
-            RouteContext {
-                address: &address,
-                sni: None,
-                inbound_tag: None,
-            },
+            RouteContext::new(&address),
             &[
                 IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3)),
                 IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2)),
             ],
         ),
         RouteAction::Route("proxy".to_owned())
+    );
+}
+
+#[test]
+fn rich_session_conditions_match_port_source_network_protocol_process_user_and_not() {
+    use zero_router::PortRange;
+
+    let ruleset = RuleSet::new(
+        vec![
+            Rule {
+                condition: RuleCondition::ProcessName(vec!["qbittorrent.exe".to_owned()]),
+                action: RouteAction::Direct,
+                mode: RouteMode::Auto,
+            },
+            Rule {
+                condition: RuleCondition::ProcessPath(vec![
+                    "C:\\Program Files\\Games\\*".to_owned()
+                ]),
+                action: RouteAction::Direct,
+                mode: RouteMode::Auto,
+            },
+            Rule {
+                condition: RuleCondition::Protocol(vec!["bittorrent".to_owned()]),
+                action: RouteAction::Reject,
+                mode: RouteMode::Auto,
+            },
+            Rule {
+                condition: RuleCondition::And(vec![
+                    RuleCondition::Network(vec!["udp".to_owned()]),
+                    RuleCondition::Port(vec![PortRange::single(443).unwrap()]),
+                ]),
+                action: RouteAction::Reject,
+                mode: RouteMode::Auto,
+            },
+            Rule {
+                condition: RuleCondition::And(vec![
+                    RuleCondition::SourceIp(vec!["192.168.10.0/24".parse().unwrap()]),
+                    RuleCondition::SourcePort(vec![PortRange::new(10_000, 20_000).unwrap()]),
+                    RuleCondition::Not(Box::new(RuleCondition::User(vec!["vip".to_owned()]))),
+                ]),
+                action: RouteAction::Route("lan-proxy".to_owned()),
+                mode: RouteMode::Auto,
+            },
+        ],
+        RouteAction::Route("default".to_owned()),
+    );
+    let addr = Address::Domain("example.com".to_owned());
+
+    assert_eq!(
+        ruleset.decide_with_context(
+            RouteContext::new(&addr).with_process_name(Some("qBittorrent.exe"))
+        ),
+        RouteAction::Direct
+    );
+    assert_eq!(
+        ruleset.decide_with_context(
+            RouteContext::new(&addr)
+                .with_process_path(Some("C:/Program Files/Games/Steam/game.exe"))
+        ),
+        RouteAction::Direct
+    );
+    assert_eq!(
+        ruleset.decide_with_context(RouteContext::new(&addr).with_protocol(Some("BitTorrent"))),
+        RouteAction::Reject
+    );
+    assert_eq!(
+        ruleset.decide_with_context(
+            RouteContext::new(&addr)
+                .with_network(Some("udp"))
+                .with_port(Some(443))
+        ),
+        RouteAction::Reject
+    );
+    assert_eq!(
+        ruleset.decide_with_context(
+            RouteContext::new(&addr)
+                .with_source_ip(Some("192.168.10.42".parse().unwrap()))
+                .with_source_port(Some(15_000))
+                .with_user(Some("guest"))
+        ),
+        RouteAction::Route("lan-proxy".to_owned())
+    );
+    assert_eq!(
+        ruleset.decide_with_context(
+            RouteContext::new(&addr)
+                .with_source_ip(Some("192.168.10.42".parse().unwrap()))
+                .with_source_port(Some(15_000))
+                .with_user(Some("vip"))
+        ),
+        RouteAction::Route("default".to_owned())
     );
 }
 

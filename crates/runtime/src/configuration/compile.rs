@@ -325,6 +325,55 @@ impl ConditionCompilation for RuleConditionConfig {
                 validate_domain_values(values)?;
                 Ok(RuleCondition::Sni(values.clone()))
             }
+            Self::Port { values } => {
+                let ranges = compile_port_ranges("port", values)?;
+                Ok(RuleCondition::Port(ranges))
+            }
+            Self::SourceIp { values } => {
+                if values.is_empty() {
+                    return Err(ConfigError::InvalidRuleCondition(
+                        "`source_ip` condition requires at least one CIDR".to_owned(),
+                    ));
+                }
+                Ok(RuleCondition::SourceIp(values.clone()))
+            }
+            Self::SourcePort { values } => {
+                let ranges = compile_port_ranges("source_port", values)?;
+                Ok(RuleCondition::SourcePort(ranges))
+            }
+            Self::Network { values } => {
+                validate_non_empty_values("network", values)?;
+                Ok(RuleCondition::Network(
+                    values
+                        .iter()
+                        .map(|v| v.trim().to_ascii_lowercase())
+                        .collect(),
+                ))
+            }
+            Self::Protocol { values } => {
+                validate_non_empty_values("protocol", values)?;
+                Ok(RuleCondition::Protocol(
+                    values
+                        .iter()
+                        .map(|v| v.trim().to_ascii_lowercase())
+                        .collect(),
+                ))
+            }
+            Self::ProcessName { values } => {
+                validate_non_empty_values("process_name", values)?;
+                Ok(RuleCondition::ProcessName(values.clone()))
+            }
+            Self::ProcessPath { values } => {
+                validate_non_empty_values("process_path", values)?;
+                Ok(RuleCondition::ProcessPath(values.clone()))
+            }
+            Self::User { values } => {
+                validate_non_empty_values("user", values)?;
+                Ok(RuleCondition::User(values.clone()))
+            }
+            Self::Not { item } => Ok(RuleCondition::Not(Box::new(
+                item.compile(compiled_rule_sets)?,
+            ))),
             Self::And { items } => {
                 compile_nested_condition("and", items, compiled_rule_sets, RuleCondition::And)
             }
@@ -378,9 +427,29 @@ where
     Ok(wrap(compiled))
 }
 
+fn compile_port_ranges(
+    kind: &str,
+    values: &[zero_config::PortSpecConfig],
+) -> Result<Vec<zero_router::PortRange>, ConfigError> {
+    if values.is_empty() {
+        return Err(ConfigError::InvalidRuleCondition(format!(
+            "`{kind}` condition requires at least one port or port range"
+        )));
+    }
+    values
+        .iter()
+        .map(|spec| {
+            spec.to_port_range().map_err(|error| {
+                ConfigError::InvalidRuleCondition(format!("invalid `{kind}` value: {error}"))
+            })
+        })
+        .collect()
+}
+
 fn bypass_uses_resources(condition: &RuleConditionConfig) -> bool {
     match condition {
         RuleConditionConfig::RuleSet { .. } | RuleConditionConfig::GeoIp { .. } => true,
+        RuleConditionConfig::Not { item } => bypass_uses_resources(item),
         RuleConditionConfig::And { items } | RuleConditionConfig::Or { items } => {
             items.iter().any(bypass_uses_resources)
         }

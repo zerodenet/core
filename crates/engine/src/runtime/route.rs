@@ -30,8 +30,23 @@ impl Engine {
         inbound_tag: Option<&str>,
         resolved_ips: &[IpAddr],
     ) -> RouteEvaluation {
+        self.evaluate_route_context_in_snapshot(
+            snapshot,
+            RouteContext::new(address)
+                .with_sni(sni)
+                .with_inbound_tag(inbound_tag),
+            resolved_ips,
+        )
+    }
+
+    pub fn evaluate_route_context_in_snapshot(
+        &self,
+        snapshot: &EngineRuntimeSnapshot,
+        context: RouteContext<'_>,
+        resolved_ips: &[IpAddr],
+    ) -> RouteEvaluation {
         let mode = self.mode.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        evaluate(snapshot, &mode, address, sni, inbound_tag, resolved_ips)
+        evaluate(snapshot, &mode, context, resolved_ips)
     }
 
     /// Reuse pure IP rule evaluation within one snapshot and proxy mode.
@@ -54,7 +69,12 @@ impl Engine {
             IpAddr::V4(address) => Address::Ipv4(address.octets()),
             IpAddr::V6(address) => Address::Ipv6(address.octets()),
         };
-        let evaluation = evaluate(snapshot, &mode, &destination, None, inbound_tag, &[]);
+        let evaluation = evaluate(
+            snapshot,
+            &mode,
+            RouteContext::new(&destination).with_inbound_tag(inbound_tag),
+            &[],
+        );
         cache.insert(address, evaluation.clone());
         evaluation
     }
@@ -63,19 +83,12 @@ impl Engine {
 fn evaluate(
     snapshot: &EngineRuntimeSnapshot,
     mode: &ModeConfig,
-    address: &Address,
-    sni: Option<&str>,
-    inbound_tag: Option<&str>,
+    context: RouteContext<'_>,
     resolved_ips: &[IpAddr],
 ) -> RouteEvaluation {
-    let exception = snapshot.bypass.decide_trace_with_context_and_resolved_ips(
-        RouteContext {
-            address,
-            sni,
-            inbound_tag,
-        },
-        resolved_ips,
-    );
+    let exception = snapshot
+        .bypass
+        .decide_trace_with_context_and_resolved_ips(context, resolved_ips);
     if matches!(exception.action, RouteAction::Direct) {
         return RouteEvaluation {
             trace: RouteTrace {
@@ -89,14 +102,9 @@ fn evaluate(
     }
     let trace = match mode {
         ModeConfig::Rule => {
-            let trace = snapshot.router.decide_trace_with_context_and_resolved_ips(
-                RouteContext {
-                    address,
-                    sni,
-                    inbound_tag,
-                },
-                resolved_ips,
-            );
+            let trace = snapshot
+                .router
+                .decide_trace_with_context_and_resolved_ips(context, resolved_ips);
             let decision = match trace.action {
                 RouteAction::Route(tag) => RouteDecision::Route(tag),
                 RouteAction::Direct => RouteDecision::Direct,
@@ -126,7 +134,7 @@ fn evaluate(
         },
     };
     let needs_resolution = resolved_ips.is_empty()
-        && matches!(address, Address::Domain(_))
+        && matches!(context.address, Address::Domain(_))
         && !matches!(mode, ModeConfig::Direct)
         && (snapshot.bypass.requires_resolved_ip()
             || (matches!(mode, ModeConfig::Rule)

@@ -160,13 +160,38 @@ pub(crate) async fn route_trace_for_session(
     services: &TcpRuntimeServices,
     session: &Session,
 ) -> RouteTrace {
-    route_trace_for_target(
-        services,
-        session.effective_route_target(),
-        session.sni.as_deref(),
-        session.inbound_tag.as_deref(),
-    )
-    .await
+    let source_ip = session
+        .source_ip
+        .as_ref()
+        .and_then(|address| match address {
+            Address::Ipv4(bytes) => Some(IpAddr::V4(Ipv4Addr::from(*bytes))),
+            Address::Ipv6(bytes) => Some(IpAddr::V6(Ipv6Addr::from(*bytes))),
+            Address::Domain(_) => None,
+        });
+    let network = match session.network {
+        zero_core::Network::Tcp => "tcp",
+        zero_core::Network::Udp => "udp",
+    };
+    let protocol = session.sniffed_protocol.or_else(|| {
+        (session.protocol != zero_core::ProtocolType::UNKNOWN).then_some(session.protocol.as_str())
+    });
+    let context = zero_engine::RouteContext::new(session.effective_route_target())
+        .with_sni(session.sni.as_deref())
+        .with_inbound_tag(session.inbound_tag.as_deref())
+        .with_port((session.port != 0).then_some(session.port))
+        .with_source_ip(source_ip)
+        .with_source_port(session.source_port)
+        .with_network(Some(network))
+        .with_protocol(protocol)
+        .with_process_name(session.process_name.as_deref())
+        .with_process_path(session.process_path.as_deref())
+        .with_user(
+            session
+                .auth
+                .as_ref()
+                .and_then(|auth| auth.principal_key.as_deref()),
+        );
+    route_trace_for_context(services, context).await
 }
 
 /// Read-only route facts. Diagnostic requests have no business SessionId or
@@ -177,22 +202,30 @@ pub(crate) async fn route_trace_for_target(
     sni: Option<&str>,
     inbound_tag: Option<&str>,
 ) -> RouteTrace {
+    route_trace_for_context(
+        services,
+        zero_engine::RouteContext::new(route_target)
+            .with_sni(sni)
+            .with_inbound_tag(inbound_tag),
+    )
+    .await
+}
+
+async fn route_trace_for_context(
+    services: &TcpRuntimeServices,
+    context: zero_engine::RouteContext<'_>,
+) -> RouteTrace {
     let engine = services.engine();
     let snapshot = services.snapshot();
-    let evaluation =
-        engine.evaluate_route_in_snapshot(snapshot, route_target, sni, inbound_tag, &[]);
+    let evaluation = engine.evaluate_route_context_in_snapshot(snapshot, context, &[]);
     let mut trace = evaluation.trace;
     if evaluation.needs_resolution {
-        if let Address::Domain(domain) = route_target {
+        if let Address::Domain(domain) = context.address {
             if let Ok(resolved) = services.resolver().resolve_real(domain).await {
                 let resolved_ips = resolved_route_ips(resolved);
-                trace = engine.route_trace_in_snapshot_with_inbound_and_resolved_ips(
-                    snapshot,
-                    route_target,
-                    sni,
-                    inbound_tag,
-                    &resolved_ips,
-                );
+                trace = engine
+                    .evaluate_route_context_in_snapshot(snapshot, context, &resolved_ips)
+                    .trace;
             }
         }
     }
