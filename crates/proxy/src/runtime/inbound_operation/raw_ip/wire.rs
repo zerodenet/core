@@ -87,6 +87,7 @@ pub(super) async fn run(
     let mut receiving: Option<
         zero_platform_tokio::contract::BoxFuture<'static, Result<(), EngineError>>,
     > = None;
+    let mut pending_deliveries = std::collections::VecDeque::<Delivery>::new();
     let memory = read_memory.0[0]
         .memory_view()
         .map_err(std::io::Error::other)?;
@@ -107,6 +108,7 @@ pub(super) async fn run(
         &operation.proxies,
         &mut proxied_tasks,
         &proxied_tx,
+        &mut proxied_rx,
         &mut peer_uses_proxy,
         &mut proxy_generation,
         &operation.proxy_reads,
@@ -121,7 +123,12 @@ pub(super) async fn run(
     let mut timer_revision = None;
     let mut pause_request = None;
     let mut pause_observed = None;
-    let outcome = async { loop {
+    let outcome = async { 'wire: loop {
+        if receiving.is_none() {
+            if let Some(next) = pending_deliveries.pop_front() {
+                receiving = Some(Box::pin(next.run()));
+            }
+        }
         if pause_request.is_none() {
         refresh_endpoint_peers(
             operation.endpoint.as_mut(),
@@ -133,6 +140,7 @@ pub(super) async fn run(
             &operation.proxies,
             &mut proxied_tasks,
             &proxied_tx,
+            &mut proxied_rx,
             &mut peer_uses_proxy,
             &mut proxy_generation,&operation.proxy_reads,&operation.carriers,
         ).await?;
@@ -159,7 +167,7 @@ pub(super) async fn run(
                 pause_request = None;
                 continue;
             }
-                let mut idle=receiving.is_none() && fragments.pending_datagrams()==0 && endpoint_fragments.pending_datagrams()==0
+                let mut idle=receiving.is_none() && pending_deliveries.is_empty() && fragments.pending_datagrams()==0 && endpoint_fragments.pending_datagrams()==0
                     && responses.is_empty() && packets.capacity()==packets.max_capacity() && proxied_rx.is_empty()
                     && proxied_tasks.is_empty() && operation.device.quiescent();
                 if let Some(endpoint)=&operation.endpoint {
@@ -175,8 +183,8 @@ pub(super) async fn run(
                     }
                 }
                 #[cfg(test)]
-                if !idle { eprintln!("actual Packet wire pause rejected: source={:?} request={} receiving={} fragments={} endpoint_fragments={} responses={} packets_used={} proxied={} proxy_tasks={} protocol={} reads_returned={}",
-                    facts.inbound,request,receiving.is_some(),fragments.pending_datagrams(),endpoint_fragments.pending_datagrams(),responses.len(),packets.max_capacity()-packets.capacity(),proxied_rx.len(),proxied_tasks.len(),operation.device.quiescent(),read_memory.0.iter().all(|read|read.workspace_returned())); }
+                if !idle { eprintln!("actual Packet wire pause rejected: source={:?} request={} receiving={} pending_deliveries={} fragments={} endpoint_fragments={} responses={} packets_used={} proxied={} proxy_tasks={} protocol={} reads_returned={}",
+                    facts.inbound,request,receiving.is_some(),pending_deliveries.len(),fragments.pending_datagrams(),endpoint_fragments.pending_datagrams(),responses.len(),packets.max_capacity()-packets.capacity(),proxied_rx.len(),proxied_tasks.len(),operation.device.quiescent(),read_memory.0.iter().all(|read|read.workspace_returned())); }
                 if idle {
                     drop(buffer.take()); drop(decode.take());
                     waiting_memory = read_memory.0.iter().chain(std::iter::once(&read_memory.1))
@@ -187,6 +195,7 @@ pub(super) async fn run(
                 tracing::debug!(
                     inbound = ?facts.inbound, request,
                     receiving = receiving.is_some(),
+                    pending_deliveries = pending_deliveries.len(),
                     fragments = fragments.pending_datagrams(),
                     endpoint_fragments = endpoint_fragments.pending_datagrams(),
                     responses = responses.len(),
@@ -202,6 +211,35 @@ pub(super) async fn run(
             }
             let expired = checkpoint.request_deadline(request).is_none_or(|end|tokio::time::Instant::now() >= end);
             if idle || expired {
+                if !idle {
+                    let stack_blockers = operation.endpoint.as_ref().map(|endpoint| {
+                        endpoint
+                            .peers
+                            .borrow()
+                            .devices
+                            .iter()
+                            .map(|device| {
+                                let diag = device.diagnostics_snapshot();
+                                (diag.incarnation, diag.quiescence_blocker)
+                            })
+                            .collect::<Vec<_>>()
+                    });
+                    tracing::warn!(
+                        inbound = ?facts.inbound,
+                        request,
+                        receiving = receiving.is_some(),
+                        pending_deliveries = pending_deliveries.len(),
+                        fragments = fragments.pending_datagrams(),
+                        endpoint_fragments = endpoint_fragments.pending_datagrams(),
+                        responses = responses.len(),
+                        packets_used = packets.max_capacity() - packets.capacity(),
+                        proxied = proxied_rx.len(),
+                        proxy_tasks = proxied_tasks.len(),
+                        protocol_idle = operation.device.quiescent(),
+                        ?stack_blockers,
+                        "Packet wire pause expired before reaching quiescence"
+                    );
+                }
                 checkpoint.acknowledge(request,idle);
                 tokio::select! {
                     changed=shutdown.changed()=>{if changed.is_err()||*shutdown.borrow(){break Ok(());}},
@@ -229,7 +267,7 @@ pub(super) async fn run(
             changed = peers_changed(&mut peer_changes) => {
                 if changed.is_err() { peer_changes = None; }
             }
-            credit=read_memory.0[1].buffer(), if decode.is_none() && receiving.is_none() && waiting_memory.is_none() => { decode=Some(credit.map_err(std::io::Error::other)?); }
+            credit=read_memory.0[1].buffer(), if decode.is_none() && receiving.is_none() && pending_deliveries.is_empty() && waiting_memory.is_none() => { decode=Some(credit.map_err(std::io::Error::other)?); }
             delivered=async { receiving.as_mut().expect("same original pending native frame").await }, if receiving.is_some()=> { receiving=None; delivered?; }
             received = async {
                 tokio::select! {
@@ -242,13 +280,24 @@ pub(super) async fn run(
                         None => std::future::pending().await,
                     },
                 }
-            }, if buffer.is_some() && decode.is_some() && receiving.is_none() => {
+            }, if buffer.is_some() && decode.is_some() && receiving.is_none() && pending_deliveries.is_empty() => {
                 let decode = decode.take().expect("actual decode workspace preceded native receive");
-                if pause_request.is_none() { refresh_endpoint_peers(operation.endpoint.as_mut(), &mut peer_revision, &mut initial_endpoints, &mut endpoints, &mut fragments, &mut endpoint_fragments, &operation.proxies, &mut proxied_tasks, &proxied_tx, &mut peer_uses_proxy,&mut proxy_generation,&operation.proxy_reads,&operation.carriers).await?; }
+                if pause_request.is_none() { refresh_endpoint_peers(operation.endpoint.as_mut(), &mut peer_revision, &mut initial_endpoints, &mut endpoints, &mut fragments, &mut endpoint_fragments, &operation.proxies, &mut proxied_tasks, &proxied_tx, &mut proxied_rx, &mut peer_uses_proxy,&mut proxy_generation,&operation.proxy_reads,&operation.carriers).await?; }
                 refresh_device_generation(operation.device.as_ref(), &mut generation, &mut endpoints, &mut fragments, &mut endpoint_fragments, &initial_endpoints);
                 traffic.refresh(operation.device.as_ref());
-                if received.is_err() && *shutdown.borrow() { break Ok(()); }
-                let (size, source, proxied_peer, received_revision, proxied_original) = received.inspect_err(|_| traffic.aggregate.error(TrafficPlane::Outer, false)).map_err(EngineError::Io)?;
+                let (size, source, proxied_peer, received_revision, proxied_original) = match received {
+                    Ok(received) => received,
+                    Err(_) if *shutdown.borrow() => break Ok(()),
+                    Err(error) if zero_platform_tokio::is_transient_datagram_io_error(&error) => {
+                        traffic.aggregate.error(TrafficPlane::Outer, false);
+                        tracing::debug!(%error, "raw-IP outer UDP receive transient error ignored");
+                        continue;
+                    }
+                    Err(error) => {
+                        traffic.aggregate.error(TrafficPlane::Outer, false);
+                        return Err(EngineError::Io(error));
+                    }
+                };
                 traffic.aggregate.rx(TrafficPlane::Outer, size, false);
                 // Revision stamps belong to queued proxy carriers. A direct
                 // socket receive is handled by the current authenticated device;
@@ -296,7 +345,9 @@ pub(super) async fn run(
                 let carrier = proxied_peer.and_then(|peer| peer_carrier(&operation.carriers, peer));
                 let response_target = source.or_else(|| proxied_peer.and_then(|peer| endpoints.get(peer).and_then(|value| *value)));
                 if let Some(response_target) = response_target {
-                    send_network_actions(&mut wire_sender, carrier, response_target, &dispatch.actions, &traffic.peer(dispatch.peer_index)).await;
+                    if !send_network_actions(&mut wire_sender, carrier, response_target, &dispatch.actions, &traffic.peer(dispatch.peer_index), &mut shutdown).await {
+                        break Ok(());
+                    }
                 }
                 for action in dispatch.actions {
                     let RawIpInboundAction::ReceiveIp(packet) = action else { continue; };
@@ -312,16 +363,26 @@ pub(super) async fn run(
                             device.observe_authenticated_packet();
                             let mtu=if reassembled {operation.device.mtu().max(packet.len().min(u16::MAX as usize) as u16)} else {operation.device.mtu()};
                             let local_destination=packet::ip_destination(&packet).is_some_and(|ip|operation.device.is_local_address(ip));
-                            receiving=Some(Box::pin(Delivery { packet, device:Some(device), local_destination, mtu, peer:dispatch.peer_index, traffic:traffic.clone(), facts:facts.clone(), packets:packets.clone() }.run()));
+                            let delivery = Delivery { packet, device:Some(device), local_destination, mtu, peer:dispatch.peer_index, traffic:traffic.clone(), facts:facts.clone(), packets:packets.clone() };
+                            if receiving.is_none() {
+                                receiving = Some(Box::pin(delivery.run()));
+                            } else {
+                                pending_deliveries.push_back(delivery);
+                            }
                             continue;
                         }
                     }
                     let local_destination=packet::ip_destination(&packet).is_some_and(|ip|operation.device.is_local_address(ip));
-                    receiving=Some(Box::pin(Delivery { packet, device:None, local_destination, mtu:operation.device.mtu(), peer:dispatch.peer_index, traffic:traffic.clone(), facts:facts.clone(), packets:packets.clone() }.run()));
+                    let delivery = Delivery { packet, device:None, local_destination, mtu:operation.device.mtu(), peer:dispatch.peer_index, traffic:traffic.clone(), facts:facts.clone(), packets:packets.clone() };
+                    if receiving.is_none() {
+                        receiving = Some(Box::pin(delivery.run()));
+                    } else {
+                        pending_deliveries.push_back(delivery);
+                    }
                 }
             }
             outgoing = receive_endpoint_packet(&mut operation.endpoint) => {
-                if pause_request.is_none() { refresh_endpoint_peers(operation.endpoint.as_mut(), &mut peer_revision, &mut initial_endpoints, &mut endpoints, &mut fragments, &mut endpoint_fragments, &operation.proxies, &mut proxied_tasks, &proxied_tx, &mut peer_uses_proxy,&mut proxy_generation,&operation.proxy_reads,&operation.carriers).await?; }
+                if pause_request.is_none() { refresh_endpoint_peers(operation.endpoint.as_mut(), &mut peer_revision, &mut initial_endpoints, &mut endpoints, &mut fragments, &mut endpoint_fragments, &operation.proxies, &mut proxied_tasks, &proxied_tx, &mut proxied_rx, &mut peer_uses_proxy,&mut proxy_generation,&operation.proxy_reads,&operation.carriers).await?; }
                 refresh_device_generation(operation.device.as_ref(), &mut generation, &mut endpoints, &mut fragments, &mut endpoint_fragments, &initial_endpoints);
                 traffic.refresh(operation.device.as_ref());
                 let Some(outgoing) = outgoing else {
@@ -349,11 +410,13 @@ pub(super) async fn run(
                     timers.update(outgoing.peer, operation.device.timer_schedule(outgoing.peer));
                     traffic.peer(Some(outgoing.peer)).tx(TrafficPlane::Inner, bytes);
                     if let Some(observer) = &outgoing.observer { observer.sent(bytes); }
-                    send_network_actions(&mut wire_sender, carrier.clone(), address, &actions, &traffic.peer(Some(outgoing.peer))).await;
+                    if !send_network_actions(&mut wire_sender, carrier.clone(), address, &actions, &traffic.peer(Some(outgoing.peer)), &mut shutdown).await {
+                        break 'wire Ok(());
+                    }
                 }
             }
             response = responses.recv() => {
-                if pause_request.is_none() { refresh_endpoint_peers(operation.endpoint.as_mut(), &mut peer_revision, &mut initial_endpoints, &mut endpoints, &mut fragments, &mut endpoint_fragments, &operation.proxies, &mut proxied_tasks, &proxied_tx, &mut peer_uses_proxy,&mut proxy_generation,&operation.proxy_reads,&operation.carriers).await?; }
+                if pause_request.is_none() { refresh_endpoint_peers(operation.endpoint.as_mut(), &mut peer_revision, &mut initial_endpoints, &mut endpoints, &mut fragments, &mut endpoint_fragments, &operation.proxies, &mut proxied_tasks, &proxied_tx, &mut proxied_rx, &mut peer_uses_proxy,&mut proxy_generation,&operation.proxy_reads,&operation.carriers).await?; }
                 refresh_device_generation(operation.device.as_ref(), &mut generation, &mut endpoints, &mut fragments, &mut endpoint_fragments, &initial_endpoints);
                 traffic.refresh(operation.device.as_ref());
                 let Some(response) = response else { break if *shutdown.borrow() { Ok(()) } else { Err(EngineError::Io(std::io::Error::other("raw-IP response channel closed"))) }; };
@@ -375,7 +438,13 @@ pub(super) async fn run(
                     let bytes=fragment.len();
                     let output=operation.device.send_ip_packet_owned(peer,fragment,control_buffer(&read_memory.1)?, &protocol_memory);
                     match owned_result(output) {
-                        Ok(actions) => { traffic.respond_packet(bytes); traffic.peer(Some(peer)).tx(TrafficPlane::Inner, bytes); send_network_actions(&mut wire_sender, carrier.clone(), endpoint, &actions, &traffic.peer(Some(peer))).await; },
+                        Ok(actions) => {
+                            traffic.respond_packet(bytes);
+                            traffic.peer(Some(peer)).tx(TrafficPlane::Inner, bytes);
+                            if !send_network_actions(&mut wire_sender, carrier.clone(), endpoint, &actions, &traffic.peer(Some(peer)), &mut shutdown).await {
+                                break 'wire Ok(());
+                            }
+                        }
                         Err(error) => { traffic.peer(Some(peer)).error(TrafficPlane::Inner, true); traffic.peer(Some(peer)).dropped_reason(TrafficPlane::Inner, true, zero_api::TrafficDropReason::IoFailure); tracing::debug!(%error, "raw-IP inbound response encode failed"); },
                     }
                     timers.update(peer, operation.device.timer_schedule(peer));
@@ -397,7 +466,9 @@ pub(super) async fn run(
                     match result {
                         Ok(actions) => if let Some(endpoint) = endpoints.get(peer).copied().flatten() {
                             let carrier = peer_uses_proxy.get(peer).copied().unwrap_or(false).then(|| peer_carrier(&operation.carriers, peer)).flatten();
-                            send_network_actions(&mut wire_sender, carrier, endpoint, &actions, &traffic.peer(Some(peer))).await;
+                            if !send_network_actions(&mut wire_sender, carrier, endpoint, &actions, &traffic.peer(Some(peer)), &mut shutdown).await {
+                                break Ok(());
+                            }
                         } else {
                             for action in actions { if matches!(action, RawIpInboundAction::SendNetwork(_)) { traffic.peer(Some(peer)).dropped_reason(TrafficPlane::Outer, true, zero_api::TrafficDropReason::NoRoute); } }
                         },
@@ -423,6 +494,10 @@ pub(super) async fn run(
             }
         }
     } }.await;
+    proxy_generation.cancel();
+    drop(pending_deliveries);
+    drop(receiving);
+    drop(proxied_rx);
     operation.proxies.finish(&mut proxied_tasks).await;
     outcome
 }

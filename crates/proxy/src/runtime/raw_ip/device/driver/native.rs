@@ -31,14 +31,28 @@ pub(super) async fn run(
     let mut receiving: Option<
         zero_platform_tokio::contract::BoxFuture<'static, Result<(), EngineError>>,
     > = None;
+    let mut pending_deliveries = std::collections::VecDeque::<zero_traits::PacketBuffer>::new();
     let mut deadline = None;
     loop {
+        if receiving.is_none() {
+            if let Some(packet) = pending_deliveries.pop_front() {
+                receiving = Some(Box::pin(
+                    Delivery {
+                        packet,
+                        returns: device.returns.clone(),
+                        tcp: device.tcp.clone(),
+                        udp: device.udp.clone(),
+                    }
+                    .run(),
+                ));
+            }
+        }
         deadline = device.tunnel.timer_schedule().deadline(deadline);
         tokio::select! {
             request = checkpoint.requested() => {
                 drop(buffer.take());
                 drop(decode.take());
-                let idle = receiving.is_none() && fragments.pending_datagrams() == 0
+                let idle = receiving.is_none() && pending_deliveries.is_empty() && fragments.pending_datagrams() == 0
                     && device.raw_packets.is_empty() && device.forwarded_packets.is_empty()
                     && device.returns.quiescent() && device.tunnel.quiescent()
                     && device.users.as_ref().is_some_and(|users| users.quiescent())
@@ -56,7 +70,7 @@ pub(super) async fn run(
             allocated = reads.reads[0].buffer(), if buffer.is_none() => {
                 buffer = Some(allocated.map_err(std::io::Error::other)?);
             }
-            allocated = reads.reads[1].buffer(), if decode.is_none() && receiving.is_none() => {
+            allocated = reads.reads[1].buffer(), if decode.is_none() && receiving.is_none() && pending_deliveries.is_empty() => {
                 decode = Some(allocated.map_err(std::io::Error::other)?);
             }
             delivered = async { receiving.as_mut().expect("same parked native frame").await }, if receiving.is_some() => {
@@ -84,7 +98,7 @@ pub(super) async fn run(
                 }
             }
             received = async { device.carrier.recv(buffer.as_mut().expect("same prepaid wire read").as_mut_bytes()).await },
-                if buffer.is_some() && decode.is_some() && receiving.is_none() => {
+                if buffer.is_some() && decode.is_some() && receiving.is_none() && pending_deliveries.is_empty() => {
                 let (size, sender) = match received {
                     Ok(received) => received,
                     Err(error)
@@ -135,10 +149,16 @@ pub(super) async fn run(
                     }
                     device.endpoint = sender;
                 }
-                if let Some(packet) = receive_inner(device, actions, &mut fragments).await? {
-                    receiving = Some(Box::pin(Delivery {
-                        packet, returns: device.returns.clone(), tcp: device.tcp.clone(), udp: device.udp.clone(),
-                    }.run()));
+                if let Some(packet) = receive_inner(device, actions, &mut fragments, &mut pending_deliveries).await? {
+                    receiving = Some(Box::pin(
+                        Delivery {
+                            packet,
+                            returns: device.returns.clone(),
+                            tcp: device.tcp.clone(),
+                            udp: device.udp.clone(),
+                        }
+                        .run(),
+                    ));
                 }
                 device.refresh_handshake_health();
             }
@@ -210,8 +230,9 @@ async fn receive_inner(
     device: &mut Device,
     actions: Vec<RawIpAction>,
     fragments: &mut OwnedFragmentReassembler<()>,
+    pending_deliveries: &mut std::collections::VecDeque<zero_traits::PacketBuffer>,
 ) -> Result<Option<zero_traits::PacketBuffer>, EngineError> {
-    let mut receiving = None;
+    let mut first = None;
     for action in actions {
         match action {
             RawIpAction::SendNetwork(packet) => {
@@ -235,7 +256,13 @@ async fn receive_inner(
                 // This driver is one exact authenticated peer/session. Its
                 // private cache has no cross-peer or latest-source lookup.
                 match fragments.process((), packet, Instant::now()).await {
-                    OwnedFragmentOutcome::Packet { packet, .. } => receiving = Some(packet),
+                    OwnedFragmentOutcome::Packet { packet, .. } => {
+                        if first.is_none() {
+                            first = Some(packet);
+                        } else {
+                            pending_deliveries.push_back(packet);
+                        }
+                    }
                     OwnedFragmentOutcome::Pending => {}
                     OwnedFragmentOutcome::Rejected(_) => device.traffic.dropped_reason(
                         TrafficPlane::Inner,
@@ -246,7 +273,7 @@ async fn receive_inner(
             }
         }
     }
-    Ok(receiving)
+    Ok(first)
 }
 
 struct Delivery {

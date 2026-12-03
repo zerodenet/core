@@ -1,7 +1,7 @@
 //! Optional outer datagram carriers for neutral raw-IP endpoints.
 
 use std::{net::SocketAddr, sync::Arc};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use zero_stack::OwnedFragmentReassembler;
 
 use super::{RawIpInboundAction, RawIpInboundEndpoint};
@@ -25,6 +25,7 @@ pub(super) async fn refresh_endpoint_peers(
     owner: &super::tasks::RetainedTasks<()>,
     proxied_tasks: &mut super::tasks::TasksGuard<'_, ()>,
     proxied_tx: &mpsc::Sender<ProxiedWirePacket>,
+    proxied_rx: &mut mpsc::Receiver<ProxiedWirePacket>,
     peer_uses_proxy: &mut Vec<bool>,
     generation: &mut zero_platform_tokio::contract::CancellationToken,
     reads: &[Option<zero_tun::packet_memory::NativeReadGrant>],
@@ -40,11 +41,22 @@ pub(super) async fn refresh_endpoint_peers(
     }
     generation.cancel();
     // Retire one actual reader generation before admitting its replacement;
-    // rapid peer-watch changes cannot accumulate aborted but unjoined readers.
-    while let Some(joined) = proxied_tasks.join_next().await {
-        if let Err(error) = joined {
-            if !error.is_cancelled() {
-                return Err(std::io::Error::other(owner.remember(error)).into());
+    // drain proxied_rx concurrently so reader tasks parked on a full 256-slot
+    // proxied_tx unblock and return their prepaid read credits without deadlock.
+    let mut rx_open = true;
+    while !proxied_tasks.is_empty() {
+        tokio::select! {
+            joined = proxied_tasks.join_next() => {
+                if let Some(Err(error)) = joined {
+                    if !error.is_cancelled() {
+                        return Err(std::io::Error::other(owner.remember(error)).into());
+                    }
+                }
+            }
+            dropped = proxied_rx.recv(), if rx_open => {
+                if dropped.is_none() {
+                    rx_open = false;
+                }
             }
         }
     }
@@ -133,19 +145,41 @@ pub(super) fn peer_carrier(
     declared.get(peer)?.clone()
 }
 
+async fn wait_shutdown(shutdown: &mut watch::Receiver<bool>) {
+    if *shutdown.borrow() {
+        return;
+    }
+    while shutdown.changed().await.is_ok() {
+        if *shutdown.borrow() {
+            return;
+        }
+    }
+}
+
 pub(super) async fn send_network_actions(
     socket: &mut zero_platform_tokio::PacketSocketSender,
     carrier: Option<Arc<dyn RawIpWireCarrier>>,
     endpoint: SocketAddr,
     actions: &[RawIpInboundAction],
     traffic: &super::observation::ObservedTraffic,
-) {
+    shutdown: &mut watch::Receiver<bool>,
+) -> bool {
     for action in actions {
         if let RawIpInboundAction::SendNetwork(packet) = action {
-            let result = if let Some(carrier) = &carrier {
-                carrier.send(packet, endpoint).await
-            } else {
-                socket.send_to(packet, endpoint).await.map(|_| ())
+            if *shutdown.borrow() {
+                return false;
+            }
+            let send = async {
+                if let Some(carrier) = &carrier {
+                    carrier.send(packet, endpoint).await
+                } else {
+                    socket.send_to(packet, endpoint).await.map(|_| ())
+                }
+            };
+            let result = tokio::select! {
+                biased;
+                () = wait_shutdown(shutdown) => return false,
+                result = send => result,
             };
             if let Err(error) = result {
                 traffic.error(zero_api::TrafficPlane::Outer, true);
@@ -160,4 +194,8 @@ pub(super) async fn send_network_actions(
             }
         }
     }
+    true
 }
+
+#[cfg(test)]
+mod tests;
