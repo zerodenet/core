@@ -31,6 +31,7 @@ async fn cached_syn_and_actual_outgoing_cipher_fit_control_plus_three_frame_enve
             flags: crate::packet::tcp_flags::SYN,
             window: 65_535,
             mss: Some(1380),
+            window_scale: None,
             payload: &[],
         },
         &output,

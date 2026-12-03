@@ -6,8 +6,9 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use zero_stack::packet::{
-    build_tcp, build_tcp_with_mss, build_udp, checksum, ip_protocol, parse_tcp, parse_udp,
-    tcp_flags, IPPROTO_TCP, IPPROTO_UDP,
+    build_tcp, build_tcp_with_mss, build_tcp_with_options, build_udp, checksum, ip_protocol,
+    parse_tcp, parse_udp, tcp_flags, tcp_mss, tcp_window, tcp_window_scale, IPPROTO_TCP,
+    IPPROTO_UDP,
 };
 
 #[test]
@@ -265,4 +266,43 @@ fn rejects_ip_fragments_without_reassembly() {
     ipv6[4..6].copy_from_slice(&payload_length.to_be_bytes());
     assert_eq!(ip_protocol(&ipv6), None);
     assert!(parse_tcp(&ipv6).is_none());
+}
+
+#[test]
+fn tcp_window_scale_option_roundtrips_and_clamps_to_rfc7323_max() {
+    let syn_v4 = build_tcp_with_options(
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+        41_000,
+        443,
+        100,
+        0,
+        tcp_flags::SYN,
+        Some(1400),
+        65_535,
+        Some(7),
+    );
+    assert_eq!(tcp_mss(&syn_v4), Some(1400));
+    assert_eq!(tcp_window_scale(&syn_v4), Some(7));
+    assert_eq!(tcp_window(&syn_v4), Some(65_535));
+    assert!(parse_tcp(&syn_v4).is_some_and(|tcp| tcp.syn));
+
+    let syn_v6_clamped = build_tcp_with_options(
+        IpAddr::V6(Ipv6Addr::LOCALHOST),
+        IpAddr::V6(Ipv6Addr::LOCALHOST),
+        41_001,
+        443,
+        200,
+        0,
+        tcp_flags::SYN,
+        None,
+        32_768,
+        Some(20),
+    );
+    assert_eq!(tcp_mss(&syn_v6_clamped), None);
+    assert_eq!(
+        tcp_window_scale(&syn_v6_clamped),
+        Some(14),
+        "RFC 7323 caps Window Scale shift count at 14"
+    );
 }

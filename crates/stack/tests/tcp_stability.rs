@@ -490,3 +490,193 @@ async fn fresh_syn_replaces_lingering_close_wait_on_reused_four_tuple() {
     assert!(syn_ack.syn && syn_ack.ack_flag);
     assert_eq!(syn_ack.ack, 60_001);
 }
+
+#[tokio::test]
+async fn server_negotiates_window_scaling_and_buffers_beyond_64k() {
+    let (tx, mut rx) = mpsc::channel(512);
+    let (tcp, _) = UserNetworkStack::new(tx, 1440).into_parts();
+    let client_isn = 70_000u32;
+
+    // Client offers RFC 7323 Window Scale = 4.
+    let syn = packet::build_tcp_with_options(
+        CLIENT,
+        SERVER,
+        CLIENT_PORT,
+        SERVER_PORT,
+        client_isn,
+        0,
+        packet::tcp_flags::SYN,
+        Some(1400),
+        65_535,
+        Some(4),
+    );
+    tcp.feed(&syn).await;
+    let syn_ack_raw = rx.recv().await.expect("SYN-ACK");
+    let syn_ack = packet::parse_tcp(&syn_ack_raw).expect("parse SYN-ACK");
+    assert!(syn_ack.syn && syn_ack.ack_flag);
+    assert_eq!(
+        packet::tcp_window_scale(&syn_ack_raw),
+        Some(3),
+        "server should negotiate WS=3 for its 256 KiB receive buffer"
+    );
+    assert_eq!(
+        packet::tcp_window(&syn_ack_raw),
+        Some(u16::MAX),
+        "RFC 7323 §2.2: SYN-ACK window field must remain unscaled"
+    );
+    let server_nxt = syn_ack.seq.wrapping_add(1);
+
+    // Complete handshake advertising scaled client window 8192 << 4 = 131072 bytes.
+    tcp.feed(&client_seg(
+        packet::tcp_flags::ACK,
+        client_isn.wrapping_add(1),
+        server_nxt,
+        8_192,
+        &[],
+    ))
+    .await;
+    let (mut stream, _, _) = tcp.accept().await.expect("accepted connection");
+
+    // Feed 192 KiB (> 64 KiB!) without reading from the stream.
+    let total = 192 * 1024usize;
+    let mut seq = client_isn.wrapping_add(1);
+    let mut expected = Vec::with_capacity(total);
+    let mut last_ack_window = 0u16;
+    for chunk_idx in 0..192usize {
+        let byte = (chunk_idx & 0xff) as u8;
+        let payload = [byte; 1024];
+        expected.extend_from_slice(&payload);
+        tcp.feed(&client_seg(
+            packet::tcp_flags::ACK,
+            seq,
+            server_nxt,
+            8_192,
+            &payload,
+        ))
+        .await;
+        seq = seq.wrapping_add(1024);
+        let ack_raw = rx.recv().await.expect("ACK for scaled payload");
+        assert_eq!(packet::parse_tcp(&ack_raw).unwrap().ack, seq);
+        last_ack_window = packet::tcp_window(&ack_raw).unwrap();
+    }
+    // 256 KiB - 192 KiB = 64 KiB remaining -> shifted by WS=3 equals 8192.
+    assert_eq!(last_ack_window, 8_192);
+
+    // Fill the remaining 64 KiB to hit exact zero window (256 KiB buffered).
+    for _ in 0..64 {
+        let payload = [0xAAu8; 1024];
+        expected.extend_from_slice(&payload);
+        tcp.feed(&client_seg(
+            packet::tcp_flags::ACK,
+            seq,
+            server_nxt,
+            8_192,
+            &payload,
+        ))
+        .await;
+        seq = seq.wrapping_add(1024);
+        let ack_raw = rx.recv().await.expect("ACK");
+        last_ack_window = packet::tcp_window(&ack_raw).unwrap();
+    }
+    assert_eq!(last_ack_window, 0);
+
+    // Reading 4 bytes (< 1<<3) must NOT emit a bogus window=0 update ACK.
+    let mut tiny = [0u8; 4];
+    stream.read_exact(&mut tiny).await.unwrap();
+    assert!(
+        rx.try_recv().is_err(),
+        "sub-quantum read under WS=3 must not send a zero-window update"
+    );
+
+    // Reading 4 more bytes reaches 8 bytes (8 >> 3 == 1) and must reopen the window.
+    let mut tiny2 = [0u8; 4];
+    stream.read_exact(&mut tiny2).await.unwrap();
+    let reopen_raw = rx.recv().await.expect("window reopen ACK");
+    assert_eq!(packet::tcp_window(&reopen_raw), Some(1));
+
+    // Drain remaining buffered bytes and confirm exact data integrity.
+    let mut actual = Vec::with_capacity(expected.len());
+    actual.extend_from_slice(&tiny);
+    actual.extend_from_slice(&tiny2);
+    let mut rest = vec![0u8; expected.len() - 8];
+    stream.read_exact(&mut rest).await.unwrap();
+    actual.extend_from_slice(&rest);
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test]
+async fn client_tcp_negotiates_peer_window_scale_for_large_outbound_window() {
+    let (tx, mut rx) = mpsc::channel(512);
+    let client = Arc::new(ClientTcpStack::new(vec![CLIENT], tx, 1440).unwrap());
+
+    let connecting = {
+        let client = client.clone();
+        tokio::spawn(async move {
+            client
+                .connect(CLIENT, SocketAddr::new(SERVER, SERVER_PORT))
+                .await
+        })
+    };
+    let syn_raw = rx.recv().await.unwrap();
+    let syn = packet::parse_tcp(&syn_raw).unwrap();
+    assert_eq!(
+        packet::tcp_window_scale(&syn_raw),
+        Some(0),
+        "ClientTcpStack SYN must advertise WS=0 to enable peer window scaling"
+    );
+    let local_port = syn.src.port;
+    let client_nxt = syn.seq.wrapping_add(1);
+
+    // Remote server replies SYN-ACK with WS=7 (unscaled SYN-ACK window 65535).
+    let syn_ack = packet::build_tcp_with_options(
+        SERVER,
+        CLIENT,
+        SERVER_PORT,
+        local_port,
+        90_000,
+        client_nxt,
+        packet::tcp_flags::SYN | packet::tcp_flags::ACK,
+        Some(1400),
+        65_535,
+        Some(7),
+    );
+    client.feed(&syn_ack).await;
+    let mut stream = connecting.await.unwrap().unwrap();
+    let _ = rx.recv().await.unwrap(); // handshake ACK
+
+    // Grow congestion window past 80 KiB by ACKing initial segments while server
+    // advertises scaled window = 1024 << 7 = 131_072 bytes (> u16::MAX).
+    let chunk = [0x42u8; 1300];
+    for _ in 0..64 {
+        stream.write_all(&chunk).await.unwrap();
+        let pkt = rx.recv().await.unwrap();
+        let parsed = packet::parse_tcp(&pkt).unwrap();
+        let acked_seq = parsed.seq.wrapping_add(parsed.payload.len() as u32);
+        let ack = packet::build_tcp_with_window(
+            SERVER,
+            CLIENT,
+            SERVER_PORT,
+            local_port,
+            90_001,
+            acked_seq,
+            packet::tcp_flags::ACK,
+            1024, // 1024 << 7 = 131_072 bytes
+            &[],
+        );
+        client.feed(&ack).await;
+    }
+
+    // Now write 80 KiB (> 65_535 bytes!) WITHOUT ACKing any of it.
+    // Without RFC 7323 scaling, window=1024 would stall after 1024 bytes (or 65535 max).
+    let burst = vec![0x77u8; 80 * 1024];
+    tokio::time::timeout(Duration::from_millis(200), stream.write_all(&burst))
+        .await
+        .expect("ClientTcpStack stalled instead of using scaled peer window > 64 KiB")
+        .expect("write_all burst");
+
+    let mut in_flight = 0usize;
+    while let Ok(pkt) = rx.try_recv() {
+        in_flight += packet::parse_tcp(&pkt).unwrap().payload.len();
+    }
+    assert_eq!(in_flight, 80 * 1024);
+}

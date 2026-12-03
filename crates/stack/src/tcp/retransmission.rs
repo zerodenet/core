@@ -30,6 +30,7 @@ const SEND_FAILURE_UNREACHABLE: u8 = 3;
 pub(super) struct TcpSendControl {
     snd_una: AtomicU32,
     peer_window: AtomicU32,
+    peer_window_scale: AtomicU8,
     congestion_window: AtomicU32,
     slow_start_threshold: AtomicU32,
     segment_size: u32,
@@ -164,6 +165,7 @@ impl TcpSendControl {
         Self {
             snd_una: AtomicU32::new(snd_una),
             peer_window: AtomicU32::new(u32::from(peer_window)),
+            peer_window_scale: AtomicU8::new(0),
             congestion_window: AtomicU32::new(initial_congestion_window),
             slow_start_threshold: AtomicU32::new(u32::MAX),
             segment_size,
@@ -188,12 +190,37 @@ impl TcpSendControl {
         }
     }
 
+    pub(super) fn set_peer_window_scale(&self, shift: u8) {
+        self.peer_window_scale
+            .store(shift.min(14), Ordering::Release);
+    }
+
+    pub(super) fn observe_syn_ack(
+        &self,
+        acknowledgement: u32,
+        raw_window: u16,
+        peer_wscale: Option<u8>,
+        snd_nxt: u32,
+    ) {
+        if let Some(shift) = peer_wscale {
+            self.set_peer_window_scale(shift);
+        }
+        // RFC 7323 §2.2: the window field in SYN and SYN-ACK segments is never scaled.
+        self.observe_ack_with_window(acknowledgement, u32::from(raw_window), snd_nxt);
+    }
+
     pub(super) fn observe_ack(&self, acknowledgement: u32, window: u16, snd_nxt: u32) {
+        let shift = u32::from(self.peer_window_scale.load(Ordering::Acquire).min(14));
+        let scaled_window = u32::from(window) << shift;
+        self.observe_ack_with_window(acknowledgement, scaled_window, snd_nxt);
+    }
+
+    fn observe_ack_with_window(&self, acknowledgement: u32, scaled_window: u32, snd_nxt: u32) {
         let snd_una = self.snd_una.load(Ordering::Acquire);
         let prev_window = self.peer_window.load(Ordering::Acquire);
         if !sequence_before(acknowledgement, snd_una) && !sequence_after(acknowledgement, snd_nxt) {
             self.snd_una.store(acknowledgement, Ordering::Release);
-            self.peer_window.store(u32::from(window), Ordering::Release);
+            self.peer_window.store(scaled_window, Ordering::Release);
         } else {
             return;
         }
@@ -234,7 +261,7 @@ impl TcpSendControl {
             }
             retransmission.duplicate_acks = 0;
             retransmission.fast_retransmit_pending = false;
-        } else if acknowledgement == snd_una && u32::from(window) == prev_window {
+        } else if acknowledgement == snd_una && scaled_window == prev_window {
             // RFC 5681 §2: only identical-window ACKs count as duplicate ACKs.
             let mut retransmission = self
                 .retransmission

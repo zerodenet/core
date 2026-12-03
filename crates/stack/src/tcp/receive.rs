@@ -9,6 +9,7 @@ const MAX_OOO_SEGMENTS: usize = 64;
 
 pub(super) struct TcpReceiveBuffer {
     capacity: usize,
+    rcv_wscale: u8,
     state: Mutex<ReceiveState>,
 }
 
@@ -55,10 +56,21 @@ pub(super) struct ReceiveRejection {
 
 impl TcpReceiveBuffer {
     pub(super) fn new(capacity: usize) -> Self {
+        Self::new_scaled(capacity, 0)
+    }
+
+    pub(super) fn new_scaled(capacity: usize, rcv_wscale: u8) -> Self {
+        let rcv_wscale = rcv_wscale.min(14);
+        let max_capacity = (u16::MAX as usize) << rcv_wscale;
         Self {
-            capacity: capacity.min(u16::MAX as usize),
+            capacity: capacity.min(max_capacity),
+            rcv_wscale,
             state: Mutex::new(ReceiveState::default()),
         }
+    }
+
+    pub(super) fn capacity(&self) -> usize {
+        self.capacity
     }
 
     pub(super) fn new_for_output(
@@ -374,11 +386,27 @@ impl TcpReceiveBuffer {
         }
     }
 
-    pub(super) fn window(&self) -> u16 {
+    /// Unscaled receive window for SYN / SYN-ACK headers (RFC 7323 §2.2).
+    pub(super) fn syn_window(&self) -> u16 {
         let state = self.state.lock().expect("TCP receive buffer lock poisoned");
         self.capacity
             .saturating_sub(state.buffered)
             .min(u16::MAX as usize) as u16
+    }
+
+    /// Scaled receive window advertised in post-handshake TCP headers.
+    pub(super) fn window(&self) -> u16 {
+        let state = self.state.lock().expect("TCP receive buffer lock poisoned");
+        (self.capacity.saturating_sub(state.buffered) >> self.rcv_wscale).min(u16::MAX as usize)
+            as u16
+    }
+
+    /// Unscaled receive window in bytes for sequence validation.
+    pub(super) fn window_bytes(&self) -> u32 {
+        let state = self.state.lock().expect("TCP receive buffer lock poisoned");
+        self.capacity
+            .saturating_sub(state.buffered)
+            .min(u32::MAX as usize) as u32
     }
 
     /// Report the first rejection and at most one per 30 seconds until reads
@@ -412,7 +440,7 @@ impl TcpReceiveBuffer {
         segment_size: u16,
     ) -> (Poll<()>, bool) {
         let mut state = self.state.lock().expect("TCP receive buffer lock poisoned");
-        let window_before = self.capacity.saturating_sub(state.buffered);
+        let window_before = self.capacity.saturating_sub(state.buffered) >> self.rcv_wscale;
         let target = buf.remaining();
         let mut copied = 0;
 
@@ -451,10 +479,12 @@ impl TcpReceiveBuffer {
             }
         }
 
+        let window_after = self.capacity.saturating_sub(state.buffered) >> self.rcv_wscale;
         state.released_since_update = state.released_since_update.saturating_add(copied);
         let threshold = usize::from(segment_size.max(1)).min((self.capacity / 2).max(1));
-        let update_window =
-            copied > 0 && (window_before == 0 || state.released_since_update >= threshold);
+        let update_window = copied > 0
+            && ((window_before == 0 && window_after > 0)
+                || state.released_since_update >= threshold);
         if update_window {
             state.released_since_update = 0;
         }

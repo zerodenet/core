@@ -113,6 +113,7 @@ impl TcpWrite {
                 flags: tcp_flags::ACK,
                 window: self.receive_buffer.window(),
                 mss: None,
+                window_scale: None,
                 payload: &[],
             },
             &self.outbound,
@@ -244,6 +245,7 @@ impl UserTcpStream {
                 flags: tcp_flags::ACK,
                 window: read.receive_buffer.window(),
                 mss: None,
+                window_scale: None,
                 payload: &[],
             };
             read.control_packets.try_send_spec(update);
@@ -305,6 +307,7 @@ impl UserTcpStream {
             flags: tcp_flags::PSH | tcp_flags::ACK,
             window: w.receive_buffer.window(),
             mss: None,
+            window_scale: None,
             payload: &data[..count],
         };
         let permit = match w.poll_outbound_permit(cx) {
@@ -355,6 +358,7 @@ impl Drop for UserTcpStream {
             flags: tcp_flags::RST | tcp_flags::ACK,
             window: w.receive_buffer.window(),
             mss: None,
+            window_scale: None,
             payload: &[],
         };
         if w.control_packets.try_send_spec(reset) {
@@ -417,6 +421,7 @@ impl AsyncWrite for UserTcpStream {
             flags: tcp_flags::FIN | tcp_flags::ACK,
             window: w.receive_buffer.window(),
             mss: None,
+            window_scale: None,
             payload: &[],
         };
         let permit = match w.poll_outbound_permit(cx) {

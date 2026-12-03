@@ -252,8 +252,9 @@ impl ClientTcpStack {
                     sequence: iss,
                     acknowledgment: 0,
                     flags: tcp_flags::SYN,
-                    window: receive_buffer.window(),
+                    window: receive_buffer.syn_window(),
                     mss: Some(self.mss),
+                    window_scale: Some(0),
                     payload: &[],
                 },
                 &self.outbound,
@@ -519,6 +520,7 @@ impl ClientTcpStack {
                 flags: tcp_flags::ACK,
                 window: conn.receive_buffer.window(),
                 mss: None,
+                window_scale: None,
                 payload: &[],
             });
     }

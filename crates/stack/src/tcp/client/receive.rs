@@ -48,8 +48,9 @@ impl ClientTcpStack {
                 conn.peer_mss = packet::tcp_mss(raw_packet)
                     .filter(|mss| *mss > 0)
                     .unwrap_or_else(|| default_peer_mss(tcp.src.ip));
+                let peer_ws = packet::tcp_window_scale(raw_packet);
                 conn.send_control
-                    .observe_ack(tcp.ack, peer_window, expected_ack);
+                    .observe_syn_ack(tcp.ack, peer_window, peer_ws, expected_ack);
                 conn.state = TcpState::Established;
                 let write = TcpWrite::new(
                     self.outbound.clone(),
@@ -69,6 +70,7 @@ impl ClientTcpStack {
                     flags: tcp_flags::ACK,
                     window: conn.receive_buffer.window(),
                     mss: None,
+                    window_scale: None,
                     payload: &[],
                 };
                 self.control_packets

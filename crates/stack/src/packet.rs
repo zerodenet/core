@@ -163,6 +163,20 @@ pub fn tcp_mss(packet: &[u8]) -> Option<u16> {
     parse_tcp_mss(&packet[transport.offset + 20..transport.offset + data_offset])
 }
 
+/// Return the RFC 7323 Window Scale shift count (clamped to 14) from a TCP
+/// packet's options, when present.
+pub fn tcp_window_scale(packet: &[u8]) -> Option<u8> {
+    let transport = transport_header(packet)?;
+    if transport.protocol != IPPROTO_TCP || transport.end < transport.offset + 20 {
+        return None;
+    }
+    let data_offset = usize::from((packet[transport.offset + 12] >> 4) & 0x0f) * 4;
+    if data_offset < 20 || transport.offset + data_offset > transport.end {
+        return None;
+    }
+    parse_tcp_window_scale(&packet[transport.offset + 20..transport.offset + data_offset])
+}
+
 /// Parse an IPv4/IPv6 + TCP packet.
 pub fn parse_tcp(packet: &[u8]) -> Option<ParsedTcp<'_>> {
     let transport = transport_header(packet)?;
@@ -216,6 +230,28 @@ fn parse_tcp_mss(options: &[u8]) -> Option<u16> {
                     options[offset + 2],
                     options[offset + 3],
                 ]));
+            }
+            _ if offset + 2 <= options.len() => {
+                let length = options[offset + 1] as usize;
+                if length < 2 || offset + length > options.len() {
+                    break;
+                }
+                offset += length;
+            }
+            _ => break,
+        }
+    }
+    None
+}
+
+fn parse_tcp_window_scale(options: &[u8]) -> Option<u8> {
+    let mut offset = 0;
+    while offset < options.len() {
+        match options[offset] {
+            0 => break,
+            1 => offset += 1,
+            3 if offset + 3 <= options.len() && options[offset + 1] == 3 => {
+                return Some(options[offset + 2].min(14));
             }
             _ if offset + 2 <= options.len() => {
                 let length = options[offset + 1] as usize;
@@ -475,6 +511,7 @@ pub fn build_tcp_with_window(
         flags,
         window,
         mss: None,
+        window_scale: None,
         payload,
     };
     let Ok(length) = specification.length() else {
@@ -518,6 +555,34 @@ pub fn build_tcp_with_mss_and_window(
     mss: u16,
     window: u16,
 ) -> Vec<u8> {
+    build_tcp_with_options(
+        src,
+        dst,
+        sport,
+        dport,
+        seq,
+        ack,
+        flags,
+        Some(mss),
+        window,
+        None,
+    )
+}
+
+/// Build a SYN/SYN-ACK packet with optional MSS and RFC 7323 Window Scale options.
+#[allow(clippy::too_many_arguments)]
+pub fn build_tcp_with_options(
+    src: IpAddr,
+    dst: IpAddr,
+    sport: u16,
+    dport: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    mss: Option<u16>,
+    window: u16,
+    window_scale: Option<u8>,
+) -> Vec<u8> {
     let specification = TcpPacketSpec {
         source: src,
         destination: dst,
@@ -527,7 +592,8 @@ pub fn build_tcp_with_mss_and_window(
         acknowledgment: ack,
         flags,
         window,
-        mss: Some(mss),
+        mss,
+        window_scale,
         payload: &[],
     };
     let Ok(length) = specification.length() else {
@@ -536,7 +602,7 @@ pub fn build_tcp_with_mss_and_window(
     let mut packet = vec![0; length];
     specification
         .write_into(&mut packet)
-        .expect("same computed TCP MSS packet length");
+        .expect("same computed TCP options packet length");
     packet
 }
 

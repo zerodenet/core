@@ -56,6 +56,8 @@ use stream::TcpWrite;
 const MAX_TCP_CONNECTIONS: usize = 8_192;
 const MAX_TCP_HALF_OPEN_CONNECTIONS: usize = 1_024;
 const TCP_RECEIVE_BUFFER_BYTES: usize = u16::MAX as usize;
+const TCP_SCALED_RECEIVE_SHIFT: u8 = 3;
+const TCP_SCALED_RECEIVE_BUFFER_BYTES: usize = 256 * 1024;
 
 // ── ISS generator ─────────────────────────────────────────────────────
 
@@ -73,7 +75,7 @@ fn rst_sequence_acceptable(conn: &Conn, tcp: &ParsedTcp<'_>) -> bool {
         TcpState::SynSent => !tcp.ack_flag || tcp.ack == conn.snd_nxt.load(Ordering::Acquire),
         TcpState::SynReceived | TcpState::Established | TcpState::CloseWait => {
             let rcv_nxt = conn.rcv_nxt.load(Ordering::Acquire);
-            let window = u32::from(conn.receive_buffer.window().max(1));
+            let window = conn.receive_buffer.window_bytes().max(1);
             !sequence_before(tcp.seq, rcv_nxt)
                 && !sequence_after(tcp.seq, rcv_nxt.wrapping_add(window))
         }
@@ -181,7 +183,7 @@ fn accept_client_segment(conn: &mut Conn, tcp: &ParsedTcp<'_>) -> (bool, bool) {
         }
     } else {
         let gap = tcp.seq.wrapping_sub(rcv_nxt) as usize;
-        if gap > TCP_RECEIVE_BUFFER_BYTES {
+        if gap > conn.receive_buffer.capacity() {
             return (true, false);
         }
         (gap, tcp.payload, tcp.fin)

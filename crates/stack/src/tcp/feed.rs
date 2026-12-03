@@ -9,7 +9,8 @@ use super::{
     next_iss, output, packet, rst_sequence_acceptable, stack::run_retransmission_worker,
     stack::ReadyConn, stream::TcpWrite, tcp_flags, Conn, TcpReceiveBuffer, TcpSendControl,
     TcpState, UserTcpStack, UserTcpStream, MAX_TCP_CONNECTIONS, MAX_TCP_HALF_OPEN_CONNECTIONS,
-    NEXT_CONNECTION_ID, TCP_RECEIVE_BUFFER_BYTES,
+    NEXT_CONNECTION_ID, TCP_RECEIVE_BUFFER_BYTES, TCP_SCALED_RECEIVE_BUFFER_BYTES,
+    TCP_SCALED_RECEIVE_SHIFT,
 };
 
 impl UserTcpStack {
@@ -27,6 +28,7 @@ impl UserTcpStack {
         };
         let tcp_window = packet::tcp_window(packet).unwrap_or(0);
         let advertised_mss = packet::tcp_mss(packet);
+        let advertised_ws = packet::tcp_window_scale(packet);
         let key = key_from_parsed(&tcp);
         let rev = key_reversed(&key);
 
@@ -63,6 +65,7 @@ impl UserTcpStack {
                         flags: tcp_flags::ACK,
                         window: conn.receive_buffer.window(),
                         mss: None,
+                        window_scale: None,
                         payload: &[],
                     };
                     self.send_response(ack);
@@ -155,6 +158,7 @@ impl UserTcpStack {
                             flags: tcp_flags::ACK,
                             window: conn.receive_buffer.window(),
                             mss: None,
+                            window_scale: None,
                             payload: &[],
                         };
                         self.send_response(ack);
@@ -181,6 +185,7 @@ impl UserTcpStack {
                             flags: tcp_flags::ACK,
                             window: conn.receive_buffer.window(),
                             mss: None,
+                            window_scale: None,
                             payload: &[],
                         };
                         self.send_response(ack);
@@ -222,6 +227,7 @@ impl UserTcpStack {
                             flags: tcp_flags::ACK,
                             window: conn.receive_buffer.window(),
                             mss: None,
+                            window_scale: None,
                             payload: &[],
                         };
                         self.send_response(fin_ack);
@@ -257,6 +263,7 @@ impl UserTcpStack {
                 flags: tcp_flags::RST | tcp_flags::ACK,
                 window: 0,
                 mss: None,
+                window_scale: None,
                 payload: &[],
             });
             return;
@@ -274,9 +281,23 @@ impl UserTcpStack {
         let send_control = Arc::new(TcpSendControl::new(iss, tcp_window, effective_mss));
         let rcv_nxt = Arc::new(AtomicU32::new(initial_rcv_nxt));
         let fin_sent = Arc::new(AtomicBool::new(false));
-        let receive_buffer = Arc::new(TcpReceiveBuffer::new(TCP_RECEIVE_BUFFER_BYTES));
+        let (receive_buffer, reply_ws) = if let Some(client_ws) = advertised_ws {
+            send_control.set_peer_window_scale(client_ws);
+            (
+                Arc::new(TcpReceiveBuffer::new_scaled(
+                    TCP_SCALED_RECEIVE_BUFFER_BYTES,
+                    TCP_SCALED_RECEIVE_SHIFT,
+                )),
+                Some(TCP_SCALED_RECEIVE_SHIFT),
+            )
+        } else {
+            (
+                Arc::new(TcpReceiveBuffer::new(TCP_RECEIVE_BUFFER_BYTES)),
+                None,
+            )
+        };
 
-        // SYN-ACK with MSS option.
+        // SYN-ACK with MSS (and RFC 7323 Window Scale when offered by client).
         let syn_ack = match output::CachedPacket::build(
             packet::TcpPacketSpec {
                 source: rev.0,
@@ -286,8 +307,9 @@ impl UserTcpStack {
                 sequence: iss,
                 acknowledgment: initial_rcv_nxt,
                 flags: tcp_flags::SYN | tcp_flags::ACK,
-                window: receive_buffer.window(),
+                window: receive_buffer.syn_window(),
                 mss: Some(self.mss),
+                window_scale: reply_ws,
                 payload: &[],
             },
             &self.outbound,
