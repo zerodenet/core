@@ -100,17 +100,18 @@ fn poll_packet(
         }
         // Select at the actual syscall boundary, including after readiness
         // suspension. There is no retained stale route hint or unmarked retry.
-        let selection = match control.select_packet_without_native_probe(peer) {
-            Ok(selection) => selection,
-            Err(error) => break Err(error),
-        };
+        let selection = control.select_for_packet_send(peer);
         if let Err(error) = selection.ensure_connectable() {
             break Err(error);
         }
+        // macOS PF authorizes Zero's effective UID. The strict-route mark
+        // identifies the published policy, and physical binding is supplied
+        // by the Darwin ancillary send on this same socket.
         #[cfg(not(target_os = "linux"))]
         if selection
             .interface()
             .is_some_and(|interface| interface.socket_mark().is_some())
+            && !(cfg!(target_os = "macos") && selection.tun_active())
         {
             // A retained firewall identity is not proof of a platform leak
             // guard. This new backend has no such grant/receipt to verify.

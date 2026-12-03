@@ -1,33 +1,26 @@
-//! Select only routes whose original algorithm needs no unowned native probe.
+//! Select a route for the already-owned datagram listener without a probe socket.
 use super::*;
 
 impl EgressInterfaceControl {
-    pub(crate) fn select_packet_without_native_probe(
-        &self,
-        peer: SocketAddr,
-    ) -> io::Result<EgressSelection> {
+    pub(crate) fn select_for_packet_send(&self, peer: SocketAddr) -> EgressSelection {
         let interfaces = self.0.read().expect("egress interface lock poisoned");
         let snapshot = EgressSelectionSnapshot::capture(&interfaces, peer);
-        let selected = without_probe(&snapshot, peer).or_else(|| {
-            // This existing bound datagram socket can let the kernel select its
-            // route when no tunnel or interface constraint is active. No probe
-            // descriptor is needed or acquired. Keep legacy probe diagnostics
-            // separate, and never use this path for a TUN/forced egress grant.
-            (!snapshot.tun_active && snapshot.configured_interface.is_none()).then(|| {
-                EgressSelection::from_snapshot(
-                    &snapshot,
-                    None,
-                    None,
-                    EgressRouteLookupStatus::Skipped,
-                    None,
-                    EgressBindingReason::NoConfiguredInterface,
-                )
-            })
-        });
-        selected.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::Unsupported,
-                "controlled packet selection requires a separately owned native route probe",
+        without_probe(&snapshot, peer).unwrap_or_else(|| {
+            // With TUN active, the route owner has already published the
+            // physical egress for this family. Scope the actual datagram to
+            // that interface so the kernel resolves the route outside TUN.
+            let (interface, reason) = match (snapshot.tun_active, &snapshot.configured_interface) {
+                (true, Some(physical)) => (Some(physical.clone()), EgressBindingReason::TunRoute),
+                (true, None) => (None, EgressBindingReason::TunEgressUnavailable),
+                (false, _) => (None, EgressBindingReason::NoConfiguredInterface),
+            };
+            EgressSelection::from_snapshot(
+                &snapshot,
+                interface,
+                None,
+                EgressRouteLookupStatus::Skipped,
+                None,
+                reason,
             )
         })
     }

@@ -23,7 +23,7 @@ async fn receive(peer: &tokio::net::UdpSocket, expected: &[u8], port: u16) {
 }
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
-async fn controlled_packet_rechecks_changed_generation_and_rejects_unowned_probe() {
+async fn controlled_packet_roundtrips_with_published_tun_egress_and_recovers_after_link_loss() {
     let peer = host_peer().await;
     let target = peer.local_addr().unwrap();
     let mut owner = ControlledDatagramOwner::new(bound(1));
@@ -32,12 +32,33 @@ async fn controlled_packet_rechecks_changed_generation_and_rejects_unowned_probe
         .unwrap();
     let port = rx.local_addr().unwrap().port();
     let control = EgressInterfaceControl::default();
-    control.replace(Some(actual_interface(target.ip())));
-    let (_, mut sender) =
+    let physical = actual_interface(target.ip());
+    control.replace(Some(physical.clone()));
+    let (mut receiver, mut sender) =
         PacketSocketReceiver::from_granted(GrantedDatagramListener { rx, tx }, control.clone());
     sender.send_to(b"before", target).await.unwrap();
     receive(&peer, b"before", port).await;
     control.replace_tunnel_addresses(["10.0.0.1".parse().unwrap()]);
+    #[cfg(target_os = "macos")]
+    let physical = {
+        let physical = physical.with_socket_mark(42).unwrap();
+        control.replace_for(false, Some(physical.clone()));
+        physical
+    };
+    sender.send_to(b"tun-active", target).await.unwrap();
+    receive(&peer, b"tun-active", port).await;
+    peer.send_to(b"reply", SocketAddr::new(target.ip(), port))
+        .await
+        .unwrap();
+    let mut bytes = [0; 32];
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), receiver.recv_from(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap(),
+        (5, target)
+    );
+    assert_eq!(&bytes[..5], b"reply");
     control.mark_unavailable_for(false, "physical_link_lost");
     assert_eq!(
         sender
@@ -45,16 +66,14 @@ async fn controlled_packet_rechecks_changed_generation_and_rejects_unowned_probe
             .await
             .unwrap_err()
             .kind(),
-        std_io::ErrorKind::Unsupported
+        std_io::ErrorKind::NotConnected
     );
-    let mut bytes = [0; 32];
     assert!(
         tokio::time::timeout(Duration::from_millis(30), peer.recv_from(&mut bytes))
             .await
             .is_err()
     );
-    control.clear();
-    control.replace(Some(actual_interface(target.ip())));
+    control.replace_for(false, Some(physical));
     sender.send_to(b"after", target).await.unwrap();
     receive(&peer, b"after", port).await;
     // Recovery to ordinary host routing needs no hidden route-probe socket.
@@ -179,7 +198,7 @@ async fn controlled_ancillary_hint_retains_specific_receive_address_and_original
 }
 
 #[tokio::test]
-async fn required_native_probe_is_unsupported_without_new_native_attempt() {
+async fn missing_tun_egress_fails_closed_without_new_native_attempt() {
     // This exact case creates only the declared listener. It needs no native
     // peer/probe fixture. A serial syscall trace can check socket/bind/close
     // separately from the owner's own exact ledger below.
@@ -190,29 +209,19 @@ async fn required_native_probe_is_unsupported_without_new_native_attempt() {
     let target: SocketAddr = "192.0.2.1:9".parse().unwrap();
     let control = EgressInterfaceControl::default();
     control.replace_tunnel_addresses(["10.0.0.1".parse().unwrap()]);
-    // Select synchronously before even waiting for native send readiness.
     assert_eq!(
         control
-            .select_packet_without_native_probe(target)
+            .select_for_packet_send(target)
+            .ensure_connectable()
             .unwrap_err()
             .kind(),
-        std_io::ErrorKind::Unsupported
+        std_io::ErrorKind::NotConnected
     );
     let (_, mut sender) =
         PacketSocketReceiver::from_granted(GrantedDatagramListener { rx, tx }, control.clone());
     assert_eq!(
         sender.send_to(b"denied", target).await.unwrap_err().kind(),
-        std_io::ErrorKind::Unsupported
-    );
-    control.replace(Some(EgressInterface::new("unprobed-physical", 1).unwrap()));
-    control.replace_tunnel_addresses(["10.0.0.1".parse().unwrap()]);
-    assert_eq!(
-        sender
-            .send_to(b"also-denied", target)
-            .await
-            .unwrap_err()
-            .kind(),
-        std_io::ErrorKind::Unsupported
+        std_io::ErrorKind::NotConnected
     );
     assert_eq!(owner.occupied(), 1);
     assert_eq!(
@@ -239,6 +248,9 @@ async fn required_mark_without_platform_guard_receipt_is_explicitly_unsupported(
             .with_socket_mark(1)
             .unwrap(),
     ));
+    if !cfg!(target_os = "macos") {
+        control.replace_tunnel_addresses(["10.0.0.1".parse().unwrap()]);
+    }
     let (_, mut sender) =
         PacketSocketReceiver::from_granted(GrantedDatagramListener { rx, tx }, control);
     assert_eq!(

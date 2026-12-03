@@ -22,12 +22,7 @@ impl PendingTcpConnect {
         peer: SocketAddr,
         parent: CancellationToken,
     ) -> Result<(Self, ControlledTcpControl), TcpConnectError> {
-        let selection = EgressSelection::local_service(peer).map_err(|error| TcpConnectError {
-            stage: "validate_dial_policy",
-            interface_bound: false,
-            local_addr: None,
-            error,
-        })?;
+        let selection = EgressSelection::local_service(peer);
         Self::prepare(peer, &DialPolicy::default(), &selection, parent, None)
     }
 

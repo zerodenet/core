@@ -24,20 +24,18 @@ pollers. No metadata request is accepted and silently reduced to a plain packet.
 
 ## Selection boundary
 
-The controlled sender shares the original selector's snapshot and no-probe
-algorithm. Loopback, wildcard family markers, and a configured physical interface
-without active TUN state need no native route probe. Generation is checked again
-at actual native submission after readiness suspension. Route decisions requiring
-the old native route probe return Unsupported before that probe is called. They
-must not use a different route or legacy socket as fallback.
+The controlled sender shares the original selector's snapshot. With TUN active,
+non-loopback datagrams use the physical egress published for their address
+family. The kernel resolves the route with that interface scope on the original
+send, and a missing physical egress fails before submission. Loopback keeps
+local routing. Generation is checked again at native submission after readiness
+suspension.
 
-The global/thread-local legacy route probe is not changed here. Its original
-sockets require separate declarations, persistent actual ownership and explicit
-closure evidence before that path can be admitted to a controlled listener. Its
-FDs are not covered by this listener's close receipt. Non-Linux socket marks also
-return Unsupported in this new backend because it has no actual platform
-leak-guard receipt to verify; the legacy mark identity semantics are unchanged.
-There are no new default limits or production consumers.
+The controlled sender uses no route-probe socket. The original listener's close
+receipt covers its own descriptor. Linux applies the strict-route socket mark
+as ancillary data. With TUN active on macOS, PF uses the process's effective UID
+and the datagram keeps the physical interface scope. Outside these cases this
+path rejects marked sends.
 
 ## Darwin restoration failure
 
@@ -71,13 +69,10 @@ explicitly. After compilation, run it serially under a native syscall trace:
 ```sh
 strace -f -e trace=socket,bind,connect,close -o packet-no-probe.raw \
   "$PLATFORM_TEST_BINARY" --exact \
-  controlled_datagram::listener::packet::tests::egress::required_native_probe_is_unsupported_without_new_native_attempt \
+  controlled_datagram::listener::packet::tests::egress::missing_tun_egress_fails_closed_without_new_native_attempt \
   --test-threads=1
 ```
 
 Check the actual original UDP creation/bind and matching successful close; there
 must be no route-probe socket/connect. The owner's reservation assertion by itself
-does not prove absence of unrelated native FDs. Tests, native traces and Windows
-cross-compilation are pending the root task's serial validation; cross-compilation
-is not native Windows execution. This library does not activate WireGuard or
-change its tasks, history, rollback, grants or listener preparation model.
+does not prove absence of unrelated native FDs.
