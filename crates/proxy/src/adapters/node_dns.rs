@@ -3,6 +3,11 @@
 use std::{collections::BTreeSet, io};
 use zero_config::{OutboundProtocolConfig as P, RuntimeConfig};
 
+#[cfg(any(
+    test,
+    feature = "managed-stream-runtime",
+    feature = "managed-datagram-runtime"
+))]
 pub(crate) fn validate(config: &RuntimeConfig) -> io::Result<()> {
     zero_dns::native::validate_node_config_with_detours(config.runtime.dns.as_ref(), |tag| {
         validate_detour(config, tag)

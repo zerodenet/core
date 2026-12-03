@@ -215,6 +215,7 @@ impl PreparedInboundBind {
             })
             .unwrap_or(usize::MAX)
     }
+    #[cfg(any(test, feature = "raw-ip-runtime"))]
     pub(crate) fn with_actual_dependencies(
         mut self,
         dependencies: Vec<zero_core::component::ComponentInstanceId>,

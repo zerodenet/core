@@ -47,10 +47,9 @@ impl ClientTcpStack {
     pub async fn prepare_correlated_owned<'a>(
         &'a self,
         raw_packet: &'a [u8],
-        read: &zero_tun::packet_memory::NativeReadGrant,
-    ) -> Result<Option<ClientTcpControlReceive<'a>>, zero_tun::packet_memory::PacketMemoryError>
-    {
-        use zero_tun::packet_memory::PacketMemoryError;
+        read: &zero_packet_memory::NativeReadGrant,
+    ) -> Result<Option<ClientTcpControlReceive<'a>>, zero_packet_memory::PacketMemoryError> {
+        use zero_packet_memory::PacketMemoryError;
         let actual = read.memory_view()?;
         if !self
             .outbound

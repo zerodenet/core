@@ -1,4 +1,5 @@
 //! Real Stream roles composed through a strictly shorter selected prefix.
+#[cfg(any(test, feature = "managed-stream-runtime"))]
 pub(crate) mod background;
 #[cfg(feature = "managed-stream-runtime")]
 pub(crate) mod datagram;

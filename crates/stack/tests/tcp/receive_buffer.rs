@@ -56,7 +56,7 @@ fn many_small_reads_accumulate_a_window_update_without_ack_per_byte() {
 #[test]
 fn same_native_receive_backing_wraps_without_per_packet_allocation_or_early_refund() {
     use std::sync::Arc;
-    use zero_tun::packet_memory::{PacketMemoryLimit, PacketReturnTotals};
+    use zero_packet_memory::{PacketMemoryLimit, PacketReturnTotals};
     let root = Arc::new(PacketReturnTotals::new_with_transmit(
         PacketMemoryLimit {
             frames: 1,

@@ -2,12 +2,6 @@
 pub(crate) struct InboundServices;
 impl InboundServices {
     pub(crate) async fn discard_prepared(&self) {}
-    pub(crate) async fn prepare_restoration(
-        &self,
-        _: &crate::protocol_registry::TcpRuntimeServices,
-    ) -> Result<(), zero_engine::EngineError> {
-        Ok(())
-    }
     pub(crate) async fn accept(&self) {}
     pub(crate) async fn suspend_for_replacement(&mut self) -> Result<(), zero_engine::EngineError> {
         Ok(())

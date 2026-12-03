@@ -1,7 +1,7 @@
 //! Actual checked-out Native1 storage, not a bare library input slice.
 use super::*;
 use crate::packet_output::{memory::PacketWireMemory, PacketSender};
-use zero_tun::packet_memory::{
+use zero_packet_memory::{
     NativeReadGrant, PacketMemoryError, PacketMemoryLimit, PacketReturnTotals,
 };
 fn input(

@@ -6,8 +6,8 @@ pub(super) enum Rows<T> {
     Library(Vec<T>),
     #[cfg(feature = "packet-memory")]
     Paid {
-        values: zero_tun::packet_memory::PacketMetadataVec<T>,
-        memory: zero_tun::packet_memory::PacketDriverMetadataView,
+        values: zero_packet_memory::PacketMetadataVec<T>,
+        memory: zero_packet_memory::PacketDriverMetadataView,
     },
 }
 impl<T> Rows<T> {
@@ -22,7 +22,7 @@ impl<T> Rows<T> {
         }
     }
     #[cfg(feature = "packet-memory")]
-    pub(super) fn with_memory(memory: zero_tun::packet_memory::PacketDriverMetadataView) -> Self {
+    pub(super) fn with_memory(memory: zero_packet_memory::PacketDriverMetadataView) -> Self {
         Self::Paid {
             values: Default::default(),
             memory,
@@ -65,7 +65,7 @@ impl<T> Rows<T> {
         }
     }
     #[cfg(feature = "packet-memory")]
-    pub(super) fn notifications(&self) -> Option<zero_tun::packet_memory::PacketRootNotifications> {
+    pub(super) fn notifications(&self) -> Option<zero_packet_memory::PacketRootNotifications> {
         match self {
             Self::Library(_) => None,
             Self::Paid { memory, .. } => Some(memory.notifications()),
@@ -74,13 +74,11 @@ impl<T> Rows<T> {
     #[cfg(feature = "packet-memory")]
     pub(super) fn header(
         &self,
-    ) -> Result<Option<zero_tun::packet_memory::PacketMetadataCredit>, FragmentRejectReason> {
+    ) -> Result<Option<zero_packet_memory::PacketMetadataCredit>, FragmentRejectReason> {
         match self {
             Self::Library(_) => Ok(None),
             Self::Paid { memory, .. } => memory
-                .reserve(zero_tun::packet_memory::PacketMetadataLayout::boxed::<
-                    Reassembled,
-                >())
+                .reserve(zero_packet_memory::PacketMetadataLayout::boxed::<Reassembled>())
                 .map(Some)
                 .map_err(|_| FragmentRejectReason::ResourceLimit),
         }

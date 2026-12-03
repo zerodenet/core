@@ -54,6 +54,7 @@ impl SessionIdentitySource for HandshakeIdentity {
     }
 }
 impl InboundRouteRuntime {
+    #[cfg(any(test, feature = "raw-ip-runtime"))]
     pub(in crate::runtime) fn inbound_instance(
         &self,
     ) -> Result<zero_core::component::RoleInstanceId, EngineError> {

@@ -1,12 +1,18 @@
 //! A bounded caller's logical returns over the existing global controller set.
 //! No second registry, allocator, task, native authority or increased capacity.
+#[cfg(any(test, feature = "managed-datagram-runtime"))]
 use super::*;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(any(test, feature = "managed-datagram-runtime"))]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(any(test, feature = "managed-datagram-runtime"))]
 use tokio::time::Instant;
+#[cfg(any(test, feature = "managed-datagram-runtime"))]
 use zero_platform_tokio::contract::lifecycle::Unfinished;
 
 #[derive(Default)]
 pub(crate) struct DatagramReturns {
+    #[cfg(any(test, feature = "managed-datagram-runtime"))]
     closing: AtomicBool,
     pending: AtomicUsize,
     settled: AtomicUsize,
@@ -14,9 +20,11 @@ pub(crate) struct DatagramReturns {
     changed: tokio::sync::Notify,
 }
 impl DatagramReturns {
+    #[cfg(any(test, feature = "managed-datagram-runtime"))]
     pub(super) fn is_closed(&self) -> bool {
         self.closing.load(Ordering::Acquire)
     }
+    #[cfg(any(test, feature = "managed-datagram-runtime"))]
     pub(super) fn reserve(&self) {
         self.pending.fetch_add(1, Ordering::AcqRel);
     }
@@ -33,6 +41,7 @@ impl DatagramReturns {
         );
         self.changed.notify_waiters();
     }
+    #[cfg(any(test, feature = "managed-datagram-runtime"))]
     fn report(&self) -> CloseReport {
         let mut report = CloseReport::default();
         let settled = self.settled.swap(0, Ordering::AcqRel);
@@ -55,6 +64,7 @@ impl DatagramReturns {
         report
     }
 }
+#[cfg(any(test, feature = "managed-datagram-runtime"))]
 impl RetiredDatagrams {
     pub(crate) async fn wait_returns(
         &self,

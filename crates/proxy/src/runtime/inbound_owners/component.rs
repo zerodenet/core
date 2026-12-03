@@ -8,10 +8,12 @@ use zero_core::{
     component::{ComponentRoleIds, InboundId},
     request::Destination,
 };
+#[cfg(feature = "managed-datagram-runtime")]
+use zero_platform_tokio::contract::component::DatagramPeerLimits;
 use zero_platform_tokio::{
     contract::{
         component::{
-            BuildContext, DatagramPeerLimits, GrantedDatagramListener, GrantedMetadataListener,
+            BuildContext, GrantedDatagramListener, GrantedMetadataListener,
             MetadataDatagramRequest, ResourceAccess, ResourceDeclaration,
         },
         inbound::DynInboundSource,

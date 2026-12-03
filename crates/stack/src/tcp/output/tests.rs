@@ -1,6 +1,6 @@
 use super::*;
 use std::sync::Arc;
-use zero_tun::packet_memory::{PacketMemoryLimit, PacketReturnTotals};
+use zero_packet_memory::{PacketMemoryLimit, PacketReturnTotals};
 #[tokio::test]
 async fn cached_syn_and_actual_outgoing_cipher_fit_control_plus_three_frame_envelope() {
     let limit = PacketMemoryLimit {

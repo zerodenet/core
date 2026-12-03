@@ -27,6 +27,7 @@ pub(super) struct Entry {
     receipts: CloseReport,
 }
 impl Entry {
+    #[cfg(any(test, feature = "managed-datagram-runtime"))]
     pub(super) fn reserved() -> Self {
         Self {
             returns: None,

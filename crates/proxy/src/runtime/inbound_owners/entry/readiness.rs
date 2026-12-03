@@ -13,6 +13,7 @@ struct Node {
 }
 enum State {
     Leaf,
+    #[cfg(any(test, feature = "raw-ip-runtime"))]
     Children(usize),
     Ready,
 }
@@ -27,6 +28,7 @@ impl InboundReady {
     }
     /// Split before polling children. Each actual child must confirm its own
     /// initialized loop; no child's notification can count twice.
+    #[cfg(any(test, feature = "raw-ip-runtime"))]
     pub(crate) fn split(&self, count: usize) -> Result<Vec<Self>, EngineError> {
         let mut state = self.0.state.lock().expect("inbound readiness poisoned");
         if count == 0 || !matches!(*state, State::Leaf) {
@@ -44,6 +46,7 @@ impl InboundReady {
             })
             .collect())
     }
+    #[cfg(any(test, feature = "raw-ip-runtime"))]
     pub(in crate::runtime) fn confirm_polled(&self) {
         self.confirm(false);
     }
@@ -51,6 +54,7 @@ impl InboundReady {
         let mut state = self.0.state.lock().expect("inbound readiness poisoned");
         match &mut *state {
             State::Leaf if !child => {}
+            #[cfg(any(test, feature = "raw-ip-runtime"))]
             State::Children(remaining) if child => {
                 *remaining -= 1;
                 if *remaining != 0 {

@@ -7,7 +7,7 @@ use std::{
     task::Poll,
 };
 use tokio::task::JoinSet;
-use zero_tun::packet_memory::{PacketMemoryLimit, PacketReturnTotals};
+use zero_packet_memory::{PacketMemoryLimit, PacketReturnTotals};
 struct Scope(StdMutex<JoinSet<()>>);
 impl crate::TcpTaskOwner for Scope {
     fn spawn(&self, worker: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> bool {

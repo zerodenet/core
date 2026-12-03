@@ -16,6 +16,11 @@ use zero_platform_tokio::{
 pub(super) struct PendingCaller(UpstreamTransport);
 mod caller;
 mod protocol;
+#[cfg(any(
+    test,
+    feature = "managed-datagram-runtime",
+    feature = "managed-stream-runtime"
+))]
 pub(crate) use caller::actual_protocol_caller;
 use caller::Caller;
 

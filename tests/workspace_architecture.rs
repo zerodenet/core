@@ -821,6 +821,37 @@ fn stack_keeps_packet_parsing_separate_from_connection_lifecycle() {
         !tcp.contains("fn parse_ip("),
         "TCP lifecycle must not recreate IP parsing"
     );
+
+    let stack_manifest = read(&workspace_root().join("crates/stack/Cargo.toml"));
+    for forbidden in [
+        "zero-tun",
+        "zero-platform-tokio",
+        "zero-runtime",
+        "zero-engine",
+        "zero-config",
+        "zero-proxy",
+    ] {
+        assert!(
+            !stack_manifest.contains(forbidden),
+            "zero-stack must stay decoupled from `{forbidden}`"
+        );
+    }
+
+    let memory_manifest = read(&workspace_root().join("crates/packet-memory/Cargo.toml"));
+    for forbidden in [
+        "zero-tun",
+        "zero-stack",
+        "zero-platform-tokio",
+        "zero-runtime",
+        "zero-engine",
+        "zero-config",
+        "zero-proxy",
+    ] {
+        assert!(
+            !memory_manifest.contains(forbidden),
+            "zero-packet-memory must stay a neutral foundational crate without `{forbidden}`"
+        );
+    }
 }
 
 #[test]
@@ -964,6 +995,25 @@ fn vendor_directory_and_crates_io_patches_are_frozen_to_shrinking_allowlist() {
         patched_dirs, ALLOWED_VENDOR_DIRS,
         "[patch.crates-io] must match the exact shrinking vendor allowlist"
     );
+
+    let vendor_ledger = read(&root.join("release/vendor-baseline.md"));
+    for dir in ALLOWED_VENDOR_DIRS {
+        let vendor_dir = root.join("vendor").join(dir);
+        let has_patch_doc =
+            vendor_dir.join("ZERO-PATCH.md").is_file() || vendor_dir.join("PATCHED.md").is_file();
+        assert!(
+            has_patch_doc,
+            "vendor/{dir} must document its exact upstream delta in ZERO-PATCH.md or PATCHED.md"
+        );
+        assert!(
+            !vendor_dir.join("ZERO_PATCHES.md").exists(),
+            "vendor/{dir} must not keep duplicate ZERO_PATCHES.md alongside ZERO-PATCH.md"
+        );
+        assert!(
+            vendor_ledger.contains(&format!("| `{dir}` |")),
+            "release/vendor-baseline.md must track vendor/{dir} and its retirement condition"
+        );
+    }
 
     for group in ["crates", "protocols"] {
         for entry in collect_manifests(&root.join(group)) {

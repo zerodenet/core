@@ -325,6 +325,7 @@ pub(in crate::component::stream_bridge) fn business_transport(
     Ok(UpstreamTransport::new(binding, opener))
 }
 
+#[cfg(any(test, feature = "managed-stream-runtime"))]
 pub(in crate::component::stream_bridge) fn service_transport(
     services: UpstreamConnectServices,
     binding: UpstreamBinding,

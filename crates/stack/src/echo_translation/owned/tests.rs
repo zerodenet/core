@@ -1,7 +1,7 @@
 //! A cached Echo cannot wait for its own Root debit to restore the response.
 use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use zero_tun::packet_memory::{PacketMemoryLimit, PacketReturnTotals};
+use zero_packet_memory::{PacketMemoryLimit, PacketReturnTotals};
 #[tokio::test]
 async fn full_transmit_root_restores_prepaid_response_and_retains_originals_during_real_pending_write(
 ) {

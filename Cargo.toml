@@ -47,6 +47,7 @@ grpc-api = ["dep:zero-grpc", "zero-grpc/proxy-control"]
 [workspace]
 members = [
     "crates/traits",
+    "crates/packet-memory",
     "crates/core",
     "crates/error",
     "crates/api",

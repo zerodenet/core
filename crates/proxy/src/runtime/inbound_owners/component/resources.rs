@@ -212,7 +212,10 @@ impl ResourceAccess for BoundResources {
     ) -> Result<zero_platform_tokio::contract::component::InboundListenerEndpoints, BuildError>
     {
         let grant = self.handoff.as_ref().ok_or_else(denied)?;
+        #[cfg(feature = "managed-datagram-runtime")]
         let endpoints = grant.endpoints.get().ok_or_else(denied)?;
+        #[cfg(not(feature = "managed-datagram-runtime"))]
+        let _ = grant.endpoints.get().ok_or_else(denied)?;
         #[cfg(feature = "managed-datagram-runtime")]
         let datagram = self
             .udp

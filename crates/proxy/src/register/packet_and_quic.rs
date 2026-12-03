@@ -1,0 +1,209 @@
+//! Hysteria2, Mieru, and WireGuard protocol registrations.
+#[cfg(any(feature = "hysteria2", feature = "mieru", feature = "wireguard"))]
+use std::sync::Arc;
+#[cfg(any(feature = "hysteria2", feature = "mieru", feature = "wireguard"))]
+use zero_traits::ProtocolMetadata;
+
+use super::RegistrationBundle;
+
+pub(super) fn register_hysteria2(bundle: &mut RegistrationBundle) {
+    let _ = bundle;
+    #[cfg(feature = "hysteria2")]
+    {
+        use crate::adapters::hysteria2::Hysteria2Adapter;
+        let adapter = Arc::new(Hysteria2Adapter::default());
+        let projected = adapter.clone();
+        bundle
+            .registry
+            .inbounds
+            .register_with_resources(
+                ::hysteria2::Hysteria2Protocol.descriptor(),
+                ::hysteria2::component::Factory,
+                move |input, resources| {
+                    let defaults = zero_config::RuntimeOptionsConfig::default();
+                    let runtime = resources
+                        .candidate()
+                        .map(|candidate| &candidate.runtime)
+                        .unwrap_or(&defaults);
+                    let options = match resources.candidate() {
+                        Some(candidate) => projected.inbound_options_in_runtime(
+                            input,
+                            resources.source_dir(),
+                            &candidate.runtime,
+                        ),
+                        None => projected.inbound_options(input, resources.source_dir()),
+                    }?;
+                    let limits =
+                        crate::adapters::source_budgets::limits(runtime, options.source_limits());
+                    options
+                        .with_inbound_source_limits(limits)?
+                        .with_tls_file_limit(
+                            std::num::NonZeroUsize::new(
+                                runtime.effective_tls_material_max_file_bytes(),
+                            )
+                            .unwrap(),
+                        )?
+                        .with_inbound_work_limits(
+                            std::num::NonZeroUsize::new(
+                                runtime.effective_inbound_max_tasks_per_carrier(520),
+                            )
+                            .unwrap(),
+                            runtime.effective_inbound_max_resources_per_carrier(257),
+                            std::num::NonZeroUsize::new(
+                                runtime.effective_inbound_max_in_flight_requests(256),
+                            )
+                            .unwrap(),
+                        )
+                        .map_err(crate::component::RegistrationError::Planning)
+                },
+            )
+            .expect("unique standard Hysteria2 inbound registration");
+        if let Some(network) = bundle.node_network.clone() {
+            let factory = Arc::new(crate::adapters::hysteria2::outbound::Factory::new(network));
+            let projected = adapter.clone();
+            bundle
+                .components
+                .register_with_resources(
+                    ::hysteria2::Hysteria2Protocol.descriptor(),
+                    ::hysteria2::transport::owned::RoleFactory,
+                    move |input, resources| {
+                        let options =
+                            projected.outbound_options(input, resources, factory.clone())?;
+                        projected.declare_packet_path(input, &options, resources)?;
+                        Ok(options)
+                    },
+                )
+                .expect("unique standard Hysteria2 outbound registration");
+            bundle
+                .components
+                .set_legacy_connect_stage("hysteria2", "connect_upstream_hysteria2");
+        }
+        bundle.registry.register_standard_protocol(adapter);
+    }
+}
+
+pub(super) fn register_mieru_and_wireguard(bundle: &mut RegistrationBundle) {
+    let _ = bundle;
+    #[cfg(feature = "mieru")]
+    {
+        use crate::adapters::mieru::MieruAdapter;
+        let mut adapter = MieruAdapter::default();
+        adapter.native_host = bundle.node_network.is_some();
+        let adapter = Arc::new(adapter);
+        bundle
+            .registry
+            .inbounds
+            .register_with_resources(
+                adapter.descriptor(),
+                ::mieru::component::inbound::Factory,
+                |input, resources| {
+                    let defaults = zero_config::RuntimeOptionsConfig::default();
+                    let runtime = resources
+                        .candidate()
+                        .map(|candidate| &candidate.runtime)
+                        .unwrap_or(&defaults);
+                    let options = crate::adapters::mieru::inbound::options(input)?;
+                    let limits =
+                        crate::adapters::source_budgets::limits(runtime, options.source_limits());
+                    options
+                        .with_inbound_source_limits(limits)?
+                        .with_inbound_work_limits(
+                            std::num::NonZeroUsize::new(
+                                runtime.effective_inbound_max_tasks_per_carrier(514),
+                            )
+                            .unwrap(),
+                            runtime.effective_inbound_max_resources_per_carrier(257),
+                            std::num::NonZeroUsize::new(
+                                runtime.effective_inbound_max_in_flight_requests(256),
+                            )
+                            .unwrap(),
+                        )
+                        .map_err(crate::component::RegistrationError::Planning)
+                },
+            )
+            .expect("unique standard Mieru inbound registration");
+        if let Some(network) = bundle.node_network.clone() {
+            let factory = Arc::new(crate::adapters::mieru::component::Factory::new(network));
+            let component_adapter = adapter.clone();
+            bundle
+                .components
+                .register_with_resources(
+                    ::mieru::MieruProtocol.descriptor(),
+                    ::mieru::component::StreamFactory,
+                    move |input, resources| {
+                        component_adapter.component_options(input, resources, factory.clone())
+                    },
+                )
+                .expect("unique Mieru component registration");
+            bundle
+                .components
+                .set_candidate_acceptance("mieru", |_, candidate| {
+                    crate::adapters::mieru::component::production_selected(candidate)
+                });
+        }
+        bundle.registry.register_standard_protocol(adapter);
+    }
+    #[cfg(feature = "wireguard")]
+    {
+        use crate::adapters::wireguard::WireguardAdapter;
+        let adapter = Arc::new(WireguardAdapter::default());
+        bundle.registry.register_endpoint_observer(adapter.clone());
+        bundle
+            .registry
+            .register_endpoint_controller(adapter.clone());
+        bundle.devices.wireguard = Some(adapter.clone());
+        let inbound_adapter = adapter.clone();
+        bundle
+            .registry
+            .inbounds
+            .register_with_resources(
+                adapter.descriptor(),
+                crate::adapters::wireguard::inbound::cold::Factory,
+                move |input, resources| {
+                    Ok(inbound_adapter.inbound_options(input, resources.candidate())?)
+                },
+            )
+            .expect("unique standard WireGuard inbound registration");
+        let outbound_adapter = adapter.clone();
+        // Freeze the actual prior protocol factories, including their existing
+        // whole-config selectors. The WG selector must not recurse into itself.
+        let outer_factories = bundle.components.clone();
+        bundle
+            .components
+            .register_with_resources(
+                adapter.descriptor(),
+                crate::adapters::wireguard::lifecycle::LinkedOutboundFactory,
+                move |input, resources| {
+                    outbound_adapter
+                        .linked_outbound_options(input, resources)
+                        .map_err(crate::component::RegistrationError::from)
+                },
+            )
+            .expect("unique canonical WireGuard outbound registration");
+        bundle
+            .components
+            .set_candidate_acceptance("wireguard", move |outbound, candidate| {
+                let Some(candidate) = candidate else {
+                    return matches!(
+                        outbound.protocol,
+                        zero_config::OutboundProtocolConfig::Wireguard {
+                            outer_udp_proxy: None,
+                            ..
+                        }
+                    );
+                };
+                crate::adapters::wireguard::lifecycle::native_candidate_selected(
+                    outbound,
+                    candidate,
+                    |member| {
+                        outer_factories.has_factory_for_candidate(
+                            member.protocol.protocol_name(),
+                            member,
+                            Some(candidate),
+                        )
+                    },
+                )
+            });
+        bundle.registry.register_standard_protocol(adapter);
+    }
+}

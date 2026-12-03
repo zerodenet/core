@@ -14,7 +14,7 @@ pub(super) struct TcpReceiveBuffer {
 struct ReceiveState {
     chunks: VecDeque<Vec<u8>>,
     #[cfg(feature = "packet-memory")]
-    native: Option<zero_tun::packet_memory::NativeReadBuffer>,
+    native: Option<zero_packet_memory::NativeReadBuffer>,
     #[cfg(feature = "packet-memory")]
     read_at: usize,
     #[cfg(feature = "packet-memory")]

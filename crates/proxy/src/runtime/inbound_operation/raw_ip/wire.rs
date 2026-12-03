@@ -10,8 +10,10 @@ use crate::runtime::raw_ip::timer::{self, PeerTimers};
 use std::time::Instant;
 use zero_api::TrafficPlane;
 use zero_stack::{packet, OwnedFragmentOutcome, OwnedFragmentReassembler};
+mod pause;
 mod prepared;
 mod receive;
+use pause::{evaluate_pause, PauseMetrics, PauseStep};
 use receive::{Delivery, ReadMemory};
 
 pub(super) struct Wire {
@@ -163,95 +165,39 @@ pub(super) async fn run(
         if *shutdown.borrow() { break Ok(()); }
         let mut waiting_memory = None;
         if let Some(request) = pause_request {
-            if checkpoint.request_deadline(request).is_none() {
-                pause_request = None;
-                continue;
+            let metrics = PauseMetrics {
+                receiving_active: receiving.is_some(),
+                pending_deliveries: pending_deliveries.len(),
+                fragments_pending: fragments.pending_datagrams(),
+                endpoint_fragments_pending: endpoint_fragments.pending_datagrams(),
+                responses_len: responses.len(),
+                packets_used: packets.max_capacity() - packets.capacity(),
+                proxied_len: proxied_rx.len(),
+                proxy_tasks_len: proxied_tasks.len(),
+                protocol_idle: operation.device.quiescent(),
+            };
+            match evaluate_pause(
+                request,
+                &mut pause_observed,
+                metrics,
+                operation.endpoint.as_ref(),
+                &operation.proxy_reads,
+                &facts,
+                &read_memory,
+                &mut buffer,
+                &mut decode,
+                &mut shutdown,
+                &checkpoint,
+            )
+            .await
+            {
+                PauseStep::Draining(memory) => waiting_memory = memory,
+                PauseStep::Resumed => {
+                    pause_request = None;
+                    continue;
+                }
+                PauseStep::Shutdown => break Ok(()),
             }
-                let mut idle=receiving.is_none() && pending_deliveries.is_empty() && fragments.pending_datagrams()==0 && endpoint_fragments.pending_datagrams()==0
-                    && responses.is_empty() && packets.capacity()==packets.max_capacity() && proxied_rx.is_empty()
-                    && proxied_tasks.is_empty() && operation.device.quiescent();
-                if let Some(endpoint)=&operation.endpoint {
-                    idle &= endpoint.packets.is_empty();
-                    let devices=endpoint.peers.borrow().devices.clone();
-                    for device in devices {
-                        #[cfg(test)] eprintln!("actual Packet wire before stack census: source={:?} request={request} device={}", facts.inbound,device.incarnation);
-                        let quiet=device.quiescent().await;
-                        #[cfg(test)] eprintln!("actual Packet wire after stack census: source={:?} request={request} device={} quiet={quiet}", facts.inbound,device.incarnation);
-                        #[cfg(test)]
-                        if !quiet { eprintln!("actual Packet wire stack pause rejected: source={:?} request={} device={}",facts.inbound,request,device.incarnation); }
-                        idle &= quiet;
-                    }
-                }
-                #[cfg(test)]
-                if !idle { eprintln!("actual Packet wire pause rejected: source={:?} request={} receiving={} pending_deliveries={} fragments={} endpoint_fragments={} responses={} packets_used={} proxied={} proxy_tasks={} protocol={} reads_returned={}",
-                    facts.inbound,request,receiving.is_some(),pending_deliveries.len(),fragments.pending_datagrams(),endpoint_fragments.pending_datagrams(),responses.len(),packets.max_capacity()-packets.capacity(),proxied_rx.len(),proxied_tasks.len(),operation.device.quiescent(),read_memory.0.iter().all(|read|read.workspace_returned())); }
-                if idle {
-                    drop(buffer.take()); drop(decode.take());
-                    waiting_memory = read_memory.0.iter().chain(std::iter::once(&read_memory.1))
-                        .chain(operation.proxy_reads.iter().flatten()).find(|read|!read.workspace_returned()).cloned();
-                    idle &= waiting_memory.is_none();
-                }
-            if !idle && pause_observed != Some(request) {
-                tracing::debug!(
-                    inbound = ?facts.inbound, request,
-                    receiving = receiving.is_some(),
-                    pending_deliveries = pending_deliveries.len(),
-                    fragments = fragments.pending_datagrams(),
-                    endpoint_fragments = endpoint_fragments.pending_datagrams(),
-                    responses = responses.len(),
-                    packets_used = packets.max_capacity() - packets.capacity(),
-                    proxied = proxied_rx.len(), proxy_tasks = proxied_tasks.len(),
-                    protocol_idle = operation.device.quiescent(),
-                    unreturned_reads = read_memory.0.iter().chain(std::iter::once(&read_memory.1))
-                        .chain(operation.proxy_reads.iter().flatten())
-                        .filter(|read| !read.workspace_returned()).count(),
-                    "Packet wire pause remains charged"
-                );
-                pause_observed = Some(request);
-            }
-            let expired = checkpoint.request_deadline(request).is_none_or(|end|tokio::time::Instant::now() >= end);
-            if idle || expired {
-                if !idle {
-                    let stack_blockers = operation.endpoint.as_ref().map(|endpoint| {
-                        endpoint
-                            .peers
-                            .borrow()
-                            .devices
-                            .iter()
-                            .map(|device| {
-                                let diag = device.diagnostics_snapshot();
-                                (diag.incarnation, diag.quiescence_blocker)
-                            })
-                            .collect::<Vec<_>>()
-                    });
-                    tracing::warn!(
-                        inbound = ?facts.inbound,
-                        request,
-                        receiving = receiving.is_some(),
-                        pending_deliveries = pending_deliveries.len(),
-                        fragments = fragments.pending_datagrams(),
-                        endpoint_fragments = endpoint_fragments.pending_datagrams(),
-                        responses = responses.len(),
-                        packets_used = packets.max_capacity() - packets.capacity(),
-                        proxied = proxied_rx.len(),
-                        proxy_tasks = proxied_tasks.len(),
-                        protocol_idle = operation.device.quiescent(),
-                        ?stack_blockers,
-                        "Packet wire pause expired before reaching quiescence"
-                    );
-                }
-                checkpoint.acknowledge(request,idle);
-                tokio::select! {
-                    changed=shutdown.changed()=>{if changed.is_err()||*shutdown.borrow(){break Ok(());}},
-                    _=checkpoint.resumed(request)=>{}
-                }
-                pause_request = None;
-                continue;
-            }
-            // Do not park the only wire which can drain its accepted returns,
-            // protocol continuation and reader deliveries. No new proxy read
-            // starts after generation cancellation; their actual joins and ACKs
-            // are consumed by the existing select arm below.
         }
         tokio::select! {
             changed = shutdown.changed() => {

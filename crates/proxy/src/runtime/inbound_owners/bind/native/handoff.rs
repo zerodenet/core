@@ -13,7 +13,9 @@ mod probe;
 #[derive(Clone, Copy)]
 pub(crate) struct Endpoints {
     pub external: SocketAddr,
+    #[cfg(feature = "managed-datagram-runtime")]
     pub stream: SocketAddr,
+    #[cfg(feature = "managed-datagram-runtime")]
     pub datagram: SocketAddr,
 }
 pub(crate) struct Grant {
@@ -22,6 +24,7 @@ pub(crate) struct Grant {
     parked: Mutex<Option<ControlledTcpListener>>,
     pub endpoints: OnceLock<Endpoints>,
     stream: bool,
+    #[cfg(feature = "managed-datagram-runtime")]
     datagram: bool,
     declaration: ResourceDeclaration,
     identity: ComponentInstanceId,
@@ -76,6 +79,7 @@ impl Grant {
             parked: Mutex::new(None),
             endpoints: OnceLock::new(),
             stream: *stream,
+            #[cfg(feature = "managed-datagram-runtime")]
             datagram: *datagram,
             declaration: tcp.clone(),
             identity,
@@ -157,7 +161,9 @@ impl Grant {
         } else {
             outer
         };
+        #[cfg(feature = "managed-datagram-runtime")]
         let stream = listener.local_addr()?;
+        #[cfg(feature = "managed-datagram-runtime")]
         let datagram = if self.datagram {
             if self.stream {
                 stream
@@ -170,7 +176,9 @@ impl Grant {
         self.endpoints
             .set(Endpoints {
                 external,
+                #[cfg(feature = "managed-datagram-runtime")]
                 stream,
+                #[cfg(feature = "managed-datagram-runtime")]
                 datagram,
             })
             .map_err(|_| std::io::Error::other("handoff already bound"))?;

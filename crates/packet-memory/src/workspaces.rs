@@ -58,7 +58,7 @@ impl PacketReturnTotals {
             transmit: grants(Lane::Transmit, transmit),
         })
     }
-    pub(in crate::packet_memory) fn prepay_io_set(
+    pub(crate) fn prepay_io_set(
         self: &Arc<Self>,
         native: PacketMemoryLimit,
         sending: PacketMemoryLimit,
@@ -91,7 +91,7 @@ impl PacketReturnTotals {
         drop(state);
         Ok(metadata)
     }
-    pub(in crate::packet_memory) fn prepaid_io_grant(
+    pub(crate) fn prepaid_io_grant(
         self: &Arc<Self>,
         lane: Lane,
         bytes: usize,

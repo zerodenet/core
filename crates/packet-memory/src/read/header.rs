@@ -8,7 +8,7 @@ struct Wake {
     _credit: PacketMetadataCredit,
 }
 impl NativePacketCredit {
-    pub(in crate::packet_memory) fn header_layout() -> PacketMetadataLayout {
+    pub(crate) fn header_layout() -> PacketMetadataLayout {
         let read = PacketMetadataLayout::boxed::<ReadPacket>();
         let decoded = Self::decoded_header_layout();
         PacketMetadataLayout::new(
@@ -21,7 +21,7 @@ pub(super) fn promise_layout() -> Result<PacketMetadataLayout, PacketMemoryError
     PacketMetadataHeaderPromise::layout(NativePacketCredit::header_layout(), 1)?
         .checked_add(PacketMetadataLayout::arc::<Wake>()?)
 }
-pub(in crate::packet_memory) fn slot_layout() -> Result<PacketMetadataLayout, PacketMemoryError> {
+pub(crate) fn slot_layout() -> Result<PacketMetadataLayout, PacketMemoryError> {
     PacketMetadataArc::<ReadSlot>::layout()?.checked_add(promise_layout()?)
 }
 pub(super) fn promise(
@@ -49,9 +49,7 @@ pub(super) fn promise(
 impl NativeReadGrant {
     /// The minimal real metadata that THIS live view itself keeps occupied.
     /// Other unrelated Sources/history remain temporary foreign occupancy.
-    pub(in crate::packet_memory) fn minimum_header_layout(
-        &self,
-    ) -> Result<PacketMetadataLayout, PacketMemoryError> {
+    pub(crate) fn minimum_header_layout(&self) -> Result<PacketMetadataLayout, PacketMemoryError> {
         let state = self
             .0
             .state
@@ -62,7 +60,7 @@ impl NativeReadGrant {
         }
         let layout = slot_layout()?;
         if state.envelope.is_some() {
-            layout.checked_add(crate::packet_memory::PacketTransmitEnvelope::layout(1)?)
+            layout.checked_add(crate::PacketTransmitEnvelope::layout(1)?)
         } else {
             Ok(layout)
         }

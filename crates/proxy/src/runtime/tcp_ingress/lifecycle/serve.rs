@@ -12,6 +12,7 @@ use super::result::{
 use crate::runtime::pipe::{KernelPipe, TcpPipe, TcpPipeInput};
 use crate::transport::is_block_error;
 
+#[cfg(any(test, feature = "raw-ip-runtime"))]
 pub(crate) async fn serve_inbound<P: InboundProtocol>(
     runtime: &TcpIngressRuntime,
     session: Session,

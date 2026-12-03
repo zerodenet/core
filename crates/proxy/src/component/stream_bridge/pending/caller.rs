@@ -53,6 +53,11 @@ impl Caller {
 
 /// Metadata and the actual already-registered invocation only. No future/task,
 /// caller Scope, native grant or new Root is created by this projection.
+#[cfg(any(
+    test,
+    feature = "managed-datagram-runtime",
+    feature = "managed-stream-runtime"
+))]
 pub(crate) fn actual_protocol_caller(
     services: &TcpExecutionServices,
 ) -> Result<

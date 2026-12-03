@@ -48,6 +48,7 @@ pub(crate) mod raw_ip;
 mod relay_failure;
 pub(crate) mod route_runtime;
 mod running;
+#[cfg(any(test, feature = "raw-ip-runtime", feature = "managed-stream-runtime"))]
 pub(crate) mod sniff;
 // Direct and standard inbound streams also recover DNS targets.
 mod target;
@@ -478,6 +479,7 @@ impl Proxy {
     /// Select only an actually owned snapshot for this exact accepted config.
     /// Source startup must retain its pending publication gate before the main
     /// loop refreshes ordinary routing from the current committed snapshot.
+    #[cfg(any(test, feature = "raw-ip-runtime"))]
     pub(crate) fn tcp_runtime_services_for_owned_config(
         &self,
         config: &Arc<RuntimeConfig>,

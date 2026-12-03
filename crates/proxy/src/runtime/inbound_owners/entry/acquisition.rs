@@ -78,6 +78,7 @@ impl Acquisition {
         drop(old);
     }
 
+    #[cfg(feature = "managed-datagram-runtime")]
     pub(in crate::runtime) fn peer_cleanup_progressed(&self) {
         self.peer_dirty.store(true, Ordering::Release);
         self.peer_changed.notify_waiters();

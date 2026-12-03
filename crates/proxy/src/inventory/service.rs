@@ -35,6 +35,7 @@ pub(crate) enum ServicePlan {
 }
 
 impl ProtocolInventory {
+    #[cfg(any(test, feature = "managed-stream-runtime"))]
     pub(crate) fn background_nodes(
         &self,
         services: &crate::protocol_registry::TcpExecutionServices,

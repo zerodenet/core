@@ -4,6 +4,11 @@ use tokio::time::timeout;
 use zero_traits::TcpStack;
 
 use super::*;
+use std::{
+    future::Future,
+    task::{Context, Poll},
+};
+use tokio::sync::mpsc;
 
 #[tokio::test]
 async fn cancelled_accept_preserves_dequeued_connection() {

@@ -27,7 +27,7 @@ pub fn prepare_transmit(
 /// Actual Host-owned producers reserve the original allocation and all pending
 /// transforms atomically. A library-only Vec sender has no such Host binding.
 pub fn allocate_transmit(
-    root: &Arc<zero_tun::packet_memory::PacketReturnTotals>,
+    root: &Arc<zero_packet_memory::PacketReturnTotals>,
     original: usize,
     groups: Vec<Vec<usize>>,
 ) -> Result<PacketBuffer, PacketDeriveError> {
@@ -48,10 +48,8 @@ fn dimensions(groups: &[Vec<usize>]) -> Result<(usize, usize), PacketDeriveError
             ))
         })
 }
-pub(super) fn memory_error(
-    source: zero_tun::packet_memory::PacketMemoryError,
-) -> PacketDeriveError {
-    use zero_tun::packet_memory::PacketMemoryError;
+pub(super) fn memory_error(source: zero_packet_memory::PacketMemoryError) -> PacketDeriveError {
+    use zero_packet_memory::PacketMemoryError;
     match source {
         PacketMemoryError::Capacity => PacketDeriveError::Capacity,
         PacketMemoryError::Busy => PacketDeriveError::Busy,
@@ -70,9 +68,9 @@ enum Origin {
     // This return sink only forwards the original buffer's already granted
     // storage. Pure layout metadata cannot allocate from another Root.
     ExistingStorage,
-    Standalone(Arc<zero_tun::packet_memory::PacketReturnTotals>),
-    Original(zero_tun::packet_memory::PacketMemoryView),
-    PendingOriginal(Arc<std::sync::OnceLock<zero_tun::packet_memory::PacketMemoryView>>),
+    Standalone(Arc<zero_packet_memory::PacketReturnTotals>),
+    Original(zero_packet_memory::PacketMemoryView),
+    PendingOriginal(Arc<std::sync::OnceLock<zero_packet_memory::PacketMemoryView>>),
 }
 impl Binding {
     fn allocate(
@@ -153,7 +151,7 @@ impl super::PacketSender {
     /// accounting only; it can neither bind IO nor register another worker.
     pub fn with_packet_memory(
         mut self,
-        root: Arc<zero_tun::packet_memory::PacketReturnTotals>,
+        root: Arc<zero_packet_memory::PacketReturnTotals>,
         wire: PacketWireMemory,
     ) -> Result<Self, PacketDeriveError> {
         if matches!(&self.channel, super::Channel::Plain(_)) {
@@ -171,7 +169,7 @@ impl super::PacketSender {
     /// original Host memory grant. It receives no Root policy setters.
     pub fn with_packet_memory_view(
         mut self,
-        view: zero_tun::packet_memory::PacketMemoryView,
+        view: zero_packet_memory::PacketMemoryView,
         wire: PacketWireMemory,
     ) -> Result<Self, PacketDeriveError> {
         if matches!(&self.channel, super::Channel::Plain(_)) {
@@ -189,7 +187,7 @@ impl super::PacketSender {
     /// until then attempts fail Unreserved, never select library allocation.
     pub fn with_packet_memory_cell(
         mut self,
-        cell: Arc<std::sync::OnceLock<zero_tun::packet_memory::PacketMemoryView>>,
+        cell: Arc<std::sync::OnceLock<zero_packet_memory::PacketMemoryView>>,
         wire: PacketWireMemory,
     ) -> Result<Self, PacketDeriveError> {
         if matches!(&self.channel, super::Channel::Plain(_)) {
@@ -214,7 +212,7 @@ impl super::PacketSender {
     pub(crate) fn native_receive_buffer(
         &self,
         bytes: usize,
-    ) -> Result<Option<zero_tun::packet_memory::NativeReadBuffer>, PacketDeriveError> {
+    ) -> Result<Option<zero_packet_memory::NativeReadBuffer>, PacketDeriveError> {
         let view = match self.memory.as_ref().map(|binding| &binding.origin) {
             Some(Origin::Original(view)) => view,
             Some(Origin::PendingOriginal(cell)) => {
@@ -227,7 +225,7 @@ impl super::PacketSender {
         let workspace = view.native_workspace(bytes).map_err(memory_error)?;
         workspace.try_buffer().map(Some).map_err(memory_error)
     }
-    pub fn packet_memory_view(&self) -> Option<zero_tun::packet_memory::PacketMemoryView> {
+    pub fn packet_memory_view(&self) -> Option<zero_packet_memory::PacketMemoryView> {
         match &self.memory.as_ref()?.origin {
             Origin::Original(view) => Some(view.clone()),
             Origin::PendingOriginal(cell) => cell.get().cloned(),

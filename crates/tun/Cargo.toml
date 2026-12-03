@@ -9,8 +9,8 @@ repository.workspace = true
 
 [features]
 default = ["device"]
-packet-memory = ["dep:tokio", "dep:zero-traits"]
-device = ["packet-memory", "dep:fs2", "dep:ipnet", "dep:serde", "dep:serde_json", "dep:tracing", "dep:libc", "dep:windows-sys"]
+packet-memory = ["dep:zero-packet-memory"]
+device = ["packet-memory", "dep:tokio", "dep:zero-traits", "dep:fs2", "dep:ipnet", "dep:serde", "dep:serde_json", "dep:tracing", "dep:libc", "dep:windows-sys"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = { version = "0.2", optional = true }
@@ -28,6 +28,7 @@ serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
+zero-packet-memory = { path = "../packet-memory", optional = true }
 zero-traits = { path = "../traits", optional = true }
 
 [dev-dependencies]

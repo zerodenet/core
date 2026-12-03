@@ -21,6 +21,11 @@ pub(crate) mod datagram;
 pub(in crate::component) mod network;
 mod packet_network;
 mod pending;
+#[cfg(any(
+    test,
+    feature = "managed-datagram-runtime",
+    feature = "managed-stream-runtime"
+))]
 pub(crate) use pending::actual_protocol_caller;
 #[cfg(test)]
 pub(crate) mod capacity_debug;

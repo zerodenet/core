@@ -17,14 +17,14 @@ pub struct OwnedFragmentReassembler<K> {
     buffered: usize,
     last_cleanup: Instant,
     #[cfg(feature = "packet-memory")]
-    memory: Option<zero_tun::packet_memory::PacketMemoryView>,
+    memory: Option<zero_packet_memory::PacketMemoryView>,
 }
 struct Assembly {
     storage: PacketBuffer,
     header: Header,
     ranges: Rows<(usize, usize)>,
     #[cfg(feature = "packet-memory")]
-    header_credit: Option<zero_tun::packet_memory::PacketMetadataCredit>,
+    header_credit: Option<zero_packet_memory::PacketMetadataCredit>,
     first: bool,
     final_length: Option<usize>,
     buffered: usize,
@@ -47,8 +47,8 @@ impl<K: Clone + Eq + Hash> OwnedFragmentReassembler<K> {
     }
     #[cfg(feature = "packet-memory")]
     pub fn new_with_memory(
-        memory: zero_tun::packet_memory::PacketMemoryView,
-    ) -> Result<Self, zero_tun::packet_memory::PacketMemoryError> {
+        memory: zero_packet_memory::PacketMemoryView,
+    ) -> Result<Self, zero_packet_memory::PacketMemoryError> {
         let metadata = memory.driver_metadata_view()?;
         Ok(Self {
             assemblies: Rows::with_memory(metadata),

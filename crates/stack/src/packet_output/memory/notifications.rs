@@ -5,10 +5,10 @@ pub struct PacketSendNotifications {
 }
 enum NotificationGuard {
     Root {
-        _original: zero_tun::packet_memory::PacketRootNotifications,
+        _original: zero_packet_memory::PacketRootNotifications,
     },
     View {
-        _original: zero_tun::packet_memory::PacketMemoryNotifications,
+        _original: zero_packet_memory::PacketMemoryNotifications,
     },
 }
 

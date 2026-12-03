@@ -19,6 +19,7 @@ impl RetiredDatagrams {
             Ok(Ok(())) | Err(_) => Ok(self.snapshot_all(true)),
         }
     }
+    #[cfg(any(test, feature = "managed-datagram-runtime"))]
     pub(super) async fn wait_one(
         &self,
         id: u64,

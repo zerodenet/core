@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 pub(super) enum Queue {
     Library(VecDeque<UdpStackDatagram>),
     #[cfg(feature = "packet-memory")]
-    Owned(zero_tun::packet_memory::PacketMetadataVec<UdpStackDatagram>),
+    Owned(zero_packet_memory::PacketMetadataVec<UdpStackDatagram>),
 }
 impl Queue {
     pub(super) fn new(outbound: &crate::packet_output::PacketSender) -> Self {
@@ -29,9 +29,7 @@ impl Queue {
     pub(super) fn push(
         &mut self,
         datagram: UdpStackDatagram,
-        #[cfg(feature = "packet-memory")] memory: Option<
-            &zero_tun::packet_memory::PacketMemoryView,
-        >,
+        #[cfg(feature = "packet-memory")] memory: Option<&zero_packet_memory::PacketMemoryView>,
     ) -> Result<(), ()> {
         match self {
             Self::Library(rows) => {

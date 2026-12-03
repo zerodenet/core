@@ -1,11 +1,15 @@
 //! Actual taskless protocol framing over one same-slot native or borrowed carrier.
 //! The protocol keeps its existing role, TLS/security state and lifecycle.
+#[cfg(any(test, feature = "managed-stream-runtime"))]
 use std::{
     num::NonZeroUsize,
     sync::{Arc, Mutex},
 };
+#[cfg(any(test, feature = "managed-stream-runtime"))]
 use tokio::time::Instant;
+#[cfg(any(test, feature = "managed-stream-runtime"))]
 use zero_core::request::Destination;
+#[cfg(any(test, feature = "managed-stream-runtime"))]
 use zero_platform_tokio::{
     contract::{
         component::{
@@ -30,10 +34,15 @@ use zero_platform_tokio::{
     },
 };
 
+#[cfg(any(test, feature = "managed-stream-runtime"))]
 mod options;
+#[cfg(any(test, feature = "managed-stream-runtime"))]
 pub(crate) use options::Options;
+#[cfg(any(test, feature = "managed-stream-runtime"))]
 use options::WrappedRoles;
+#[cfg(any(test, feature = "managed-stream-runtime"))]
 pub(crate) struct Factory<F>(pub(crate) F);
+#[cfg(any(test, feature = "managed-stream-runtime"))]
 impl<F: ComponentFactory> ComponentFactory for Factory<F> {
     type Options = Options<F::Options>;
     fn describe(&self, options: &Self::Options) -> ComponentSpec {
@@ -206,30 +215,47 @@ impl<F: ComponentFactory> ComponentFactory for Factory<F> {
     }
 }
 
+#[cfg(any(test, feature = "managed-stream-runtime"))]
 mod transfer;
+#[cfg(any(test, feature = "managed-stream-runtime"))]
 use transfer::{Control, Opening, Transfer, Transfers};
+#[cfg(any(test, feature = "managed-stream-runtime"))]
 mod lifecycle;
+#[cfg(any(test, feature = "managed-stream-runtime"))]
 use lifecycle::Owner;
+#[cfg(any(test, feature = "managed-stream-runtime"))]
 mod stream;
+#[cfg(any(test, feature = "managed-stream-runtime"))]
 use stream::Outbound;
+#[cfg(any(test, feature = "managed-stream-runtime"))]
 mod opener;
+#[cfg(any(test, feature = "managed-stream-runtime"))]
 use opener::Opener;
 
+#[cfg(any(test, feature = "managed-stream-runtime"))]
 mod caller;
 
+#[cfg(any(test, feature = "managed-stream-runtime"))]
 mod admission;
+#[cfg(any(test, feature = "managed-stream-runtime"))]
 mod business;
 
 #[cfg(test)]
 mod tests;
 
+#[cfg(any(test, feature = "managed-stream-runtime"))]
 mod attempt;
+#[cfg(any(test, feature = "managed-stream-runtime"))]
 mod closing;
+#[cfg(any(test, feature = "managed-stream-runtime"))]
 mod pending;
 mod service;
 pub(crate) use service::into_stream as service_stream;
+#[cfg(any(test, feature = "managed-stream-runtime"))]
 mod setup;
 
+#[cfg(any(test, feature = "managed-stream-runtime"))]
 mod datagram;
 
+#[cfg(any(test, feature = "managed-stream-runtime"))]
 mod job;

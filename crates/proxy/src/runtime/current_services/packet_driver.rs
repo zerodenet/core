@@ -1,4 +1,5 @@
 //! Exact pending/current snapshot selection for an actual registered Packet actor.
+#[cfg(feature = "datagram-route-runtime")]
 use super::*;
 #[cfg(feature = "peer-raw-ip-runtime")]
 use zero_platform_tokio::contract::{

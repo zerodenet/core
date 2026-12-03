@@ -37,6 +37,7 @@ impl StreamRoleRef {
             })?;
         Ok(slot)
     }
+    #[cfg(any(test, feature = "managed-stream-runtime"))]
     pub(crate) fn matches(&self, slot: &Arc<ComponentSlot>) -> bool {
         slot.instance_id() == self.instance && self.slot.ptr_eq(&Arc::downgrade(slot))
     }

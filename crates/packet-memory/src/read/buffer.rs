@@ -6,7 +6,7 @@ pub struct NativeReadBuffer {
     credit: NativePacketCredit,
 }
 impl NativeReadBuffer {
-    pub(in crate::packet_memory) fn from_credit(credit: NativePacketCredit) -> Self {
+    pub(crate) fn from_credit(credit: NativePacketCredit) -> Self {
         Self {
             bytes: vec![0; credit.capacity()],
             credit,
@@ -67,7 +67,7 @@ impl zero_traits::PacketStorage for ReadPacket {
     ) -> Result<(), zero_traits::PacketDeriveError> {
         self._credit
             .begin_transmit(frames, bytes)
-            .map_err(crate::packet_memory::transmit::derive_error)
+            .map_err(crate::transmit::derive_error)
     }
     fn try_derive_owned(
         &self,

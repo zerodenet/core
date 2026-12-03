@@ -2,6 +2,7 @@ mod access;
 mod model;
 #[cfg(feature = "raw-ip-runtime")]
 mod packet;
+#[cfg(any(test, feature = "raw-ip-runtime"))]
 mod serve;
 #[cfg(test)]
 mod tests;

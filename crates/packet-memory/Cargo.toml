@@ -1,0 +1,13 @@
+[package]
+autotests = false
+name = "zero-packet-memory"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+tokio.workspace = true
+zero-traits = { path = "../traits" }

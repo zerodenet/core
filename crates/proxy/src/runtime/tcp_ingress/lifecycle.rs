@@ -8,4 +8,5 @@ pub(crate) mod result;
 pub(super) mod serve;
 
 pub(crate) use rate_limit::apply_kernel_rate_limits_from_config;
+#[cfg(any(test, feature = "raw-ip-runtime"))]
 pub(crate) use serve::serve_inbound;

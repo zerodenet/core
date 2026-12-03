@@ -47,6 +47,7 @@ impl RetiredDatagrams {
         }
     }
 
+    #[cfg(any(test, feature = "managed-datagram-runtime"))]
     pub(super) fn retire(&self, id: u64, entry: &Arc<Mutex<Entry>>, reason: CloseReason) {
         let present = self
             .state
@@ -67,6 +68,7 @@ impl RetiredDatagrams {
             Entry::cancel_pending(entry);
         }
     }
+    #[cfg(any(test, feature = "managed-datagram-runtime"))]
     pub(super) fn abandon_reservation(&self, id: u64) {
         let removed = {
             let mut state = self.state.lock().expect("Datagram owner poisoned");
@@ -99,6 +101,7 @@ impl RetiredDatagrams {
         drop(removed);
         self.notify();
     }
+    #[cfg(any(test, feature = "managed-datagram-runtime"))]
     pub(super) fn adopt(
         self: &Arc<Self>,
         id: u64,

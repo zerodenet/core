@@ -1,12 +1,14 @@
 //! Keep the actual Service loan/controller together across the BoxStream API.
-use super::*;
 use std::{
     io,
     pin::Pin,
     task::{Context, Poll},
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use zero_platform_tokio::controlled_carrier::loan::LoanIo;
+use zero_platform_tokio::{
+    contract::{stream::BoxStream, CloseReason},
+    controlled_carrier::loan::{LoanIo, LoanOwner, StreamLoan},
+};
 pub(crate) fn into_stream(loan: StreamLoan) -> BoxStream {
     Box::pin(ServiceIo {
         io: Some(loan.io),

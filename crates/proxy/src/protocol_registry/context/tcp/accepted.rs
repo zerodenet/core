@@ -3,6 +3,7 @@ use super::*;
 impl TcpRuntimeServices {
     /// Restore the exact original UDP flow invocation. This copies no plan or
     /// configuration, and proves no new admission or native permission.
+    #[cfg(any(test, feature = "udp-runtime"))]
     pub(crate) fn resume_business_identity(
         mut self,
         session: &zero_core::Session,

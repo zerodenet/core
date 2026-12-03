@@ -8,6 +8,7 @@ pub(crate) use binding::NativeDnsBinding;
 #[cfg(test)]
 #[path = "service/tests/legacy_connect.rs"]
 mod legacy_connect;
+#[cfg(any(test, feature = "managed-stream-runtime"))]
 #[path = "service/ingress_root.rs"]
 mod root;
 use crate::{
@@ -61,6 +62,7 @@ pub(crate) fn prepare(
 
 /// Active ingress borrows the actual selected generation and its original
 /// provider. The protocol Source retains the returned logical controller.
+#[cfg(feature = "managed-stream-runtime")]
 pub(crate) async fn connect_ingress(
     services: &TcpExecutionServices,
     destination: &Destination,

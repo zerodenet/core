@@ -198,6 +198,7 @@ pub(in crate::runtime) fn raw_source_work_changed(
             .map(|actual| actual.wire_values())
             .ok()
 }
+#[cfg(feature = "raw-ip-runtime")]
 pub(in crate::runtime) fn macos_helper_budget_changed(
     old: &RuntimeConfig,
     next: &RuntimeConfig,
@@ -554,9 +555,13 @@ pub(super) fn start_deferred_resources<'a>(
                     eprintln!("actual deferred device original failure: {source:?}");
                 })?;
             let execution = services.execution();
-            let plan = execution.components.as_deref().map_err(|error| {
+            let _plan = execution.components.as_deref().map_err(|error| {
                 std::io::Error::other(crate::component::instance::retained(error.clone()))
             })?;
+            #[cfg(not(feature = "datagram-route-runtime"))]
+            let _ = retained;
+            #[cfg(feature = "datagram-route-runtime")]
+            let plan = _plan;
             #[cfg(feature = "datagram-route-runtime")]
             for input in &config.inbounds {
                 if retained.get(&input.tag) != Some(input) {

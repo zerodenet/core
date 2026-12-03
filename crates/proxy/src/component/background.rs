@@ -1,28 +1,40 @@
 //! Retained providers hold only the actual network authority and weak services.
 //! Each open borrows the current host for selection, then releases that borrow.
+#[cfg(any(
+    test,
+    feature = "managed-stream-runtime",
+    feature = "peer-raw-ip-runtime"
+))]
 use super::instance::invalid;
 use crate::runtime::current_services::CurrentServiceSource;
 use std::sync::{Arc, OnceLock, Weak};
+#[cfg(any(test, feature = "managed-stream-runtime"))]
 use zero_core::{component::ComponentInstanceId, request::Destination};
 use zero_dns::DnsSystem;
-use zero_platform_tokio::{
-    contract::{
-        dns::{DnsGeneration, DnsService},
-        network::{
-            CarrierContext, PendingCarrierObserver, UpstreamBinding, UpstreamOpener,
-            UpstreamTransport,
-        },
-        stream::BoxStream,
-        BoxFuture, ChannelError, Reason,
+#[cfg(any(test, feature = "managed-stream-runtime"))]
+use zero_platform_tokio::contract::{
+    dns::{DnsGeneration, DnsService},
+    network::{
+        CarrierContext, PendingCarrierObserver, UpstreamBinding, UpstreamOpener, UpstreamTransport,
     },
-    EgressInterfaceControl,
+    stream::BoxStream,
+    BoxFuture,
 };
+#[cfg(any(
+    test,
+    feature = "managed-stream-runtime",
+    feature = "peer-raw-ip-runtime"
+))]
+use zero_platform_tokio::contract::{ChannelError, Reason};
+use zero_platform_tokio::EgressInterfaceControl;
 
 #[cfg(feature = "tls-ech-runtime")]
 pub(crate) mod grpc;
 #[cfg(feature = "peer-raw-ip-runtime")]
 pub(crate) mod packet_driver;
+#[cfg(any(test, feature = "managed-stream-runtime"))]
 mod pending;
+#[cfg(any(test, feature = "managed-stream-runtime"))]
 pub(crate) mod pool;
 pub(crate) mod stateless;
 #[cfg(feature = "tls-ech-runtime")]
@@ -76,6 +88,7 @@ impl BackgroundNetwork {
         assert!(self.services.set(source).is_ok());
     }
 }
+#[cfg(any(test, feature = "managed-stream-runtime"))]
 pub(crate) struct BackgroundCarrier {
     pub(crate) network: Arc<BackgroundNetwork>,
     pub(crate) instance: ComponentInstanceId,
@@ -84,11 +97,13 @@ pub(crate) struct BackgroundCarrier {
     pub(crate) wire_endpoint: Destination,
     pub(crate) tag: String,
 }
+#[cfg(any(test, feature = "managed-stream-runtime"))]
 impl BackgroundCarrier {
     pub(crate) fn transport(self) -> UpstreamTransport {
         UpstreamTransport::new(self.initial.clone(), Arc::new(self))
     }
 }
+#[cfg(any(test, feature = "managed-stream-runtime"))]
 impl UpstreamOpener for BackgroundCarrier {
     fn validate_pending_protocol_original(
         &self,
@@ -233,6 +248,7 @@ impl UpstreamOpener for BackgroundCarrier {
     }
 }
 
+#[cfg(any(test, feature = "managed-stream-runtime"))]
 impl BackgroundCarrier {
     fn select(
         &self,

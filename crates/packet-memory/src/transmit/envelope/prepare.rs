@@ -3,7 +3,7 @@ impl PacketTransmitEnvelope {
     /// Called only at a concrete producer's pre-FIFO boundary. Received data
     /// may become an actual forward only after authentication/routing; extend
     /// that same original's finite reservation there, never in a wire driver.
-    pub(in crate::packet_memory::transmit) fn prepare(
+    pub(in crate::transmit) fn prepare(
         &self,
         frames: usize,
         bytes: usize,

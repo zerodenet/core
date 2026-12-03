@@ -316,29 +316,26 @@ impl OrchestrationState {
                         .commit_components(&previous_config, || Ok(()))
                 }
                 .await;
-                match result {
-                    Err(error) => {
-                        can_restore = false;
-                        acknowledgement.push_str(&format!(
-                            "; component recovery publication remains unconfirmed: {error}"
-                        ));
+                if let Err(error) = result {
+                    can_restore = false;
+                    acknowledgement.push_str(&format!(
+                        "; component recovery publication remains unconfirmed: {error}"
+                    ));
+                } else {
+                    #[cfg(feature = "raw-ip-runtime")]
+                    if let Err(error) = proxy
+                        .protocols
+                        .finish_device_publication(&previous_config)
+                        .await
+                    {
+                        acknowledgement
+                            .push_str(&format!("; device recovery completion failed: {error}"));
                     }
-                    Ok(()) => {
-                        #[cfg(feature = "raw-ip-runtime")]
-                        if let Err(error) = proxy
-                            .protocols
-                            .finish_device_publication(&previous_config)
-                            .await
-                        {
-                            acknowledgement
-                                .push_str(&format!("; device recovery completion failed: {error}"));
-                        }
-                        #[cfg(feature = "raw-ip-runtime")]
-                        if let Err(error) = proxy.confirm_tun_packet_budget(&previous_config) {
-                            acknowledgement.push_str(&format!(
-                                "; System TUN recovery completion remains owned: {error}"
-                            ));
-                        }
+                    #[cfg(feature = "raw-ip-runtime")]
+                    if let Err(error) = proxy.confirm_tun_packet_budget(&previous_config) {
+                        acknowledgement.push_str(&format!(
+                            "; System TUN recovery completion remains owned: {error}"
+                        ));
                     }
                 }
             }

@@ -25,10 +25,10 @@ mod channels;
 mod owned;
 #[cfg(feature = "device")]
 mod owned_channels;
-#[cfg(feature = "packet-memory")]
-pub mod packet_memory;
 #[cfg(feature = "device")]
 pub use owned_channels::OwnedTunChannels;
+#[cfg(feature = "packet-memory")]
+pub use zero_packet_memory as packet_memory;
 #[cfg(all(feature = "device", any(target_os = "linux", target_os = "macos")))]
 mod owned_adopt;
 #[cfg(all(feature = "device", any(target_os = "linux", target_os = "macos")))]

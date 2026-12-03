@@ -1,10 +1,15 @@
 //! Application-owned logical Datagram controllers, reserved before actual open.
 mod entry;
+#[cfg(any(test, feature = "managed-datagram-runtime"))]
 mod lease;
+#[cfg(any(test, feature = "managed-datagram-runtime"))]
 mod registration;
+#[cfg(any(test, feature = "managed-datagram-runtime"))]
 pub(crate) use registration::DatagramRegistration;
+#[cfg(any(test, feature = "managed-datagram-runtime"))]
 mod opening;
 mod operations;
+#[cfg(any(test, feature = "managed-datagram-runtime"))]
 pub(crate) use opening::{DatagramOpening, PendingOpenWeak};
 mod poll;
 mod progress;
@@ -12,6 +17,7 @@ mod returns;
 mod snapshot;
 mod wake;
 use entry::Entry;
+#[cfg(any(test, feature = "managed-datagram-runtime"))]
 pub(crate) use lease::DatagramReservation;
 pub(crate) use returns::DatagramReturns;
 use std::{
@@ -35,6 +41,7 @@ pub(crate) struct RetiredDatagrams {
     wake: Arc<RetirementWake>,
 }
 struct State {
+    #[cfg(any(test, feature = "managed-datagram-runtime"))]
     next: u64,
     entries: BTreeMap<u64, Arc<Mutex<Entry>>>,
     stopping: bool,
@@ -89,6 +96,7 @@ impl RetiredDatagrams {
         guard
     }
 
+    #[cfg(any(test, feature = "managed-datagram-runtime"))]
     pub(crate) fn capacity(&self) -> usize {
         self.capacity.get()
     }
@@ -96,6 +104,7 @@ impl RetiredDatagrams {
         Self {
             capacity,
             state: Mutex::new(State {
+                #[cfg(any(test, feature = "managed-datagram-runtime"))]
                 next: 0,
                 entries: BTreeMap::new(),
                 stopping: false,
@@ -105,9 +114,11 @@ impl RetiredDatagrams {
             wake: Arc::default(),
         }
     }
+    #[cfg(any(test, feature = "managed-datagram-runtime"))]
     pub(crate) fn reserve(self: &Arc<Self>) -> Result<DatagramReservation, ChannelError> {
         self.reserve_with_returns(None)
     }
+    #[cfg(any(test, feature = "managed-datagram-runtime"))]
     pub(crate) fn reserve_with_returns(
         self: &Arc<Self>,
         returns: Option<&Arc<DatagramReturns>>,

@@ -1,7 +1,7 @@
 //! A real original read is still charged when Kernel UDP accepts its range.
 use super::*;
 use crate::packet_output::{memory::PacketWireMemory, PacketSender};
-use zero_tun::packet_memory::{PacketMemoryError, PacketMemoryLimit, PacketReturnTotals};
+use zero_packet_memory::{PacketMemoryError, PacketMemoryLimit, PacketReturnTotals};
 #[tokio::test]
 async fn one_actual_native_read_moves_into_udp_range_without_a_second_frame_or_copy() {
     let root = Arc::new(PacketReturnTotals::new(

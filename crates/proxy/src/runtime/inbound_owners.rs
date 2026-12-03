@@ -35,7 +35,9 @@ mod recovery;
 mod state_recovery;
 #[cfg(all(test, feature = "managed-datagram-runtime"))]
 pub(crate) mod test_support;
-pub(crate) use preparing::{preparation_stopped, stopped_preparation, PreparingInbounds};
+#[cfg(feature = "raw-ip-runtime")]
+pub(crate) use preparing::stopped_preparation;
+pub(crate) use preparing::{preparation_stopped, PreparingInbounds};
 mod released_fault;
 use crate::inventory::ProtocolInventory;
 pub(crate) use entry::{
@@ -147,6 +149,7 @@ impl InboundInstallContext {
         self.entry.install_after_scope_resource(identity, owner)?;
         Ok(identity)
     }
+    #[cfg(any(test, feature = "raw-ip-runtime"))]
     pub(crate) fn tasks(&self) -> InboundTaskAccess {
         self.entry.task_access()
     }

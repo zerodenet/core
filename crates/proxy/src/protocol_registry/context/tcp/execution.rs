@@ -15,7 +15,9 @@ pub(crate) struct TcpExecutionServices {
         std::sync::Weak<crate::runtime::current_services::CurrentServiceSource>,
     pub(in crate::protocol_registry::context) upstream: UpstreamConnectServices,
     pub(super) principal_rate_limits: PrincipalRateLimitRegistry,
+    #[cfg(any(test, feature = "managed-datagram-runtime"))]
     pub(super) retired_datagrams: Arc<crate::component::datagram_retirement::RetiredDatagrams>,
+    #[cfg(any(test, feature = "managed-datagram-runtime"))]
     pub(super) datagram_returns:
         Option<Arc<crate::component::datagram_retirement::DatagramReturns>>,
     pub(crate) components: Result<
@@ -23,10 +25,12 @@ pub(crate) struct TcpExecutionServices {
         crate::component::instance::SharedError,
     >,
     pub(crate) invocation: Option<crate::component::direct_bridge::Invocation>,
+    #[cfg(any(test, feature = "managed-datagram-runtime"))]
     pub(crate) pending_datagram: Option<crate::component::datagram_retirement::PendingOpenWeak>,
     pub(crate) ingress: Option<crate::component::request::IngressIdentity>,
 }
 impl TcpExecutionServices {
+    #[cfg(any(test, feature = "managed-datagram-runtime"))]
     pub(crate) fn with_pending_datagram(
         mut self,
         pending: crate::component::datagram_retirement::PendingOpenWeak,
@@ -50,6 +54,7 @@ impl TcpExecutionServices {
         self.datagram_returns.is_some()
     }
 
+    #[cfg(any(test, feature = "managed-datagram-runtime"))]
     pub(crate) fn reserve_datagram(
         &self,
     ) -> Result<
@@ -59,6 +64,7 @@ impl TcpExecutionServices {
         self.retired_datagrams
             .reserve_with_returns(self.datagram_returns.as_ref())
     }
+    #[cfg(any(test, feature = "managed-datagram-runtime"))]
     pub(crate) fn retired_datagrams(
         &self,
     ) -> Arc<crate::component::datagram_retirement::RetiredDatagrams> {
@@ -98,6 +104,7 @@ impl TcpExecutionServices {
     pub(crate) fn resolver(&self) -> &DnsSystem {
         self.upstream.resolver.as_ref()
     }
+    #[cfg(any(test, feature = "udp-runtime"))]
     pub(crate) fn resolver_handle(&self) -> Arc<DnsSystem> {
         self.upstream.resolver.clone()
     }

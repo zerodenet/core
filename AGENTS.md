@@ -22,8 +22,9 @@ Root `src/main.rs` builds the `zero` binary and is limited to process initializa
 - `zero-connector` — controller-neutral event dispatcher and outbound sink delivery (`event-dispatcher`, `sink-jsonl`, `connector` features). Registers webhooks via `api.event_sinks` (`tag`, `url`, `events`, optional `source_id`), sends the `zero.event.v1` envelope, and owns retry/outbox/dead-letter state. It must not prescribe panel/node/user/billing dialects or a second configuration API.
 - `zero-grpc` — gRPC control plane adapter (`grpc-api` feature). Optional `proxy-control` consumes the same `ProxyHandle` and `Engine` for borrowed control views without creating a second Host or executor.
 - `zero-ffi` — C-compatible FFI bindings.
-- `zero-tun` — platform-agnostic TUN device abstraction.
-- `zero-stack` — user-space network stack (pure packet parsing/building in `packet.rs`, ICMP Echo translation in `echo_translation`, async TCP termination + UDP forwarding in sibling modules).
+- `zero-packet-memory` (`crates/packet-memory`) — neutral prepaid packet/metadata memory accounting and read-buffer leasing shared by `zero-stack`, `zero-tun`, `zero-platform-tokio`, and `zero-runtime`. Depends only on `zero-traits` and `tokio`.
+- `zero-tun` — platform-agnostic TUN device abstraction (re-exports `zero-packet-memory` as `packet_memory` under the `packet-memory` feature).
+- `zero-stack` — user-space network stack (pure packet parsing/building in `packet.rs`, ICMP Echo translation in `echo_translation`, async TCP termination + UDP forwarding in sibling modules). Depends on `zero-packet-memory` (never `zero-tun`).
 - `zero-ztls` — generic TLS 1.3 client with custom ClientHello (extracted from REALITY).
 
 ### Protocols
@@ -38,6 +39,7 @@ Protocol package versions track the explicitly selected upstream implementation 
 - `release/runtime-host-migration-ledger.md` — detailed `RuntimeHost`, original-receipt, and per-protocol ownership/migration ledger.
 - `release/breaking-changes.md` — versioned release compatibility ledger.
 - `release/resource-configuration.md` — runtime resource-budget configuration audit.
+- `release/vendor-baseline.md` — frozen third-party `vendor/` patch surface and retirement-readiness ledger.
 - `docs/` — optional local notes, ignored by Git; never a build or CI dependency.
 - `examples/` — example configs, versioned.
 - `tests/` — binary-level integration and architecture boundary tests (`tests/workspace_architecture.rs`).

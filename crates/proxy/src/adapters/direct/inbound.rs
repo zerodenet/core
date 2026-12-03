@@ -77,7 +77,18 @@ impl ComponentFactory for Factory {
             .into_bytes()
             .into(),
             resources: {
+                #[cfg(feature = "managed-datagram-runtime")]
                 let mut resources = vec![ResourceDeclaration::TcpListener {
+                    destination: options.listen.clone(),
+                    accepted: Some(AcceptedTcpLimits {
+                        max_sockets: NonZeroUsize::new(4096).unwrap(),
+                        max_tasks_per_socket: NonZeroUsize::new(1).unwrap(),
+                        max_resources_per_socket: 0,
+                    }),
+                    max_bind_attempts: NonZeroUsize::new(50).unwrap(),
+                }];
+                #[cfg(not(feature = "managed-datagram-runtime"))]
+                let resources = vec![ResourceDeclaration::TcpListener {
                     destination: options.listen.clone(),
                     accepted: Some(AcceptedTcpLimits {
                         max_sockets: NonZeroUsize::new(4096).unwrap(),

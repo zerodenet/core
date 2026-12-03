@@ -1,4 +1,6 @@
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(any(test, feature = "udp-runtime"))]
+use std::net::Ipv6Addr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use zero_core::{Address, Network, Session};
 use zero_dns::DnsSystem;
@@ -74,6 +76,7 @@ pub(in crate::transport) fn append_unique_resolved_candidates(
     }
 }
 
+#[cfg(any(test, feature = "udp-runtime"))]
 pub(super) fn literal_direct_target(session: &Session) -> Option<SocketAddr> {
     match session.direct_target.as_ref()? {
         Address::Ipv4(address) => Some(SocketAddr::new(

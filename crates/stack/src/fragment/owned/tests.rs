@@ -1,6 +1,6 @@
 use super::*;
 use std::sync::Arc;
-use zero_tun::packet_memory::{NativeReadGrant, PacketMemoryLimit, PacketReturnTotals};
+use zero_packet_memory::{NativeReadGrant, PacketMemoryLimit, PacketReturnTotals};
 const CAPACITY: usize = u16::MAX as usize + 40;
 fn read(grant: &NativeReadGrant, data: &[u8]) -> PacketBuffer {
     let mut read = grant

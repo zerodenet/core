@@ -1,9 +1,9 @@
 //! A real sender's retained payload is a separate allocation from its IP frame.
 use super::*;
-use zero_tun::packet_memory::{PacketMemoryLimit, PacketReturnTotals};
+use zero_packet_memory::{NativeReadGrant, PacketMemoryLimit, PacketReturnTotals};
 type ActualSender = (
     Arc<PacketReturnTotals>,
-    zero_tun::packet_memory::NativeReadGrant,
+    NativeReadGrant,
     ClientUdpStack,
     ClientUdpSocket,
     mpsc::Receiver<zero_traits::PacketBuffer>,

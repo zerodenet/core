@@ -38,6 +38,7 @@ impl std::fmt::Debug for CurrentServiceSource {
 impl CurrentServiceSource {
     /// Same actual Host's pure accounting. Neither book reconstructs task,
     /// Source, native, resolver or request authority.
+    #[cfg(any(test, feature = "udp-runtime", feature = "raw-ip-runtime"))]
     pub(crate) fn packet_path_memory(
         &self,
     ) -> io::Result<(
@@ -112,6 +113,7 @@ impl CurrentServiceSource {
             .owned_carrier_declared_sources(role, adoption)
             .map_err(io::Error::other)
     }
+    #[cfg(any(test, feature = "managed-stream-runtime"))]
     pub(crate) fn validate_owned_carrier_instance(
         &self,
         consumer: zero_core::component::ComponentInstanceId,

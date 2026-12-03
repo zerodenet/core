@@ -36,8 +36,11 @@ pub(crate) use tcp_outbound::{
 pub(crate) use tcp_relay::relay_bidirectional_metered;
 pub(crate) use tcp_relay::relay_bidirectional_metered_throttled;
 pub(crate) use zero_transport::rate_limit::SharedRateLimiter;
+#[cfg(feature = "mixed")]
 pub(crate) use zero_transport::PrefixedSocket;
+#[cfg(feature = "raw-ip-runtime")]
 pub(crate) use zero_transport::RecordingStream;
+#[cfg(any(test, feature = "raw-ip-runtime", feature = "managed-stream-runtime"))]
 pub(crate) use zero_transport::ReplayStream;
 #[cfg(feature = "udp-runtime")]
 pub(crate) use zero_transport::StreamTraffic;

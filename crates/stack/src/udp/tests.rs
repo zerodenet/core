@@ -8,7 +8,7 @@ use std::{
     },
     task::{Context, Poll, Wake, Waker},
 };
-use zero_tun::packet_memory::{PacketMemoryLimit, PacketReturnTotals};
+use zero_packet_memory::{PacketMemoryLimit, PacketReturnTotals};
 fn input(data: &[u8]) -> Vec<u8> {
     packet::build_udp(
         "10.0.0.2".parse().unwrap(),

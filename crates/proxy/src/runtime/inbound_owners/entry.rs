@@ -152,6 +152,7 @@ pub(crate) struct InboundTaskAccess {
     #[cfg(feature = "managed-datagram-runtime")]
     peer_groups: std::sync::Weak<Mutex<Vec<Arc<super::InboundPeerTasks>>>>,
     pub(super) identity: ComponentInstanceId,
+    #[cfg(any(test, feature = "managed-datagram-runtime", feature = "raw-ip-runtime"))]
     registrar: TaskRegistrar,
     #[cfg(feature = "raw-ip-runtime")]
     main_registration: std::sync::Weak<MainRegistration>,
@@ -264,6 +265,7 @@ impl InboundTaskAccess {
         self.spawn_critical(work)
             .map_err(|source| std::io::Error::other(source).into())
     }
+    #[cfg(any(test, feature = "managed-datagram-runtime"))]
     pub(super) fn spawn_critical_tracked(
         &self,
         work: impl Future<Output = Result<(), EngineError>> + Send + 'static,
@@ -456,6 +458,7 @@ impl InboundOwner {
             #[cfg(feature = "managed-datagram-runtime")]
             peer_groups: Arc::downgrade(&self.peers),
             identity: self.identity,
+            #[cfg(any(test, feature = "managed-datagram-runtime", feature = "raw-ip-runtime"))]
             registrar: self.registrar.clone(),
             #[cfg(feature = "raw-ip-runtime")]
             main_registration: Arc::downgrade(&self.main_registration),

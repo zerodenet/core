@@ -16,9 +16,7 @@ struct Reservation {
     arrays: Option<PacketMetadataHeaderPromise>,
 }
 impl PacketTransmitEnvelope {
-    pub(in crate::packet_memory) fn layout(
-        frames: usize,
-    ) -> Result<PacketMetadataLayout, PacketMemoryError> {
+    pub(crate) fn layout(frames: usize) -> Result<PacketMetadataLayout, PacketMemoryError> {
         let basic = PacketMetadataArc::<Mutex<Reservation>>::layout()?.checked_add(
             PacketMetadataHeaderPromise::layout(NativePacketCredit::header_layout(), frames)?,
         )?;
@@ -35,7 +33,7 @@ impl PacketTransmitEnvelope {
         PacketMetadataLayout::array::<PacketBuffer>(1).expect("one concrete packet array element")
     }
 
-    pub(in crate::packet_memory) fn with_anchor(
+    pub(crate) fn with_anchor(
         credit: credit::Credit,
         anchor: PacketMemoryLimit,
         mut metadata: PacketMetadataCredit,
@@ -100,7 +98,7 @@ impl PacketTransmitEnvelope {
             .unwrap_or_else(|_| unreachable!("same concrete Envelope layout was prepaid")),
         )
     }
-    pub(in crate::packet_memory) fn anchor_borrowed(&self) {
+    pub(crate) fn anchor_borrowed(&self) {
         let mut reserved = self
             .0
             .lock()
@@ -109,7 +107,7 @@ impl PacketTransmitEnvelope {
             reserved.anchor_returned = false;
         }
     }
-    pub(in crate::packet_memory) fn anchor_returned_credit(&self) -> Option<credit::Credit> {
+    pub(crate) fn anchor_returned_credit(&self) -> Option<credit::Credit> {
         // The original read-slot mutex serializes this flag with checkout.
         // Return the exact unused credit for refund AFTER that mutex unlocks.
         let mut reserved = self
@@ -121,7 +119,7 @@ impl PacketTransmitEnvelope {
         }
         reserved.take_unused_reusable()
     }
-    pub(in crate::packet_memory) fn return_credit(&self, mut credit: credit::Credit) {
+    pub(crate) fn return_credit(&self, mut credit: credit::Credit) {
         let mut reserved = self
             .0
             .lock()

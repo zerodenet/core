@@ -1,11 +1,18 @@
 //! Real TCP cache/FIFO operations may synchronously reenter memory waiters.
 use super::*;
+use crate::packet_output::PacketSender;
 use std::{
+    collections::HashMap,
     future::Future,
     sync::atomic::AtomicUsize,
-    task::{Wake, Waker},
+    task::{Context, Poll, Wake, Waker},
 };
-use zero_tun::packet_memory::{PacketMemoryLimit, PacketReturnTotals};
+use tokio::{
+    io::ReadBuf,
+    sync::{mpsc, Mutex},
+};
+use zero_packet_memory::{PacketMemoryLimit, PacketReturnTotals};
+use zero_traits::TcpStack;
 struct CheckUnlocked {
     connections: Arc<Mutex<HashMap<ConnKey, Conn>>>,
     stream: Arc<UserTcpStream>,

@@ -13,6 +13,7 @@ pub(crate) struct PreparingInbounds {
     owners: Mutex<BTreeMap<ComponentInstanceId, Weak<InboundOwner>>>,
 }
 impl PreparingInbounds {
+    #[cfg(feature = "raw-ip-runtime")]
     pub(crate) fn cancellation(&self) -> zero_platform_tokio::contract::CancellationToken {
         self.cancel.clone()
     }

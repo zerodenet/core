@@ -86,6 +86,7 @@ impl TcpRuntimeServices {
             .clone()
     }
 
+    #[cfg(any(test, feature = "managed-datagram-runtime"))]
     pub(crate) fn with_datagram_returns(
         mut self,
         returns: Arc<crate::component::datagram_retirement::DatagramReturns>,
@@ -161,6 +162,8 @@ impl TcpRuntimeServices {
         retired_datagrams: Arc<crate::component::datagram_retirement::RetiredDatagrams>,
     ) -> Self {
         let (snapshot, components) = actual;
+        #[cfg(not(any(test, feature = "managed-datagram-runtime")))]
+        let _ = retired_datagrams;
         Self {
             execution: TcpExecutionServices {
                 engine,
@@ -173,10 +176,13 @@ impl TcpRuntimeServices {
                     egress_interface,
                 ),
                 principal_rate_limits,
+                #[cfg(any(test, feature = "managed-datagram-runtime"))]
                 retired_datagrams,
+                #[cfg(any(test, feature = "managed-datagram-runtime"))]
                 datagram_returns: None,
                 components,
                 invocation: None,
+                #[cfg(any(test, feature = "managed-datagram-runtime"))]
                 pending_datagram: None,
                 ingress: None,
             },

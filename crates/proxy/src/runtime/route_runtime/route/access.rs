@@ -24,6 +24,7 @@ impl InboundRouteRuntime {
         self.tcp_runtime = self.tcp_runtime.with_source_addr(source);
         self
     }
+    #[cfg(any(test, feature = "raw-ip-runtime"))]
     pub(crate) fn inbound_tag(&self) -> &str {
         self.tcp_runtime.inbound_tag()
     }
