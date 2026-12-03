@@ -34,6 +34,7 @@ async fn cold_configured_system_localhost_preserves_policy_and_dedicated_node_li
         )]),
         default_server: "system".into(),
         dispatch: vec![],
+        hosts: Default::default(),
         cache: None,
         reverse_mapping: None,
         answer: zero_config::DnsAnswerConfig::Real,

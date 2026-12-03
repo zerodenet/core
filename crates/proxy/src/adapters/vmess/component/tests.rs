@@ -162,6 +162,7 @@ fn grpc_domain_selection_requires_native_node_dns_and_keeps_invalid_credentials_
         dispatch: vec![],
         reverse_mapping: None,
         answer: zero_config::DnsAnswerConfig::Real,
+        hosts: Default::default(),
         cache: None,
         policy: Default::default(),
     });

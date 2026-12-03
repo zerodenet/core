@@ -9,7 +9,7 @@ use zero_platform_tokio::{EgressInterfaceControl, TokioSocket};
 #[cfg(test)]
 use super::direct_dial::candidate::LegacyCandidateOpener;
 use super::direct_dial::{
-    dial_tcp_candidates_using, dial_tcp_fallback_using, CandidateOpener, TcpDialFailure,
+    dial_tcp_candidates_with_delay, dial_tcp_fallback_with_delay, CandidateOpener, TcpDialFailure,
 };
 use candidates::{refresh_recovered_ipv4_candidates, RecoveredDirectCandidateRefresh};
 use observation::{
@@ -116,12 +116,33 @@ impl DirectConnector {
             .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn connect_using<D: CandidateOpener>(
         &self,
         session: &Session,
         resolver: &Arc<DnsSystem>,
         egress: &EgressInterfaceControl,
         policy: &zero_traits::DialPolicy,
+        opener: &D,
+    ) -> Result<DirectTcpConnection<D::Socket>, DirectTcpConnectFailure> {
+        self.connect_using_with_delay(
+            session,
+            resolver,
+            egress,
+            policy,
+            Some(std::time::Duration::from_millis(250)),
+            opener,
+        )
+        .await
+    }
+
+    pub(crate) async fn connect_using_with_delay<D: CandidateOpener>(
+        &self,
+        session: &Session,
+        resolver: &Arc<DnsSystem>,
+        egress: &EgressInterfaceControl,
+        policy: &zero_traits::DialPolicy,
+        candidate_delay: Option<std::time::Duration>,
         opener: &D,
     ) -> Result<DirectTcpConnection<D::Socket>, DirectTcpConnectFailure> {
         let resolution = match self
@@ -141,23 +162,29 @@ impl DirectConnector {
             }
         };
 
-        let dial =
-            match dial_tcp_candidates_using(resolution.candidates.clone(), egress, policy, opener)
+        let dial = match dial_tcp_candidates_with_delay(
+            resolution.candidates.clone(),
+            egress,
+            policy,
+            candidate_delay,
+            opener,
+        )
+        .await
+        {
+            Ok(success) => Ok(success),
+            Err(failure) => {
+                Box::pin(self.retry_recovered_candidates(
+                    session,
+                    resolver,
+                    egress,
+                    &resolution,
+                    failure,
+                    candidate_delay,
+                    opener,
+                ))
                 .await
-            {
-                Ok(success) => Ok(success),
-                Err(failure) => {
-                    Box::pin(self.retry_recovered_candidates(
-                        session,
-                        resolver,
-                        egress,
-                        &resolution,
-                        failure,
-                        opener,
-                    ))
-                    .await
-                }
-            };
+            }
+        };
 
         match dial {
             Ok(success) => {
@@ -229,6 +256,7 @@ impl DirectConnector {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn retry_recovered_candidates<D: CandidateOpener>(
         &self,
         session: &Session,
@@ -236,6 +264,7 @@ impl DirectConnector {
         egress: &EgressInterfaceControl,
         resolution: &DirectTargetResolution,
         failure: Box<TcpDialFailure>,
+        candidate_delay: Option<std::time::Duration>,
         opener: &D,
     ) -> Result<super::direct_dial::TcpDialSuccess<D::Socket>, Box<TcpDialFailure>> {
         let policy = &resolution.dial_policy;
@@ -310,7 +339,15 @@ impl DirectConnector {
             candidate_count = resolution.candidates.len() + additional_candidates.len(),
             "original direct endpoint failed; retrying trusted DNS candidates"
         );
-        dial_tcp_fallback_using(failure, additional_candidates, egress, policy, opener).await
+        dial_tcp_fallback_with_delay(
+            failure,
+            additional_candidates,
+            egress,
+            policy,
+            candidate_delay,
+            opener,
+        )
+        .await
     }
 
     #[cfg(test)]

@@ -79,6 +79,7 @@ impl Fixture {
             dispatch: Vec::new(),
             reverse_mapping: None,
             answer: zero_config::DnsAnswerConfig::Real,
+            hosts: Default::default(),
             cache: Some(DnsCacheConfig {
                 max_entries: 32,
                 max_ttl_seconds: None,

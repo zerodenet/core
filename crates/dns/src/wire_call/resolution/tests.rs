@@ -38,7 +38,7 @@ async fn pure_local_resolution_preserves_both_families_without_inventing_a_query
 async fn both_actual_unowned_udp_family_originals_remain_unknown_after_caller_cancellation() {
     tokio::time::timeout(std::time::Duration::from_secs(3),async{
  let peer=tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
- let config=zero_config::DnsConfig{servers:std::collections::BTreeMap::from([("wire".into(),zero_config::DnsServerConfig::Udp{host:"127.0.0.1".into(),port:peer.local_addr().unwrap().port(),bootstrap:vec![],detour:None})]),default_server:"wire".into(),dispatch:vec![],cache:None,reverse_mapping:None,answer:Default::default(),policy:Default::default()};
+ let config=zero_config::DnsConfig{servers:std::collections::BTreeMap::from([("wire".into(),zero_config::DnsServerConfig::Udp{host:"127.0.0.1".into(),port:peer.local_addr().unwrap().port(),bootstrap:vec![],detour:None})]),default_server:"wire".into(),dispatch:vec![], hosts: Default::default(),cache:None,reverse_mapping:None,answer:Default::default(),policy:Default::default()};
  let dns=DnsSystem::build(Some(&config)).unwrap();let call=dns.resolution_call();
  let work=call.scope(dns.resolve("actual.example"));tokio::pin!(work);
  let mut types=Vec::new();

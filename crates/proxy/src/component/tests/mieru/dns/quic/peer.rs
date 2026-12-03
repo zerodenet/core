@@ -112,6 +112,7 @@ impl Peer {
             dispatch: vec![],
             reverse_mapping: None,
             answer: zero_config::DnsAnswerConfig::Real,
+            hosts: Default::default(),
             cache: None,
             policy: zero_config::DnsPolicyConfig {
                 node_server: Some("native".into()),

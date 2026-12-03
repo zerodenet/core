@@ -44,6 +44,7 @@ async fn recovers_only_transparent_real_ip_targets_and_preserves_direct_ip() {
         )]),
         default_server: "local".to_owned(),
         dispatch: Vec::new(),
+        hosts: Default::default(),
         cache: None,
         reverse_mapping: Some(DnsReverseMappingConfig {
             max_entries: 16,
@@ -218,6 +219,7 @@ fn fake_dns() -> zero_dns::DnsSystem {
         servers: BTreeMap::from([("system".to_owned(), DnsServerConfig::System)]),
         default_server: "system".to_owned(),
         dispatch: Vec::new(),
+        hosts: Default::default(),
         cache: None,
         reverse_mapping: None,
         answer: DnsAnswerConfig::FakeIp {

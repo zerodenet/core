@@ -232,10 +232,11 @@ impl DnsCompilation for DnsConfig {
             .dispatch
             .iter()
             .map(|rule| {
-                Ok((
-                    rule.condition.compile(compiled_rule_sets)?,
-                    rule.server.clone(),
-                ))
+                let target = rule
+                    .rcode
+                    .map(|rcode| rcode.dispatch_sentinel().to_owned())
+                    .unwrap_or_else(|| rule.server.clone());
+                Ok((rule.condition.compile(compiled_rule_sets)?, target))
             })
             .collect::<Result<Vec<_>, ConfigError>>()?;
         Ok(zero_router::DomainDispatcher::new(

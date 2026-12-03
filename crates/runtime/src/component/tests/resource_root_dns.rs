@@ -46,6 +46,7 @@ fn config(peer: SocketAddr) -> DnsConfig {
         )]),
         default_server: "owned".into(),
         dispatch: Vec::new(),
+        hosts: Default::default(),
         cache: None,
         reverse_mapping: None,
         answer: DnsAnswerConfig::Real,

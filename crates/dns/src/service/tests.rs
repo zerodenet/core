@@ -25,6 +25,7 @@ fn config(port: u16) -> DnsConfig {
         )]),
         default_server: "local".into(),
         dispatch: vec![],
+        hosts: Default::default(),
         cache: Some(DnsCacheConfig {
             max_entries: 16,
             max_ttl_seconds: None,

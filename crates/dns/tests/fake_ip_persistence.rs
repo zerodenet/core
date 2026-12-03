@@ -9,6 +9,7 @@ fn config(cidr: &str, ttl_seconds: u64) -> DnsConfig {
         servers: BTreeMap::from([("system".to_owned(), DnsServerConfig::System)]),
         default_server: "system".to_owned(),
         dispatch: Vec::new(),
+        hosts: Default::default(),
         cache: None,
         reverse_mapping: None,
         answer: DnsAnswerConfig::FakeIp {

@@ -46,6 +46,7 @@ async fn an_actual_unowned_udp_wire_worker_cannot_issue_a_host_cleanup_receipt()
         )]),
         default_server: "wire".into(),
         dispatch: vec![],
+        hosts: Default::default(),
         cache: None,
         reverse_mapping: None,
         answer: Default::default(),

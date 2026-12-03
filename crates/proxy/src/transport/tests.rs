@@ -645,3 +645,105 @@ async fn literal_ipv6_without_a_recovered_domain_is_not_converted() {
     );
     assert!(failure.network.address_family_fallback.is_none());
 }
+
+#[tokio::test]
+async fn happy_eyeballs_configurable_delay_supports_fast_racing_and_sequential_mode() {
+    use super::direct_dial::{
+        candidate::{CandidateOpenFailure, CandidateOpened},
+        dial_tcp_candidates_with_delay, CandidateOpener, DirectCandidate,
+    };
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::time::Instant;
+    use zero_platform_tokio::contract::BoxFuture;
+
+    struct DelayedOpener {
+        slow_peer: SocketAddr,
+        started: AtomicUsize,
+    }
+
+    impl CandidateOpener for DelayedOpener {
+        type Socket = SocketAddr;
+
+        fn open<'a>(
+            &'a self,
+            candidate: DirectCandidate,
+            _egress: &'a zero_platform_tokio::EgressInterfaceControl,
+            _selection: &'a zero_platform_tokio::EgressSelection,
+            _policy: &'a zero_traits::DialPolicy,
+        ) -> BoxFuture<'a, Result<CandidateOpened<Self::Socket>, CandidateOpenFailure>> {
+            self.started.fetch_add(1, Ordering::SeqCst);
+            let peer = candidate.peer();
+            let is_slow = peer == self.slow_peer;
+            Box::pin(async move {
+                if is_slow {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    return Err(CandidateOpenFailure {
+                        operation: "connect",
+                        interface_bound: false,
+                        local: None,
+                        source: std::io::Error::new(std::io::ErrorKind::TimedOut, "slow peer"),
+                        os_error: None,
+                    });
+                }
+                Ok(CandidateOpened {
+                    io: peer,
+                    remote: peer,
+                    local: "127.0.0.1:40000".parse().unwrap(),
+                })
+            })
+        }
+
+        fn local(
+            &self,
+            _socket: &Self::Socket,
+            fallback: Option<SocketAddr>,
+        ) -> Option<SocketAddr> {
+            fallback
+        }
+    }
+
+    let slow: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+    let fast: SocketAddr = "203.0.113.10:443".parse().unwrap();
+    let egress = zero_platform_tokio::EgressInterfaceControl::default();
+    let policy = zero_traits::DialPolicy::default();
+
+    // Fast stagger delay (25ms): races to IPv4 well before the 120ms IPv6 timeout.
+    let opener = DelayedOpener {
+        slow_peer: slow,
+        started: AtomicUsize::new(0),
+    };
+    let started = Instant::now();
+    let raced = dial_tcp_candidates_with_delay(
+        vec![slow, fast],
+        &egress,
+        &policy,
+        Some(Duration::from_millis(25)),
+        &opener,
+    )
+    .await
+    .expect("happy eyeballs race should succeed via fast candidate");
+    assert_eq!(raced.remote, fast);
+    assert!(
+        started.elapsed() < Duration::from_millis(100),
+        "raced fallback should finish before slow candidate times out"
+    );
+
+    // Disabled concurrency (None / happy_eyeballs_delay_ms = 0): waits for slow candidate first.
+    let seq_opener = DelayedOpener {
+        slow_peer: slow,
+        started: AtomicUsize::new(0),
+    };
+    let seq_started = Instant::now();
+    let sequential =
+        dial_tcp_candidates_with_delay(vec![slow, fast], &egress, &policy, None, &seq_opener)
+            .await
+            .expect("sequential fallback should succeed after first fails");
+    assert_eq!(sequential.remote, fast);
+    assert!(
+        seq_started.elapsed() >= Duration::from_millis(100),
+        "sequential mode must wait for the first attempt before dialing the second"
+    );
+    assert_eq!(sequential.attempts.len(), 2);
+}

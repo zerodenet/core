@@ -219,6 +219,7 @@ fn fake_dns(port: u16) -> zero_dns::DnsSystem {
         )]),
         default_server: "local".to_owned(),
         dispatch: Vec::new(),
+        hosts: Default::default(),
         cache: None,
         reverse_mapping: None,
         answer: DnsAnswerConfig::FakeIp {

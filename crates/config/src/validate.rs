@@ -1015,6 +1015,15 @@ fn validate_runtime(
             "`runtime.network.mtu` must be at least 576".to_owned(),
         ));
     }
+    if runtime
+        .network
+        .happy_eyeballs_delay_ms
+        .is_some_and(|ms| ms > 10_000)
+    {
+        return Err(ConfigError::InvalidRuntime(
+            "`runtime.network.happy_eyeballs_delay_ms` must be at most 10000".to_owned(),
+        ));
+    }
 
     if let Some(tun) = &runtime.tun {
         validate_tun_config(tun, runtime)?;

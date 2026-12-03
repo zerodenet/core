@@ -25,6 +25,7 @@ async fn tun_query_uses_fake_ip_and_returns_a_well_formed_header() {
         servers: BTreeMap::from([("system".to_owned(), DnsServerConfig::System)]),
         default_server: "system".to_owned(),
         dispatch: Vec::new(),
+        hosts: Default::default(),
         cache: None,
         reverse_mapping: None,
         answer: DnsAnswerConfig::FakeIp {
@@ -57,6 +58,7 @@ async fn compatible_reload_preserves_live_fake_ip_mapping() {
         servers: BTreeMap::from([("system".to_owned(), DnsServerConfig::System)]),
         default_server: "system".to_owned(),
         dispatch: Vec::new(),
+        hosts: Default::default(),
         cache: None,
         reverse_mapping: None,
         answer: DnsAnswerConfig::FakeIp {
@@ -94,6 +96,7 @@ async fn retired_pool_exhaustion_returns_servfail_without_real_dns_fallback() {
         servers: BTreeMap::from([("system".to_owned(), DnsServerConfig::System)]),
         default_server: "system".to_owned(),
         dispatch: Vec::new(),
+        hosts: Default::default(),
         cache: None,
         reverse_mapping: None,
         answer: DnsAnswerConfig::FakeIp {
@@ -145,6 +148,7 @@ async fn compatible_reload_preserves_retired_fake_ip_address() {
         servers: BTreeMap::from([("system".to_owned(), DnsServerConfig::System)]),
         default_server: "system".to_owned(),
         dispatch: Vec::new(),
+        hosts: Default::default(),
         cache: None,
         reverse_mapping: None,
         answer: DnsAnswerConfig::FakeIp {

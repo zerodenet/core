@@ -105,6 +105,10 @@ pub struct NetworkOptionsConfig {
     /// Neutral UDP reply admission for Packet-to-Flow client stacks.
     #[serde(default)]
     pub udp_receive_queue: UdpReceiveQueueConfig,
+    /// RFC 8305 Happy Eyeballs staggered TCP connection attempt delay in milliseconds.
+    /// Omit to use the 250 ms default; set to `0` to disable concurrent racing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub happy_eyeballs_delay_ms: Option<u64>,
 }
 
 impl Default for NetworkOptionsConfig {
@@ -113,6 +117,18 @@ impl Default for NetworkOptionsConfig {
             direct_packet_device: None,
             mtu: default_network_mtu(),
             udp_receive_queue: UdpReceiveQueueConfig::default(),
+            happy_eyeballs_delay_ms: None,
+        }
+    }
+}
+
+impl NetworkOptionsConfig {
+    /// Effective RFC 8305 candidate stagger delay. `None` disables concurrent racing.
+    pub const fn effective_happy_eyeballs_delay(&self) -> Option<std::time::Duration> {
+        match self.happy_eyeballs_delay_ms {
+            None => Some(std::time::Duration::from_millis(250)),
+            Some(0) => None,
+            Some(ms) => Some(std::time::Duration::from_millis(ms)),
         }
     }
 }

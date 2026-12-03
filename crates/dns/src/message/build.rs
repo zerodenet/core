@@ -8,14 +8,33 @@ use super::{parse_question, MAX_UDP_DNS_PAYLOAD, RCODE_FORMERR, TYPE_A, TYPE_AAA
 
 static DNS_ID: AtomicU16 = AtomicU16::new(1);
 
-pub(crate) fn build_query(domain: &str, query_type: u16) -> io::Result<Vec<u8>> {
-    let mut output = Vec::with_capacity(128);
-    build_query_into(domain, query_type, &mut output)?;
-    Ok(output)
+pub(crate) fn ecs_option_wire_len(client_subnet: Option<ipnet::IpNet>) -> usize {
+    let Some(net) = client_subnet else {
+        return 0;
+    };
+    let addr_bytes = usize::from(net.prefix_len()).div_ceil(8);
+    // Option code (2) + option length (2) + family (2) + src_prefix (1) + scope_prefix (1) + address bytes.
+    8 + addr_bytes
 }
-pub(crate) fn build_query_into(
+
+pub(crate) fn build_query(domain: &str, query_type: u16) -> io::Result<Vec<u8>> {
+    build_query_with_ecs(domain, query_type, None)
+}
+
+pub(crate) fn build_query_with_ecs(
     domain: &str,
     query_type: u16,
+    client_subnet: Option<ipnet::IpNet>,
+) -> io::Result<Vec<u8>> {
+    let mut output = Vec::with_capacity(128 + ecs_option_wire_len(client_subnet));
+    build_query_with_ecs_into(domain, query_type, client_subnet, &mut output)?;
+    Ok(output)
+}
+
+pub(crate) fn build_query_with_ecs_into(
+    domain: &str,
+    query_type: u16,
+    client_subnet: Option<ipnet::IpNet>,
     output: &mut Vec<u8>,
 ) -> io::Result<()> {
     output.extend_from_slice(&DNS_ID.fetch_add(1, Ordering::Relaxed).to_be_bytes());
@@ -31,7 +50,30 @@ pub(crate) fn build_query_into(
     output.extend_from_slice(&41_u16.to_be_bytes());
     output.extend_from_slice(&(MAX_UDP_DNS_PAYLOAD as u16).to_be_bytes());
     output.extend_from_slice(&0_u32.to_be_bytes());
-    output.extend_from_slice(&0_u16.to_be_bytes());
+    let opt_rdlength = ecs_option_wire_len(client_subnet) as u16;
+    output.extend_from_slice(&opt_rdlength.to_be_bytes());
+    if let Some(net) = client_subnet {
+        let addr_len = usize::from(net.prefix_len()).div_ceil(8);
+        // RFC 7871 EDNS0 Client Subnet: Option Code 8.
+        output.extend_from_slice(&8_u16.to_be_bytes());
+        output.extend_from_slice(&((4 + addr_len) as u16).to_be_bytes());
+        match net {
+            ipnet::IpNet::V4(v4) => {
+                output.extend_from_slice(&1_u16.to_be_bytes());
+                output.push(v4.prefix_len());
+                output.push(0);
+                let octets = v4.network().octets();
+                output.extend_from_slice(&octets[..addr_len]);
+            }
+            ipnet::IpNet::V6(v6) => {
+                output.extend_from_slice(&2_u16.to_be_bytes());
+                output.push(v6.prefix_len());
+                output.push(0);
+                let octets = v6.network().octets();
+                output.extend_from_slice(&octets[..addr_len]);
+            }
+        }
+    }
     Ok(())
 }
 

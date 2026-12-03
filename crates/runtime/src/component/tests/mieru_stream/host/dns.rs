@@ -47,6 +47,7 @@ fn owned_dns(
         )]),
         default_server: "node".into(),
         dispatch: vec![],
+        hosts: Default::default(),
         cache: None,
         reverse_mapping: None,
         answer: zero_config::DnsAnswerConfig::Real,

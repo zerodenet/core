@@ -45,14 +45,27 @@ impl DnsWireResponse {
         kind: u16,
         memory: Option<&DnsWireMemory>,
     ) -> io::Result<Self> {
+        Self::query_with_ecs(domain, kind, None, memory)
+    }
+
+    pub(crate) fn query_with_ecs(
+        domain: &str,
+        kind: u16,
+        client_subnet: Option<ipnet::IpNet>,
+        memory: Option<&DnsWireMemory>,
+    ) -> io::Result<Self> {
         let domain = crate::message::normalize_domain(domain)?;
+        let ecs_len = crate::message::ecs_option_wire_len(client_subnet);
         let capacity = domain
             .len()
             .checked_add(29)
+            .and_then(|size| size.checked_add(ecs_len))
             .ok_or_else(|| memory_error(PacketMemoryError::Overflow))?;
         let mut buffer = WireBuffer::new(capacity, memory)?;
         let mut outcome = Ok(());
-        buffer.build(|bytes| outcome = crate::message::build_query_into(&domain, kind, bytes));
+        buffer.build(|bytes| {
+            outcome = crate::message::build_query_with_ecs_into(&domain, kind, client_subnet, bytes)
+        });
         outcome?;
         buffer.freeze()
     }

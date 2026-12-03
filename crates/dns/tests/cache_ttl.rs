@@ -114,6 +114,7 @@ fn config(port: u16) -> DnsConfig {
         )]),
         default_server: "local".to_owned(),
         dispatch: Vec::new(),
+        hosts: Default::default(),
         cache: Some(DnsCacheConfig {
             max_entries: 8,
             max_ttl_seconds: Some(CACHE_TTL_CAP),

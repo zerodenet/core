@@ -3879,3 +3879,79 @@ fn tun_sniff_options_default_to_enabled_and_can_be_overridden() {
     assert!(!tun.sniff);
     assert!(!tun.sniff_override_destination);
 }
+
+#[test]
+fn parses_and_validates_dns_hosts_rcode_ecs_and_happy_eyeballs_delay() {
+    let config = RuntimeConfig::parse(
+        r#"{
+            "runtime": {
+                "network": {
+                    "happy_eyeballs_delay_ms": 150
+                },
+                "dns": {
+                    "servers": {
+                        "primary": { "type": "udp", "host": "1.1.1.1", "port": 53 }
+                    },
+                    "default_server": "primary",
+                    "hosts": {
+                        "router.local": ["192.168.1.1", "fe80::1"]
+                    },
+                    "dispatch": [
+                        {
+                            "condition": { "type": "domain", "values": ["ads.example"] },
+                            "rcode": "nx_domain"
+                        },
+                        {
+                            "condition": { "type": "domain", "values": ["blocked.example"] },
+                            "rcode": "refused"
+                        },
+                        {
+                            "condition": { "type": "domain", "values": ["internal.example"] },
+                            "server": "primary"
+                        }
+                    ],
+                    "policy": {
+                        "client_subnet": "203.0.113.0/24"
+                    }
+                }
+            },
+            "route": { "final": { "type": "direct" } }
+        }"#,
+    )
+    .expect("dns hosts, rcode, ecs, and happy_eyeballs_delay_ms should parse");
+    assert_eq!(
+        config.runtime.network.effective_happy_eyeballs_delay(),
+        Some(std::time::Duration::from_millis(150))
+    );
+    let dns = config.runtime.dns.expect("dns present");
+    assert_eq!(dns.hosts.get("router.local").unwrap().len(), 2);
+    assert_eq!(
+        dns.dispatch[0].rcode,
+        Some(zero_config::DnsRcodeConfig::NxDomain)
+    );
+    assert_eq!(
+        dns.policy.client_subnet,
+        Some("203.0.113.0/24".parse().unwrap())
+    );
+
+    let sequential = RuntimeConfig::parse(
+        r#"{"runtime":{"network":{"happy_eyeballs_delay_ms":0}},"route":{"final":{"type":"direct"}}}"#,
+    )
+    .expect("zero delay disables concurrent racing");
+    assert_eq!(
+        sequential.runtime.network.effective_happy_eyeballs_delay(),
+        None
+    );
+
+    for invalid in [
+        r#"{"runtime":{"network":{"happy_eyeballs_delay_ms":10001}},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"runtime":{"dns":{"servers":{"p":{"type":"udp","host":"1.1.1.1","port":53}},"default_server":"p","hosts":{"bad.example":[]}}},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"runtime":{"dns":{"servers":{"p":{"type":"udp","host":"1.1.1.1","port":53}},"default_server":"p","dispatch":[{"condition":{"type":"domain","values":["a.example"]},"server":"p","rcode":"nx_domain"}]}},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"runtime":{"dns":{"servers":{"p":{"type":"udp","host":"1.1.1.1","port":53}},"default_server":"p","dispatch":[{"condition":{"type":"domain","values":["a.example"]}}]}},"route":{"final":{"type":"direct"}}}"#,
+    ] {
+        assert!(
+            RuntimeConfig::parse(invalid).is_err(),
+            "expected config to be rejected: {invalid}"
+        );
+    }
+}

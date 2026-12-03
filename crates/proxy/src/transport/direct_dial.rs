@@ -113,11 +113,22 @@ pub(super) async fn dial_tcp_candidates_using<D: CandidateOpener>(
     policy: &zero_traits::DialPolicy,
     opener: &D,
 ) -> Result<TcpDialSuccess<D::Socket>, Box<TcpDialFailure>> {
+    dial_tcp_candidates_with_delay(candidates, egress, policy, Some(CANDIDATE_DELAY), opener).await
+}
+
+pub(super) async fn dial_tcp_candidates_with_delay<D: CandidateOpener>(
+    candidates: Vec<SocketAddr>,
+    egress: &EgressInterfaceControl,
+    policy: &zero_traits::DialPolicy,
+    candidate_delay: Option<Duration>,
+    opener: &D,
+) -> Result<TcpDialSuccess<D::Socket>, Box<TcpDialFailure>> {
     let resolved_candidates = interleave_address_families(candidates);
     dial_tcp_candidates_with_history(
         resolved_candidates.clone(),
         egress,
         policy,
+        candidate_delay,
         CandidateHistory {
             offset: 0,
             resolved_candidates,
@@ -141,11 +152,31 @@ pub(super) async fn dial_tcp_fallback_candidates(
     dial_tcp_fallback_using(previous, candidates, egress, policy, &LegacyCandidateOpener).await
 }
 
+#[cfg(test)]
 pub(super) async fn dial_tcp_fallback_using<D: CandidateOpener>(
     previous: Box<TcpDialFailure>,
     candidates: Vec<SocketAddr>,
     egress: &EgressInterfaceControl,
     policy: &zero_traits::DialPolicy,
+    opener: &D,
+) -> Result<TcpDialSuccess<D::Socket>, Box<TcpDialFailure>> {
+    dial_tcp_fallback_with_delay(
+        previous,
+        candidates,
+        egress,
+        policy,
+        Some(CANDIDATE_DELAY),
+        opener,
+    )
+    .await
+}
+
+pub(super) async fn dial_tcp_fallback_with_delay<D: CandidateOpener>(
+    previous: Box<TcpDialFailure>,
+    candidates: Vec<SocketAddr>,
+    egress: &EgressInterfaceControl,
+    policy: &zero_traits::DialPolicy,
+    candidate_delay: Option<Duration>,
     opener: &D,
 ) -> Result<TcpDialSuccess<D::Socket>, Box<TcpDialFailure>> {
     let mut resolved_candidates = previous.resolved_candidates.clone();
@@ -163,6 +194,7 @@ pub(super) async fn dial_tcp_fallback_using<D: CandidateOpener>(
         fallback_candidates,
         egress,
         policy,
+        candidate_delay,
         CandidateHistory {
             offset: candidate_index_offset,
             resolved_candidates,
@@ -182,6 +214,7 @@ async fn dial_tcp_candidates_with_history<D: CandidateOpener>(
     candidates: Vec<SocketAddr>,
     egress: &EgressInterfaceControl,
     policy: &zero_traits::DialPolicy,
+    candidate_delay: Option<Duration>,
     history: CandidateHistory,
     opener: &D,
 ) -> Result<TcpDialSuccess<D::Socket>, Box<TcpDialFailure>> {
@@ -210,37 +243,64 @@ async fn dial_tcp_candidates_with_history<D: CandidateOpener>(
 
     loop {
         if let Some((candidate_index, candidate)) = next_candidate.next() {
-            tokio::select! {
-                result = attempts.next() => {
-                    match result.expect("at least one dial attempt is active") {
-                        Ok(success) => {
-                            return Ok(complete_success(
-                                success,
-                                resolved_candidates,
-                                completed_attempts,
-                            ));
-                        }
-                        Err(failure) => {
-                            completed_attempts.push(failure.observation());
-                            last_failure = Some(failure);
-                            attempts.push(dial_tcp_candidate(
-                                candidate_index,
-                                candidate,
-                                egress.clone(),
-                                policy.clone(),
-                                opener,
-                            ));
+            if let Some(delay) = candidate_delay {
+                tokio::select! {
+                    result = attempts.next() => {
+                        match result.expect("at least one dial attempt is active") {
+                            Ok(success) => {
+                                return Ok(complete_success(
+                                    success,
+                                    resolved_candidates,
+                                    completed_attempts,
+                                ));
+                            }
+                            Err(failure) => {
+                                completed_attempts.push(failure.observation());
+                                last_failure = Some(failure);
+                                attempts.push(dial_tcp_candidate(
+                                    candidate_index,
+                                    candidate,
+                                    egress.clone(),
+                                    policy.clone(),
+                                    opener,
+                                ));
+                            }
                         }
                     }
+                    _ = tokio::time::sleep(delay) => {
+                        attempts.push(dial_tcp_candidate(
+                            candidate_index,
+                            candidate,
+                            egress.clone(),
+                            policy.clone(),
+                            opener,
+                        ));
+                    }
                 }
-                _ = tokio::time::sleep(CANDIDATE_DELAY) => {
-                    attempts.push(dial_tcp_candidate(
-                        candidate_index,
-                        candidate,
-                        egress.clone(),
-                        policy.clone(),
-                        opener,
-                    ));
+            } else {
+                match attempts
+                    .next()
+                    .await
+                    .expect("at least one dial attempt is active")
+                {
+                    Ok(success) => {
+                        return Ok(complete_success(
+                            success,
+                            resolved_candidates,
+                            completed_attempts,
+                        ));
+                    }
+                    Err(failure) => {
+                        completed_attempts.push(failure.observation());
+                        last_failure = Some(failure);
+                        attempts.push(dial_tcp_candidate(
+                            candidate_index,
+                            candidate,
+                            egress.clone(),
+                            policy.clone(),
+                            opener,
+                        ));
+                    }
                 }
             }
             continue;

@@ -118,6 +118,7 @@ impl Dns {
             dispatch: vec![],
             reverse_mapping: None,
             answer: zero_config::DnsAnswerConfig::Real,
+            hosts: Default::default(),
             cache: None,
             policy: zero_config::DnsPolicyConfig {
                 address_family: zero_config::DnsAddressFamilyPolicy::Ipv4Only,

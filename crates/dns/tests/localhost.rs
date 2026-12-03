@@ -48,6 +48,7 @@ fn config(fake: bool, family: DnsAddressFamilyPolicy) -> DnsConfig {
         servers: BTreeMap::from([("unavailable".into(), backend)]),
         default_server: "unavailable".into(),
         dispatch: Vec::new(),
+        hosts: Default::default(),
         cache: None,
         reverse_mapping: None,
         answer: if fake {

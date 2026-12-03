@@ -33,6 +33,7 @@ pub(crate) struct UpstreamConnectServices {
     dial_trace: Option<crate::transport::establishment::DialTrace>,
     pub(super) connector: DirectConnector,
     pub(super) egress_interface: zero_platform_tokio::EgressInterfaceControl,
+    happy_eyeballs_delay: Option<std::time::Duration>,
     #[cfg(feature = "tls-ech-runtime")]
     ech_resolver: Arc<std::sync::OnceLock<Arc<dyn zero_transport::tls::ech::EchConfigResolver>>>,
 }
@@ -63,11 +64,12 @@ impl UpstreamConnectServices {
         crate::transport::DirectTcpConnectFailure,
     > {
         self.connector
-            .connect_using(
+            .connect_using_with_delay(
                 session,
                 &self.resolver,
                 &self.egress_interface,
                 policy,
+                self.happy_eyeballs_delay,
                 opener,
             )
             .await
@@ -103,6 +105,7 @@ impl UpstreamConnectServices {
         resolver: Arc<DnsSystem>,
         connector: DirectConnector,
         egress_interface: zero_platform_tokio::EgressInterfaceControl,
+        happy_eyeballs_delay: Option<std::time::Duration>,
     ) -> Self {
         #[cfg(feature = "tls-ech-runtime")]
         let ech_resolver = Arc::new(std::sync::OnceLock::new());
@@ -114,9 +117,14 @@ impl UpstreamConnectServices {
             dial_trace: None,
             connector,
             egress_interface,
+            happy_eyeballs_delay,
             #[cfg(feature = "tls-ech-runtime")]
             ech_resolver,
         }
+    }
+
+    pub(super) fn set_happy_eyeballs_delay(&mut self, delay: Option<std::time::Duration>) {
+        self.happy_eyeballs_delay = delay;
     }
 
     pub(crate) async fn connect_inbound_target_using<D: crate::transport::CandidateOpener>(

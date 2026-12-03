@@ -69,7 +69,7 @@ pub use fake_ip::{
 };
 use reverse::RealIpReverseIndex;
 pub use reverse::RealIpReverseLookup;
-use router::DnsDispatcher;
+use router::{DnsDispatchAction, DnsDispatcher};
 use system::TokioSystemResolver;
 
 pub use zero_platform_tokio::contract::dns::DnsQueryRole;
@@ -145,6 +145,7 @@ enum DnsSystemInner {
         source_config: Box<DnsConfig>,
         servers: BTreeMap<String, ResolverServer>,
         dispatcher: DnsDispatcher,
+        hosts: BTreeMap<String, Vec<IpAddress>>,
         cache: Option<DnsCache>,
         fake_ip: Option<Arc<FakeIpAllocator>>,
         reverse_mapping: Option<RealIpReverseIndex>,
@@ -169,6 +170,7 @@ struct ResolveSnapshot {
     native_source: Option<Arc<native::NativeDnsSource>>,
     servers: BTreeMap<String, ResolverServer>,
     dispatcher: DnsDispatcher,
+    hosts: BTreeMap<String, Vec<IpAddress>>,
     cache: Option<DnsCache>,
     fake_ip: Option<Arc<FakeIpAllocator>>,
     reverse_mapping: Option<RealIpReverseIndex>,
@@ -417,10 +419,24 @@ impl DnsSystem {
             None => None,
         };
 
+        let mut hosts = BTreeMap::new();
+        for (domain, addresses) in &cfg.hosts {
+            let normalized = message::normalize_domain(domain)?;
+            let mapped = addresses
+                .iter()
+                .map(|address| match *address {
+                    std::net::IpAddr::V4(v4) => IpAddress::V4(v4.octets()),
+                    std::net::IpAddr::V6(v6) => IpAddress::V6(v6.octets()),
+                })
+                .collect();
+            hosts.insert(normalized, mapped);
+        }
+
         Ok(DnsSystemInner::Configured {
             source_config: Box::new(cfg.clone()),
             servers,
             dispatcher,
+            hosts,
             cache,
             fake_ip,
             reverse_mapping,
@@ -592,6 +608,7 @@ impl DnsSystem {
             DnsSystemInner::Configured {
                 servers,
                 dispatcher,
+                hosts,
                 cache,
                 fake_ip,
                 reverse_mapping,
@@ -601,6 +618,7 @@ impl DnsSystem {
                 native_source: self.native_source.clone(),
                 servers: servers.clone(),
                 dispatcher: dispatcher.clone(),
+                hosts: hosts.clone(),
                 cache: cache.clone(),
                 fake_ip: fake_ip.clone(),
                 reverse_mapping: reverse_mapping.clone(),
@@ -947,6 +965,65 @@ impl DnsSystem {
                 message::DEFAULT_SYNTHETIC_TTL_SECONDS,
                 memory.as_ref(),
             );
+        }
+        if let Some(host_ips) = snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.lookup_host(&question.domain))
+        {
+            let matching: Vec<IpAddress> = host_ips
+                .iter()
+                .copied()
+                .filter(|address| {
+                    matches!(
+                        (question.query_type, address),
+                        (message::TYPE_A, IpAddress::V4(_))
+                            | (message::TYPE_AAAA, IpAddress::V6(_))
+                    )
+                })
+                .collect();
+            self.emit_observation(DnsQueryObservation {
+                occurred_at_unix_ms: observation::unix_ms(),
+                origin: DnsObservedOrigin::Wire,
+                qname: question.domain,
+                qtype,
+                server_tag: Some("hosts".to_owned()),
+                outcome: DnsObservedOutcome::CacheHit,
+                rcode: Some("NOERROR".to_owned()),
+                answers: observation::format_answers(&matching),
+                ttl_secs: Some(message::DEFAULT_SYNTHETIC_TTL_SECONDS),
+                latency_ms: observation::elapsed_ms(started),
+                error: None,
+            });
+            return DnsWireResponse::addresses(
+                query,
+                &matching,
+                message::DEFAULT_SYNTHETIC_TTL_SECONDS,
+                memory.as_ref(),
+            );
+        }
+        if let Some(rcode) = snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.dispatch_rcode(&question.domain, DnsQueryRole::Default))
+        {
+            let outcome = match rcode {
+                zero_config::DnsRcodeConfig::NoError => DnsObservedOutcome::UpstreamAnswer,
+                zero_config::DnsRcodeConfig::NxDomain => DnsObservedOutcome::NxDomain,
+                zero_config::DnsRcodeConfig::Refused => DnsObservedOutcome::Error,
+            };
+            self.emit_observation(DnsQueryObservation {
+                occurred_at_unix_ms: observation::unix_ms(),
+                origin: DnsObservedOrigin::Wire,
+                qname: question.domain,
+                qtype,
+                server_tag: Some("rcode".to_owned()),
+                outcome,
+                rcode: Some(rcode.as_str().to_owned()),
+                answers: Vec::new(),
+                ttl_secs: Some(message::DEFAULT_NEGATIVE_TTL_SECONDS),
+                latency_ms: observation::elapsed_ms(started),
+                error: None,
+            });
+            return DnsWireResponse::error(query, rcode.wire_code(), false, memory.as_ref());
         }
         if let Some(allocator) = snapshot
             .as_ref()
@@ -1377,6 +1454,29 @@ impl DnsResolver for DnsSystem {
             ));
             return result;
         }
+        if let Some(result) = snapshot.resolve_host_addresses(&domain, None) {
+            self.emit_observation(observation::from_address_result(
+                DnsObservedOrigin::Internal,
+                domain,
+                "A/AAAA".to_owned(),
+                Some("hosts".to_owned()),
+                started,
+                &result,
+            ));
+            return result;
+        }
+        if let Some(rcode) = snapshot.dispatch_rcode(&domain, DnsQueryRole::Default) {
+            let result = rcode_to_address_result(&domain, rcode);
+            self.emit_observation(observation::from_address_result(
+                DnsObservedOrigin::Internal,
+                domain,
+                "A/AAAA".to_owned(),
+                Some("rcode".to_owned()),
+                started,
+                &result,
+            ));
+            return result;
+        }
 
         // Fake IP path: return synthetic IP instead of real resolution.
         if let Some(alloc) = &snapshot.fake_ip {
@@ -1429,6 +1529,101 @@ impl DnsResolver for DnsSystem {
 }
 
 impl ResolveSnapshot {
+    fn lookup_host(&self, domain: &str) -> Option<&[IpAddress]> {
+        self.hosts.get(domain).map(Vec::as_slice)
+    }
+
+    fn resolve_host_addresses(
+        &self,
+        domain: &str,
+        query_type: Option<u16>,
+    ) -> Option<io::Result<Vec<IpAddress>>> {
+        let host_ips = self.lookup_host(domain)?;
+        let selected: Vec<IpAddress> = match query_type {
+            Some(message::TYPE_A) => host_ips
+                .iter()
+                .copied()
+                .filter(|ip| matches!(ip, IpAddress::V4(_)))
+                .collect(),
+            Some(message::TYPE_AAAA) => host_ips
+                .iter()
+                .copied()
+                .filter(|ip| matches!(ip, IpAddress::V6(_)))
+                .collect(),
+            Some(_) => Vec::new(),
+            None => match self.policy.address_family {
+                DnsAddressFamilyPolicy::Ipv4Only => host_ips
+                    .iter()
+                    .copied()
+                    .filter(|ip| matches!(ip, IpAddress::V4(_)))
+                    .collect(),
+                DnsAddressFamilyPolicy::Ipv6Only => host_ips
+                    .iter()
+                    .copied()
+                    .filter(|ip| matches!(ip, IpAddress::V6(_)))
+                    .collect(),
+                DnsAddressFamilyPolicy::PreferIpv4 => {
+                    let mut ordered: Vec<IpAddress> = host_ips
+                        .iter()
+                        .copied()
+                        .filter(|ip| matches!(ip, IpAddress::V4(_)))
+                        .collect();
+                    ordered.extend(
+                        host_ips
+                            .iter()
+                            .copied()
+                            .filter(|ip| matches!(ip, IpAddress::V6(_))),
+                    );
+                    ordered
+                }
+                DnsAddressFamilyPolicy::PreferIpv6 => {
+                    let mut ordered: Vec<IpAddress> = host_ips
+                        .iter()
+                        .copied()
+                        .filter(|ip| matches!(ip, IpAddress::V6(_)))
+                        .collect();
+                    ordered.extend(
+                        host_ips
+                            .iter()
+                            .copied()
+                            .filter(|ip| matches!(ip, IpAddress::V4(_))),
+                    );
+                    ordered
+                }
+            },
+        };
+        let filtered = match family::filter_addresses(domain, selected, self.family) {
+            Ok(addresses) => addresses,
+            Err(error) => return Some(Err(error)),
+        };
+        if filtered.is_empty() {
+            return Some(Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("DNS host `{domain}` has no matching address records"),
+            )));
+        }
+        Some(Ok(filtered))
+    }
+
+    fn dispatch_rcode(
+        &self,
+        domain: &str,
+        role: DnsQueryRole,
+    ) -> Option<zero_config::DnsRcodeConfig> {
+        let uses_dispatcher = match role {
+            DnsQueryRole::Default => true,
+            DnsQueryRole::Direct => self.policy.direct_server.is_none(),
+            DnsQueryRole::Node | DnsQueryRole::Bootstrap => self.policy.node_server.is_none(),
+        };
+        if !uses_dispatcher {
+            return None;
+        }
+        match self.dispatcher.select_action(domain) {
+            DnsDispatchAction::Rcode(rcode) => Some(rcode),
+            DnsDispatchAction::Server(_) => None,
+        }
+    }
+
     fn selected_server_tag(&self, domain: &str, role: DnsQueryRole) -> String {
         match role {
             DnsQueryRole::Default => self.dispatcher.select(domain).to_owned(),
@@ -1445,6 +1640,26 @@ impl ResolveSnapshot {
                 .unwrap_or_else(|| self.dispatcher.select(domain))
                 .to_owned(),
         }
+    }
+}
+
+fn rcode_to_address_result(
+    domain: &str,
+    rcode: zero_config::DnsRcodeConfig,
+) -> io::Result<Vec<IpAddress>> {
+    match rcode {
+        zero_config::DnsRcodeConfig::NoError => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("DNS dispatch rule returned empty NOERROR for `{domain}`"),
+        )),
+        zero_config::DnsRcodeConfig::NxDomain => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("DNS dispatch rule returned NXDOMAIN for `{domain}`"),
+        )),
+        zero_config::DnsRcodeConfig::Refused => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("DNS dispatch rule returned REFUSED for `{domain}`"),
+        )),
     }
 }
 
@@ -1563,6 +1778,12 @@ async fn resolve_snapshot_type(
             snapshot.family,
         );
     }
+    if let Some(result) = snapshot.resolve_host_addresses(domain, Some(query_type)) {
+        return result;
+    }
+    if let Some(rcode) = snapshot.dispatch_rcode(domain, role) {
+        return rcode_to_address_result(domain, rcode);
+    }
     // 1. Check cache.
     if let Some(ref cache) = snapshot.cache {
         if let Some(ips) = cache
@@ -1592,7 +1813,12 @@ async fn resolve_snapshot_type_uncached(
     // 2. Dispatch to the selected backend, then walk the explicit fallback
     // chain on transport failure, timeout, malformed data, or retryable RCODE.
     let memory = snapshot_wire_memory(&snapshot)?;
-    let query = DnsWireResponse::query(domain, query_type, memory.as_ref())?;
+    let query = DnsWireResponse::query_with_ecs(
+        domain,
+        query_type,
+        snapshot.policy.client_subnet,
+        memory.as_ref(),
+    )?;
     let result = exchange_snapshot(&query, domain, role, &snapshot)
         .await
         .and_then(|(_, mut parsed)| {

@@ -162,6 +162,11 @@ impl TcpRuntimeServices {
         retired_datagrams: Arc<crate::component::datagram_retirement::RetiredDatagrams>,
     ) -> Self {
         let (snapshot, components) = actual;
+        let happy_eyeballs_delay = snapshot
+            .config()
+            .runtime
+            .network
+            .effective_happy_eyeballs_delay();
         #[cfg(not(any(test, feature = "managed-datagram-runtime")))]
         let _ = retired_datagrams;
         Self {
@@ -174,6 +179,7 @@ impl TcpRuntimeServices {
                     resolver,
                     protocols.direct_connector(),
                     egress_interface,
+                    happy_eyeballs_delay,
                 ),
                 principal_rate_limits,
                 #[cfg(any(test, feature = "managed-datagram-runtime"))]
@@ -227,6 +233,15 @@ impl TcpRuntimeServices {
         services.execution.snapshot = services.engine.runtime_snapshot();
         services.execution.configuration_publication =
             services.execution.snapshot.configuration_publication();
+        services.execution.upstream.set_happy_eyeballs_delay(
+            services
+                .execution
+                .snapshot
+                .config()
+                .runtime
+                .network
+                .effective_happy_eyeballs_delay(),
+        );
         // An accepted old Source may still serve established users while a
         // device replacement has a cold candidate for this same config Arc.
         // Capture the actually published plan, not that uncommitted candidate.

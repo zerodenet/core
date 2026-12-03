@@ -7,8 +7,8 @@ mod policy;
 
 pub(crate) use build::{
     address_response_size, build_address_response, build_address_response_into,
-    build_error_response, build_error_response_into, build_query, build_query_into,
-    error_response_size,
+    build_error_response, build_error_response_into, build_query, build_query_with_ecs_into,
+    ecs_option_wire_len, error_response_size,
 };
 pub(crate) use name::normalize_domain;
 pub use parse::DnsQuestion;

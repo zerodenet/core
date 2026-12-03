@@ -15,21 +15,57 @@ pub(super) fn validate_dns_config(
     route_target_tags: &HashSet<String>,
 ) -> Result<(), ConfigError> {
     validate_servers(dns, route_target_tags)?;
+    validate_hosts(dns)?;
     validate_policy(dns)?;
     validate_cache_and_answer(dns)?;
 
     for (index, dispatch) in dns.dispatch.iter().enumerate() {
-        if !dns.servers.contains_key(&dispatch.server) {
-            return Err(ConfigError::InvalidDns(format!(
-                "dns dispatch {index}: references undefined server `{}`",
-                dispatch.server
-            )));
+        match (dispatch.rcode, dispatch.server.is_empty()) {
+            (Some(_), false) => {
+                return Err(ConfigError::InvalidDns(format!(
+                    "dns dispatch {index}: cannot specify both `server` and `rcode`"
+                )));
+            }
+            (Some(_), true) => {}
+            (None, true) => {
+                return Err(ConfigError::InvalidDns(format!(
+                    "dns dispatch {index}: must specify either `server` or `rcode`"
+                )));
+            }
+            (None, false) => {
+                if !dns.servers.contains_key(&dispatch.server) {
+                    return Err(ConfigError::InvalidDns(format!(
+                        "dns dispatch {index}: references undefined server `{}`",
+                        dispatch.server
+                    )));
+                }
+            }
         }
         validate_dns_condition(&dispatch.condition, rule_sets, rule_set_tags)
             .map_err(|error| ConfigError::InvalidDns(format!("dns dispatch {index}: {error}")))?;
     }
 
     validate_fake_ip_tun_overlap(runtime, dns)
+}
+
+fn validate_hosts(dns: &DnsConfig) -> Result<(), ConfigError> {
+    for (host, addresses) in &dns.hosts {
+        let normalized = host.trim().trim_end_matches('.');
+        if normalized.is_empty()
+            || normalized.len() > 253
+            || normalized.chars().any(char::is_whitespace)
+        {
+            return Err(ConfigError::InvalidDns(format!(
+                "`dns.hosts` contains invalid domain `{host}`"
+            )));
+        }
+        if addresses.is_empty() {
+            return Err(ConfigError::InvalidDns(format!(
+                "`dns.hosts.{host}` must contain at least one IP address"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn validate_policy(dns: &DnsConfig) -> Result<(), ConfigError> {

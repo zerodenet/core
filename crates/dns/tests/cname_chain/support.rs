@@ -54,6 +54,7 @@ pub(super) fn config(port: u16) -> DnsConfig {
         )]),
         default_server: "local".to_owned(),
         dispatch: Vec::new(),
+        hosts: Default::default(),
         cache: None,
         reverse_mapping: None,
         answer: DnsAnswerConfig::Real,

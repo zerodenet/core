@@ -19,6 +19,10 @@ pub struct DnsConfig {
     #[serde(default)]
     pub dispatch: Vec<DnsDispatchRuleConfig>,
 
+    /// Static host-to-IP overrides resolved locally before cache, Fake-IP, or upstreams.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hosts: BTreeMap<String, Vec<IpAddr>>,
+
     /// Optional TTL-based DNS cache.
     #[serde(default)]
     pub cache: Option<DnsCacheConfig>,
@@ -71,6 +75,9 @@ pub struct DnsPolicyConfig {
     /// Zero prefers when it resolves a target itself.
     #[serde(default)]
     pub address_family: DnsAddressFamilyPolicy,
+    /// Optional RFC 7871 EDNS0 Client Subnet (ECS) attached to upstream DNS queries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_subnet: Option<IpNet>,
 }
 
 impl Default for DnsPolicyConfig {
@@ -85,6 +92,7 @@ impl Default for DnsPolicyConfig {
             direct_fallback_servers: Vec::new(),
             reject_address_cidrs: Vec::new(),
             address_family: DnsAddressFamilyPolicy::default(),
+            client_subnet: None,
         }
     }
 }
@@ -402,9 +410,57 @@ const fn default_dns_reverse_max_ttl_seconds() -> u64 {
     300
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DnsRcodeConfig {
+    NoError,
+    NxDomain,
+    Refused,
+}
+
+impl DnsRcodeConfig {
+    pub const fn wire_code(self) -> u8 {
+        match self {
+            Self::NoError => 0,
+            Self::NxDomain => 3,
+            Self::Refused => 5,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoError => "NOERROR",
+            Self::NxDomain => "NXDOMAIN",
+            Self::Refused => "REFUSED",
+        }
+    }
+
+    /// Reserved internal dispatch sentinel. Server tags forbid NUL bytes, so
+    /// this cannot collide with any validated backend tag.
+    pub const fn dispatch_sentinel(self) -> &'static str {
+        match self {
+            Self::NoError => "\0rcode:noerror",
+            Self::NxDomain => "\0rcode:nxdomain",
+            Self::Refused => "\0rcode:refused",
+        }
+    }
+
+    pub fn from_dispatch_sentinel(value: &str) -> Option<Self> {
+        match value {
+            "\0rcode:noerror" => Some(Self::NoError),
+            "\0rcode:nxdomain" => Some(Self::NxDomain),
+            "\0rcode:refused" => Some(Self::Refused),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DnsDispatchRuleConfig {
     pub condition: RuleConditionConfig,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub server: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rcode: Option<DnsRcodeConfig>,
 }

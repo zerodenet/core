@@ -10,6 +10,7 @@ async fn real_resolution_bypasses_fake_ip_allocation() {
         servers: BTreeMap::from([("system".to_owned(), DnsServerConfig::System)]),
         default_server: "system".to_owned(),
         dispatch: Vec::new(),
+        hosts: Default::default(),
         cache: None,
         reverse_mapping: None,
         answer: DnsAnswerConfig::FakeIp {
@@ -62,6 +63,7 @@ async fn real_domain_resolution_queries_the_backend_instead_of_fake_ip_allocator
         )]),
         default_server: "fixture".to_owned(),
         dispatch: Vec::new(),
+        hosts: Default::default(),
         cache: None,
         reverse_mapping: None,
         answer: DnsAnswerConfig::FakeIp {
@@ -104,6 +106,7 @@ async fn system_direct_family_filters_candidates_and_overrides_global() {
         servers: BTreeMap::from([("system".to_owned(), DnsServerConfig::System)]),
         default_server: "system".to_owned(),
         dispatch: Vec::new(),
+        hosts: Default::default(),
         cache: None,
         reverse_mapping: None,
         answer: DnsAnswerConfig::Real,
