@@ -21,6 +21,7 @@ mod accept_wake;
 mod cancellation_tests;
 pub mod client;
 mod control;
+mod cubic;
 mod feed;
 #[cfg(all(test, feature = "packet-memory"))]
 #[path = "tcp/memory_tests.rs"]

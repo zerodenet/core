@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, Notify};
 
-use super::{output::CachedPacket, sequence_after, sequence_before};
+use super::{cubic::CubicState, output::CachedPacket, sequence_after, sequence_before};
 use zero_traits::PacketDeriveError;
 
 static TCP_TIMESTAMP_EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -65,6 +65,7 @@ pub(super) struct TcpSendControl {
 struct RetransmissionState {
     segments: VecDeque<RetransmissionSegment>,
     estimator: RtoEstimator,
+    cubic: CubicState,
     duplicate_acks: u8,
     fast_retransmit_pending: bool,
     recovery_point: Option<u32>,
@@ -125,6 +126,10 @@ impl RtoEstimator {
             smoothed.saturating_add(self.rtt_variance_micros.saturating_mul(4).max(1_000));
         self.timeout =
             clamp_retransmission_timeout(Duration::from_micros(timeout_micros), self.maximum);
+    }
+
+    fn srtt(&self) -> Option<Duration> {
+        self.smoothed_rtt_micros.map(Duration::from_micros)
     }
 }
 
@@ -204,6 +209,7 @@ impl TcpSendControl {
             retransmission: Mutex::new(RetransmissionState {
                 segments: VecDeque::new(),
                 estimator: RtoEstimator::new(initial_timeout, max_retransmission_timeout),
+                cubic: CubicState::new(),
                 duplicate_acks: 0,
                 fast_retransmit_pending: false,
                 recovery_point: None,
@@ -360,7 +366,7 @@ impl TcpSendControl {
         let sack_active = self.sack_enabled() && !sack_blocks.is_empty();
 
         if sequence_after(acknowledgement, snd_una) {
-            self.grow_congestion_window(acknowledgement.wrapping_sub(snd_una));
+            let acknowledged = acknowledgement.wrapping_sub(snd_una);
             let now = Instant::now();
             let mut retired = Vec::new();
             let mut retransmission = self
@@ -401,6 +407,18 @@ impl TcpSendControl {
             if let Some(sample) = ts_rtt.or(rtt_sample) {
                 retransmission.estimator.observe(sample);
             }
+            let current_cwnd = self.congestion_window.load(Ordering::Acquire);
+            let current_ssthresh = self.slow_start_threshold.load(Ordering::Acquire);
+            let srtt = retransmission.estimator.srtt();
+            let next_cwnd = retransmission.cubic.on_ack(
+                current_cwnd,
+                current_ssthresh,
+                acknowledged,
+                self.segment_size,
+                srtt,
+                now,
+            );
+            self.congestion_window.store(next_cwnd, Ordering::Release);
             // Forward progress refreshes the next unacknowledged segment's deadline.
             let next_timeout = retransmission.estimator.timeout;
             if let Some(front) = retransmission.segments.front_mut() {
@@ -455,13 +473,13 @@ impl TcpSendControl {
                 ) {
                     if !in_recovery {
                         let outstanding = snd_nxt.wrapping_sub(snd_una);
-                        let threshold = (outstanding / 2).max(self.segment_size.saturating_mul(2));
+                        let (threshold, recovery_cwnd) = retransmission
+                            .cubic
+                            .on_congestion_event(outstanding, self.segment_size);
                         self.slow_start_threshold
                             .store(threshold, Ordering::Release);
-                        self.congestion_window.store(
-                            threshold.saturating_add(self.segment_size.saturating_mul(3)),
-                            Ordering::Release,
-                        );
+                        self.congestion_window
+                            .store(recovery_cwnd, Ordering::Release);
                         retransmission.recovery_point = Some(snd_nxt);
                     }
                     retransmission.fast_retransmit_pending = true;
@@ -488,24 +506,6 @@ impl TcpSendControl {
 
     pub(super) fn path_mss(&self) -> u16 {
         self.path_mss.load(Ordering::Acquire) as u16
-    }
-
-    fn grow_congestion_window(&self, acknowledged: u32) {
-        let congestion_window = self.congestion_window.load(Ordering::Acquire);
-        let threshold = self.slow_start_threshold.load(Ordering::Acquire);
-        let increase = if congestion_window < threshold {
-            acknowledged.min(self.segment_size)
-        } else {
-            self.segment_size
-                .saturating_mul(self.segment_size)
-                .checked_div(congestion_window.max(1))
-                .unwrap_or(1)
-                .max(1)
-        };
-        self.congestion_window.store(
-            congestion_window.saturating_add(increase),
-            Ordering::Release,
-        );
     }
 
     pub(super) fn register_writer(&self, waker: &Waker) {
@@ -780,12 +780,12 @@ impl TcpSendControl {
                 let outstanding = segment
                     .sequence_end
                     .wrapping_sub(self.snd_una.load(Ordering::Acquire));
-                self.slow_start_threshold.store(
-                    (outstanding / 2).max(self.segment_size.saturating_mul(2)),
-                    Ordering::Release,
-                );
-                self.congestion_window
-                    .store(self.segment_size, Ordering::Release);
+                let (threshold, next_cwnd) = retransmission
+                    .cubic
+                    .on_timeout(outstanding, self.segment_size);
+                self.slow_start_threshold
+                    .store(threshold, Ordering::Release);
+                self.congestion_window.store(next_cwnd, Ordering::Release);
             }
         }
         let packet = match retransmission.segments[target_idx]
