@@ -9,13 +9,14 @@ use tokio::sync::watch;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     CancelMibChangeNotify2, FreeMibTable, GetIpForwardTable2, GetIpInterfaceEntry,
-    GetIpInterfaceTable, InitializeIpInterfaceEntry, MibDeleteInstance, MibParameterNotification,
-    NotifyIpInterfaceChange, NotifyRouteChange2, MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW,
-    MIB_IPINTERFACE_TABLE, MIB_NOTIFICATION_TYPE,
+    GetIpInterfaceTable, GetUnicastIpAddressTable, InitializeIpInterfaceEntry, MibDeleteInstance,
+    MibParameterNotification, NotifyIpInterfaceChange, NotifyRouteChange2,
+    NotifyUnicastIpAddressChange, MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW, MIB_IPINTERFACE_TABLE,
+    MIB_NOTIFICATION_TYPE, MIB_UNICASTIPADDRESS_ROW, MIB_UNICASTIPADDRESS_TABLE,
 };
 use windows_sys::Win32::Networking::WinSock::{
-    AF_INET, AF_INET6, AF_UNSPEC, MIB_IPPROTO_ICMP, MIB_IPPROTO_LOCAL, NL_ROUTE_PROTOCOL,
-    SOCKADDR_INET,
+    AF_INET, AF_INET6, AF_UNSPEC, MIB_IPPROTO_ICMP, MIB_IPPROTO_LOCAL, NL_DAD_STATE,
+    NL_ROUTE_PROTOCOL, SOCKADDR_INET,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,10 +34,17 @@ pub(super) struct RouteKey {
     pub(super) next_hop: IpAddr,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct AddressKey {
+    pub(super) interface_index: u32,
+    pub(super) address: IpAddr,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct TopologyCache {
     interfaces: HashMap<(u64, u16), InterfaceState>,
     routes: HashMap<RouteKey, u32>,
+    addresses: HashMap<AddressKey, NL_DAD_STATE>,
 }
 
 impl TopologyCache {
@@ -76,6 +84,23 @@ impl TopologyCache {
         }
         self.routes.insert(key, metric) != Some(metric)
     }
+
+    pub(super) fn observe_address(
+        &mut self,
+        key: AddressKey,
+        dad_state: NL_DAD_STATE,
+        notification: MIB_NOTIFICATION_TYPE,
+    ) -> bool {
+        if notification == MibDeleteInstance {
+            self.addresses.remove(&key);
+            return true;
+        }
+        if notification != MibParameterNotification {
+            self.addresses.insert(key, dad_state);
+            return true;
+        }
+        self.addresses.insert(key, dad_state) != Some(dad_state)
+    }
 }
 
 #[derive(Debug)]
@@ -91,6 +116,7 @@ pub(super) struct RouteChangeMonitor {
     receiver: watch::Receiver<u64>,
     route_handle: Option<usize>,
     interface_handle: Option<usize>,
+    address_handle: Option<usize>,
     attempted: bool,
     closed: bool,
 }
@@ -107,6 +133,7 @@ impl RouteChangeMonitor {
             receiver,
             route_handle: None,
             interface_handle: None,
+            address_handle: None,
             attempted: false,
             closed: false,
         }
@@ -159,11 +186,31 @@ impl RouteChangeMonitor {
         if result != 0 {
             return Err(io::Error::from_raw_os_error(result as i32));
         }
+        let mut address_handle: HANDLE = std::ptr::null_mut();
+        let result = unsafe {
+            NotifyUnicastIpAddressChange(
+                AF_UNSPEC,
+                Some(address_changed),
+                callback_context,
+                false,
+                &mut address_handle,
+            )
+        };
+        if !address_handle.is_null() {
+            self.address_handle = Some(address_handle as usize);
+        }
+        if result != 0 {
+            return Err(io::Error::from_raw_os_error(result as i32));
+        }
         Ok(())
     }
     pub(super) fn close(&mut self) -> io::Result<()> {
         let mut failure = None;
-        for original in [&mut self.interface_handle, &mut self.route_handle] {
+        for original in [
+            &mut self.address_handle,
+            &mut self.interface_handle,
+            &mut self.route_handle,
+        ] {
             if let Some(handle) = *original {
                 let status = unsafe { CancelMibChangeNotify2(handle as HANDLE) };
                 if status == 0 {
@@ -184,7 +231,11 @@ impl RouteChangeMonitor {
     }
 
     pub(super) async fn changed(&mut self) -> io::Result<()> {
-        if self.closed || self.route_handle.is_none() || self.interface_handle.is_none() {
+        if self.closed
+            || self.route_handle.is_none()
+            || self.interface_handle.is_none()
+            || self.address_handle.is_none()
+        {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "route monitor registration is incomplete or closed",
@@ -249,6 +300,53 @@ fn seed_topology_cache(cache: &mut TopologyCache) {
         }
         unsafe { FreeMibTable(routes.cast()) };
     }
+    let mut addresses: *mut MIB_UNICASTIPADDRESS_TABLE = std::ptr::null_mut();
+    if unsafe { GetUnicastIpAddressTable(AF_UNSPEC, &mut addresses) } == 0 && !addresses.is_null() {
+        let rows = unsafe {
+            std::slice::from_raw_parts(
+                (*addresses).Table.as_ptr(),
+                (*addresses).NumEntries as usize,
+            )
+        };
+        for row in rows {
+            if let Some((key, dad_state)) = extract_relevant_address(row) {
+                cache.addresses.insert(key, dad_state);
+            }
+        }
+        unsafe { FreeMibTable(addresses.cast()) };
+    }
+}
+
+pub(super) fn is_relevant_unicast_address(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(ip) => {
+            !ip.is_unspecified()
+                && !ip.is_loopback()
+                && !ip.is_link_local()
+                && !ip.is_multicast()
+                && !ip.is_broadcast()
+        }
+        IpAddr::V6(ip) => {
+            !ip.is_unspecified()
+                && !ip.is_loopback()
+                && !ip.is_unicast_link_local()
+                && !ip.is_multicast()
+        }
+    }
+}
+
+fn extract_relevant_address(row: &MIB_UNICASTIPADDRESS_ROW) -> Option<(AddressKey, NL_DAD_STATE)> {
+    let address = socket_ip(&row.Address)?;
+    if !is_relevant_unicast_address(address) {
+        return None;
+    }
+    Some((
+        AddressKey {
+            interface_index: row.InterfaceIndex,
+            address,
+        },
+        row.DadState,
+    ))
 }
 
 pub(super) fn is_relevant_route_prefix(
@@ -358,6 +456,31 @@ unsafe extern "system" fn interface_changed(
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .observe_interface(key, notification, current);
+    if changed {
+        signal(context_ref);
+    }
+}
+
+unsafe extern "system" fn address_changed(
+    context: *const c_void,
+    row: *const MIB_UNICASTIPADDRESS_ROW,
+    notification: MIB_NOTIFICATION_TYPE,
+) {
+    let Some(context_ref) = (context as *const CallbackContext).as_ref() else {
+        return;
+    };
+    let Some(row) = row.as_ref() else {
+        signal(context_ref);
+        return;
+    };
+    let Some((key, dad_state)) = extract_relevant_address(row) else {
+        return;
+    };
+    let changed = context_ref
+        .topology
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .observe_address(key, dad_state, notification);
     if changed {
         signal(context_ref);
     }

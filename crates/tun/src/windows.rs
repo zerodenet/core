@@ -12,6 +12,7 @@
 //! To bundle: place `wintun.dll` (from <https://wintun.net>) next to
 //! the `zero` binary.  Release builds should ship it alongside.
 
+use std::future::Future;
 use std::io;
 use std::net::IpAddr;
 use std::pin::Pin;
@@ -56,6 +57,47 @@ pub use owned::{
 
 const ADDRESS_READY_TIMEOUT: Duration = Duration::from_secs(10);
 const ADDRESS_READY_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const WINTUN_WRITE_BUFFER_FULL_RETRIES: usize = 25;
+const WINTUN_WRITE_RETRY_DELAY: Duration = Duration::from_millis(1);
+
+type WritePermitFuture = Pin<
+    Box<dyn Future<Output = Result<mpsc::OwnedPermit<Vec<u8>>, mpsc::error::SendError<()>>> + Send>,
+>;
+
+#[derive(Debug, PartialEq, Eq)]
+enum WintunWriteOutcome {
+    Sent,
+    DroppedFull,
+    Closing,
+}
+
+fn write_wintun_packet_with_retry<T>(
+    closing: &AtomicBool,
+    mut allocate: impl FnMut() -> Result<T, wintun::Error>,
+    mut send: impl FnMut(T),
+    mut sleep: impl FnMut(Duration),
+) -> Result<WintunWriteOutcome, wintun::Error> {
+    let mut attempts = 0usize;
+    loop {
+        match allocate() {
+            Ok(packet) => {
+                send(packet);
+                return Ok(WintunWriteOutcome::Sent);
+            }
+            Err(error) if existing::buffer_full(&error) => {
+                if closing.load(Ordering::Acquire) {
+                    return Ok(WintunWriteOutcome::Closing);
+                }
+                if attempts >= WINTUN_WRITE_BUFFER_FULL_RETRIES {
+                    return Ok(WintunWriteOutcome::DroppedFull);
+                }
+                attempts += 1;
+                sleep(WINTUN_WRITE_RETRY_DELAY);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
 
 /// A Windows TUN device backed by Wintun.
 ///
@@ -65,6 +107,7 @@ pub struct WindowsTun {
     name: String,
     rx: mpsc::Receiver<Vec<u8>>,
     tx: mpsc::Sender<Vec<u8>>,
+    write_permit: std::sync::Mutex<Option<WritePermitFuture>>,
     observer: Arc<OnceLock<Arc<dyn zero_traits::IoObserver>>>,
     _session: Arc<wintun::Session>,
     _adapter: Arc<wintun::Adapter>,
@@ -140,14 +183,30 @@ impl WindowsTun {
                     tracing::warn!(bytes = data.len(), "oversized Wintun packet rejected");
                     continue;
                 };
-                match writer_session.allocate_send_packet(len) {
-                    Ok(mut packet) => {
+                match write_wintun_packet_with_retry(
+                    &closing,
+                    || writer_session.allocate_send_packet(len),
+                    |mut packet| {
                         packet.bytes_mut().copy_from_slice(&data);
                         writer_session.send_packet(packet);
+                    },
+                    std::thread::sleep,
+                ) {
+                    Ok(WintunWriteOutcome::Sent) => {
                         if let Some(observer) = writer_observer.get() {
                             observer.sent(data.len());
                         }
                     }
+                    Ok(WintunWriteOutcome::DroppedFull) => {
+                        if let Some(observer) = writer_observer.get() {
+                            observer.dropped_reason(zero_traits::PacketDropReason::QueueFull);
+                        }
+                        tracing::debug!(
+                            bytes = data.len(),
+                            "Wintun send ring full after retries; dropping packet"
+                        );
+                    }
+                    Ok(WintunWriteOutcome::Closing) => break,
                     Err(error) => {
                         if let Some(observer) = writer_observer.get() {
                             observer.error();
@@ -173,6 +232,7 @@ impl WindowsTun {
             rx: read_rx,
             observer,
             tx: write_tx,
+            write_permit: std::sync::Mutex::new(None),
             _session: session,
             _adapter: adapter,
         })
@@ -287,13 +347,36 @@ impl AsyncWrite for WindowsTun {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        match self.tx.try_send(buf.to_vec()) {
-            Ok(()) => Poll::Ready(Ok(buf.len())),
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                cx.waker().wake_by_ref();
-                Poll::Pending
+        let mut permit_slot = self
+            .write_permit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if permit_slot.is_none() {
+            match self.tx.try_send(buf.to_vec()) {
+                Ok(()) => return Poll::Ready(Ok(buf.len())),
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    *permit_slot = Some(Box::pin(self.tx.clone().reserve_owned()));
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "tun closed",
+                    )));
+                }
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
+        }
+        let reservation = permit_slot
+            .as_mut()
+            .expect("Wintun write permit reservation present");
+        match reservation.as_mut().poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(permit)) => {
+                *permit_slot = None;
+                permit.send(buf.to_vec());
+                Poll::Ready(Ok(buf.len()))
+            }
+            Poll::Ready(Err(_)) => {
+                *permit_slot = None;
                 Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "tun closed")))
             }
         }
@@ -333,6 +416,10 @@ impl TunDevice for WindowsTun {
     }
 
     fn into_channels(mut self) -> io::Result<(mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>)> {
+        *self
+            .write_permit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         let (closed_tx, closed_rx) = mpsc::channel(1);
         drop(closed_tx);
         let receiver = std::mem::replace(&mut self.rx, closed_rx);

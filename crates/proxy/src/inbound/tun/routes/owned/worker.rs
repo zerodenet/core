@@ -109,23 +109,45 @@ pub(super) fn run(original: PacketMetadataArc<Shared>) -> Result<(), ChannelErro
                     let _ = completed.send(result);
                 }
                 Job::Reconcile(config, completed) => {
-                    let hijack = original
+                    let (hijack, strict) = {
+                        let native = original
+                            .native
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        (native.spec.dns_hijack, native.spec.strict_route)
+                    };
+                    let (exclusions, prepare_error) = match prepare(&config, hijack, &original) {
+                        Ok(prepared) => (prepared.route_exclusions, None),
+                        Err(source) if strict => {
+                            let _ = completed.send(Err(source));
+                            continue;
+                        }
+                        Err(source) => {
+                            tracing::warn!(
+                                %source,
+                                "TUN DNS discovery failed during route reconciliation; continuing with explicit DNS exclusions"
+                            );
+                            (
+                                fallback_explicit_exclusions(&config, &original),
+                                Some(source.to_string()),
+                            )
+                        }
+                    };
+                    let notifications = route_memory.notifications();
+                    let result = original
                         .native
                         .lock()
                         .unwrap_or_else(|error| error.into_inner())
-                        .spec
-                        .dns_hijack;
-                    let result = prepare(&config, hijack, &original).and_then(|prepared| {
-                        let notifications = route_memory.notifications();
-                        let result = original
-                            .native
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner())
-                            .reconcile(&prepared.route_exclusions, &original.egress_interface)
-                            .map_err(Arc::new);
-                        drop(notifications);
-                        result
-                    });
+                        .reconcile(&exclusions, &original.egress_interface)
+                        .map(|mut snapshot| {
+                            if let Some(error) = prepare_error {
+                                snapshot.healthy = false;
+                                snapshot.error.get_or_insert(error);
+                            }
+                            snapshot
+                        })
+                        .map_err(Arc::new);
+                    drop(notifications);
                     // Transient maintenance errors remain visible to this actual
                     // recovery request. The worker keeps the same native originals.
                     let _ = completed.send(result);
@@ -199,6 +221,33 @@ fn prepare(
             }
         })
         .map_err(Arc::new)?;
+    filter_tun_exclusions(&mut route_exclusions, original)?;
+    Ok(crate::inbound::tun::PreparedTunNetwork {
+        dns_hijack,
+        route_exclusions,
+    })
+}
+
+fn fallback_explicit_exclusions(
+    config: &zero_config::RuntimeConfig,
+    original: &Shared,
+) -> Vec<IpAddr> {
+    let mut exclusions = config
+        .runtime
+        .dns
+        .as_ref()
+        .and_then(|dns| dns.tun_route_exclusion_addresses().ok())
+        .unwrap_or_default();
+    if filter_tun_exclusions(&mut exclusions, original).is_err() {
+        exclusions.clear();
+    }
+    exclusions
+}
+
+fn filter_tun_exclusions(
+    route_exclusions: &mut Vec<IpAddr>,
+    original: &Shared,
+) -> Result<(), SourceError> {
     {
         let native = original
             .native
@@ -212,8 +261,5 @@ fn prepare(
     route_exclusions.retain(|address| crate::inbound::tun::tun_route_exclusion_required(*address));
     route_exclusions.sort_unstable();
     route_exclusions.dedup();
-    Ok(crate::inbound::tun::PreparedTunNetwork {
-        dns_hijack,
-        route_exclusions,
-    })
+    Ok(())
 }

@@ -53,11 +53,17 @@ async fn run_inner(
     let mut snapshot = initial.map_err(channel)?;
     publish(original, &snapshot, ReconcileTrigger::Retry);
     let mut retry = Some(0usize);
+    let mut recovery_open = true;
     loop {
         let mut acknowledgement = None;
         let trigger = tokio::select! { biased;
             _ = original.cancel.cancelled()=>return Ok(()),
-            request=recovery.recv(), if !recovery.is_closed()=>{acknowledgement=request;ReconcileTrigger::Manual},
+            request=recovery.recv(), if recovery_open=>{
+                match request {
+                    Some(reply)=>{acknowledgement=Some(reply);ReconcileTrigger::Manual}
+                    None=>{recovery_open=false;continue;}
+                }
+            },
             changed=monitor_changed(original)=>{
                 if let Err(source)=changed {
                     monitor_error=Some(source.to_string());

@@ -146,4 +146,42 @@ fn topology_cache_ignores_noop_parameter_refreshes_and_signals_real_link_flaps()
     assert!(!cache.observe_route(route, 25, MibParameterNotification));
     assert!(cache.observe_route(route, 10, MibParameterNotification));
     assert!(cache.observe_route(route, 10, MibDeleteInstance));
+
+    // Unicast IP / DAD state transitions (e.g. Tentative -> Preferred after Wi-Fi reconnect)
+    // must signal immediately while filtering noise and identical parameter refreshes.
+    assert!(is_relevant_unicast_address("192.168.1.50".parse().unwrap()));
+    assert!(is_relevant_unicast_address("2001:db8::10".parse().unwrap()));
+    assert!(!is_relevant_unicast_address("127.0.0.1".parse().unwrap()));
+    assert!(!is_relevant_unicast_address("169.254.1.2".parse().unwrap()));
+    assert!(!is_relevant_unicast_address("fe80::1".parse().unwrap()));
+
+    let addr = AddressKey {
+        interface_index: 11,
+        address: "2001:db8::10".parse().unwrap(),
+    };
+    assert!(cache.observe_address(
+        addr,
+        windows_sys::Win32::Networking::WinSock::IpDadStateTentative,
+        MibAddInstance,
+    ));
+    assert!(!cache.observe_address(
+        addr,
+        windows_sys::Win32::Networking::WinSock::IpDadStateTentative,
+        MibParameterNotification,
+    ));
+    assert!(cache.observe_address(
+        addr,
+        windows_sys::Win32::Networking::WinSock::IpDadStatePreferred,
+        MibParameterNotification,
+    ));
+    assert!(!cache.observe_address(
+        addr,
+        windows_sys::Win32::Networking::WinSock::IpDadStatePreferred,
+        MibParameterNotification,
+    ));
+    assert!(cache.observe_address(
+        addr,
+        windows_sys::Win32::Networking::WinSock::IpDadStatePreferred,
+        MibDeleteInstance,
+    ));
 }

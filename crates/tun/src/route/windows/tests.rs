@@ -38,10 +38,27 @@ fn returns_none_when_every_physical_default_route_is_unusable() {
     );
 }
 
+#[test]
+fn skips_expired_and_loopback_default_routes() {
+    let mut expired = default_route(18, 1);
+    expired.ValidLifetime = 0;
+    let mut loopback = default_route(19, 2);
+    loopback.Loopback = true;
+    let healthy = default_route(10, 45);
+    let routes = [expired, loopback, healthy];
+
+    let selected =
+        select_usable_default_route(&routes, 77, |_| true, |route| u64::from(route.Metric))
+            .expect("healthy default route should be selected over expired/loopback entries");
+
+    assert_eq!(selected.InterfaceIndex, 10);
+}
+
 fn default_route(interface_index: u32, metric: u32) -> MIB_IPFORWARD_ROW2 {
     MIB_IPFORWARD_ROW2 {
         InterfaceIndex: interface_index,
         Metric: metric,
+        ValidLifetime: u32::MAX,
         ..Default::default()
     }
 }

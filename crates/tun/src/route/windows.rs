@@ -5,7 +5,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ipnet::IpNet;
-use windows_sys::Win32::Foundation::ERROR_NOT_FOUND;
+use windows_sys::Win32::Foundation::{ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToAlias, ConvertInterfaceLuidToIndex,
     CreateIpForwardEntry2, DeleteIpForwardEntry2, FreeMibTable, GetIpForwardTable2,
@@ -509,6 +509,7 @@ fn select_usable_default_route(
         .iter()
         .filter(|route| route.InterfaceIndex != tun_index)
         .filter(|route| route.DestinationPrefix.PrefixLength == 0)
+        .filter(|route| !route.Loopback && route.ValidLifetime != 0)
         .filter(|route| is_usable(route.InterfaceIndex))
         .min_by_key(|route| metric(route))
 }
@@ -548,9 +549,21 @@ fn interface_alias(luid: &NET_LUID_LH) -> io::Result<String> {
 
 fn create_route(index: u32, prefix: &str, next_hop: IpAddr) -> io::Result<()> {
     let row = route_row(index, prefix, next_hop)?;
-    win32_result(&format!("create Windows route `{prefix}`"), unsafe {
-        CreateIpForwardEntry2(&row)
-    })
+    let status = unsafe { CreateIpForwardEntry2(&row) };
+    if status == 0 {
+        return Ok(());
+    }
+    if status == ERROR_OBJECT_ALREADY_EXISTS {
+        let existing = matching_routes(index, prefix, Some(next_hop))?;
+        if !existing.is_empty()
+            && existing
+                .iter()
+                .all(|row| row.ValidLifetime != 0 && !row.Loopback)
+        {
+            return Ok(());
+        }
+    }
+    win32_result(&format!("create Windows route `{prefix}`"), status)
 }
 
 fn delete_routes(routes: Vec<MIB_IPFORWARD_ROW2>) -> io::Result<()> {
