@@ -8,6 +8,7 @@ impl OwnedWintunOwner {
                 // This same control persists any signal failure. Do not block
                 // a cancelling async caller behind a native acquisition mutex.
                 let _ = control.stop();
+                self.close_notify.notify_waiters();
                 return;
             }
             let session = self.state().session.clone();
@@ -16,6 +17,7 @@ impl OwnedWintunOwner {
                     self.state().errors.push(Arc::new(io::Error::from(source)));
                 }
             }
+            self.close_notify.notify_waiters();
         }
     }
     /// Cancellation leaves the saved JoinHandle and all native originals in
@@ -23,6 +25,9 @@ impl OwnedWintunOwner {
     pub async fn close(&self) -> Result<Option<Arc<TunCloseReceipt>>, Arc<io::Error>> {
         self.stop();
         loop {
+            let notified = self.close_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             {
                 let mut state = self.state();
                 if let Some(source) = &state.native_failure {
@@ -117,7 +122,10 @@ impl OwnedWintunOwner {
                     }
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            tokio::select! {
+                _ = &mut notified => {}
+                _ = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+            }
         }
     }
 }

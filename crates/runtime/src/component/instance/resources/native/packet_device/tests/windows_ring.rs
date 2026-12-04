@@ -197,6 +197,83 @@ async fn actual_sdk_worker_and_event_hold_request_until_the_same_failed_registra
 }
 
 #[tokio::test]
+async fn existing_windows_host_session_retains_prepaid_ring_and_sdk_worker_until_ack() {
+    let (mut scope, roots) = scope(2);
+    let owner = PacketDeviceOwner::new(
+        0,
+        ComponentInstanceId {
+            component: ComponentId(198),
+            generation: ResourceGeneration(1),
+        },
+        scope.registrar().scope_identity(),
+        "host-session-existing-windows-test".into(),
+        PacketDeviceBinding::ExistingWindows {
+            interface: "x".repeat(129).into(),
+            addresses: vec!["10.66.0.1".parse().unwrap()],
+            mtu: 1500,
+        },
+        CancellationToken::new(),
+        roots.clone(),
+        Some(scope.registrar().downgrade()),
+    )
+    .unwrap();
+    let (send, ready, main) = driver(&scope);
+    ready.await.unwrap();
+    assert!(owner.open(main.clone()).await.is_err());
+    let sdk = owner
+        .memory
+        .test_sdk_reader()
+        .expect("hosted ExistingWindows must register its blocking SDK worker");
+    assert!(sdk.native_task_id().is_some());
+    assert!(owner.original.ring_request_finished());
+    assert_eq!(roots.packet.requested_rings().requested.occupied.frames, 1);
+    assert!(owner.memory.test_session_metadata_retained());
+    drop(send);
+    let mut main_exit = None;
+    let mut sdk_exit = None;
+    for _ in 0..2 {
+        let receipt = tokio::time::timeout_at(end(), scope.next_receipt())
+            .await
+            .unwrap()
+            .unwrap();
+        if main.matches_joined(receipt.joined()) {
+            main_exit = Some(receipt);
+        } else {
+            assert!(sdk.matches_joined(receipt.joined()));
+            sdk_exit = Some(receipt);
+        }
+    }
+    let main_exit = main_exit.unwrap();
+    let sdk_exit = sdk_exit.unwrap();
+    assert!(main_exit.result().is_ok());
+    scope.acknowledge(&main_exit).unwrap();
+    let retained_failure = sdk_exit.result().unwrap_err();
+    sdk.acknowledge_hosted_failure(sdk_exit.joined()).unwrap();
+    assert!(!sdk_exit.joined().registration_released());
+    let mut closing = Box::pin(owner.shutdown(end()));
+    std::future::poll_fn(|cx| {
+        assert!(closing.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    drop(closing);
+    assert_eq!(roots.packet.requested_rings().requested.occupied.frames, 1);
+    scope.acknowledge(&sdk_exit).unwrap();
+    sdk.wait_registration_released().await;
+    let report = owner.shutdown(end()).await;
+    assert!(report.is_complete());
+    assert!(report.closed_io.is_empty());
+    assert_eq!(roots.packet.requested_rings().requested.occupied.frames, 0);
+    assert!(!owner.memory.test_session_metadata_retained());
+    assert!(Arc::ptr_eq(
+        &retained_failure,
+        &sdk.try_joined().unwrap().result().unwrap_err()
+    ));
+    scope.begin_shutdown();
+    assert!(scope.next_receipt().await.is_none());
+}
+
+#[tokio::test]
 #[ignore = "requires elevated Windows, wintun.dll and permission to create/configure a real adapter"]
 async fn actual_session_end_and_same_sdk_ack_return_requested_capacity_and_session_header() {
     let (mut scope, roots) = scope(2);

@@ -65,8 +65,10 @@ impl OwnedWintunOwner {
                         return Err(source);
                     }
                     state.acquisition_failure = Some(Arc::new(source));
-                    wintun::Adapter::create(&driver, name, "ZeroTun", None)
-                        .map_err(io::Error::from)?
+                    let created = wintun::Adapter::create(&driver, name, "ZeroTun", None)
+                        .map_err(io::Error::from)?;
+                    state.acquisition_failure = None;
+                    created
                 }
             };
             state.adapter = Some(adapter);

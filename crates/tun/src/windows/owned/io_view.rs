@@ -66,20 +66,29 @@ impl OwnedWintunIo {
         let (tx, rx) = mpsc::channel(256);
         let reader = std::thread::Builder::new()
             .name("zero-owned-wintun".into())
-            .spawn(move || loop {
-                match session.receive_blocking() {
-                    Ok(packet) => {
-                        let bytes = packet.bytes().to_vec();
-                        drop(packet);
-                        if tx.blocking_send(Ok(bytes)).is_err() {
-                            return Ok(());
-                        }
+            .spawn(move || {
+                struct NotifyOnExit(Arc<OwnedWintunOwner>);
+                impl Drop for NotifyOnExit {
+                    fn drop(&mut self) {
+                        self.0.close_notify.notify_waiters();
                     }
-                    Err(source) => {
-                        if owner.closing.load(Ordering::Acquire) {
-                            return Ok(());
+                }
+                let _notify = NotifyOnExit(owner.clone());
+                loop {
+                    match session.receive_blocking() {
+                        Ok(packet) => {
+                            let bytes = packet.bytes().to_vec();
+                            drop(packet);
+                            if tx.blocking_send(Ok(bytes)).is_err() {
+                                return Ok(());
+                            }
                         }
-                        return Err(io::Error::from(source));
+                        Err(source) => {
+                            if owner.closing.load(Ordering::Acquire) {
+                                return Ok(());
+                            }
+                            return Err(io::Error::from(source));
+                        }
                     }
                 }
             })?;
@@ -209,6 +218,7 @@ impl Drop for OwnedWintunIo {
             state.view_live = false;
             state.prepared_reader.is_some()
         };
+        self.owner.close_notify.notify_waiters();
         if hosted {
             // A returned hosted view requests the same blocked reader stop;
             // this is no EndSession/Adapter close or task-join evidence.

@@ -232,6 +232,7 @@ impl Drop for OwnedWintunReadWork {
             .expect("same prepared reader")
             .done = true;
         drop(state);
+        self.owner.close_notify.notify_waiters();
         let abandoned = self
             .owner
             .state()

@@ -186,7 +186,7 @@ impl DirectAdapter {
     }
 }
 impl Options {
-    fn new(
+    pub(super) fn new(
         config: zero_config::DirectPacketDeviceConfig,
         mtu: u16,
         stack: crate::runtime::raw_ip::RawIpStackOptions,

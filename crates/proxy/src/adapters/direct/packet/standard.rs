@@ -5,6 +5,8 @@ mod factory;
 mod owner;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests;
+#[cfg(all(test, target_os = "windows"))]
+mod windows_tests;
 use super::*;
 use crate::adapters::devices::OutboundDevicePreparationContext;
 pub(in crate::adapters::direct) use alias::Alias;

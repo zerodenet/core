@@ -47,6 +47,7 @@ pub struct OwnedWintunOwner {
     state: Mutex<State>,
     closing: std::sync::atomic::AtomicBool,
     reader_control: std::sync::OnceLock<OwnedWintunReadControl>,
+    close_notify: tokio::sync::Notify,
 }
 impl std::fmt::Debug for OwnedWintunOwner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -79,6 +80,7 @@ impl OwnedWintunOwner {
             }),
             closing: std::sync::atomic::AtomicBool::new(false),
             reader_control: std::sync::OnceLock::new(),
+            close_notify: tokio::sync::Notify::new(),
         })
     }
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
