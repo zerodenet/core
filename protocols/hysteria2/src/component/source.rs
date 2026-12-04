@@ -1,9 +1,7 @@
 //! One component source polls its finite declared listeners without extra workers.
 use super::*;
 use futures_util::future::select_all;
-use zero_platform_tokio::contract::{
-    context::AcceptContext, lifecycle::*, ChannelError, CloseReason,
-};
+use zero_platform_tokio::contract::{context::AcceptContext, ChannelError};
 pub(super) struct Group {
     pub sources: Vec<Box<dyn DynInboundSource>>,
 }
@@ -23,33 +21,5 @@ impl InboundSource for Group {
         let length = self.sources.len();
         self.sources.rotate_left((index + 1) % length);
         result
-    }
-}
-pub(super) struct Lifecycle {
-    pub owners: Vec<Box<dyn DynResourceLifecycle>>,
-}
-impl ResourceLifecycle for Lifecycle {
-    async fn start(&mut self, deadline: tokio::time::Instant) -> Result<(), BuildError> {
-        for owner in &mut self.owners {
-            owner.start(deadline).await?;
-        }
-        Ok(())
-    }
-    fn revoke(&self, reason: CloseReason) {
-        for owner in &self.owners {
-            owner.revoke(reason);
-        }
-    }
-    async fn shutdown(
-        &mut self,
-        deadline: tokio::time::Instant,
-    ) -> Result<CloseReport, BuildError> {
-        // Each original protocol lifecycle retains its own partial close state.
-        // The host concurrently joins the one actual Scope and original providers.
-        let mut report = CloseReport::default();
-        for owner in self.owners.iter_mut().rev() {
-            report.append(owner.shutdown(deadline).await?);
-        }
-        Ok(report)
     }
 }

@@ -6,11 +6,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 use zero_core::request::Destination;
-use zero_platform_tokio::contract::{
-    component::*,
-    inbound::*,
-    lifecycle::{erase_lifecycle, BuildError},
-};
+use zero_platform_tokio::contract::{component::*, inbound::*, lifecycle::BuildError};
 mod connection;
 mod datagram;
 mod source;
@@ -271,9 +267,7 @@ impl ComponentFactory for Factory {
                 resources: resources.clone(),
             },
         );
-        let mut owners: Vec<
-            Box<dyn zero_platform_tokio::contract::lifecycle::DynResourceLifecycle>,
-        > = vec![erase_lifecycle(owner)];
+        let mut lifecycle = zero_transport::runner::LifecycleChain::new().push_typed(owner);
         let mut sources = vec![erase_inbound(source)];
         for (destination, site) in &options.sites {
             let site = site.clone();
@@ -288,12 +282,12 @@ impl ComponentFactory for Factory {
                     resources: resources.clone(),
                 },
             );
-            owners.push(erase_lifecycle(owner));
+            lifecycle = lifecycle.push_typed(owner);
             sources.push(erase_inbound(source));
         }
         zero_transport::tls::source::wrap(
             ComponentInstance {
-                lifecycle: erase_lifecycle(source::Lifecycle { owners }),
+                lifecycle: lifecycle.into_boxed(),
                 roles: ComponentRoles {
                     inbound: Some(erase_inbound(source::Group { sources })),
                     ..Default::default()

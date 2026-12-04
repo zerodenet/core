@@ -9,7 +9,7 @@ use zero_platform_tokio::contract::{
         ResourceOwner, RoleKind,
     },
     context::{with_deadline, ConnectFact, OpenContext},
-    lifecycle::{erase_lifecycle, BuildError},
+    lifecycle::BuildError,
     network::CarrierContext,
     stream::{
         erase_stream, BoxStream, ConnectRequest, Connected, PeerConfirmation, StreamOutbound,
@@ -75,13 +75,13 @@ impl ComponentFactory for Factory {
         let carriers = carrier.as_ref().map(|owner| owner.grants());
         let associations = Arc::new(datagram::association::Associations::default());
         Ok(ComponentInstance {
-            lifecycle: erase_lifecycle(owner::Owner {
-                session: owner,
+            lifecycle: owner::build(
+                owner,
                 carrier,
-                resources: context.resources,
-                tasks: context.tasks,
-                associations: associations.clone(),
-            }),
+                context.resources,
+                context.tasks,
+                associations.clone(),
+            ),
             roles: ComponentRoles {
                 stream: Some(erase_stream(Outbound {
                     options: options.clone(),

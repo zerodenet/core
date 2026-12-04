@@ -1,104 +1,118 @@
-//! Protocol-owned HTTP source; binding, task admission and business policy are host-owned.
-use alloc::{boxed::Box, format, vec};
+//! Standard HTTP inbound source backed by [`StandardTcpInboundFactory`].
+use alloc::boxed::Box;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use zero_core::request::Destination;
 use zero_platform_tokio::contract::{
     component::{
-        AcceptedTcpLimits, BuildContext, ComponentFactory, ComponentInstance, ComponentRoles,
-        ComponentSpec, ResourceDeclaration, ResourceOwner, RoleKind,
+        AcceptedTcpLimits, BuildContext, ComponentFactory, ComponentInstance, ComponentSpec,
+        InboundSourceLimits, ResourceAccess,
     },
     context::{HandshakeContext, InboundConnectionFacts},
-    inbound::{erase_inbound, tcp, AcceptedRequest, InboundHandshake},
-    lifecycle::{erase_lifecycle, BuildError},
-    ChannelError,
+    inbound::AcceptedRequest,
+    lifecycle::BuildError,
+    BoxFuture, ChannelError, Impact, Reason, Stage,
 };
-use zero_platform_tokio::{contract::stream::BoxStream, TokioSocket};
+use zero_transport::runner::{
+    StandardTcpInboundFactory, StandardTcpInboundOptions, StandardTcpInboundProtocol,
+};
 
-pub struct InboundOptions {
-    pub listen: Destination,
-    pub accepted: AcceptedTcpLimits,
-    pub max_bind_attempts: NonZeroUsize,
+pub struct HttpStandardInbound;
+
+impl StandardTcpInboundProtocol for HttpStandardInbound {
+    type Staged = ();
+    type Active = ();
+
+    fn default_work_tasks(_staged: &Self::Staged) -> NonZeroUsize {
+        NonZeroUsize::new(1).unwrap()
+    }
+
+    fn default_work_resources(_staged: &Self::Staged) -> usize {
+        0
+    }
+
+    fn activate(staged: Self::Staged) -> Result<Self::Active, ChannelError> {
+        Ok(staged)
+    }
+
+    fn accept(
+        _active: Self::Active,
+        socket: zero_platform_tokio::TokioSocket,
+        _resources: Arc<dyn ResourceAccess>,
+        _context: HandshakeContext,
+    ) -> BoxFuture<'static, Result<AcceptedRequest, ChannelError>> {
+        let facts = InboundConnectionFacts::from_stream(&socket);
+        let io = Box::pin(socket);
+        // This is a real request source, not a business exchange hidden in Control.
+        Box::pin(async move {
+            Ok(AcceptedRequest::Multiplex(Box::new(
+                super::Requests::from_stream(io, facts),
+            )))
+        })
+    }
 }
+
+pub struct InboundOptions(StandardTcpInboundOptions<HttpStandardInbound>);
+
 impl InboundOptions {
-    pub fn source_limits(&self) -> zero_platform_tokio::contract::component::InboundSourceLimits {
-        zero_platform_tokio::contract::component::InboundSourceLimits {
-            accepted_sockets: self.accepted.max_sockets,
-            bind_attempts: self.max_bind_attempts,
-            ..Default::default()
-        }
+    pub fn new(
+        listen: Destination,
+        accepted: AcceptedTcpLimits,
+        max_bind_attempts: NonZeroUsize,
+    ) -> Result<Self, BuildError> {
+        let inner = StandardTcpInboundOptions::new(listen, (), b"http-inbound-v1")
+            .with_accepted_limits(accepted, max_bind_attempts, NonZeroUsize::new(1).unwrap());
+        Ok(Self(inner))
     }
+
+    pub fn listen(&self) -> &Destination {
+        self.0.listen()
+    }
+
+    pub fn source_limits(&self) -> InboundSourceLimits {
+        self.0.source_limits()
+    }
+
     pub fn with_inbound_source_limits(
-        mut self,
-        limits: zero_platform_tokio::contract::component::InboundSourceLimits,
+        self,
+        limits: InboundSourceLimits,
     ) -> Result<Self, ChannelError> {
-        let limits = limits.validate()?;
-        self.accepted.max_sockets = limits.accepted_sockets;
-        self.max_bind_attempts = limits.bind_attempts;
-        Ok(self)
+        self.0.with_inbound_source_limits(limits).map(Self)
+    }
+
+    pub fn with_inbound_work_limits(
+        self,
+        tasks: NonZeroUsize,
+        resources: usize,
+    ) -> Result<Self, BuildError> {
+        if tasks.get() < 1 {
+            return Err(ChannelError::new(
+                Stage::Prepare,
+                Reason::InvalidConfig,
+                Impact::Component,
+            ));
+        }
+        self.0
+            .with_work_limits_bounded(tasks, resources, 1, 0)
+            .map(Self)
     }
 }
+
 pub struct InboundFactory;
+
 impl ComponentFactory for InboundFactory {
     type Options = InboundOptions;
+
     fn describe(&self, options: &InboundOptions) -> ComponentSpec {
-        ComponentSpec {
-            owner: ResourceOwner::Component,
-            roles: vec![RoleKind::Inbound],
-            dependencies: vec![],
-            static_identity: format!(
-                "http:{:?}:{:?}:{}",
-                options.listen, options.accepted, options.max_bind_attempts
-            )
-            .into_bytes()
-            .into(),
-            resources: vec![ResourceDeclaration::TcpListener {
-                destination: options.listen.clone(),
-                accepted: Some(options.accepted),
-                max_bind_attempts: options.max_bind_attempts,
-            }],
-            task_limit: None,
-        }
+        StandardTcpInboundFactory::<HttpStandardInbound>::new().describe(&options.0)
     }
+
     fn build(
         &self,
         options: Arc<InboundOptions>,
         context: BuildContext,
     ) -> Result<ComponentInstance, BuildError> {
-        let (lifecycle, source) = tcp::source(
-            options.listen.clone(),
-            context.resources,
-            context.cancel,
-            Connection::new,
-        );
-        Ok(ComponentInstance {
-            lifecycle: erase_lifecycle(lifecycle),
-            roles: ComponentRoles {
-                inbound: Some(erase_inbound(source)),
-                ..Default::default()
-            },
-        })
-    }
-}
-
-struct Connection {
-    io: BoxStream,
-    facts: InboundConnectionFacts,
-}
-impl Connection {
-    fn new(socket: TokioSocket) -> Self {
-        let facts = InboundConnectionFacts::from_stream(&socket);
-        Self {
-            facts,
-            io: Box::pin(socket),
-        }
-    }
-}
-impl InboundHandshake for Connection {
-    async fn complete(self, _: HandshakeContext) -> Result<AcceptedRequest, ChannelError> {
-        // This is a real request source, not a business exchange hidden in Control.
-        Ok(AcceptedRequest::Multiplex(Box::new(
-            super::Requests::from_stream(self.io, self.facts),
-        )))
+        let inner = Arc::new(options.0.take_into_owned()?);
+        StandardTcpInboundFactory::<HttpStandardInbound>::new().build(inner, context)
     }
 }

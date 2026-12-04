@@ -9,11 +9,12 @@ homepage.workspace = true
 
 [features]
 default = []
-runtime = ["dep:tokio", "dep:zero-platform-tokio"]
+runtime = ["dep:tokio", "dep:zero-platform-tokio", "dep:zero-transport"]
 
 [dependencies]
 tokio = { workspace = true, optional = true }
 zero-platform-tokio = { path = "../../crates/platform/tokio", optional = true }
+zero-transport = { path = "../../crates/transport", default-features = false, optional = true }
 zero-core = { path = "../../crates/core" }
 zero-traits = { path = "../../crates/traits" }
 
