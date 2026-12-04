@@ -238,11 +238,10 @@ impl InboundRouteRuntime {
                 let (identity, authentication) = identity.ok_or_else(|| {
                     std::io::Error::other("business stream did not mint its actual identity")
                 })?;
-                #[cfg(feature = "managed-stream-runtime")]
-                if let Some(policy) = runtime.service_sniffing.as_ref() {
+                if let Some(policy) = runtime.effective_sniffing_policy() {
                     return runtime
                         .tcp_runtime
-                        .serve_sniffed_service_stream(request, authentication, identity, policy)
+                        .serve_sniffed_service_stream(request, authentication, identity, &policy)
                         .await;
                 }
                 runtime
@@ -268,12 +267,10 @@ impl InboundRouteRuntime {
                     std::io::Error::other("business Datagram did not mint its actual identity")
                 })?;
                 #[cfg(feature = "managed-stream-runtime")]
-                let request = match runtime.service_sniffing.as_ref() {
-                    Some(policy) => super::service_sniffing::datagram(
-                        request,
-                        policy.clone(),
-                        runtime.udp_runtime(),
-                    )?,
+                let request = match runtime.effective_sniffing_policy() {
+                    Some(policy) => {
+                        super::service_sniffing::datagram(request, policy, runtime.udp_runtime())?
+                    }
                     None => request,
                 };
                 datagram::run(runtime, request, identity, authentication, cancel).await

@@ -12,6 +12,25 @@ pub struct InboundConfig {
     /// TCP idle timeout in seconds.  Kernel default is 300 (5 min).
     #[serde(default)]
     pub idle_timeout_secs: Option<u64>,
+    /// Enable first-packet protocol and destination sniffing for accepted streams and datagrams.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sniff: bool,
+    /// When sniffing recovers a domain (TLS SNI / HTTP Host / QUIC SNI), override
+    /// the session target in addition to populating route evaluation metadata.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub sniff_override_destination: bool,
+}
+
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn is_true(value: &bool) -> bool {
+    *value
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

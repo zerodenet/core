@@ -213,6 +213,46 @@ async fn fake_dns_miss_enables_content_fallback_but_metadata_only_does_not_read(
     assert!(!metadata_only.sniffs_tcp(true));
 }
 
+#[test]
+fn inbound_sniff_policy_detects_bittorrent_ssh_and_sets_sniffed_protocol() {
+    let policy = SniffingPolicy::for_inbound(false);
+
+    assert_eq!(
+        sniff_tcp_prefix(b"\x13BitTorrent", &policy, false),
+        SniffProgress::Pending
+    );
+    assert_eq!(
+        sniff_tcp_prefix(b"\x13BitTorrent protocol\x00\x00", &policy, false),
+        SniffProgress::ProtocolOnly(super::SniffedProtocol::BitTorrent)
+    );
+    assert_eq!(
+        sniff_tcp_prefix(b"SSH-2.0-OpenSSH_9.7\r\n", &policy, false),
+        SniffProgress::ProtocolOnly(super::SniffedProtocol::Ssh)
+    );
+
+    let mut session = Session::new(
+        1,
+        Address::Ipv4([127, 0, 0, 1]),
+        8080,
+        Network::Tcp,
+        ProtocolType::new("socks5"),
+    );
+    let SniffProgress::Domain(sniffed) = sniff_tcp_prefix(
+        b"GET / HTTP/1.1\r\nHost: api.example:8080\r\n\r\n",
+        &policy,
+        false,
+    ) else {
+        panic!("expected HTTP domain");
+    };
+    policy.apply_to_session(&mut session, sniffed);
+    assert_eq!(session.sniffed_protocol, Some("http"));
+    assert_eq!(session.target, Address::Ipv4([127, 0, 0, 1]));
+    assert_eq!(
+        session.route_target,
+        Some(Address::Domain("api.example".to_owned()))
+    );
+}
+
 fn fake_dns() -> zero_dns::DnsSystem {
     zero_dns::DnsSystem::build(Some(&DnsConfig {
         servers: BTreeMap::from([("system".to_owned(), DnsServerConfig::System)]),

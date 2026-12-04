@@ -55,9 +55,9 @@ impl TcpIngressRuntime {
         Ok(session)
     }
 
-    /// Active MUX Source replies are already implicit, so inspection may read
-    /// the handed-off byte view before the existing route/relay pipeline.
-    #[cfg(feature = "managed-stream-runtime")]
+    /// Active MUX Source replies are already implicit, and sniffing-enabled
+    /// inbounds reply early so inspection may peek the client's first bytes
+    /// before the shared route/relay pipeline runs.
     pub(crate) async fn serve_sniffed_service_stream(
         &self,
         accepted: Box<dyn AcceptedStream>,

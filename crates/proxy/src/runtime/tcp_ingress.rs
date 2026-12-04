@@ -12,7 +12,6 @@ mod lifecycle;
 mod runtime;
 
 pub(crate) use contract::InboundProtocol;
-#[cfg(any(test, feature = "raw-ip-runtime", feature = "managed-stream-runtime"))]
 pub(crate) use contract::NoClientResponseStreamProtocol;
 
 #[cfg(feature = "udp-runtime")]

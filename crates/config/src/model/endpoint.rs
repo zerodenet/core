@@ -122,6 +122,8 @@ impl EndpointConfig {
                 },
                 udp: UdpPolicyConfig::default(),
                 idle_timeout_secs: None,
+                sniff: false,
+                sniff_override_destination: true,
             }),
         }
     }

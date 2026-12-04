@@ -48,7 +48,6 @@ pub(crate) mod raw_ip;
 mod relay_failure;
 pub(crate) mod route_runtime;
 mod running;
-#[cfg(any(test, feature = "raw-ip-runtime", feature = "managed-stream-runtime"))]
 pub(crate) mod sniff;
 // Direct and standard inbound streams also recover DNS targets.
 mod target;

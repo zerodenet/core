@@ -50,6 +50,26 @@ impl InboundRouteRuntime {
         self.service_sniffing = policy;
         self
     }
+    pub(super) fn effective_sniffing_policy(
+        &self,
+    ) -> Option<crate::runtime::sniff::SniffingPolicy> {
+        #[cfg(feature = "managed-stream-runtime")]
+        if let Some(policy) = self.service_sniffing.as_ref() {
+            return Some(policy.clone());
+        }
+        let tag = self.tcp_runtime.inbound_tag();
+        self.tcp_runtime
+            .runtime_services()
+            .config()
+            .inbounds
+            .iter()
+            .find(|inbound| inbound.tag == tag && inbound.sniff)
+            .map(|inbound| {
+                crate::runtime::sniff::SniffingPolicy::for_inbound(
+                    inbound.sniff_override_destination,
+                )
+            })
+    }
     #[cfg(feature = "managed-stream-runtime")]
     pub(in crate::runtime) fn with_service_instance(
         mut self,

@@ -86,6 +86,8 @@ impl SniffingPolicy {
             SniffedProtocol::Http => self.http,
             SniffedProtocol::Tls => self.tls,
             SniffedProtocol::Quic => self.quic,
+            SniffedProtocol::BitTorrent => self.bittorrent,
+            SniffedProtocol::Ssh => self.ssh,
             SniffedProtocol::FakeDns => self.fake_dns,
         };
         (enabled || (self.fake_dns && fallback))

@@ -416,6 +416,131 @@ async fn mixed_http_redirect_skips_non_redirect_rewrite_rules() {
     engine_handle.shutdown().await.expect("shutdown engine");
 }
 
+#[tokio::test]
+async fn mixed_inbound_sniff_routes_by_protocol_and_domain_and_replays_payload() {
+    let mixed_port = free_port();
+    let echo_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind local echo listener");
+    let echo_port = echo_listener.local_addr().unwrap().port();
+
+    let config = RuntimeConfig::parse(&format!(
+        r#"{{
+            "inbounds": [
+                {{
+                    "tag": "mixed-sniff",
+                    "listen": {{ "address": "127.0.0.1", "port": {mixed_port} }},
+                    "protocol": {{ "type": "mixed" }},
+                    "sniff": true,
+                    "sniff_override_destination": false
+                }}
+            ],
+            "outbounds": [],
+            "route": {{
+                "rules": [
+                    {{
+                        "condition": {{ "type": "protocol", "values": ["bittorrent"] }},
+                        "action": {{ "type": "reject" }}
+                    }},
+                    {{
+                        "condition": {{ "type": "domain", "values": ["blocked-by-sniff.example"] }},
+                        "action": {{ "type": "reject" }}
+                    }}
+                ],
+                "final": {{ "type": "direct" }}
+            }}
+        }}"#
+    ))
+    .expect("parse mixed sniff config");
+
+    let engine_handle = spawn_engine(Engine::new(config).expect("build engine"));
+    wait_for_listener(mixed_port).await;
+
+    let echo_task = tokio::spawn(async move {
+        let (mut stream, _) = echo_listener.accept().await.expect("accept allowed echo");
+        let head = read_http_head(&mut stream).await;
+        stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+        head
+    });
+
+    async fn socks5_connect_local(proxy_port: u16, target_port: u16) -> TcpStream {
+        let mut client = TcpStream::connect(("127.0.0.1", proxy_port))
+            .await
+            .expect("connect mixed proxy");
+        client.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut auth = [0_u8; 2];
+        client.read_exact(&mut auth).await.unwrap();
+        assert_eq!(auth, [0x05, 0x00]);
+        let req = [
+            0x05,
+            0x01,
+            0x00,
+            0x01,
+            127,
+            0,
+            0,
+            1,
+            ((target_port >> 8) & 0xff) as u8,
+            (target_port & 0xff) as u8,
+        ];
+        client.write_all(&req).await.unwrap();
+        let mut resp = [0_u8; 10];
+        client.read_exact(&mut resp).await.unwrap();
+        assert_eq!(resp[1], 0x00);
+        client
+    }
+
+    // 1. BitTorrent over SOCKS5 to local IP is detected by first-packet sniff and rejected.
+    let mut bt_client = socks5_connect_local(mixed_port, echo_port).await;
+    let mut bt_handshake = b"\x13BitTorrent protocol".to_vec();
+    bt_handshake.extend_from_slice(&[0_u8; 48]);
+    bt_client.write_all(&bt_handshake).await.unwrap();
+    let mut sink = [0_u8; 16];
+    let bt_read = tokio::time::timeout(Duration::from_secs(2), bt_client.read(&mut sink))
+        .await
+        .expect("blocked BitTorrent stream must close promptly");
+    assert!(
+        matches!(bt_read, Ok(0) | Err(_)),
+        "expected BitTorrent flow to be rejected, got {bt_read:?}"
+    );
+
+    // 2. HTTP CONNECT to local IP carrying blocked Host header is rejected by sniffed domain.
+    let mut blocked_http = TcpStream::connect(("127.0.0.1", mixed_port)).await.unwrap();
+    blocked_http
+        .write_all(
+            format!(
+                "CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\nHost: 127.0.0.1:{echo_port}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let connect_reply = read_http_head(&mut blocked_http).await;
+    assert!(connect_reply.starts_with(b"HTTP/1.1 200"));
+    blocked_http
+        .write_all(b"GET / HTTP/1.1\r\nHost: blocked-by-sniff.example\r\n\r\n")
+        .await
+        .unwrap();
+    let blocked_read = tokio::time::timeout(Duration::from_secs(2), blocked_http.read(&mut sink))
+        .await
+        .expect("blocked sniffed HTTP domain must close promptly");
+    assert!(
+        matches!(blocked_read, Ok(0) | Err(_)),
+        "expected sniffed domain to be rejected, got {blocked_read:?}"
+    );
+
+    // 3. Allowed HTTP request over SOCKS5 is relayed losslessly to the original IP target.
+    let mut allowed = socks5_connect_local(mixed_port, echo_port).await;
+    let allowed_req = b"GET /ok HTTP/1.1\r\nHost: allowed.example\r\n\r\n";
+    allowed.write_all(allowed_req).await.unwrap();
+    let reply = read_http_head(&mut allowed).await;
+    assert!(reply.starts_with(b"HTTP/1.1 200 OK"));
+    let received = echo_task.await.expect("echo task");
+    assert_eq!(received, allowed_req);
+
+    engine_handle.shutdown().await.expect("shutdown engine");
+}
+
 async fn read_http_head(stream: &mut TcpStream) -> Vec<u8> {
     let mut request = Vec::new();
     let mut byte = [0_u8; 1];

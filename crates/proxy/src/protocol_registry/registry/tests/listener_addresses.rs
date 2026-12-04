@@ -197,6 +197,8 @@ async fn registered_tcp_adapters_bind_ipv6_literals() {
                 protocol: protocol.clone(),
                 udp: Default::default(),
                 idle_timeout_secs: None,
+                sniff: false,
+                sniff_override_destination: true,
             };
             inbound.udp.enabled = false;
             if registry
@@ -240,6 +242,8 @@ async fn registered_packet_adapters_bind_ipv6_literals() {
                 protocol: protocol.clone(),
                 udp: Default::default(),
                 idle_timeout_secs: None,
+                sniff: false,
+                sniff_override_destination: true,
             };
             if registry
                 .inbounds

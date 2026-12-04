@@ -65,7 +65,6 @@ impl TcpIngressRuntime {
     {
         self.caller_native.clone()
     }
-    #[cfg(any(test, feature = "raw-ip-runtime"))]
     pub(crate) fn inbound_tag(&self) -> &str {
         &self.inbound_tag
     }
@@ -102,7 +101,6 @@ impl TcpIngressRuntime {
     pub(crate) fn runtime_services(&self) -> TcpRuntimeServices {
         self.services.clone()
     }
-    #[cfg(any(test, feature = "managed-stream-runtime", feature = "raw-ip-runtime"))]
     pub(crate) fn resolver(&self) -> &zero_dns::DnsSystem {
         self.services.resolver()
     }

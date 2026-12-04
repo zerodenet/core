@@ -8,15 +8,34 @@ pub(crate) mod inline;
 pub(crate) mod udp;
 
 pub(crate) const SNIFF_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
+pub(crate) const ARBITRARY_PORT_SNIFF_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(50);
 pub(crate) const MAX_SNIFF_BYTES: usize = 32_767;
 const MAX_TLS_RECORD_LENGTH: usize = 18_432;
+const BITTORRENT_HANDSHAKE_PREFIX: &[u8] = b"\x13BitTorrent protocol";
+const SSH_PREFIXES: &[&[u8]] = &[b"SSH-2.0-", b"SSH-1.99-"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SniffedProtocol {
     Http,
     Tls,
     Quic,
+    BitTorrent,
+    Ssh,
     FakeDns,
+}
+
+impl SniffedProtocol {
+    pub(crate) const fn as_str(self) -> Option<&'static str> {
+        match self {
+            Self::Http => Some("http"),
+            Self::Tls => Some("tls"),
+            Self::Quic => Some("quic"),
+            Self::BitTorrent => Some("bittorrent"),
+            Self::Ssh => Some("ssh"),
+            Self::FakeDns => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,6 +49,7 @@ pub(crate) struct SniffedDomain {
 pub(crate) enum SniffProgress {
     Pending,
     Domain(SniffedDomain),
+    ProtocolOnly(SniffedProtocol),
     NoMatch,
 }
 
@@ -45,6 +65,8 @@ pub(crate) struct SniffingPolicy {
     http: bool,
     tls: bool,
     quic: bool,
+    bittorrent: bool,
+    ssh: bool,
     fake_dns: bool,
     excluded: Vec<DomainExclusion>,
     metadata_only: bool,
@@ -52,6 +74,21 @@ pub(crate) struct SniffingPolicy {
 }
 
 impl SniffingPolicy {
+    pub(crate) fn for_inbound(override_destination: bool) -> Self {
+        Self {
+            enabled: true,
+            http: true,
+            tls: true,
+            quic: true,
+            bittorrent: true,
+            ssh: true,
+            fake_dns: true,
+            excluded: Vec::new(),
+            metadata_only: false,
+            route_only: !override_destination,
+        }
+    }
+
     pub(crate) fn new(
         enabled: bool,
         destination_override: &[String],
@@ -70,6 +107,8 @@ impl SniffingPolicy {
                 "http" => policy.http = true,
                 "tls" | "https" | "ssl" => policy.tls = true,
                 "quic" => policy.quic = true,
+                "bittorrent" | "bt" => policy.bittorrent = true,
+                "ssh" => policy.ssh = true,
                 "fakedns" | "fakedns+others" => policy.fake_dns = true,
                 _ => {}
             }
@@ -90,12 +129,21 @@ impl SniffingPolicy {
     pub(crate) fn reads_payload(&self, fake_dns_fallback: bool) -> bool {
         self.enabled
             && !self.metadata_only
-            && (self.http || self.tls || self.quic || (self.fake_dns && fake_dns_fallback))
+            && (self.http
+                || self.tls
+                || self.quic
+                || self.bittorrent
+                || self.ssh
+                || (self.fake_dns && fake_dns_fallback))
     }
 
     pub(crate) fn sniffs_tcp(&self, fake_dns_fallback: bool) -> bool {
         self.reads_payload(fake_dns_fallback)
-            && (self.http || self.tls || (self.fake_dns && fake_dns_fallback))
+            && (self.http
+                || self.tls
+                || self.bittorrent
+                || self.ssh
+                || (self.fake_dns && fake_dns_fallback))
     }
 
     pub(crate) fn sniffs_quic(&self, fake_dns_fallback: bool) -> bool {
@@ -120,6 +168,8 @@ impl SniffingPolicy {
             SniffedProtocol::Http => self.http,
             SniffedProtocol::Tls => self.tls,
             SniffedProtocol::Quic => self.quic,
+            SniffedProtocol::BitTorrent => self.bittorrent,
+            SniffedProtocol::Ssh => self.ssh,
             SniffedProtocol::FakeDns => self.fake_dns,
         };
         (protocol_enabled || (self.fake_dns && fake_dns_fallback))
@@ -133,6 +183,25 @@ impl SniffingPolicy {
         self.apply_to_session_with_fake_dns_fallback(session, sniffed, false);
     }
 
+    fn apply_protocol_only(&self, session: &mut Session, protocol: SniffedProtocol) {
+        if !self.enabled {
+            return;
+        }
+        let allowed = match protocol {
+            SniffedProtocol::Http => self.http,
+            SniffedProtocol::Tls => self.tls,
+            SniffedProtocol::Quic => self.quic,
+            SniffedProtocol::BitTorrent => self.bittorrent,
+            SniffedProtocol::Ssh => self.ssh,
+            SniffedProtocol::FakeDns => false,
+        };
+        if allowed {
+            if let Some(name) = protocol.as_str() {
+                session.sniffed_protocol = Some(name);
+            }
+        }
+    }
+
     fn apply_to_session_with_fake_dns_fallback(
         &self,
         session: &mut Session,
@@ -141,6 +210,9 @@ impl SniffingPolicy {
     ) {
         if !self.accepts_with_fake_dns_fallback(&sniffed, fake_dns_fallback) {
             return;
+        }
+        if let Some(name) = sniffed.protocol.as_str() {
+            session.sniffed_protocol = Some(name);
         }
         let domain = Address::Domain(sniffed.domain.clone());
         if self.route_only && sniffed.protocol != SniffedProtocol::FakeDns && !fake_dns_fallback {
@@ -229,15 +301,46 @@ pub(crate) fn sniff_tcp_prefix(
     if (policy.tls || (policy.fake_dns && fake_dns_fallback)) && prefix[0] == 0x16 {
         return sniff_tls_records(prefix);
     }
+    if policy.bittorrent && prefix[0] == 0x13 {
+        return sniff_bittorrent(prefix);
+    }
+    if policy.ssh && prefix[0] == b'S' {
+        return sniff_ssh(prefix);
+    }
     if (policy.http || (policy.fake_dns && fake_dns_fallback)) && prefix[0].is_ascii_uppercase() {
         return sniff_http(prefix);
     }
     SniffProgress::NoMatch
 }
 
+fn sniff_bittorrent(prefix: &[u8]) -> SniffProgress {
+    let check_len = prefix.len().min(BITTORRENT_HANDSHAKE_PREFIX.len());
+    if prefix[..check_len] != BITTORRENT_HANDSHAKE_PREFIX[..check_len] {
+        return SniffProgress::NoMatch;
+    }
+    if prefix.len() >= BITTORRENT_HANDSHAKE_PREFIX.len() {
+        SniffProgress::ProtocolOnly(SniffedProtocol::BitTorrent)
+    } else {
+        SniffProgress::Pending
+    }
+}
+
+fn sniff_ssh(prefix: &[u8]) -> SniffProgress {
+    if SSH_PREFIXES.iter().any(|magic| prefix.starts_with(magic)) {
+        return SniffProgress::ProtocolOnly(SniffedProtocol::Ssh);
+    }
+    if SSH_PREFIXES
+        .iter()
+        .any(|magic| prefix.len() < magic.len() && magic.starts_with(prefix))
+    {
+        SniffProgress::Pending
+    } else {
+        SniffProgress::NoMatch
+    }
+}
+
 /// Inspect the actual standard Service byte view with the same bounded parser
 /// and policy as the shared inbound path. Every consumed byte is replayed.
-#[cfg(feature = "managed-stream-runtime")]
 pub(crate) async fn sniff_service_stream(
     policy: &SniffingPolicy,
     session: &mut Session,
@@ -248,6 +351,10 @@ pub(crate) async fn sniff_service_stream(
     if !policy.sniffs_tcp(fake_dns_fallback) {
         return Vec::new();
     }
+    let timeout = match session.port {
+        80 | 443 | 8000 | 8080 | 8443 | 8888 => SNIFF_TIMEOUT,
+        _ => ARBITRARY_PORT_SNIFF_TIMEOUT,
+    };
     let mut prefix = Vec::new();
     let inspect = async {
         let mut chunk = [0; 4096];
@@ -271,12 +378,16 @@ pub(crate) async fn sniff_service_stream(
                     );
                     break;
                 }
+                SniffProgress::ProtocolOnly(protocol) => {
+                    policy.apply_protocol_only(session, protocol);
+                    break;
+                }
                 SniffProgress::NoMatch => break,
                 SniffProgress::Pending => {}
             }
         }
     };
-    let _ = tokio::time::timeout(SNIFF_TIMEOUT, inspect).await;
+    let _ = tokio::time::timeout(timeout, inspect).await;
     prefix
 }
 
@@ -313,16 +424,18 @@ pub(crate) fn sniff_tls_handshake(handshake: &[u8]) -> SniffProgress {
         return SniffProgress::NoMatch;
     };
     if encrypted_client_hello {
-        return SniffProgress::NoMatch;
+        return SniffProgress::ProtocolOnly(SniffedProtocol::Tls);
     }
-    sni.and_then(normalize_sniffed_domain)
-        .map_or(SniffProgress::NoMatch, |domain| {
+    sni.and_then(normalize_sniffed_domain).map_or(
+        SniffProgress::ProtocolOnly(SniffedProtocol::Tls),
+        |domain| {
             SniffProgress::Domain(SniffedDomain {
                 domain,
                 protocol: SniffedProtocol::Tls,
                 source: TargetHostSource::TlsSni,
             })
-        })
+        },
+    )
 }
 
 fn sniff_tls_records(prefix: &[u8]) -> SniffProgress {

@@ -3955,3 +3955,43 @@ fn parses_and_validates_dns_hosts_rcode_ecs_and_happy_eyeballs_delay() {
         );
     }
 }
+
+#[test]
+fn inbound_sniff_options_default_to_disabled_and_omit_defaults_on_export() {
+    let default_cfg = RuntimeConfig::parse(
+        r#"{
+            "inbounds": [
+                {
+                    "tag": "mixed-in",
+                    "listen": { "address": "127.0.0.1", "port": 7890 },
+                    "protocol": { "type": "mixed" }
+                }
+            ],
+            "route": { "final": { "type": "direct" } }
+        }"#,
+    )
+    .expect("default mixed inbound config");
+    assert!(!default_cfg.inbounds[0].sniff);
+    assert!(default_cfg.inbounds[0].sniff_override_destination);
+    let exported = serde_json::to_value(&default_cfg.inbounds[0]).unwrap();
+    assert!(exported.get("sniff").is_none());
+    assert!(exported.get("sniff_override_destination").is_none());
+
+    let custom_cfg = RuntimeConfig::parse(
+        r#"{
+            "inbounds": [
+                {
+                    "tag": "socks-in",
+                    "listen": { "address": "127.0.0.1", "port": 1080 },
+                    "protocol": { "type": "socks5" },
+                    "sniff": true,
+                    "sniff_override_destination": false
+                }
+            ],
+            "route": { "final": { "type": "direct" } }
+        }"#,
+    )
+    .expect("custom sniff inbound config");
+    assert!(custom_cfg.inbounds[0].sniff);
+    assert!(!custom_cfg.inbounds[0].sniff_override_destination);
+}
