@@ -4,7 +4,7 @@
 use crate::component::instance::{MonitorWake, WaitTarget};
 use std::{
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex, OnceLock, Weak,
     },
     task::{Context, Poll, Waker},
@@ -34,8 +34,32 @@ pub(crate) struct ProtocolProbeBudget {
 #[derive(Default)]
 pub(crate) struct ProbeOwner {
     entries: Mutex<Vec<Arc<Entry>>>,
+    /// Pending reload ceiling (0 = none), read and written only under `entries`.
+    pending_limit: AtomicUsize,
     wake: Arc<MonitorWake>,
     stopping: AtomicBool,
+}
+/// Admission fence held from publication preparation until the new snapshot
+/// commits (or rolls back on `Drop`), closing the validate-to-commit TOCTOU gap.
+pub struct ProbeBudgetCandidate {
+    owner: Arc<ProbeOwner>,
+    active: bool,
+}
+impl ProbeBudgetCandidate {
+    pub fn commit(mut self) {
+        let _entries = lock(&self.owner.entries);
+        self.owner.pending_limit.store(0, Ordering::Release);
+        self.active = false;
+    }
+}
+impl Drop for ProbeBudgetCandidate {
+    fn drop(&mut self) {
+        if self.active {
+            let _entries = lock(&self.owner.entries);
+            self.owner.pending_limit.store(0, Ordering::Release);
+            self.active = false;
+        }
+    }
 }
 struct Entry {
     owner: Weak<ProbeOwner>,
@@ -323,11 +347,30 @@ impl ProbeOwner {
         entry.changed.notify_waiters();
     }
     pub(crate) fn validate_limit(&self, limit: usize) -> Result<(), ChannelError> {
-        if limit == 0 || limit > 8 || lock(&self.entries).len() > limit {
+        let entries = lock(&self.entries);
+        if limit == 0 || limit > MAX_PROBE_OPERATIONS || entries.len() > limit {
             Err(failure(Reason::Capacity))
         } else {
             Ok(())
         }
+    }
+    pub(crate) fn prepare_limit(
+        self: &Arc<Self>,
+        limit: usize,
+    ) -> Result<ProbeBudgetCandidate, ChannelError> {
+        let entries = lock(&self.entries);
+        if limit == 0
+            || limit > MAX_PROBE_OPERATIONS
+            || self.pending_limit.load(Ordering::Acquire) != 0
+            || entries.len() > limit
+        {
+            return Err(failure(Reason::Capacity));
+        }
+        self.pending_limit.store(limit, Ordering::Release);
+        Ok(ProbeBudgetCandidate {
+            owner: self.clone(),
+            active: true,
+        })
     }
     pub(crate) fn reopen_after_retirement(&self) -> Result<(), ChannelError> {
         let entries = lock(&self.entries);

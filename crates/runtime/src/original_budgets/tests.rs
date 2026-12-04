@@ -57,3 +57,44 @@ async fn hosted_metadata_views_keep_actual_weak_headers_charged_across_policy_sh
     );
     assert!(view.reserve(layout).is_err());
 }
+
+#[tokio::test]
+async fn failed_packet_lane_leaves_earlier_host_budget_lanes_unchanged() {
+    let roots = Arc::new(HostOriginalBudgets::default());
+    let mut base = zero_config::RuntimeOptionsConfig::default();
+    roots.install_original_limits(&base).unwrap();
+    let scope = TaskScope::new(tokio::runtime::Handle::current(), NonZeroUsize::MIN);
+    let resources = crate::component::instance::HostResources::new_hosted(
+        ComponentInstanceId {
+            component: ComponentId(8),
+            generation: ResourceGeneration(1),
+        },
+        &[],
+        CancellationToken::new(),
+        scope.registrar().downgrade(),
+        roots.clone(),
+    )
+    .unwrap();
+    let view = resources.packet_driver_metadata().unwrap();
+    let baseline = roots.packet.driver_metadata().occupied;
+    let layout = PacketMetadataArc::<[u8; 2048]>::layout().unwrap();
+    let held = PacketMetadataArc::from_prepaid([3u8; 2048], view.reserve(layout).unwrap())
+        .ok()
+        .unwrap();
+
+    let prev_tasks = roots.component_tasks.usage().limit;
+    let prev_carrier = roots.carrier.snapshot().limit;
+    let prev_prep = roots.carrier.preparation_snapshot();
+
+    base.component_total_max_tasks = Some(prev_tasks.saturating_sub(16).max(16));
+    base.carrier_max_total_originals = Some(prev_carrier.get().saturating_sub(16).max(16));
+    base.packet_driver_metadata_total_max_bytes = Some(baseline.bytes() + 1);
+
+    assert!(roots.install_original_limits(&base).is_err());
+    assert_eq!(roots.component_tasks.usage().limit, prev_tasks);
+    assert_eq!(roots.carrier.snapshot().limit, prev_carrier);
+    let after_prep = roots.carrier.preparation_snapshot();
+    assert_eq!(after_prep.max_jobs, prev_prep.max_jobs);
+    assert_eq!(after_prep.max_requests, prev_prep.max_requests);
+    drop(held);
+}

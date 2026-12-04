@@ -27,6 +27,16 @@ fn used(input: &InboundConfig, runtime: &RuntimeOptionsConfig) -> Vec<usize> {
     let actual = limits(runtime, InboundSourceLimits::default());
     let mut used = Vec::new();
     match &input.protocol {
+        I::Direct { .. } => {
+            used.extend([actual.accepted_sockets.get(), actual.bind_attempts.get()]);
+            if input.udp.enabled {
+                used.extend([
+                    runtime.effective_inbound_max_datagram_peers(4096),
+                    runtime.effective_inbound_max_packets_per_peer(32),
+                    runtime.effective_inbound_max_pending_sends(32),
+                ]);
+            }
+        }
         I::HttpConnect | I::Vmess { .. } | I::Trojan { .. } => {
             used.extend([actual.accepted_sockets.get(), actual.bind_attempts.get()])
         }

@@ -37,6 +37,7 @@ impl ReturnBudget {
             == (0, 0)
     }
 
+    #[cfg(feature = "peer-raw-ip-runtime")]
     pub(super) fn usage(&self) -> ((usize, usize), (usize, usize)) {
         let occupied = *self
             .0

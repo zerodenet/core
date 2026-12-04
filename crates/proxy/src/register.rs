@@ -105,10 +105,18 @@ pub(crate) fn compiled_registries_with_network(
     let mut registry = ProtocolRegistry::default();
     registry
         .inbounds
-        .register(
+        .register_with_resources(
             crate::adapters::direct::DirectAdapter::default().descriptor(),
             crate::adapters::direct::inbound::Factory,
-            crate::adapters::direct::inbound::options,
+            |input, resources| {
+                let defaults = zero_config::RuntimeOptionsConfig::default();
+                let runtime = resources
+                    .candidate()
+                    .map(|candidate| &candidate.runtime)
+                    .unwrap_or(&defaults);
+                crate::adapters::direct::inbound::options_in_runtime(input, runtime)
+                    .map_err(Into::into)
+            },
         )
         .expect("unique built-in Direct inbound component registration");
 

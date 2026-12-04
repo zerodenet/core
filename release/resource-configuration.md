@@ -240,8 +240,50 @@ The source inventory still has 119 runtime fields, 112 effective getters with
 literal consumers and 17 resource domains. Allocation, failure retention,
 cancellation, original retirement, hot updates, control/metering consumers and
 actual GUI/panel combinations remain separate qualification obligations.
-Current full workspace green, Actions, platform/performance and consumer
-qualification remain open. No commit, push or Actions run was performed for
-this correction. macOS plugins use the local backend without a VM or Apple
-Developer prerequisite. TEMP-WG-OUTER-UDP-01 runtime acceptance remains deferred
-and OPEN.
+## v0.0.3 Resource Domain Closure Update (2026-12-04)
+
+Following the 2026-11-20 checkpoint, the remaining source-level resource-domain
+and runtime-ownership closure items on `develop` were completed:
+
+1. **Built-in `Direct` inbound wired into `source_budgets` & `inbound_work_budgets` (Domains 5 & 6)**:
+   `DirectAdapter` inbound registration (`crates/proxy/src/register.rs`,
+   `crates/proxy/src/adapters/direct/inbound.rs`) now consumes runtime
+   `source_budgets` and `inbound_work_budgets` via `register_with_resources`,
+   propagating configured socket, bind-attempt, task/resource-per-carrier, peer,
+   per-peer packet queue, and pending-send limits into `ComponentSpec` declarations
+   and `static_identity` so hot-reload changes trigger confirmed
+   `StopOld`-before-`BuildNew` replacement. Paired TCP+UDP lifecycle shutdown
+   uses `zero_transport::runner::LifecycleChain`.
+2. **`diagnostic_max_operations` TOCTOU closed (Domain 17)**:
+   `ProbeOwner::prepare_limit` (`crates/runtime/src/probe_owner.rs`) installs a
+   pending limit fence under the `entries` mutex via `ProbeBudgetCandidate`,
+   acquired in `ProxyHandle::commit_configuration` alongside `ControlBudget` and
+   quota preparation and released on commit or rollback `Drop`. Concurrent probes
+   using the pre-reload snapshot are fenced to `min(old_limit, pending_limit)`.
+3. **Cross-lane `HostOriginalBudgets::install_original_limits` atomicity (Domains 1, 2, 8)**:
+   `crates/runtime/src/original_budgets.rs` snapshots prior limits for all
+   shared Host lanes (`component_tasks`, `carrier` preparation/originals/buffers,
+   `process`, and `packet`) before mutation and rolls back every earlier lane if
+   any later lane rejects installation.
+4. **Windows hosted `ExistingWindows` Packet provider & `TEMP-WG-OUTER-UDP-01` status**:
+   - `TEMP-WG-OUTER-UDP-01` is **CLOSED** (see `release/breaking-changes.md` and
+     `release/runtime-host-migration-ledger.md`).
+   - Hosted Windows `DirectPacketDeviceBackend::Wintun` (`PacketDeviceBinding::ExistingWindows`)
+     uses `OwnedWintunOwner` + `PacketDeviceOwner` with `TunCloseReceipt::from_wintun`,
+     clearing recovered open-to-create `acquisition_failure`, waking `close()` via
+     `Notify`, and covered by Windows unit/runtime regressions in
+     `crates/runtime/src/component/instance/resources/native/packet_device/tests/windows_ring.rs`
+     and `crates/proxy/src/adapters/direct/packet/standard/windows_tests.rs`.
+5. **Explicitly retained design semantics (not defects)**:
+   - `event_log_capacity` trims oldest history rows on shrink without refunding
+     independent transferred-replay custody.
+   - `udp_direct_max_sockets` snapshots per newly accepted UDP association; live
+     associations keep their creation-time ceiling while reloads apply immediately
+     to new associations.
+   - Outbound CA file snapshots continue to honor `effective_file_read_max_bytes()`
+     (8 MiB omitted default), while inbound TLS material honors
+     `effective_tls_material_max_file_bytes()` (16 MiB omitted default).
+
+External release gates (privileged Linux/macOS TUN verification, 1 CPU / 1 GiB
+low-resource soak, and full cross-platform CI/consumer qualification) remain
+separate pre-RC acceptance obligations.

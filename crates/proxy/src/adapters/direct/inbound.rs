@@ -25,6 +25,12 @@ pub(crate) struct Options {
     listen: Destination,
     target: Option<Destination>,
     udp: bool,
+    accepted: AcceptedTcpLimits,
+    max_bind_attempts: NonZeroUsize,
+    #[cfg(feature = "managed-datagram-runtime")]
+    peer_limits: zero_platform_tokio::contract::component::DatagramPeerLimits,
+    #[cfg(feature = "managed-datagram-runtime")]
+    max_pending_sends: NonZeroUsize,
 }
 pub(crate) fn options(
     inbound: &zero_config::InboundConfig,
@@ -52,7 +58,57 @@ pub(crate) fn options(
         target: target
             .as_ref()
             .map(|target| destination(target, port.unwrap_or(443))),
+        accepted: AcceptedTcpLimits {
+            max_sockets: NonZeroUsize::new(4096).unwrap(),
+            max_tasks_per_socket: NonZeroUsize::new(1).unwrap(),
+            max_resources_per_socket: 0,
+        },
+        max_bind_attempts: NonZeroUsize::new(50).unwrap(),
+        #[cfg(feature = "managed-datagram-runtime")]
+        peer_limits: default_peer_limits(),
+        #[cfg(feature = "managed-datagram-runtime")]
+        max_pending_sends: NonZeroUsize::new(32).unwrap(),
     })
+}
+pub(crate) fn options_in_runtime(
+    inbound: &zero_config::InboundConfig,
+    runtime: &zero_config::RuntimeOptionsConfig,
+) -> Result<Options, zero_config::ConfigError> {
+    let mut options = options(inbound)?;
+    let defaults = zero_platform_tokio::contract::component::InboundSourceLimits {
+        accepted_sockets: options.accepted.max_sockets,
+        bind_attempts: options.max_bind_attempts,
+        #[cfg(feature = "managed-datagram-runtime")]
+        datagram_peers: options.peer_limits.max_peers,
+        #[cfg(feature = "managed-datagram-runtime")]
+        packets_per_peer: options.peer_limits.packets_per_peer,
+        #[cfg(feature = "managed-datagram-runtime")]
+        pending_sends: options.max_pending_sends,
+        ..Default::default()
+    };
+    let limits = crate::adapters::source_budgets::limits(runtime, defaults)
+        .validate()
+        .map_err(|source| zero_config::ConfigError::InvalidInbound(source.to_string()))?;
+    let max_tasks = NonZeroUsize::new(runtime.effective_inbound_max_tasks_per_carrier(1))
+        .expect("validated positive inbound task limit");
+    let max_resources = runtime.effective_inbound_max_resources_per_carrier(0);
+    options.accepted = AcceptedTcpLimits {
+        max_sockets: limits.accepted_sockets,
+        max_tasks_per_socket: max_tasks,
+        max_resources_per_socket: max_resources,
+    };
+    options.max_bind_attempts = limits.bind_attempts;
+    #[cfg(feature = "managed-datagram-runtime")]
+    {
+        options.peer_limits = zero_platform_tokio::contract::component::DatagramPeerLimits {
+            max_tasks_per_peer: max_tasks,
+            max_resources_per_peer: max_resources,
+            max_peers: limits.datagram_peers,
+            packets_per_peer: limits.packets_per_peer,
+        };
+        options.max_pending_sends = limits.pending_sends;
+    }
+    Ok(options)
 }
 fn destination(host: &str, port: u16) -> Destination {
     let address = match host.parse::<std::net::IpAddr>() {
@@ -66,44 +122,54 @@ pub(crate) struct Factory;
 impl ComponentFactory for Factory {
     type Options = Options;
     fn describe(&self, options: &Options) -> ComponentSpec {
+        let static_identity = {
+            #[cfg(feature = "managed-datagram-runtime")]
+            let raw = format!(
+                "direct-inbound:{:?}:{:?}:{}:{:?}:{}:{:?}:{}",
+                options.listen,
+                options.target,
+                options.udp,
+                options.accepted,
+                options.max_bind_attempts,
+                options.peer_limits,
+                options.max_pending_sends
+            );
+            #[cfg(not(feature = "managed-datagram-runtime"))]
+            let raw = format!(
+                "direct-inbound:{:?}:{:?}:{}:{:?}:{}",
+                options.listen,
+                options.target,
+                options.udp,
+                options.accepted,
+                options.max_bind_attempts
+            );
+            raw.into_bytes().into()
+        };
         ComponentSpec {
             owner: ResourceOwner::Component,
             roles: vec![RoleKind::Inbound],
             dependencies: vec![],
-            static_identity: format!(
-                "direct-inbound:{:?}:{:?}:{}",
-                options.listen, options.target, options.udp
-            )
-            .into_bytes()
-            .into(),
+            static_identity,
             resources: {
                 #[cfg(feature = "managed-datagram-runtime")]
                 let mut resources = vec![ResourceDeclaration::TcpListener {
                     destination: options.listen.clone(),
-                    accepted: Some(AcceptedTcpLimits {
-                        max_sockets: NonZeroUsize::new(4096).unwrap(),
-                        max_tasks_per_socket: NonZeroUsize::new(1).unwrap(),
-                        max_resources_per_socket: 0,
-                    }),
-                    max_bind_attempts: NonZeroUsize::new(50).unwrap(),
+                    accepted: Some(options.accepted),
+                    max_bind_attempts: options.max_bind_attempts,
                 }];
                 #[cfg(not(feature = "managed-datagram-runtime"))]
                 let resources = vec![ResourceDeclaration::TcpListener {
                     destination: options.listen.clone(),
-                    accepted: Some(AcceptedTcpLimits {
-                        max_sockets: NonZeroUsize::new(4096).unwrap(),
-                        max_tasks_per_socket: NonZeroUsize::new(1).unwrap(),
-                        max_resources_per_socket: 0,
-                    }),
-                    max_bind_attempts: NonZeroUsize::new(50).unwrap(),
+                    accepted: Some(options.accepted),
+                    max_bind_attempts: options.max_bind_attempts,
                 }];
                 #[cfg(feature = "managed-datagram-runtime")]
                 if options.udp {
                     resources.push(ResourceDeclaration::DatagramListener {
-                        accepted: Some(peer_limits()),
+                        accepted: Some(options.peer_limits),
                         destination: options.listen.clone(),
-                        max_bind_attempts: NonZeroUsize::new(50).unwrap(),
-                        max_pending_sends: NonZeroUsize::new(32).unwrap(),
+                        max_bind_attempts: options.max_bind_attempts,
+                        max_pending_sends: options.max_pending_sends,
                     });
                 }
                 resources
@@ -131,15 +197,15 @@ impl ComponentFactory for Factory {
                 options.listen.clone(),
                 context.resources,
                 context.cancel,
-                peer_limits(),
+                options.peer_limits,
                 std::time::Duration::from_secs(120),
                 move |peer| datagram::Connection::new(peer, options.target.clone()),
             );
             return Ok(ComponentInstance {
-                lifecycle: erase_lifecycle(PairOwner {
-                    tcp: owner,
-                    udp: udp_owner,
-                }),
+                lifecycle: zero_transport::runner::LifecycleChain::new()
+                    .push_typed(owner)
+                    .push_typed(udp_owner)
+                    .into_boxed(),
                 roles: ComponentRoles {
                     inbound: Some(erase_inbound(PairSource { tcp: source, udp })),
                     ..Default::default()
@@ -201,8 +267,10 @@ impl StreamReply for Reply {
 
 #[cfg(feature = "managed-datagram-runtime")]
 mod datagram;
+#[cfg(test)]
+mod tests;
 #[cfg(feature = "managed-datagram-runtime")]
-fn peer_limits() -> zero_platform_tokio::contract::component::DatagramPeerLimits {
+fn default_peer_limits() -> zero_platform_tokio::contract::component::DatagramPeerLimits {
     zero_platform_tokio::contract::component::DatagramPeerLimits {
         max_tasks_per_peer: std::num::NonZeroUsize::new(1).unwrap(),
         max_resources_per_peer: 0,
@@ -231,29 +299,5 @@ where
         context: zero_platform_tokio::contract::context::AcceptContext,
     ) -> Result<Option<Self::Handshake>, ChannelError> {
         tokio::select! { result = self.tcp.next(context.clone()) => result, result = self.udp.next(context) => result }
-    }
-}
-#[cfg(feature = "managed-datagram-runtime")]
-struct PairOwner {
-    tcp: zero_platform_tokio::contract::inbound::tcp::TcpSourceLifecycle,
-    udp: zero_platform_tokio::contract::inbound::udp::UdpSourceLifecycle,
-}
-#[cfg(feature = "managed-datagram-runtime")]
-impl zero_platform_tokio::contract::lifecycle::ResourceLifecycle for PairOwner {
-    async fn start(&mut self, deadline: tokio::time::Instant) -> Result<(), BuildError> {
-        self.tcp.start(deadline).await?;
-        self.udp.start(deadline).await
-    }
-    fn revoke(&self, reason: zero_platform_tokio::contract::CloseReason) {
-        self.tcp.revoke(reason);
-        self.udp.revoke(reason);
-    }
-    async fn shutdown(
-        &mut self,
-        deadline: tokio::time::Instant,
-    ) -> Result<zero_platform_tokio::contract::lifecycle::CloseReport, BuildError> {
-        let mut report = self.udp.shutdown(deadline).await?;
-        report.append(self.tcp.shutdown(deadline).await?);
-        Ok(report)
     }
 }

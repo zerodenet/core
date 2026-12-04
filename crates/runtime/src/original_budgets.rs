@@ -218,53 +218,95 @@ impl HostOriginalBudgets {
                 rings,
             )
             .map_err(|source| prepare_error(std::io::Error::other(source)))?;
+        // Snapshot prior limits before mutating any lane so a concurrent failure
+        // in a later lane rolls back every earlier lane instead of leaving
+        // half-applied policy across shared Host roots.
+        let prev_tasks = self.component_tasks.usage().limit;
+        let prev_prep = self.carrier.preparation_snapshot();
+        let prev_carrier = self.carrier.snapshot().limit;
+        #[cfg(any(unix, windows))]
+        let prev_process = self.process.snapshot().limits;
+        let prev_buffers = self.carrier.buffer_budget().limits();
+
+        let target_carrier = std::num::NonZeroUsize::new(limit).expect("validated positive cap");
+        #[cfg(any(unix, windows))]
+        let target_process = zero_platform_tokio::owned_process::ProcessBudgetLimits {
+            max_jobs: runtime.effective_process_max_jobs(),
+            max_jobs_per_instance: runtime.effective_process_max_jobs_per_instance(),
+        };
+
         // Auxiliary workers use this same book without source admission.
         // Its atomic checked install must run before changing any of the
         // already admission-fenced original-resource policies below.
         self.component_tasks
             .install_limit(component_tasks)
             .map_err(prepare_error)?;
-        self.carrier
+        if let Err(source) = self
+            .carrier
             .install_preparation_limits_after_retirement(preparation[0], preparation[1])
-            .map_err(prepare_error)?;
-        self.carrier
-            .install_after_retirement(
-                std::num::NonZeroUsize::new(limit).expect("validated positive cap"),
+        {
+            let _ = self.component_tasks.install_limit(prev_tasks);
+            return Err(prepare_error(source));
+        }
+        if let Err(source) = self.carrier.install_after_retirement(target_carrier) {
+            let _ = self.carrier.install_preparation_limits_after_retirement(
+                prev_prep.max_jobs,
+                prev_prep.max_requests,
+            );
+            let _ = self.component_tasks.install_limit(prev_tasks);
+            return Err(zero_platform_tokio::contract::ChannelError::new(
+                zero_platform_tokio::contract::Stage::Prepare,
+                zero_platform_tokio::contract::Reason::Capacity,
+                zero_platform_tokio::contract::Impact::Component,
             )
-            .map_err(|source| {
-                zero_platform_tokio::contract::ChannelError::new(
-                    zero_platform_tokio::contract::Stage::Prepare,
-                    zero_platform_tokio::contract::Reason::Capacity,
-                    zero_platform_tokio::contract::Impact::Component,
-                )
-                .with_source(source)
-            })?;
+            .with_source(source));
+        }
         #[cfg(any(unix, windows))]
-        self.process
-            .install(zero_platform_tokio::owned_process::ProcessBudgetLimits {
-                max_jobs: runtime.effective_process_max_jobs(),
-                max_jobs_per_instance: runtime.effective_process_max_jobs_per_instance(),
-            })
-            .map_err(|source| {
-                zero_platform_tokio::contract::ChannelError::new(
-                    zero_platform_tokio::contract::Stage::Prepare,
-                    zero_platform_tokio::contract::Reason::Capacity,
-                    zero_platform_tokio::contract::Impact::Component,
-                )
-                .with_source(source)
-            })?;
-        self.carrier
-            .install_buffer_limits_after_retirement(buffers)
-            .map_err(prepare_error)?;
-        self.packet
-            .install_all_original_limits(
-                packet_limits[0],
-                packet_limits[1],
-                packet_limits[2],
-                metadata_limit,
-                rings,
+        if let Err(source) = self.process.install(target_process) {
+            let _ = self.carrier.install_after_retirement(prev_carrier);
+            let _ = self.carrier.install_preparation_limits_after_retirement(
+                prev_prep.max_jobs,
+                prev_prep.max_requests,
+            );
+            let _ = self.component_tasks.install_limit(prev_tasks);
+            return Err(zero_platform_tokio::contract::ChannelError::new(
+                zero_platform_tokio::contract::Stage::Prepare,
+                zero_platform_tokio::contract::Reason::Capacity,
+                zero_platform_tokio::contract::Impact::Component,
             )
-            .map_err(|source| prepare_error(std::io::Error::other(source)))?;
+            .with_source(source));
+        }
+        if let Err(source) = self.carrier.install_buffer_limits_after_retirement(buffers) {
+            #[cfg(any(unix, windows))]
+            let _ = self.process.install(prev_process);
+            let _ = self.carrier.install_after_retirement(prev_carrier);
+            let _ = self.carrier.install_preparation_limits_after_retirement(
+                prev_prep.max_jobs,
+                prev_prep.max_requests,
+            );
+            let _ = self.component_tasks.install_limit(prev_tasks);
+            return Err(prepare_error(source));
+        }
+        if let Err(source) = self.packet.install_all_original_limits(
+            packet_limits[0],
+            packet_limits[1],
+            packet_limits[2],
+            metadata_limit,
+            rings,
+        ) {
+            let _ = self
+                .carrier
+                .install_buffer_limits_after_retirement(prev_buffers);
+            #[cfg(any(unix, windows))]
+            let _ = self.process.install(prev_process);
+            let _ = self.carrier.install_after_retirement(prev_carrier);
+            let _ = self.carrier.install_preparation_limits_after_retirement(
+                prev_prep.max_jobs,
+                prev_prep.max_requests,
+            );
+            let _ = self.component_tasks.install_limit(prev_tasks);
+            return Err(prepare_error(std::io::Error::other(source)));
+        }
         #[cfg(not(any(unix, windows)))]
         let _ = runtime;
         Ok(())

@@ -57,6 +57,7 @@ fn implicit_node_resolution_checks_default_fallback_and_every_dispatch_destinati
             values: vec!["actual.test".into()],
         },
         server: "query".into(),
+        rcode: None,
     }];
     assert!(validate_node_config(Some(&config)).is_err());
     config

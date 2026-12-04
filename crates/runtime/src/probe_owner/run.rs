@@ -79,7 +79,11 @@ impl ProbeOwner {
             let deferred = self.wake.enter();
             let callbacks = registrar.defer_callbacks();
             let mut entries = lock(&self.entries);
-            if self.stopping.load(Ordering::Acquire) || entries.len() >= limit.get() {
+            let effective_limit = match self.pending_limit.load(Ordering::Acquire) {
+                0 => limit.get(),
+                pending => limit.get().min(pending),
+            };
+            if self.stopping.load(Ordering::Acquire) || entries.len() >= effective_limit {
                 return Err(failure(Reason::Capacity));
             }
             let running = call.clone();

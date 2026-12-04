@@ -36,6 +36,11 @@ impl ProxyHandle {
             .configuration_source()
             .prepare_quota_memory(&component_config.runtime)
             .map_err(|error| error.to_string())?;
+        let probe_budget = self
+            .proxy
+            .host
+            .prepare_probe_candidate(&component_config)
+            .map_err(|error| error.to_string())?;
         if let Some(quota) = &quota {
             quota.seal().map_err(|error| error.to_string())?;
         }
@@ -88,6 +93,7 @@ impl ProxyHandle {
                     self.proxy.engine.commit_config_change();
                     Ok(())
                 })?;
+            probe_budget.commit();
             self.proxy
                 .inbound_owners
                 .finish_recovery_transition(&component_config);

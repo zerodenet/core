@@ -5,7 +5,7 @@ use zero_config::{InboundConfig, RuntimeConfig};
 fn inbound_work_defaults(input: &InboundConfig) -> Option<(usize, usize, Option<usize>)> {
     use zero_config::InboundProtocolConfig as I;
     Some(match &input.protocol {
-        I::HttpConnect => (1, 0, None),
+        I::Direct { .. } | I::HttpConnect => (1, 0, None),
         I::Socks5 { .. } | I::Mixed { .. } => (2, 2, None),
         I::Shadowsocks { .. } => (1, 0, None),
         I::Mieru { .. } => (514, 257, Some(256)),

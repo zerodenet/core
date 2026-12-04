@@ -19,5 +19,6 @@ pub use original_budgets::HostOriginalBudgets;
 
 mod probe_owner;
 pub use probe_owner::{
-    reserve_probe, ProbeAdmission, ProbeCall, ProbeOwnershipFailure, MAX_PROBE_OPERATIONS,
+    reserve_probe, ProbeAdmission, ProbeBudgetCandidate, ProbeCall, ProbeOwnershipFailure,
+    MAX_PROBE_OPERATIONS,
 };
