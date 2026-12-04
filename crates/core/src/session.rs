@@ -140,11 +140,11 @@ pub struct Session {
     pub source_port: Option<u16>,
     /// Local endpoint of the original inbound, when supplied by its carrier.
     pub inbound_local: Option<(Address, u16)>,
-    /// Local process ID that initiated this connection (Linux only).
+    /// Local process ID that initiated this connection, if resolved.
     pub process_id: Option<u32>,
-    /// Local process name (Linux only).
+    /// Local process name, if resolved.
     pub process_name: Option<String>,
-    /// Local process executable path (Linux only).
+    /// Local process executable path, if resolved.
     pub process_path: Option<String>,
 }
 

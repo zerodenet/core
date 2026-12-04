@@ -5,7 +5,8 @@ use std::net::IpAddr;
 use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID,
-    MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, MIB_UDP6ROW_OWNER_PID, MIB_UDP6TABLE_OWNER_PID,
+    MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, MIB_TCP_STATE_CLOSED, MIB_TCP_STATE_DELETE_TCB,
+    MIB_TCP_STATE_LISTEN, MIB_TCP_STATE_TIME_WAIT, MIB_UDP6ROW_OWNER_PID, MIB_UDP6TABLE_OWNER_PID,
     MIB_UDPROW_OWNER_PID, MIB_UDPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
 };
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
@@ -30,13 +31,31 @@ pub(super) fn lookup(
             find_ipv4_owner(ip.octets(), source.port(), limit)?
         }
         (LocalProcessTransport::Tcp, IpAddr::V6(ip)) => {
-            find_ipv6_owner(ip.octets(), source.port(), limit)?
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                match find_ipv4_owner(v4.octets(), source.port(), limit)? {
+                    Some(pid) => Some(pid),
+                    None => find_ipv6_owner(ip.octets(), source.port(), limit)?,
+                }
+            } else {
+                find_ipv6_owner(ip.octets(), source.port(), limit)?
+            }
         }
         (LocalProcessTransport::Udp, IpAddr::V4(ip)) => {
-            find_ipv4_udp_owner(ip.octets(), source.port(), limit)?
+            match find_ipv4_udp_owner(ip.octets(), source.port(), limit)? {
+                Some(pid) => Some(pid),
+                // Dual-stack Windows UDP sockets bound to `[::]:port` live in the AF_INET6 table.
+                None => find_ipv6_udp_owner([0; 16], source.port(), limit)?,
+            }
         }
         (LocalProcessTransport::Udp, IpAddr::V6(ip)) => {
-            find_ipv6_udp_owner(ip.octets(), source.port(), limit)?
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                match find_ipv4_udp_owner(v4.octets(), source.port(), limit)? {
+                    Some(pid) => Some(pid),
+                    None => find_ipv6_udp_owner(ip.octets(), source.port(), limit)?,
+                }
+            } else {
+                find_ipv6_udp_owner(ip.octets(), source.port(), limit)?
+            }
         }
     };
     let Some(pid) = pid else {
@@ -150,16 +169,19 @@ fn find_ipv4_owner(
             count,
         )
     };
-    Ok(rows
-        .iter()
-        .find(|row| {
-            row.dwLocalAddr.to_ne_bytes() == address && decode_port(row.dwLocalPort) == port
-        })
-        .or_else(|| {
-            rows.iter()
-                .find(|row| row.dwLocalAddr == 0 && decode_port(row.dwLocalPort) == port)
-        })
-        .map(|row| row.dwOwningPid))
+    Ok(select_tcp_pid(rows.iter().filter_map(|row| {
+        if row.dwOwningPid == 0 || decode_port(row.dwLocalPort) != port {
+            return None;
+        }
+        let exact = if row.dwLocalAddr.to_ne_bytes() == address {
+            true
+        } else if row.dwLocalAddr == 0 {
+            false
+        } else {
+            return None;
+        };
+        Some((exact, row.dwState, row.dwOwningPid))
+    })))
 }
 fn find_ipv6_owner(
     address: [u8; 16],
@@ -186,14 +208,44 @@ fn find_ipv6_owner(
             count,
         )
     };
-    Ok(rows
-        .iter()
-        .find(|row| row.ucLocalAddr == address && decode_port(row.dwLocalPort) == port)
-        .or_else(|| {
-            rows.iter()
-                .find(|row| row.ucLocalAddr == [0; 16] && decode_port(row.dwLocalPort) == port)
-        })
-        .map(|row| row.dwOwningPid))
+    Ok(select_tcp_pid(rows.iter().filter_map(|row| {
+        if row.dwOwningPid == 0 || decode_port(row.dwLocalPort) != port {
+            return None;
+        }
+        let exact = if row.ucLocalAddr == address {
+            true
+        } else if row.ucLocalAddr == [0; 16] {
+            false
+        } else {
+            return None;
+        };
+        Some((exact, row.dwState, row.dwOwningPid))
+    })))
+}
+fn select_tcp_pid(candidates: impl Iterator<Item = (bool, u32, u32)>) -> Option<u32> {
+    let mut best: Option<(u8, u32)> = None;
+    for (exact, state, pid) in candidates {
+        if matches!(
+            state as i32,
+            MIB_TCP_STATE_CLOSED | MIB_TCP_STATE_TIME_WAIT | MIB_TCP_STATE_DELETE_TCB
+        ) {
+            continue;
+        }
+        let is_listen = state as i32 == MIB_TCP_STATE_LISTEN;
+        let rank = match (exact, is_listen) {
+            (true, false) => 4,
+            (false, false) => 3,
+            (true, true) => 2,
+            (false, true) => 1,
+        };
+        if best.is_none_or(|(best_rank, _)| rank > best_rank) {
+            best = Some((rank, pid));
+            if rank == 4 {
+                break;
+            }
+        }
+    }
+    best.map(|(_, pid)| pid)
 }
 fn find_ipv4_udp_owner(
     address: [u8; 4],
@@ -223,11 +275,14 @@ fn find_ipv4_udp_owner(
     Ok(rows
         .iter()
         .find(|row| {
-            row.dwLocalAddr.to_ne_bytes() == address && decode_port(row.dwLocalPort) == port
+            row.dwOwningPid != 0
+                && row.dwLocalAddr.to_ne_bytes() == address
+                && decode_port(row.dwLocalPort) == port
         })
         .or_else(|| {
-            rows.iter()
-                .find(|row| row.dwLocalAddr == 0 && decode_port(row.dwLocalPort) == port)
+            rows.iter().find(|row| {
+                row.dwOwningPid != 0 && row.dwLocalAddr == 0 && decode_port(row.dwLocalPort) == port
+            })
         })
         .map(|row| row.dwOwningPid))
 }
@@ -258,10 +313,17 @@ fn find_ipv6_udp_owner(
     };
     Ok(rows
         .iter()
-        .find(|row| row.ucLocalAddr == address && decode_port(row.dwLocalPort) == port)
+        .find(|row| {
+            row.dwOwningPid != 0
+                && row.ucLocalAddr == address
+                && decode_port(row.dwLocalPort) == port
+        })
         .or_else(|| {
-            rows.iter()
-                .find(|row| row.ucLocalAddr == [0; 16] && decode_port(row.dwLocalPort) == port)
+            rows.iter().find(|row| {
+                row.dwOwningPid != 0
+                    && row.ucLocalAddr == [0; 16]
+                    && decode_port(row.dwLocalPort) == port
+            })
         })
         .map(|row| row.dwOwningPid))
 }

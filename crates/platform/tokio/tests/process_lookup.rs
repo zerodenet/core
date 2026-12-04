@@ -163,3 +163,48 @@ fn proc_net_matcher_skips_time_wait_zero_inodes_and_prefers_exact_ip_over_wildca
         Some((true, 482910))
     );
 }
+
+#[tokio::test]
+#[cfg(windows)]
+async fn resolves_ipv4_mapped_ipv6_tcp_and_dual_stack_udp_sources_on_windows() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind IPv4 listener");
+    let client = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .expect("connect IPv4 client");
+    let (_accepted, _) = listener.accept().await.expect("accept IPv4 client");
+    let v4_source = client.local_addr().unwrap();
+    let std::net::IpAddr::V4(v4_ip) = v4_source.ip() else {
+        unreachable!("IPv4 socket");
+    };
+    let mapped_source = std::net::SocketAddr::new(
+        std::net::IpAddr::V6(v4_ip.to_ipv6_mapped()),
+        v4_source.port(),
+    );
+
+    let mut caller = LookupCaller::new().await;
+    let process = wait_for_tcp_process(&mut caller, mapped_source)
+        .await
+        .expect("IPv4-mapped IPv6 TCP source must resolve to owning process on Windows");
+    assert_eq!(process.pid, std::process::id());
+    assert!(process.name.as_deref().is_some_and(|name| !name.is_empty()));
+
+    // Dual-stack `[::]:0` UDP socket observed with an IPv4 source address (e.g. TUN/loopback).
+    let dual_udp = tokio::net::UdpSocket::bind("[::]:0")
+        .await
+        .expect("bind IPv6 wildcard UDP");
+    let v4_udp_source = std::net::SocketAddr::new(
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        dual_udp.local_addr().unwrap().port(),
+    );
+    let udp_process = caller
+        .lookup(
+            v4_udp_source,
+            zero_platform_tokio::LocalProcessTransport::Udp,
+        )
+        .await
+        .expect("IPv4 UDP lookup must resolve dual-stack [::] socket on Windows");
+    assert_eq!(udp_process.pid, std::process::id());
+    caller.finish().await;
+}
