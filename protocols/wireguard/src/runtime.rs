@@ -16,14 +16,16 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use zero_traits::PacketBuffer;
 use zeroize::Zeroizing;
 
-use crate::validation::ValidatedOutbound;
+use crate::validation::{Key, ValidatedOutbound};
 
 mod buffer;
+mod dynamic;
 mod inbound;
 mod profile;
 mod timer;
 use buffer::owned_packet;
 
+pub use dynamic::{DynamicDevice, DynamicDispatch};
 pub use inbound::{InboundDevice, InboundDispatch, PeerSourceObservation, PreparedInbound};
 pub use profile::{PreparedOutbound, PreparedPeer};
 
@@ -104,6 +106,55 @@ impl UnknownSourceHandshakeLimiter {
     }
 }
 
+/// Shared local WireGuard device identity, receiver-index allocator, and
+/// handshake rate limiter shared across peers on the same local key.
+pub struct DeviceIdentity {
+    static_private: StaticSecret,
+    static_public: PublicKey,
+    index_table: IndexTable,
+    rate_limiter: Arc<RateLimiter>,
+}
+
+impl DeviceIdentity {
+    pub fn new(private_key: &Key) -> Self {
+        let private_bytes = Zeroizing::new(*private_key.as_bytes());
+        let static_private = StaticSecret::from(*private_bytes);
+        let static_public = PublicKey::from(&static_private);
+        let index_table = IndexTable::from_os_rng();
+        let rate_limiter = Arc::new(RateLimiter::new(&static_public, 100));
+        Self {
+            static_private,
+            static_public,
+            index_table,
+            rate_limiter,
+        }
+    }
+
+    pub fn public_key(&self) -> [u8; 32] {
+        *self.static_public.as_bytes()
+    }
+
+    pub(crate) fn static_private(&self) -> &StaticSecret {
+        &self.static_private
+    }
+
+    pub(crate) fn static_public(&self) -> &PublicKey {
+        &self.static_public
+    }
+
+    pub(crate) fn rate_limiter(&self) -> &Arc<RateLimiter> {
+        &self.rate_limiter
+    }
+}
+
+/// Runtime parameters for constructing or updating a single WireGuard peer.
+#[derive(Debug, Clone, Copy)]
+pub struct PeerConfig<'a> {
+    pub public_key: &'a Key,
+    pub pre_shared_key: Option<&'a Key>,
+    pub keepalive_secs: u16,
+}
+
 /// One authenticated WireGuard peer. The caller owns UDP I/O and periodic ticks.
 /// No Tokio socket, task, endpoint, or private configuration string is retained.
 pub struct PeerTunnel {
@@ -116,6 +167,31 @@ pub struct PeerTunnel {
 }
 
 impl PeerTunnel {
+    pub fn new(
+        identity: &DeviceIdentity,
+        mtu: u16,
+        peer: PeerConfig<'_>,
+    ) -> Result<Self, TunnelError> {
+        let private_key = Key::from_bytes(identity.static_private.to_bytes());
+        Self::from_keys(
+            &private_key,
+            mtu,
+            peer.public_key,
+            peer.pre_shared_key,
+            peer.keepalive_secs,
+            None,
+            Some((
+                identity.index_table.clone(),
+                Arc::clone(&identity.rate_limiter),
+            )),
+        )
+    }
+
+    pub fn set_persistent_keepalive(&mut self, keepalive_secs: u16) {
+        let keepalive = (keepalive_secs != 0).then_some(keepalive_secs);
+        self.engine.set_persistent_keepalive(keepalive);
+    }
+
     fn set_mtu(&mut self, mtu: u16) {
         self.mtu = usize::from(mtu);
     }
