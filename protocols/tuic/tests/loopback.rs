@@ -944,3 +944,153 @@ async fn loopback_pre_auth_connect_succeeds_after_authenticate_arrives() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn loopback_true_zero_rtt_tcp_connect_and_echo() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let server =
+            ServerHarness::start(TuicInboundSettings::default().with_zero_rtt_handshake(true))
+                .await;
+
+        let mut opts = TuicOutboundOptionsRef::new(TEST_UUID, TEST_PASS);
+        opts.udp_relay_mode = UdpRelayMode::Native;
+        opts.congestion_control = CongestionControl::Bbr;
+        opts.server_name = Some("localhost");
+        opts.zero_rtt_handshake = true;
+        opts.insecure = false;
+        let profile = Profile::new(
+            "tuic-out-0rtt",
+            "127.0.0.1",
+            server.addr.port(),
+            opts,
+            test_binding(),
+            hash_identity(b"test-tuic-out-0rtt"),
+        )
+        .unwrap()
+        .with_ca_cert_path(Some(&server._cert.cert_path));
+
+        let client = ClientEndpoint::start(&profile, Some(&server._cert.cert_pem)).await;
+        let dest =
+            zero_core::request::Destination::new(Address::Domain("zero-rtt.test".into()), 443);
+
+        // 1st connection: no cached session ticket yet -> falls back cleanly to 1-RTT
+        // and receives TLS 1.3 NewSessionTicket(s) with max_early_data_size = u32::MAX.
+        let (conn1, z1) = client
+            .handle
+            .connect_0rtt(server.addr, profile.server_name())
+            .await
+            .unwrap();
+        assert!(z1.is_none(), "1st connection without ticket must use 1-RTT");
+        let mut pending1 = TuicPendingSession::prepare_with_zero_rtt(
+            conn1,
+            z1,
+            &profile,
+            n(64),
+            n(4 * 1024 * 1024),
+        );
+        pending1
+            .authenticate(&profile, &client.registrar())
+            .await
+            .unwrap();
+        let (session1, _witness1) = pending1.finalize(None, None);
+        assert_eq!(session1.wait_zero_rtt_accepted().await, None);
+
+        let mut s1 = session1.open_stream(&dest, None, None).await.unwrap();
+        s1.write_all(b"first-1rtt-echo").await.unwrap();
+        s1.shutdown().await.unwrap();
+        let mut out1 = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), s1.read_to_end(&mut out1))
+            .await
+            .expect("s1 read_to_end timed out")
+            .unwrap();
+        assert_eq!(out1, b"first-1rtt-echo");
+        drop(s1);
+
+        // Allow post-handshake NewSessionTicket delivery to populate ClientSessionStore.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        session1.stop();
+        drop(session1);
+
+        // 2nd connection on the same ClientConfig: true 0-RTT via into_0rtt() -> Ok.
+        let (conn2, z2) = tokio::time::timeout(
+            Duration::from_secs(3),
+            client
+                .handle
+                .connect_0rtt(server.addr, profile.server_name()),
+        )
+        .await
+        .expect("connect_0rtt 2 timed out")
+        .unwrap();
+        assert!(
+            z2.is_some(),
+            "2nd connection with cached ticket must establish via true 0-RTT"
+        );
+        let mut pending2 = TuicPendingSession::prepare_with_zero_rtt(
+            conn2,
+            z2,
+            &profile,
+            n(64),
+            n(4 * 1024 * 1024),
+        );
+        // Returns immediately in 0-RTT while Authenticate runs in the driver after 1-RTT.
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            pending2.authenticate(&profile, &client.registrar()),
+        )
+        .await
+        .expect("authenticate 2 timed out")
+        .unwrap();
+        let (session2, _witness2) = pending2.finalize(None, None);
+
+        // Send Connect + TCP payload immediately in 0-RTT!
+        let mut s2 = tokio::time::timeout(
+            Duration::from_secs(3),
+            session2.open_stream(&dest, None, None),
+        )
+        .await
+        .expect("s2 open_stream timed out")
+        .unwrap();
+        s2.write_all(b"hello-true-0rtt-payload").await.unwrap();
+        s2.shutdown().await.unwrap();
+        let mut out2 = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), s2.read_to_end(&mut out2))
+            .await
+            .expect("s2 read_to_end timed out")
+            .unwrap();
+        assert_eq!(out2, b"hello-true-0rtt-payload");
+        drop(s2);
+
+        // Verify the server genuinely accepted 0-RTT early data.
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), session2.wait_zero_rtt_accepted())
+                .await
+                .expect("wait_zero_rtt_accepted timed out"),
+            Some(true),
+            "server must accept 0-RTT early data"
+        );
+
+        // Subsequent post-1-RTT stream on the same session also works cleanly.
+        let mut s3 = session2.open_stream(&dest, None, None).await.unwrap();
+        s3.write_all(b"post-0rtt-stream").await.unwrap();
+        s3.shutdown().await.unwrap();
+        let mut out3 = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), s3.read_to_end(&mut out3))
+            .await
+            .expect("s3 read_to_end timed out")
+            .unwrap();
+        assert_eq!(out3, b"post-0rtt-stream");
+        drop(s3);
+
+        session2.stop();
+        drop(session2);
+        tokio::time::timeout(Duration::from_secs(5), client.shutdown())
+            .await
+            .expect("client shutdown timed out");
+        let exited = tokio::time::timeout(Duration::from_secs(5), server.shutdown())
+            .await
+            .expect("server shutdown timed out");
+        assert!(exited >= 1, "server tasks exited cleanly");
+    })
+    .await
+    .unwrap();
+}

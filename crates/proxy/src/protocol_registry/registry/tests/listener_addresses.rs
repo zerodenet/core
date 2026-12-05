@@ -189,6 +189,14 @@ async fn registered_tcp_adapters_bind_ipv6_literals() {
         ) {
             continue;
         }
+        #[cfg(not(target_os = "linux"))]
+        if matches!(
+            protocol,
+            zero_config::InboundProtocolConfig::Tproxy { .. }
+                | zero_config::InboundProtocolConfig::Redirect
+        ) {
+            continue;
+        }
         for address in ["::1", "[::1]", "::", "[::]"] {
             let mut inbound = zero_config::InboundConfig {
                 tag: "tcp-ipv6".to_owned(),

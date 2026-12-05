@@ -113,6 +113,38 @@ pub(crate) fn compiled_registries_with_network(
             },
         )
         .expect("unique built-in Direct inbound component registration");
+    registry
+        .inbounds
+        .register_with_resources(
+            crate::adapters::transparent::TproxyAdapter.descriptor(),
+            crate::adapters::transparent::TproxyFactory,
+            |input, resources| {
+                let defaults = zero_config::RuntimeOptionsConfig::default();
+                let runtime = resources
+                    .candidate()
+                    .map(|candidate| &candidate.runtime)
+                    .unwrap_or(&defaults);
+                crate::adapters::transparent::tproxy_options_in_runtime(input, runtime)
+                    .map_err(Into::into)
+            },
+        )
+        .expect("unique built-in TPROXY inbound component registration");
+    registry
+        .inbounds
+        .register_with_resources(
+            crate::adapters::transparent::RedirectAdapter.descriptor(),
+            crate::adapters::transparent::RedirectFactory,
+            |input, resources| {
+                let defaults = zero_config::RuntimeOptionsConfig::default();
+                let runtime = resources
+                    .candidate()
+                    .map(|candidate| &candidate.runtime)
+                    .unwrap_or(&defaults);
+                crate::adapters::transparent::redirect_options_in_runtime(input, runtime)
+                    .map_err(Into::into)
+            },
+        )
+        .expect("unique built-in REDIRECT inbound component registration");
 
     let mut bundle = RegistrationBundle {
         registry,
@@ -150,6 +182,12 @@ pub(crate) fn compiled_registries_with_network(
     {
         bundle.registry.register_standard_protocol(direct_adapter);
     }
+    bundle
+        .registry
+        .register_standard_protocol(Arc::new(crate::adapters::transparent::TproxyAdapter));
+    bundle
+        .registry
+        .register_standard_protocol(Arc::new(crate::adapters::transparent::RedirectAdapter));
     // Every adapter must exist before the one actual Packet Root is injected.
     // The same network source contains only weak current services.
     bundle.devices.set_node_network(device_network.as_ref());

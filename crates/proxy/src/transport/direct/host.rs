@@ -22,23 +22,26 @@ impl DirectConnector {
         egress: &EgressInterfaceControl,
         trace: Option<&DialTrace>,
     ) -> Result<TokioSocket, RuntimeError> {
-        self.connect_host_using(
+        self.connect_host_using_with_delay(
             host,
             port,
             resolver,
             egress,
             trace,
+            Some(zero_platform_tokio::dial::DEFAULT_CONNECTION_ATTEMPT_DELAY),
             &super::super::direct_dial::candidate::LegacyCandidateOpener,
         )
         .await
     }
-    pub(crate) async fn connect_host_using<D: crate::transport::CandidateOpener>(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn connect_host_using_with_delay<D: crate::transport::CandidateOpener>(
         &self,
         host: &str,
         port: u16,
         resolver: &DnsSystem,
         egress: &EgressInterfaceControl,
         trace: Option<&DialTrace>,
+        candidate_delay: Option<std::time::Duration>,
         opener: &D,
     ) -> Result<D::Socket, RuntimeError> {
         if port == 0 {
@@ -70,10 +73,11 @@ impl DirectConnector {
             )
             .into());
         }
-        super::super::direct_dial::dial_tcp_candidates_using(
+        super::super::direct_dial::dial_tcp_candidates_with_delay(
             candidates,
             egress,
             &zero_traits::DialPolicy::default(),
+            candidate_delay,
             opener,
         )
         .await

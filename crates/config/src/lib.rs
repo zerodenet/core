@@ -29,10 +29,10 @@ pub use model::{
     RouteRuleConfig, RouteRuleSetConfig, RuleConditionConfig, RuleSetConfig, RuleSetFormatConfig,
     RuleSetSourceType, RuntimeConfig, RuntimeOptionsConfig, ShadowsocksUserConfig,
     Socks5UserConfig, SplitHttpConfig, SplitHttpDownloadConfig, SplitHttpRangeConfig,
-    SplitHttpXmuxConfig, TcpMaskConfig, TcpMaskItemConfig, TlsConfig, TrojanUserConfig,
-    TuicUserConfig, TunConfig, UdpHopConfig, UdpMaskConfig, UrlRewriteRule, VlessUserConfig,
-    VmessUserConfig, WebSocketConfig, WireguardInboundPeerConfig, WireguardPeerConfig,
-    WireguardSecret, DEFAULT_EVENT_LOG_CAPACITY, DEFAULT_LATENCY_TEST_URL,
+    SplitHttpXmuxConfig, TcpMaskConfig, TcpMaskItemConfig, TlsConfig, TransparentNetwork,
+    TrojanUserConfig, TuicUserConfig, TunConfig, UdpHopConfig, UdpMaskConfig, UrlRewriteRule,
+    VlessUserConfig, VmessUserConfig, WebSocketConfig, WireguardInboundPeerConfig,
+    WireguardPeerConfig, WireguardSecret, DEFAULT_EVENT_LOG_CAPACITY, DEFAULT_LATENCY_TEST_URL,
 };
 pub use model::{EndpointRoleBindingRef, UdpReceiveQueueConfig};
 pub use zero_api::CONFIG_SCHEMA_VERSION;

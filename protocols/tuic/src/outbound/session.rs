@@ -1,6 +1,6 @@
 //! Authenticated outbound TUIC v5 QUIC session and UDP association channel.
 
-use super::driver::{self, DriverConfig};
+use super::driver::{self, DeferredAuth, DeferredCreds, DriverConfig};
 use super::profile::Profile;
 use crate::fragment::{fragment_packet, AssembledPacket};
 use crate::validation::UdpRelayMode;
@@ -10,7 +10,7 @@ use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, watch, Notify};
 use tokio::time::Instant;
 use zero_core::request::Destination;
 use zero_core::Address;
@@ -22,7 +22,7 @@ use zero_platform_tokio::contract::{
     CancellationToken, ChannelError, DeliveryState, Impact, Reason, SendFailure, Stage,
 };
 use zero_platform_tokio::controlled_datagram::metadata_pool::MetadataPoolOrigin;
-use zero_transport::quic::owned::{OwnedBiStream, OwnedConnection};
+use zero_transport::quic::owned::{OwnedBiStream, OwnedConnection, OwnedZeroRttAccepted};
 
 const ASSOC_QUEUE_CAPACITY: usize = 64;
 
@@ -38,16 +38,23 @@ pub(super) struct SessionShared {
     assocs: Mutex<AssocTable>,
     pending_dissociates: Mutex<Vec<u16>>,
     pub(super) dissociate_notify: Notify,
+    zero_rtt_outcome: watch::Sender<Option<bool>>,
 }
 
 impl SessionShared {
     fn new() -> Self {
+        let (zero_rtt_outcome, _rx) = watch::channel(None);
         Self {
             session_weak: Mutex::new(None),
             assocs: Mutex::new(AssocTable::default()),
             pending_dissociates: Mutex::new(Vec::new()),
             dissociate_notify: Notify::new(),
+            zero_rtt_outcome,
         }
+    }
+
+    pub(super) fn record_zero_rtt(&self, accepted: bool) {
+        let _ = self.zero_rtt_outcome.send_replace(Some(accepted));
     }
 
     fn install_session(&self, weak: Weak<TuicSession>) {
@@ -106,6 +113,8 @@ impl SessionShared {
 /// Pending outbound TUIC v5 session installed in the pool before authentication completes.
 pub struct TuicPendingSession {
     connection: OwnedConnection,
+    zero_rtt: Option<OwnedZeroRttAccepted>,
+    zero_rtt_pending: bool,
     shared: Arc<SessionShared>,
     driver_cancel: CancellationToken,
     driver_witness: Option<TaskJoinWitness>,
@@ -124,8 +133,27 @@ impl TuicPendingSession {
         udp_sessions_limit: NonZeroUsize,
         udp_pending_bytes: NonZeroUsize,
     ) -> Self {
+        Self::prepare_with_zero_rtt(
+            connection,
+            None,
+            profile,
+            udp_sessions_limit,
+            udp_pending_bytes,
+        )
+    }
+
+    pub fn prepare_with_zero_rtt(
+        connection: OwnedConnection,
+        zero_rtt: Option<OwnedZeroRttAccepted>,
+        profile: &Profile,
+        udp_sessions_limit: NonZeroUsize,
+        udp_pending_bytes: NonZeroUsize,
+    ) -> Self {
+        let zero_rtt_pending = zero_rtt.is_some();
         Self {
             connection,
+            zero_rtt,
+            zero_rtt_pending,
             shared: Arc::new(SessionShared::new()),
             driver_cancel: CancellationToken::new(),
             driver_witness: None,
@@ -149,19 +177,39 @@ impl TuicPendingSession {
         self.attempted = true;
         self.driver_cancel = tasks.cancellation().child_token();
 
-        let uuid = profile.uuid();
-        let mut token = [0u8; 32];
-        self.connection
-            .export_keying_material(&mut token, &uuid, profile.password().as_bytes())?;
+        let deferred_auth = match self.zero_rtt.take() {
+            Some(accepted) => {
+                // True 0-RTT connection: rustls export_keying_material requires 1-RTT
+                // completion, so defer Authenticate into the tracked session driver task
+                // while allowing 0-RTT Connect/Packet streams immediately.
+                Some(DeferredAuth {
+                    accepted,
+                    creds: DeferredCreds {
+                        uuid: profile.uuid(),
+                        password: profile.password().as_bytes().to_vec(),
+                    },
+                })
+            }
+            None => {
+                let uuid = profile.uuid();
+                let mut token = [0u8; 32];
+                self.connection.export_keying_material(
+                    &mut token,
+                    &uuid,
+                    profile.password().as_bytes(),
+                )?;
 
-        let frame = encode_authenticate(uuid, token);
-        let mut uni = self.connection.open_uni().await?;
-        uni.write_all(&frame)
-            .await
-            .map_err(|source| error(Stage::Handshake, Reason::Io).with_source(source))?;
-        uni.finish()
-            .map_err(|source| error(Stage::Handshake, Reason::Io).with_source(source))?;
-        drop(uni);
+                let frame = encode_authenticate(uuid, token);
+                let mut uni = self.connection.open_uni().await?;
+                uni.write_all(&frame)
+                    .await
+                    .map_err(|source| error(Stage::Handshake, Reason::Io).with_source(source))?;
+                uni.finish()
+                    .map_err(|source| error(Stage::Handshake, Reason::Io).with_source(source))?;
+                drop(uni);
+                None
+            }
+        };
 
         let driver_conn = self.connection.try_clone()?;
         let shared = self.shared.clone();
@@ -177,7 +225,7 @@ impl TuicPendingSession {
         let (_, witness) = tasks
             .spawn_tracked(
                 TaskClass::Auxiliary,
-                driver::run(driver_conn, shared, cancel, cfg),
+                driver::run(driver_conn, shared, cancel, cfg, deferred_auth),
             )
             .map_err(|source| error(Stage::Prepare, Reason::Capacity).with_source(source))?;
 
@@ -203,6 +251,7 @@ impl TuicPendingSession {
             max_udp_relay_packet_size: self.max_udp_relay_packet_size,
             udp_sessions_limit: self.udp_sessions_limit,
             authenticated: self.authenticated,
+            zero_rtt_pending: self.zero_rtt_pending,
         });
         session.shared.install_session(Arc::downgrade(&session));
         (session, witness)
@@ -230,6 +279,7 @@ pub struct TuicSession {
     max_udp_relay_packet_size: usize,
     udp_sessions_limit: NonZeroUsize,
     authenticated: bool,
+    zero_rtt_pending: bool,
 }
 
 impl TuicSession {
@@ -237,6 +287,28 @@ impl TuicSession {
         self.authenticated
             && !self.driver_cancel.is_cancelled()
             && self.connection.close_reason().is_none()
+    }
+
+    /// Wait for the 0-RTT acceptance outcome on a 0-RTT session (`None` for 1-RTT sessions).
+    pub async fn wait_zero_rtt_accepted(&self) -> Option<bool> {
+        if !self.zero_rtt_pending {
+            return None;
+        }
+        let mut rx = self.shared.zero_rtt_outcome.subscribe();
+        loop {
+            if let Some(accepted) = *rx.borrow_and_update() {
+                return Some(accepted);
+            }
+            tokio::select! {
+                biased;
+                _ = self.driver_cancel.cancelled() => return *rx.borrow(),
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        return *rx.borrow();
+                    }
+                }
+            }
+        }
     }
 
     pub fn native_origin(&self) -> Option<MetadataPoolOrigin> {

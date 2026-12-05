@@ -117,6 +117,9 @@ impl HostResources {
                 ResourceDeclaration::TcpListener {
                     accepted: Some(_),
                     ..
+                } | ResourceDeclaration::TransparentTcpListener {
+                    accepted: Some(_),
+                    ..
                 }
             ) {
                 continue;

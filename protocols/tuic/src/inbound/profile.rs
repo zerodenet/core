@@ -151,6 +151,11 @@ impl Default for TuicInboundSettings {
 }
 
 impl TuicInboundSettings {
+    pub fn with_zero_rtt_handshake(mut self, enabled: bool) -> Self {
+        self.zero_rtt_handshake = enabled;
+        self
+    }
+
     pub fn validate(&self) -> Result<(), &'static str> {
         validate_auth_timeout(
             self.auth_timeout
@@ -436,7 +441,8 @@ impl TuicInboundBindPlan {
             self.settings.send_window,
             self.settings.stream_receive_window,
         )?;
-        let server = material.quic_config(transport)?;
+        let server =
+            material.quic_config_with_zero_rtt(transport, self.settings.zero_rtt_handshake)?;
         Ok((server, material))
     }
 }

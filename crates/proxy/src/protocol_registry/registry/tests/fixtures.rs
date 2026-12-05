@@ -12,6 +12,8 @@ pub(super) fn inbound_protocol_name(config: &InboundProtocolConfig) -> &'static 
         InboundProtocolConfig::Trojan { .. } => "trojan",
         InboundProtocolConfig::Vmess { .. } => "vmess",
         InboundProtocolConfig::Direct { .. } => "direct",
+        InboundProtocolConfig::Tproxy { .. } => "tproxy",
+        InboundProtocolConfig::Redirect => "redirect",
         InboundProtocolConfig::Mieru { .. } => "mieru",
         InboundProtocolConfig::Wireguard { .. } => "wireguard",
         InboundProtocolConfig::Anytls { .. } => "anytls",
@@ -33,10 +35,16 @@ pub(super) fn outbound_leaf_name(
 }
 
 pub(super) fn compiled_in_inbound_configs() -> Vec<InboundProtocolConfig> {
-    let mut configs = vec![InboundProtocolConfig::Direct {
-        target: None,
-        port: None,
-    }];
+    let mut configs = vec![
+        InboundProtocolConfig::Direct {
+            target: None,
+            port: None,
+        },
+        InboundProtocolConfig::Tproxy {
+            network: Default::default(),
+        },
+        InboundProtocolConfig::Redirect,
+    ];
 
     #[cfg(feature = "socks5")]
     configs.push(InboundProtocolConfig::Socks5 { users: Vec::new() });

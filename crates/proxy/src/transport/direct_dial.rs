@@ -28,7 +28,7 @@ impl DirectCandidate {
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use zero_platform_tokio::{EgressInterfaceControl, EgressSelection, TokioSocket};
 
-const CANDIDATE_DELAY: Duration = Duration::from_millis(250);
+const CANDIDATE_DELAY: Duration = zero_platform_tokio::dial::DEFAULT_CONNECTION_ATTEMPT_DELAY;
 #[cfg(test)]
 pub(super) const CANDIDATE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const MAX_RECORDED_CONNECTION_ATTEMPTS: usize = 16;
@@ -495,39 +495,6 @@ fn io_error_kind_name(kind: io::ErrorKind) -> &'static str {
 /// eligible after one connection-attempt delay. Duplicate answers are removed
 /// so a DNS response cannot waste the bounded dial window on repeated peers.
 pub(super) fn interleave_address_families(candidates: Vec<SocketAddr>) -> Vec<SocketAddr> {
-    let Some(first) = candidates.first() else {
-        return candidates;
-    };
-    let first_is_ipv6 = first.is_ipv6();
-    let mut ipv4 = Vec::new();
-    let mut ipv6 = Vec::new();
-    for candidate in candidates {
-        let family = if candidate.is_ipv6() {
-            &mut ipv6
-        } else {
-            &mut ipv4
-        };
-        if !family.contains(&candidate) {
-            family.push(candidate);
-        }
-    }
-    let (preferred, alternate) = if first_is_ipv6 {
-        (ipv6, ipv4)
-    } else {
-        (ipv4, ipv6)
-    };
-
-    let mut ordered = Vec::with_capacity(preferred.len() + alternate.len());
-    let mut preferred = preferred.into_iter();
-    let mut alternate = alternate.into_iter();
-    loop {
-        match (preferred.next(), alternate.next()) {
-            (None, None) => break,
-            (preferred, alternate) => {
-                ordered.extend(preferred);
-                ordered.extend(alternate);
-            }
-        }
-    }
-    ordered
+    let prefer_ipv6 = candidates.first().is_some_and(SocketAddr::is_ipv6);
+    zero_platform_tokio::dial::sort_candidates_rfc8305(candidates, prefer_ipv6)
 }

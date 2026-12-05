@@ -49,6 +49,15 @@ impl PendingStream {
             )
         })
     }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn zero_copy_tcp_handle(
+        &self,
+    ) -> Option<zero_platform_tokio::splice::SpliceTcpHandle> {
+        self.io
+            .as_ref()
+            .and_then(crate::transport::extract_box_stream_splice_handle)
+    }
 }
 impl AsyncRead for PendingStream {
     fn poll_read(
@@ -86,5 +95,13 @@ impl InboundProtocol for Protocol {
     }
     async fn send_upstream_failure(&self, client: &mut PendingStream) -> Result<(), EngineError> {
         client.respond(ReplyOutcome::UpstreamFailed).await
+    }
+
+    #[cfg(target_os = "linux")]
+    fn client_zero_copy_tcp_handle(
+        &self,
+        client: &PendingStream,
+    ) -> Option<zero_platform_tokio::splice::SpliceTcpHandle> {
+        client.zero_copy_tcp_handle()
     }
 }

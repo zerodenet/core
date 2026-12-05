@@ -72,6 +72,14 @@ impl PendingTcpConnect {
                 }
             })?;
         }
+        super::apply_routing_mark(&socket2::SockRef::from(&socket), dial.routing_mark).map_err(
+            |error| TcpConnectError {
+                stage: "configure_mark",
+                interface_bound: dial.interface.is_some(),
+                local_addr: socket.local_addr().ok(),
+                error,
+            },
+        )?;
         // SAFETY: IntoRawFd relinquishes the one socket. The std wrapper takes
         // that exact ownership once; there is no clone, dup, or connect await.
         #[cfg(unix)]

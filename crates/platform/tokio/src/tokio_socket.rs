@@ -48,6 +48,25 @@ impl Storage {
             Self::Accepted(io) => io.peer_addr(),
         }
     }
+    pub(crate) fn original_dst(&self) -> io::Result<SocketAddr> {
+        match self {
+            Self::Native(socket) => {
+                let local = socket.local_addr()?;
+                crate::dial::transparent::original_dst_from_sockref(
+                    &socket2::SockRef::from(socket),
+                    local,
+                )
+            }
+            Self::Accepted(io) => io.original_dst(),
+        }
+    }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn zero_copy_tcp_handle(&self) -> Option<crate::splice::SpliceTcpHandle> {
+        match self {
+            Self::Native(_) => None,
+            Self::Accepted(io) => io.zero_copy_tcp_handle(),
+        }
+    }
     pub(crate) async fn peek(&self, bytes: &mut [u8]) -> io::Result<usize> {
         match self {
             Self::Native(socket) => socket.peek(bytes).await,

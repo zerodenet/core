@@ -25,6 +25,24 @@ pub(crate) struct FileMaterial {
     pub(crate) ocsp: Option<Vec<u8>>,
 }
 const DEFAULT_FILE_BYTES: usize = 16 * 1024 * 1024;
+#[cfg(feature = "quic")]
+#[derive(Debug)]
+struct DisabledTicketer;
+#[cfg(feature = "quic")]
+impl rustls::server::ProducesTickets for DisabledTicketer {
+    fn enabled(&self) -> bool {
+        false
+    }
+    fn lifetime(&self) -> u32 {
+        0
+    }
+    fn encrypt(&self, _plain: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+    fn decrypt(&self, _cipher: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+}
 enum Backend {
     Rustls {
         certificates: super::refresh::Certificates,
@@ -144,11 +162,34 @@ impl PreparedServer {
         &self,
         transport: quinn::TransportConfig,
     ) -> io::Result<quinn::ServerConfig> {
+        self.quic_config_with_zero_rtt(transport, false)
+    }
+    #[cfg(feature = "quic")]
+    pub fn quic_config_with_zero_rtt(
+        &self,
+        transport: quinn::TransportConfig,
+        zero_rtt: bool,
+    ) -> io::Result<quinn::ServerConfig> {
         let crypto: Arc<dyn quinn_proto::crypto::ServerConfig> = match &self.backend {
-            Backend::Rustls { config, .. } => Arc::new(
-                quinn::crypto::rustls::QuicServerConfig::try_from((**config).clone())
-                    .map_err(io::Error::other)?,
-            ),
+            Backend::Rustls { config, .. } => {
+                let mut cfg = (**config).clone();
+                if zero_rtt {
+                    cfg.max_early_data_size = u32::MAX;
+                    cfg.send_tls13_tickets = cfg.send_tls13_tickets.max(2);
+                    if !cfg.session_storage.can_cache() {
+                        cfg.session_storage = rustls::server::ServerSessionMemoryCache::new(256);
+                    }
+                    // TLS 1.3 0-RTT requires stateful resumption in rustls (RFC 8446 section 8.1);
+                    // stateless ticket encryption disables max_early_data_size in NewSessionTicket.
+                    if cfg.ticketer.enabled() {
+                        cfg.ticketer = Arc::new(DisabledTicketer);
+                    }
+                }
+                Arc::new(
+                    quinn::crypto::rustls::QuicServerConfig::try_from(cfg)
+                        .map_err(io::Error::other)?,
+                )
+            }
             Backend::OpenSsl(context) => Arc::new(openssl::quic::OpenSslQuicServerConfig::new(
                 Arc::new(context.clone()),
             )),

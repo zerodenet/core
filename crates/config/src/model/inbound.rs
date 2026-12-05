@@ -53,6 +53,15 @@ pub struct WireguardInboundPeerConfig {
     pub reserved: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TransparentNetwork {
+    #[default]
+    Both,
+    Tcp,
+    Udp,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", deny_unknown_fields)]
 pub enum InboundProtocolConfig {
@@ -187,6 +196,13 @@ pub enum InboundProtocolConfig {
         #[serde(default)]
         port: Option<u16>,
     },
+    #[serde(rename = "tproxy")]
+    Tproxy {
+        #[serde(default)]
+        network: TransparentNetwork,
+    },
+    #[serde(rename = "redirect")]
+    Redirect,
     #[serde(rename = "mieru")]
     Mieru {
         users: Vec<MieruUserConfig>,
@@ -271,6 +287,8 @@ impl InboundProtocolConfig {
             Self::Trojan { .. } => "trojan",
             Self::Vmess { .. } => "vmess",
             Self::Direct { .. } => "direct",
+            Self::Tproxy { .. } => "tproxy",
+            Self::Redirect => "redirect",
             Self::Mieru { .. } => "mieru",
             Self::Wireguard { .. } => "wireguard",
             Self::Anytls { .. } => "anytls",
@@ -364,6 +382,8 @@ impl InboundProtocolConfig {
             Self::Mixed { socks5_users } => socks5_users,
             Self::HttpConnect
             | Self::Direct { .. }
+            | Self::Tproxy { .. }
+            | Self::Redirect
             | Self::Vless { .. }
             | Self::Hysteria2 { .. }
             | Self::Shadowsocks { .. }
@@ -482,7 +502,7 @@ impl InboundProtocolConfig {
             | Self::Shadowsocks { .. }
             | Self::Trojan { .. }
             | Self::Anytls { .. } => PasswordOnly,
-            Self::HttpConnect | Self::Direct { .. } => None,
+            Self::HttpConnect | Self::Direct { .. } | Self::Tproxy { .. } | Self::Redirect => None,
             _ => Other,
         }
     }
@@ -512,6 +532,8 @@ impl InboundProtocolConfig {
             | Self::Shadowsocks { .. }
             | Self::Trojan { .. }
             | Self::Direct { .. }
+            | Self::Tproxy { .. }
+            | Self::Redirect
             | Self::Wireguard { .. }
             | Self::Anytls { .. }
             | Self::Tuic { .. } => {}

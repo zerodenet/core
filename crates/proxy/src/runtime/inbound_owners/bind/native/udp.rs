@@ -62,15 +62,20 @@ impl NativeDatagramGrant {
         attempts: NonZeroUsize,
         cancel: CancellationToken,
     ) -> Result<Self, ChannelError> {
-        let ResourceDeclaration::DatagramListener {
-            max_bind_attempts, ..
-        } = declaration
-        else {
-            return Err(ChannelError::new(
-                Stage::Prepare,
-                Reason::InvalidConfig,
-                Impact::Component,
-            ));
+        let max_bind_attempts = match declaration {
+            ResourceDeclaration::DatagramListener {
+                max_bind_attempts, ..
+            }
+            | ResourceDeclaration::TransparentDatagramListener {
+                max_bind_attempts, ..
+            } => max_bind_attempts,
+            _ => {
+                return Err(ChannelError::new(
+                    Stage::Prepare,
+                    Reason::InvalidConfig,
+                    Impact::Component,
+                ));
+            }
         };
         if attempts > *max_bind_attempts {
             return Err(ChannelError::new(

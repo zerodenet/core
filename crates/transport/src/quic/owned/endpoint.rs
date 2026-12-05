@@ -35,7 +35,7 @@ mod xhttp_receiver;
 use native::Native;
 mod stream;
 mod users;
-pub use connection::OwnedConnection;
+pub use connection::{OwnedConnection, OwnedZeroRttAccepted};
 pub use handle::{OwnedEndpointHandle, OwnedIncoming};
 pub use stream::{OwnedRecvStream, OwnedSendStream};
 use users::{error, Users};

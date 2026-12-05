@@ -6,8 +6,8 @@ use super::session::SessionShared;
 use crate::fragment::{ReassemblyTable, DEFAULT_MAX_PENDING_PACKETS};
 use crate::validation::UdpRelayMode;
 use crate::wire::{
-    decode_datagram, encode_dissociate, encode_heartbeat, read_command, Command, DatagramCommand,
-    PacketHeader, WireError,
+    decode_datagram, encode_authenticate, encode_dissociate, encode_heartbeat, read_command,
+    Command, DatagramCommand, PacketHeader, WireError,
 };
 use bytes::Bytes;
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -15,8 +15,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::MissedTickBehavior;
-use zero_platform_tokio::contract::{BoxFuture, CancellationToken, ChannelError};
-use zero_transport::quic::owned::{OwnedConnection, OwnedRecvStream};
+use zero_platform_tokio::contract::{
+    BoxFuture, CancellationToken, ChannelError, Impact, Reason, Stage,
+};
+use zero_transport::quic::owned::{OwnedConnection, OwnedRecvStream, OwnedZeroRttAccepted};
 
 const MAX_IN_FLIGHT_UNI_READS: usize = 64;
 const UNI_READ_TIMEOUT: Duration = Duration::from_secs(5);
@@ -65,17 +67,63 @@ async fn send_dissociate(conn: &OwnedConnection, assoc_id: u16) {
     }
 }
 
+pub(super) struct DeferredCreds {
+    pub uuid: [u8; 16],
+    pub password: Vec<u8>,
+}
+
+impl Drop for DeferredCreds {
+    fn drop(&mut self) {
+        // SAFETY: self.password is overwritten with zeros right before deallocation.
+        for byte in &mut self.password {
+            unsafe {
+                std::ptr::write_volatile(byte, 0);
+            }
+        }
+    }
+}
+
+pub(super) struct DeferredAuth {
+    pub accepted: OwnedZeroRttAccepted,
+    pub creds: DeferredCreds,
+}
+
+async fn send_authenticate(
+    conn: &OwnedConnection,
+    uuid: [u8; 16],
+    token: [u8; 32],
+) -> Result<(), ChannelError> {
+    let frame = encode_authenticate(uuid, token);
+    let mut uni = conn.open_uni().await?;
+    uni.write_all(&frame).await.map_err(|source| {
+        ChannelError::new(Stage::Handshake, Reason::Io, Impact::Session).with_source(source)
+    })?;
+    uni.finish().map_err(|source| {
+        ChannelError::new(Stage::Handshake, Reason::Io, Impact::Session).with_source(source)
+    })?;
+    Ok(())
+}
+
 pub(super) async fn run(
     conn: OwnedConnection,
     shared: Arc<SessionShared>,
     cancel: CancellationToken,
     cfg: DriverConfig,
+    deferred_auth: Option<DeferredAuth>,
 ) -> Result<(), ChannelError> {
     let mut reassembly = ReassemblyTable::new(
         cfg.gc_lifetime,
         DEFAULT_MAX_PENDING_PACKETS,
         cfg.udp_pending_bytes,
     );
+
+    let (mut zero_rtt_wait, mut deferred_creds) = match deferred_auth {
+        Some(DeferredAuth { accepted, creds }) => (
+            Some(Box::pin(accepted.wait()) as BoxFuture<'static, Result<bool, ChannelError>>),
+            Some(creds),
+        ),
+        None => (None, None),
+    };
 
     let mut heartbeat_tick = tokio::time::interval(cfg.heartbeat);
     heartbeat_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -97,6 +145,36 @@ pub(super) async fn run(
         tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
+            auth_res = async { zero_rtt_wait.as_mut().unwrap().await }, if zero_rtt_wait.is_some() => {
+                zero_rtt_wait = None;
+                let creds = deferred_creds.take().unwrap();
+                match auth_res {
+                    Ok(accepted) => {
+                        shared.record_zero_rtt(accepted);
+                        let mut token = [0u8; 32];
+                        if conn
+                            .export_keying_material(&mut token, &creds.uuid, &creds.password)
+                            .is_err()
+                        {
+                            conn.close(quinn::VarInt::from_u32(0), b"");
+                            break;
+                        }
+                        let sent = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => break,
+                            res = send_authenticate(&conn, creds.uuid, token) => res,
+                        };
+                        if sent.is_err() {
+                            conn.close(quinn::VarInt::from_u32(0), b"");
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        conn.close(quinn::VarInt::from_u32(0), b"");
+                        break;
+                    }
+                }
+            }
             _ = shared.dissociate_notify.notified() => {
                 for assoc_id in shared.drain_pending_dissociates() {
                     reassembly.remove_assoc(assoc_id);

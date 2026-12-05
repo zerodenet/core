@@ -20,6 +20,10 @@ use zero_core::request::Destination;
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum PeerKey {
     Endpoint(SocketAddr),
+    Transparent {
+        remote: SocketAddr,
+        orig_dst: SocketAddr,
+    },
     AuthenticatedAssociation(u64),
 }
 struct PeerPacket {
@@ -46,6 +50,7 @@ pub struct UdpSource<
     cancel: CancellationToken,
     limits: DatagramPeerLimits,
     idle: Duration,
+    transparent: bool,
     make: Make,
     decode: Decode,
 }
@@ -70,6 +75,33 @@ where
         make,
         raw_packet as fn(&[u8], SocketAddr) -> Result<Option<InboundDatagramEvent>, ChannelError>,
     )
+}
+/// Transparent UDP source over a host-owned `TransparentDatagramListener`.
+/// Receives `(client_src, orig_dst)` via `recv_from_with_orig_dst` and replies
+/// from a host-owned `IP_TRANSPARENT` socket bound to `orig_dst`.
+pub fn source_transparent<H, Make>(
+    address: Destination,
+    resources: Arc<dyn ResourceAccess>,
+    cancel: CancellationToken,
+    limits: DatagramPeerLimits,
+    idle: Duration,
+    make: Make,
+) -> (UdpSourceLifecycle, UdpSource<Make>)
+where
+    H: InboundHandshake,
+    Make: Fn(DatagramPeer) -> H + Send + Sync + 'static,
+{
+    let (lifecycle, mut source) = source_events(
+        address,
+        resources,
+        cancel,
+        limits,
+        idle,
+        make,
+        raw_packet as fn(&[u8], SocketAddr) -> Result<Option<InboundDatagramEvent>, ChannelError>,
+    );
+    source.transparent = true;
+    (lifecycle, source)
 }
 fn raw_packet(_: &[u8], _: SocketAddr) -> Result<Option<InboundDatagramEvent>, ChannelError> {
     Ok(None)
@@ -113,6 +145,7 @@ where
             cancel,
             limits,
             idle,
+            transparent: false,
             make,
             decode,
         },
@@ -166,28 +199,42 @@ where
             loop {
                 let State { io, peers, buffer } = &mut *state;
                 let io = io.as_mut().ok_or_else(|| error(Reason::Revoked))?;
-                let (size, remote) = io
-                    .rx
-                    .recv_from_addr(buffer)
-                    .await
-                    .map_err(|source| error(Reason::Io).with_source(source))?;
+                let (size, remote, orig_dst) = if self.transparent {
+                    let (size, remote, orig_dst) = io
+                        .rx
+                        .recv_from_with_orig_dst(buffer)
+                        .await
+                        .map_err(|source| error(Reason::Io).with_source(source))?;
+                    (size, remote, Some(orig_dst))
+                } else {
+                    let (size, remote) = io
+                        .rx
+                        .recv_from_addr(buffer)
+                        .await
+                        .map_err(|source| error(Reason::Io).with_source(source))?;
+                    (size, remote, None)
+                };
                 let event = match (self.decode)(&buffer[..size], remote) {
                     Ok(event) => event,
                     Err(error) if error.impact == Impact::Datagram => continue,
                     Err(error) => return Err(error),
                 };
-                let key = match &event {
-                    Some(InboundDatagramEvent::AuthenticatedPacket {
-                        dispatch, sender, ..
-                    }) if *sender == remote => PeerKey::AuthenticatedAssociation(
+                let key = match (&event, orig_dst) {
+                    (
+                        Some(InboundDatagramEvent::AuthenticatedPacket {
+                            dispatch, sender, ..
+                        }),
+                        _,
+                    ) if *sender == remote => PeerKey::AuthenticatedAssociation(
                         dispatch
                             .client_session_id()
                             .ok_or_else(|| error(Reason::Protocol))?,
                     ),
-                    Some(InboundDatagramEvent::AuthenticatedPacket { .. }) => {
+                    (Some(InboundDatagramEvent::AuthenticatedPacket { .. }), _) => {
                         return Err(error(Reason::Protocol))
                     }
-                    _ => PeerKey::Endpoint(remote),
+                    (_, Some(orig_dst)) => PeerKey::Transparent { remote, orig_dst },
+                    (_, None) => PeerKey::Endpoint(remote),
                 };
                 let packet = PeerPacket {
                     payload: if event.is_some() {
@@ -222,13 +269,14 @@ where
                 };
                 let (socket, retirement) = peer::make(
                     remote,
+                    orig_dst,
                     io.tx.clone(),
                     packets,
                     self.cancel.child_token(),
                     self.idle,
                     match key {
                         PeerKey::AuthenticatedAssociation(id) => Some(id),
-                        PeerKey::Endpoint(_) => None,
+                        PeerKey::Endpoint(_) | PeerKey::Transparent { .. } => None,
                     },
                 );
                 let admission = DatagramPeerAdmission::new(

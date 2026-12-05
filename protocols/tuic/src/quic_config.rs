@@ -96,7 +96,12 @@ pub fn build_client_config(
     })?;
 
     tls.enable_sni = !profile.disable_sni();
-    tls.enable_early_data = profile.zero_rtt_handshake();
+    if profile.zero_rtt_handshake() {
+        tls.enable_early_data = true;
+        if !profile.tls_options().parameters.enable_session_resumption {
+            tls.resumption = rustls::client::Resumption::in_memory_sessions(256);
+        }
+    }
 
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(|source| {
         ChannelError::new(Stage::Prepare, Reason::InvalidConfig, Impact::Component)

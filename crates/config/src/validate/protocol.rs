@@ -396,7 +396,9 @@ pub(super) fn validate_inbound_protocol(
             )?;
             Ok(())
         }
-        InboundProtocolConfig::Direct { .. } => Ok(()),
+        InboundProtocolConfig::Direct { .. }
+        | InboundProtocolConfig::Tproxy { .. }
+        | InboundProtocolConfig::Redirect => Ok(()),
         InboundProtocolConfig::Mieru { users, options, .. } => {
             options
                 .validate()

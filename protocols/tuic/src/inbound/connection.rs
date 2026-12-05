@@ -147,10 +147,15 @@ pub(crate) struct Incoming {
 impl InboundHandshake for Incoming {
     async fn complete(self, context: HandshakeContext) -> Result<AcceptedRequest, ChannelError> {
         let local = self.incoming.local_addr();
-        let connection = self.incoming.establish().await?;
+        let (connection, zero_rtt) = if self.active.settings.zero_rtt_handshake {
+            let (conn, accepted) = self.incoming.establish_0rtt()?;
+            (conn, Some(accepted))
+        } else {
+            (self.incoming.establish().await?, None)
+        };
         let (sni, _alpn) = connection.handshake_metadata();
         let peer = connection.remote_address();
-        let facts = InboundConnectionFacts {
+        let mut facts = InboundConnectionFacts {
             original_source: Some(peer),
             effective_source: Some(peer),
             local_endpoint: Some(local),
@@ -167,6 +172,8 @@ impl InboundHandshake for Incoming {
         let mut pre_auth_udp: Vec<PreAuthUdp> = Vec::new();
         let auth_deadline = tokio::time::Instant::now() + self.active.settings.auth_timeout;
         let negotiation_timeout = self.active.settings.task_negotiation_timeout;
+        let mut zero_rtt_wait: Option<BoxFuture<'static, Result<bool, ChannelError>>> =
+            zero_rtt.map(|accepted| Box::pin(accepted.wait()) as _);
 
         let mut in_flight_unis: FuturesUnordered<BoxFuture<'static, Result<UniEvent, WireError>>> =
             FuturesUnordered::new();
@@ -184,6 +191,24 @@ impl InboundHandshake for Incoming {
                     connection.close(quinn::VarInt::from_u32(0), b"");
                     return Err(ChannelError::new(Stage::Handshake, Reason::Timeout, Impact::Session));
                 }
+                res = async { zero_rtt_wait.as_mut().unwrap().await }, if zero_rtt_wait.is_some() => {
+                    zero_rtt_wait = None;
+                    match res {
+                        Ok(_) => {
+                            if connection.close_reason().is_some() {
+                                connection.close(quinn::VarInt::from_u32(0), b"");
+                                return Err(ChannelError::new(Stage::Handshake, Reason::Io, Impact::Session));
+                            }
+                            if facts.sni.is_none() {
+                                facts.sni = connection.handshake_metadata().0;
+                            }
+                        }
+                        Err(err) => {
+                            connection.close(quinn::VarInt::from_u32(0), b"");
+                            return Err(err);
+                        }
+                    }
+                }
                 uni = connection.accept_uni(), if in_flight_unis.len() < MAX_IN_FLIGHT_UNI => {
                     match uni {
                         Ok(recv) => {
@@ -198,6 +223,31 @@ impl InboundHandshake for Incoming {
                 Some(event) = in_flight_unis.next(), if !in_flight_unis.is_empty() => {
                     match event {
                         Ok(UniEvent::Authenticate { uuid, token }) => {
+                            if let Some(wait) = zero_rtt_wait.take() {
+                                let ready = tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => {
+                                        connection.close(quinn::VarInt::from_u32(0), b"");
+                                        return Err(ChannelError::new(Stage::Handshake, Reason::Cancelled, Impact::Session));
+                                    }
+                                    _ = tokio::time::sleep_until(auth_deadline) => {
+                                        connection.close(quinn::VarInt::from_u32(0), b"");
+                                        return Err(ChannelError::new(Stage::Handshake, Reason::Timeout, Impact::Session));
+                                    }
+                                    res = wait => res,
+                                };
+                                if let Err(err) = ready {
+                                    connection.close(quinn::VarInt::from_u32(0), b"");
+                                    return Err(err);
+                                }
+                                if connection.close_reason().is_some() {
+                                    connection.close(quinn::VarInt::from_u32(0), b"");
+                                    return Err(ChannelError::new(Stage::Handshake, Reason::Io, Impact::Session));
+                                }
+                                if facts.sni.is_none() {
+                                    facts.sni = connection.handshake_metadata().0;
+                                }
+                            }
                             let verified = self.active.profile.authenticate_token(
                                 &uuid,
                                 &token,

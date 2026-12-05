@@ -48,13 +48,13 @@ struct State {
     polling: bool,
     metadata: Option<Metadata>,
 }
-struct Shared {
+pub(crate) struct Shared {
     state: Mutex<State>,
-    cancel: CancellationToken,
+    pub(crate) cancel: CancellationToken,
     label: String,
     observer: Mutex<Option<Arc<dyn zero_traits::IoObserver>>>,
     observations: Arc<observation::Capture>,
-    wakes: IoRelays,
+    pub(crate) wakes: IoRelays,
     close_failures: control::failures::CloseFailures,
 }
 
@@ -72,6 +72,31 @@ impl Shared {
         // The existing registration may still own a pre-transfer RawWaker.
         // Poll outside the state mutex as well as using a fixed relay Context.
         operation(&mut socket)
+    }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn poll_splice_to_pipe(
+        &self,
+        cx: &mut Context<'_>,
+        pipe_wr: std::os::fd::RawFd,
+        len: usize,
+    ) -> Poll<io::Result<usize>> {
+        self.poll_io(|socket| socket.poll_splice_to_pipe(cx, pipe_wr, len))
+    }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn poll_splice_from_pipe(
+        &self,
+        cx: &mut Context<'_>,
+        pipe_rd: std::os::fd::RawFd,
+        len: usize,
+    ) -> Poll<io::Result<usize>> {
+        self.poll_io(|socket| socket.poll_splice_from_pipe(cx, pipe_rd, len))
+    }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn poll_shutdown_write(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let Some(mut socket) = self.lease() else {
+            return Poll::Ready(Ok(()));
+        };
+        socket.poll_shutdown(cx)
     }
     fn local_addr(&self) -> io::Result<SocketAddr> {
         let state = self.state();
@@ -186,17 +211,33 @@ impl ControlledTcpStream {
             shared,
         }
     }
+    #[cfg(target_os = "linux")]
+    pub fn zero_copy_tcp_handle(&self) -> Option<crate::splice::SpliceTcpHandle> {
+        let state = self.shared.state();
+        if state.socket.as_ref().is_some_and(Socket::supports_splice) {
+            Some(crate::splice::SpliceTcpHandle::from_controlled(
+                self.shared.clone(),
+            ))
+        } else {
+            None
+        }
+    }
+
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.shared.local_addr()
     }
     pub fn peer_addr(&self) -> io::Result<SocketAddr> {
         self.shared.peer_addr()
     }
+    pub fn original_dst(&self) -> io::Result<SocketAddr> {
+        let socket = self.shared.lease().ok_or_else(closed)?;
+        socket.original_dst()
+    }
     pub fn egress_interface(&self) -> Option<crate::EgressInterface> {
         self.shared.interface()
     }
 }
-fn closed() -> io::Error {
+pub(crate) fn closed() -> io::Error {
     // Permanent retirement must not use Interrupted, which I/O helpers retry.
     io::Error::new(
         io::ErrorKind::ConnectionAborted,

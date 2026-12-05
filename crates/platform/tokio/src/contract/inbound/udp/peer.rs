@@ -100,6 +100,7 @@ pub struct DatagramPeer {
 pub struct PeerTx {
     tx: ControlledDatagramListenerTx,
     remote: SocketAddr,
+    original_dst: Option<SocketAddr>,
     user: User,
 }
 pub struct PeerRx {
@@ -112,6 +113,7 @@ pub struct PeerRx {
 pub struct PeerControl(Arc<Shared>);
 pub(super) fn make(
     remote: SocketAddr,
+    original_dst: Option<SocketAddr>,
     tx: ControlledDatagramListenerTx,
     packets: mpsc::Receiver<PeerPacket>,
     cancel: CancellationToken,
@@ -133,6 +135,7 @@ pub(super) fn make(
             tx: PeerTx {
                 tx,
                 remote,
+                original_dst,
                 user: User(shared.clone()),
             },
             rx: PeerRx {
@@ -165,6 +168,9 @@ impl DatagramPeer {
     pub(super) fn control(&self) -> PeerControl {
         self.control.clone()
     }
+    pub fn original_dst(&self) -> Option<SocketAddr> {
+        self.tx.original_dst
+    }
     pub fn connection_facts(&self) -> std::io::Result<InboundConnectionFacts> {
         Ok(InboundConnectionFacts {
             original_source: Some(self.tx.remote),
@@ -179,7 +185,33 @@ impl DatagramPeer {
 }
 impl PeerTx {
     pub async fn send(&self, payload: &[u8]) -> std::io::Result<usize> {
+        if let Some(orig_dst) = self.original_dst {
+            return self.send_from_orig_dst(payload, orig_dst).await;
+        }
         self.send_to(payload, self.remote).await
+    }
+    /// Send a transparent UDP reply from a host-owned `IP_TRANSPARENT` socket
+    /// bound to `orig_dst` toward this peer's client address.
+    pub async fn send_from_orig_dst(
+        &self,
+        payload: &[u8],
+        orig_dst: SocketAddr,
+    ) -> std::io::Result<usize> {
+        if self.user.0.cancel.is_cancelled() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "peer retired",
+            ));
+        }
+        *self
+            .user
+            .0
+            .activity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now();
+        self.tx
+            .send_from_orig_dst(payload, orig_dst, self.remote)
+            .await
     }
     /// Send using this same retained native view. A protocol may select the
     /// latest authenticated return endpoint of a roaming association; this

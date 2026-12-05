@@ -63,6 +63,7 @@ impl OwnerKey {
                 address_family: binding.dial.address_family,
                 source_ip: binding.dial.source_ip,
                 interface,
+                routing_mark: binding.dial.routing_mark,
             },
         };
         PacketMetadataArc::from_prepaid(

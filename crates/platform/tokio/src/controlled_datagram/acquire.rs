@@ -58,13 +58,23 @@ impl ControlledDatagramOwner {
                 policy
                     .effective_family()
                     .is_ok_and(|family| family == AddressFamily::OnlyIpv6),
+                dial.routing_mark,
             ))
         })();
-        let (source, interface, v6_only) = match prepared {
+        let (source, interface, v6_only, routing_mark) = match prepared {
             Ok(prepared) => prepared,
             Err(source) => return Err(self.no_native(&entry, phase("prepare", source))),
         };
-        self.acquire_native(entry, acquiring, source, preferred_port, v6_only, interface)
+        self.acquire_native(
+            entry,
+            acquiring,
+            source,
+            preferred_port,
+            v6_only,
+            interface,
+            routing_mark,
+            false,
+        )
     }
     /// Bind an exact server address without outbound policy or port fallback.
     pub(crate) fn bind_process_reservation(
@@ -80,13 +90,23 @@ impl ControlledDatagramOwner {
         let socket = self.bind_raw_listener(source)?;
         self.register_native(socket)
     }
+    pub(super) fn bind_native_transparent_listener(
+        &mut self,
+        source: SocketAddr,
+    ) -> Result<ControlledDatagramSocket, DatagramAcquisitionError> {
+        let (entry, acquiring) = self.reserve()?;
+        let socket =
+            self.acquire_native(entry, acquiring, source, None, false, None, None, true)?;
+        self.register_native(socket)
+    }
     pub(super) fn bind_raw_listener(
         &mut self,
         source: SocketAddr,
     ) -> Result<ControlledDatagramSocket, DatagramAcquisitionError> {
         let (entry, acquiring) = self.reserve()?;
-        self.acquire_native(entry, acquiring, source, None, false, None)
+        self.acquire_native(entry, acquiring, source, None, false, None, None, false)
     }
+    #[allow(clippy::too_many_arguments)]
     fn acquire_native(
         &mut self,
         entry: Arc<Entry>,
@@ -95,6 +115,8 @@ impl ControlledDatagramOwner {
         preferred_port: Option<u16>,
         v6_only: bool,
         interface: Option<EgressInterface>,
+        routing_mark: Option<u32>,
+        transparent: bool,
     ) -> Result<ControlledDatagramSocket, DatagramAcquisitionError> {
         // A create panic/unknown return cannot leave a Reserved sentinel that
         // retirement could misread as known-no-native after the guard drops.
@@ -133,6 +155,8 @@ impl ControlledDatagramOwner {
                 preferred_port,
                 v6_only,
                 interface.as_ref(),
+                routing_mark,
+                transparent,
             )
         };
         if let Err(source) = configured {
@@ -223,6 +247,8 @@ fn configure(
     preferred: Option<u16>,
     v6_only: bool,
     interface: Option<&EgressInterface>,
+    routing_mark: Option<u32>,
+    transparent: bool,
 ) -> std_io::Result<()> {
     let socket = socket2::SockRef::from(original);
     super::flags::configure(&socket)
@@ -232,12 +258,18 @@ fn configure(
             .set_only_v6(true)
             .map_err(|source| std_io::Error::other(phase("set_only_v6", source)))?;
     }
+    if transparent {
+        dial::transparent::configure_transparent_udp_listener(&socket, source)
+            .map_err(|source| std_io::Error::other(phase("configure_transparent", source)))?;
+    }
     let source = dial::udp_bind::bind_source(&socket, source, preferred)
         .map_err(|source| std_io::Error::other(phase("bind_source", source)))?;
     if let Some(interface) = interface {
         crate::egress::bind_udp_to_interface(original, source, interface)
             .map_err(|source| std_io::Error::other(phase("bind_interface", source)))?;
     }
+    dial::apply_routing_mark(&socket, routing_mark)
+        .map_err(|source| std_io::Error::other(phase("configure_mark", source)))?;
     original
         .set_nonblocking(true)
         .map_err(|source| std_io::Error::other(phase("set_nonblocking", source)))

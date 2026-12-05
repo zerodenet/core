@@ -35,6 +35,10 @@ pub(crate) use tcp_outbound::{
 #[cfg(test)]
 pub(crate) use tcp_relay::relay_bidirectional_metered;
 pub(crate) use tcp_relay::relay_bidirectional_metered_throttled;
+#[cfg(target_os = "linux")]
+pub(crate) use tcp_relay::{
+    extract_box_stream_splice_handle, relay_bidirectional_metered_throttled_zero_copy,
+};
 pub(crate) use zero_transport::rate_limit::SharedRateLimiter;
 #[cfg(feature = "mixed")]
 pub(crate) use zero_transport::PrefixedSocket;

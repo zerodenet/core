@@ -78,10 +78,12 @@ impl InboundInstallContext {
                 );
                 (&metadata_destination, auxiliary)
             }
-            [ResourceDeclaration::TcpListener { destination, .. }, auxiliary @ ..] => {
+            [ResourceDeclaration::TcpListener { destination, .. }
+            | ResourceDeclaration::TransparentTcpListener { destination, .. }, auxiliary @ ..] => {
                 (destination, auxiliary)
             }
-            [ResourceDeclaration::DatagramListener { destination, .. }, auxiliary @ ..]
+            [ResourceDeclaration::DatagramListener { destination, .. }
+            | ResourceDeclaration::TransparentDatagramListener { destination, .. }, auxiliary @ ..]
                 if primary_udp.is_some() =>
             {
                 (destination, auxiliary)
@@ -126,6 +128,9 @@ impl InboundInstallContext {
             matches!(
                 r,
                 ResourceDeclaration::DatagramListener {
+                    accepted: Some(_),
+                    ..
+                } | ResourceDeclaration::TransparentDatagramListener {
                     accepted: Some(_),
                     ..
                 }
@@ -204,12 +209,16 @@ impl InboundInstallContext {
         ) {
             None
         } else if let Some(primary) = &primary_udp {
-            let ResourceDeclaration::DatagramListener {
-                accepted: Some(limits),
-                ..
-            } = &recipe.spec().resources[0]
-            else {
-                return Err(std::io::Error::other(denied()).into());
+            let limits = match &recipe.spec().resources[0] {
+                ResourceDeclaration::DatagramListener {
+                    accepted: Some(limits),
+                    ..
+                }
+                | ResourceDeclaration::TransparentDatagramListener {
+                    accepted: Some(limits),
+                    ..
+                } => limits,
+                _ => return Err(std::io::Error::other(denied()).into()),
             };
             let identity = Arc::new(std::sync::OnceLock::new());
             let _ = identity.set(primary.tx.identity());
@@ -227,6 +236,10 @@ impl InboundInstallContext {
             match (auxiliary, udp.as_ref()) {
                 (
                     [ResourceDeclaration::DatagramListener {
+                        accepted: Some(limits),
+                        ..
+                    }
+                    | ResourceDeclaration::TransparentDatagramListener {
                         accepted: Some(limits),
                         ..
                     }, ..],
@@ -387,6 +400,7 @@ impl InboundInstallContext {
                                 | ResourceDeclaration::File { .. }
                                 | ResourceDeclaration::ComponentTargets { .. }
                                 | ResourceDeclaration::TcpListener { .. }
+                                | ResourceDeclaration::TransparentTcpListener { .. }
                         )
                     }) =>
                 {
@@ -394,6 +408,9 @@ impl InboundInstallContext {
                 }
                 #[cfg(feature = "managed-datagram-runtime")]
                 [ResourceDeclaration::DatagramListener {
+                    accepted: Some(_), ..
+                }
+                | ResourceDeclaration::TransparentDatagramListener {
                     accepted: Some(_), ..
                 }, ..] => None,
                 [declaration @ ResourceDeclaration::AcceptedDatagram { .. }] => Some(

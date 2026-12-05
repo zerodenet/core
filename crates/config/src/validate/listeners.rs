@@ -15,13 +15,16 @@ pub(super) fn validate_auxiliary_listeners(config: &RuntimeConfig) -> Result<(),
     let mut claims = Vec::new();
     let mut browser_settings = HashSet::new();
     for inbound in &config.inbounds {
-        let quic = matches!(
+        let udp_only = matches!(
             &inbound.protocol,
             InboundProtocolConfig::Hysteria2 { .. }
                 | InboundProtocolConfig::Tuic { .. }
                 | InboundProtocolConfig::Vless { quic: Some(_), .. }
+                | InboundProtocolConfig::Tproxy {
+                    network: crate::TransparentNetwork::Udp
+                }
         );
-        if !quic {
+        if !udp_only {
             claims.push(Claim {
                 address: inbound.listen.address.clone(),
                 port: inbound.listen.port,

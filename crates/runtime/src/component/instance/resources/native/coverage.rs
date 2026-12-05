@@ -134,10 +134,12 @@ impl CoverageBinding {
             }
             ResourceDeclaration::File { path, .. } => Self::File(path.clone()),
             ResourceDeclaration::ControlledJournal { .. } => Self::Journal,
-            ResourceDeclaration::TcpListener { destination, .. } => {
+            ResourceDeclaration::TcpListener { destination, .. }
+            | ResourceDeclaration::TransparentTcpListener { destination, .. } => {
                 Self::Tcp(sockets::literal(component, destination)?)
             }
-            ResourceDeclaration::DatagramListener { destination, .. } => {
+            ResourceDeclaration::DatagramListener { destination, .. }
+            | ResourceDeclaration::TransparentDatagramListener { destination, .. } => {
                 Self::Datagram(sockets::literal(component, destination)?)
             }
             // This requires the actual accepted entry's original provider.

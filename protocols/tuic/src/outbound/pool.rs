@@ -18,7 +18,9 @@ use zero_platform_tokio::contract::{
     BoxFuture, ChannelError,
 };
 use zero_platform_tokio::controlled_datagram::metadata_pool::MetadataPoolOrigin;
-use zero_transport::quic::owned::{OwnedBiStream, OwnedConnection, OwnedEndpointOwner};
+use zero_transport::quic::owned::{
+    OwnedBiStream, OwnedConnection, OwnedEndpointOwner, OwnedZeroRttAccepted,
+};
 use zero_transport::runner::{
     QuicPool, QuicPoolDatagramProtocol, QuicPoolFactory, QuicPoolGeneration, QuicPoolLimits,
     QuicPoolOptions, QuicPoolProtocol, QuicPoolRoleFactory, QuicPoolRoleOptions,
@@ -65,6 +67,10 @@ impl QuicPoolProtocol for TuicQuicPool {
         profile.ca_cert_path()
     }
 
+    fn profile_zero_rtt(profile: &Profile) -> bool {
+        profile.zero_rtt_handshake()
+    }
+
     fn profile_max_idle_timeout(profile: &Profile) -> Duration {
         profile.max_idle_timeout()
     }
@@ -84,6 +90,22 @@ impl QuicPoolProtocol for TuicQuicPool {
     ) -> Result<TuicPendingSession, ChannelError> {
         Ok(TuicPendingSession::prepare(
             connection,
+            profile,
+            limits.udp_sessions,
+            limits.udp_pending_bytes,
+        ))
+    }
+
+    fn prepare_session_with_zero_rtt(
+        connection: OwnedConnection,
+        zero_rtt: Option<OwnedZeroRttAccepted>,
+        _owner: &OwnedEndpointOwner,
+        profile: &Profile,
+        limits: &QuicPoolLimits,
+    ) -> Result<TuicPendingSession, ChannelError> {
+        Ok(TuicPendingSession::prepare_with_zero_rtt(
+            connection,
+            zero_rtt,
             profile,
             limits.udp_sessions,
             limits.udp_pending_bytes,

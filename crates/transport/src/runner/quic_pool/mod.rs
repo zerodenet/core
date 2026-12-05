@@ -48,7 +48,7 @@ use zero_platform_tokio::{
 
 use crate::quic::owned::{
     packet::{PacketSegment, PacketSocket},
-    DriverDelivery, OwnedConnection, OwnedEndpointLimits, OwnedEndpointOwner,
+    DriverDelivery, OwnedConnection, OwnedEndpointLimits, OwnedEndpointOwner, OwnedZeroRttAccepted,
 };
 
 pub struct QuicPool<P: QuicPoolProtocol> {

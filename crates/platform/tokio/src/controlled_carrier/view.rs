@@ -80,6 +80,20 @@ pub struct CarrierDriver<I> {
     pub(super) slot: Arc<Slot>,
 }
 impl CarrierIo {
+    #[cfg(target_os = "linux")]
+    pub fn zero_copy_tcp_handle(&self) -> Option<crate::splice::SpliceTcpHandle> {
+        if self.slot.check_process_endpoint().is_err() {
+            return None;
+        }
+        let inner = self
+            .io
+            .as_ref()?
+            .as_ref()
+            .get_ref()
+            .zero_copy_tcp_handle()?;
+        Some(inner.with_carrier_slot(self.slot.clone()))
+    }
+
     pub fn transport_bypass_control(&self) -> Option<zero_traits::TransportBypassControl> {
         self.bypass.clone()
     }

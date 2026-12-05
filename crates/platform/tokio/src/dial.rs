@@ -1,11 +1,16 @@
 //! Native socket enforcement for neutral dial requirements.
+mod happy_eyeballs;
 pub(crate) mod interfaces;
 #[cfg(any(unix, windows))]
 mod owned_tcp;
 mod tcp;
+pub(crate) mod transparent;
 mod udp;
 pub(crate) mod udp_bind;
 use crate::{EgressInterface, EgressSelection};
+pub use happy_eyeballs::{
+    race_tcp_candidates, sort_candidates_rfc8305, DEFAULT_CONNECTION_ATTEMPT_DELAY,
+};
 use interfaces::{invalid_policy, inventory_for};
 use std::{
     io,
@@ -22,6 +27,48 @@ pub(crate) struct PreparedDial {
     pub(crate) peer: SocketAddr,
     pub(crate) source: Option<SocketAddr>,
     pub(crate) interface: Option<EgressInterface>,
+    pub(crate) routing_mark: Option<u32>,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn apply_routing_mark(
+    socket: &socket2::SockRef<'_>,
+    mark: Option<u32>,
+) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let Some(mark) = mark else {
+        return Ok(());
+    };
+    let mark = mark as libc::c_uint;
+    // SAFETY: `mark` is a valid `c_uint` passed with its exact byte size to `setsockopt(SO_MARK)`.
+    let rc = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_MARK,
+            (&mark as *const libc::c_uint).cast(),
+            std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn apply_routing_mark(
+    _socket: &socket2::SockRef<'_>,
+    mark: Option<u32>,
+) -> io::Result<()> {
+    if mark.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "dial.routing_mark requires Linux SO_MARK",
+        ));
+    }
+    Ok(())
 }
 pub(crate) fn prepare(
     peer: SocketAddr,
@@ -115,6 +162,7 @@ fn prepare_with_inventory(
         peer,
         source: captured_source.or(source),
         interface,
+        routing_mark: policy.routing_mark,
     })
 }
 pub(crate) fn capture_source(
