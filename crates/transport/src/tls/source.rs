@@ -47,6 +47,7 @@ enum Backend {
     Rustls {
         certificates: super::refresh::Certificates,
         authorities: super::refresh::Authorities,
+        client_verifier: Option<super::client_auth::DynamicClientCertVerifier>,
         provider: Arc<rustls::crypto::CryptoProvider>,
         config: Arc<rustls::ServerConfig>,
     },
@@ -55,6 +56,7 @@ enum Backend {
 pub struct PreparedServer {
     profile: OwnedServerTlsProfile,
     files: Vec<zero_traits::TlsCertificateFiles>,
+    client_ca_paths: Vec<std::path::PathBuf>,
     backend: Backend,
     bound: AtomicBool,
     max_file_bytes: std::sync::atomic::AtomicUsize,
@@ -106,6 +108,11 @@ impl PreparedServer {
                 "TLS server has no certificate or issuing authority",
             ));
         }
+        let client_ca_paths: Vec<std::path::PathBuf> = options
+            .client_ca_paths
+            .iter()
+            .map(|path| certificates::resolve_path(base, path))
+            .collect();
         let backend = if openssl::use_openssl_server(&profile)? {
             Backend::OpenSsl(openssl::OpenSslServerContext::owned()?)
         } else {
@@ -113,16 +120,21 @@ impl PreparedServer {
                 super::config::provider(&options.parameters, profile.server_fingerprint(), false)?;
             let certificates = super::refresh::Certificates::owned();
             let authorities = super::refresh::Authorities::owned();
+            let client_verifier = (!client_ca_paths.is_empty()).then(|| {
+                super::client_auth::DynamicClientCertVerifier::new(provider.clone(), &options)
+            });
             let config = Arc::new(server::assemble(
                 &profile,
                 quic,
                 provider.clone(),
                 certificates.clone(),
                 authorities.clone(),
+                client_verifier.clone(),
             )?);
             Backend::Rustls {
                 certificates,
                 authorities,
+                client_verifier,
                 provider,
                 config,
             }
@@ -130,6 +142,7 @@ impl PreparedServer {
         Ok(Arc::new(Self {
             profile,
             files,
+            client_ca_paths,
             backend,
             bound: false.into(),
             max_file_bytes: DEFAULT_FILE_BYTES.into(),
@@ -268,6 +281,9 @@ pub fn declare(spec: &mut ComponentSpec, plans: &[Arc<PreparedServer>]) {
                     plan.max_file_bytes.load(Ordering::Acquire),
                 );
             }
+        }
+        for path in &plan.client_ca_paths {
+            files.insert(path.clone(), plan.max_file_bytes.load(Ordering::Acquire));
         }
     }
     for (path, max_bytes) in files {

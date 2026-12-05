@@ -160,6 +160,7 @@ impl InboundHandshake for Incoming {
             effective_source: Some(peer),
             local_endpoint: Some(local),
             sni,
+            verified_client_identity: None,
         };
         let cancel = context.cancel.child_token();
         let caller = context

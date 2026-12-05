@@ -29,7 +29,7 @@ pub use command::{
     DiagnosticsDnsCacheCommand, DiagnosticsDnsLookupCommand, DiagnosticsFakeipLookupCommand,
     DiagnosticsProbeOutboundCommand, DiagnosticsProbeTargetCommand, DiagnosticsTraceRouteCommand,
     FakeIpClearCommand, FlowCloseCommand, ModeSetCommand, PolicyProbeCommand, PolicySelectCommand,
-    TunRecoverCommand, TunStartCommand, TunStopCommand,
+    PrincipalRevokeCommand, TunRecoverCommand, TunStartCommand, TunStopCommand,
 };
 pub use endpoint::{
     EndpointCapabilities, EndpointConfiguration, EndpointConfigurationOrigin, EndpointCounters,
@@ -42,7 +42,7 @@ pub use endpoint::{
 pub use error::{ApiError, ApiErrorCode, ErrorDetail};
 pub use event::{
     event_type, ApiEvent, EventFilter, EventReplay, PassiveRelayHealthChangedPayload,
-    PassiveRelayHealthState, PublishResult,
+    PassiveRelayHealthState, PrincipalRevokedPayload, PublishResult,
 };
 pub use flow::{
     AuthInfo, EndpointRef, FlowAddressFamilyFallback, FlowConnectionAttempt, FlowEgressContext,
@@ -57,9 +57,9 @@ pub use query::{
     FlowListQuery, HealthQuery, HealthSnapshot, OutboundDeviceCarrierKind,
     OutboundDeviceDiagnosticsSnapshot, OutboundDeviceHealthSnapshot, OutboundDeviceHealthState,
     OutboundDeviceQuiescenceBlocker, PoliciesQuery, PolicyGetQuery, PrincipalFlowsQuery,
-    QueryRequest, QueryResponse, RuntimeQuery, SinkStatusSnapshot, SinksQuery, StatsQuery,
-    TunFamilyEgressAvailability, TunFamilyEgressSnapshot, TunLifecyclePhase, TunStatusQuery,
-    TunStatusSnapshot,
+    PrincipalsQuery, QueryRequest, QueryResponse, RuntimeQuery, SinkStatusSnapshot, SinksQuery,
+    StatsQuery, TunFamilyEgressAvailability, TunFamilyEgressSnapshot, TunLifecyclePhase,
+    TunStatusQuery, TunStatusSnapshot,
 };
 pub use response::{ApiResponse, EnvelopeError, RawResponse};
 pub use sink::{
@@ -71,7 +71,8 @@ pub use snapshot::{
     AddressSnapshot, AuthSnapshot, CompletedFlowSnapshot, ConfigSnapshot, FlowSnapshot,
     ListenerSnapshot, ModeSnapshot, OutboundTargetSnapshot, OutboundTrafficStats,
     PolicyMemberSnapshot, PolicySnapshot, PrincipalFlowSnapshot, PrincipalFlowsSnapshot,
-    RuntimeSnapshot, StatsSnapshot, StatusSnapshot, UdpUpstreamStats, UrlTestSelectionSnapshot,
+    PrincipalSnapshot, PrincipalsSnapshot, RuntimeSnapshot, StatsSnapshot, StatusSnapshot,
+    UdpUpstreamStats, UrlTestSelectionSnapshot,
 };
 pub use traits::{
     ApiAuth, ApiCodec, CommandService, EventSink, EventSource, EventStream, EventStreamReceive,

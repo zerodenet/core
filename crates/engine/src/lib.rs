@@ -44,7 +44,7 @@ pub use principal::{
 };
 pub use runtime::{
     ConfigurationPublication, EndpointAdmission, EndpointChange, Engine, EngineRuntimeSnapshot,
-    OutboundHealthObservation, SessionIdentity,
+    OutboundHealthObservation, PrincipalRevokeReport, SessionIdentity,
 };
 pub use runtime::{IpRouteCache, RouteDecision, RouteEvaluation, RouteTrace};
 pub use runtime::{PacketRouteControl, PacketRouteLease};
@@ -59,7 +59,7 @@ pub use session::{
 pub use zero_api::{
     AddressSnapshot, AuthSnapshot, CompletedFlowSnapshot, ConfigSnapshot, FlowSnapshot,
     ListenerSnapshot, ModeSnapshot, OutboundTargetSnapshot, PolicyMemberSnapshot, PolicySnapshot,
-    RuntimeSnapshot, StatsSnapshot, StatusSnapshot,
+    PrincipalSnapshot, PrincipalsSnapshot, RuntimeSnapshot, StatsSnapshot, StatusSnapshot,
 };
 pub use zero_router::{RouteContext, RouteMode};
 // Re-export stats sub-types from zero-api.

@@ -266,6 +266,7 @@ where
                             .map_err(|source| error(Reason::Io).with_source(source))?,
                     ),
                     sni: None,
+                    verified_client_identity: None,
                 };
                 let (socket, retirement) = peer::make(
                     remote,

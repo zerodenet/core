@@ -105,7 +105,7 @@ impl AnytlsInboundListenerRequest {
         socket: TokioSocket,
         context: HandshakeContext,
     ) -> Result<AcceptedRequest, ChannelError> {
-        let connection = InboundConnectionFacts::from_stream(&socket);
+        let mut connection = InboundConnectionFacts::from_stream(&socket);
         let caller = context
             .accepted
             .as_ref()
@@ -115,6 +115,7 @@ impl AnytlsInboundListenerRequest {
             zero_transport::inbound_stack::accept_tls_inbound_stream(socket, &self.tls_acceptor)
                 .await
                 .map_err(handshake_io_error)?;
+        connection.verified_client_identity = tls_stream.verified_client_identity();
 
         let store = self.profile.user_store();
         let authenticated = read_and_verify_auth(&mut tls_stream, &store)
@@ -126,7 +127,9 @@ impl AnytlsInboundListenerRequest {
                 }
                 AuthError::Io(io_err) => handshake_io_error(io_err),
             })?;
-        let auth = authenticated.user.to_session_auth();
+        let auth = connection
+            .bind_client_identity(Some(authenticated.user.to_session_auth()))
+            .expect("client identity binding preserves Some(SessionAuth)");
 
         let (reader, writer) = tokio::io::split(tls_stream);
         let cancel = context.cancel.child_token();

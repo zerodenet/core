@@ -1,7 +1,7 @@
 //! Principal policy revision and admission state.
 
 use std::collections::HashMap;
-use std::sync::RwLock;
+use std::sync::{RwLock, RwLockReadGuard};
 
 use zero_config::RuntimeConfig;
 use zero_core::SessionAuth;
@@ -76,6 +76,67 @@ impl PrincipalPolicyRegistry {
                 auth.policy_revision
             ),
         })
+    }
+
+    pub(crate) fn disable(&self, principal_key: &str) {
+        self.policies
+            .write()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(principal_key.to_owned(), PrincipalPolicyState::Disabled);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn state(&self, principal_key: &str) -> Option<(Option<u64>, bool)> {
+        self.policies
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(principal_key)
+            .copied()
+            .map(state_tuple)
+    }
+
+    pub(crate) fn all_states(&self) -> Vec<(String, Option<u64>, bool)> {
+        self.policies
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .map(|(principal_key, state)| {
+                let (revision, disabled) = state_tuple(*state);
+                (principal_key.clone(), revision, disabled)
+            })
+            .collect()
+    }
+
+    pub(crate) fn query_guard(&self) -> PrincipalPolicyQueryGuard<'_> {
+        PrincipalPolicyQueryGuard(
+            self.policies
+                .read()
+                .unwrap_or_else(|error| error.into_inner()),
+        )
+    }
+}
+
+pub(crate) struct PrincipalPolicyQueryGuard<'a>(
+    RwLockReadGuard<'a, HashMap<String, PrincipalPolicyState>>,
+);
+
+impl PrincipalPolicyQueryGuard<'_> {
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, Option<u64>, bool)> {
+        self.0.iter().map(|(principal_key, state)| {
+            let (revision, disabled) = state_tuple(*state);
+            (principal_key.as_str(), revision, disabled)
+        })
+    }
+}
+
+fn state_tuple(state: PrincipalPolicyState) -> (Option<u64>, bool) {
+    match state {
+        PrincipalPolicyState::Active(revision) => (Some(revision), false),
+        PrincipalPolicyState::Disabled => (None, true),
     }
 }
 

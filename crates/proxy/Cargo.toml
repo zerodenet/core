@@ -263,6 +263,10 @@ name = "proxy_wireguard"
 path = "tests/suites/proxy_wireguard.rs"
 
 [[test]]
+name = "proxy_zerotrust"
+path = "tests/suites/proxy_zerotrust.rs"
+
+[[test]]
 name = "endpoint_contracts"
 
 [[test]]

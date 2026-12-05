@@ -7,7 +7,7 @@ mod quota;
 
 pub(crate) use cancellation::PrincipalCancellationRegistry;
 pub(crate) use device::PrincipalDeviceRegistry;
-pub(crate) use policy::PrincipalPolicyRegistry;
+pub(crate) use policy::{PrincipalPolicyQueryGuard, PrincipalPolicyRegistry};
 pub(crate) use quota::{PrincipalQuotaRegistration, PrincipalQuotaRegistry};
 
 pub use cancellation::PrincipalCancellationRegistration;

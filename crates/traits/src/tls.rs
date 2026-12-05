@@ -94,6 +94,10 @@ pub struct ServerTlsOptions {
     pub parameters: TlsParameters,
     pub certificates: Vec<TlsCertificateFiles>,
     pub reject_unknown_sni: bool,
+    pub client_ca_paths: Vec<String>,
+    pub require_client_cert: bool,
+    pub allowed_spiffe_trust_domains: Vec<String>,
+    pub allowed_client_sans: Vec<String>,
 }
 
 impl core::fmt::Debug for ServerTlsOptions {
@@ -115,6 +119,13 @@ impl core::fmt::Debug for ServerTlsOptions {
             .field("parameters", &self.parameters)
             .field("certificates", &self.certificates)
             .field("reject_unknown_sni", &self.reject_unknown_sni)
+            .field("client_ca_paths", &self.client_ca_paths)
+            .field("require_client_cert", &self.require_client_cert)
+            .field(
+                "allowed_spiffe_trust_domains",
+                &self.allowed_spiffe_trust_domains,
+            )
+            .field("allowed_client_sans", &self.allowed_client_sans)
             .finish()
     }
 }

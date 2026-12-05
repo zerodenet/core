@@ -396,7 +396,7 @@ jobs:
         shell: bash
         run: |
           failed=0
-          for feature in core-only http socks5 mixed shadowsocks hysteria2 trojan vless vmess mieru wireguard anytls tuic dns; do
+          for feature in core-only http socks5 mixed shadowsocks hysteria2 trojan vless vmess mieru wireguard anytls tuic masque shadowtls dns; do
             echo "::group::Minimal proxy feature: $feature"
             args=(--no-default-features)
             if [[ "$feature" != core-only ]]; then

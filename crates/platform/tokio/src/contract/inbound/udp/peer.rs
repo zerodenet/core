@@ -177,6 +177,7 @@ impl DatagramPeer {
             effective_source: Some(self.tx.remote),
             local_endpoint: Some(self.tx.tx.local_addr()?),
             sni: None,
+            verified_client_identity: None,
         })
     }
     pub fn split(self) -> (PeerTx, PeerRx, PeerControl) {

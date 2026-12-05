@@ -34,6 +34,17 @@ impl Serialize for Body<'_> {
                 out.serialize_field("principals", principals)?;
                 out.end()
             }
+            Kind::Principals => {
+                let principals = v
+                    .principal_details
+                    .as_ref()
+                    .expect("same actual principals query rows");
+                let mut out = s.serialize_struct("PrincipalsSnapshot", 3)?;
+                out.serialize_field("core_instance_id", v.guard.engine.core_instance_id())?;
+                out.serialize_field("session_registry_revision", &principals.revision)?;
+                out.serialize_field("principals", principals)?;
+                out.end()
+            }
             Kind::DeviceLoad => v
                 .guard
                 .device_load

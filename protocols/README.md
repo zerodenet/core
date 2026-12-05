@@ -17,6 +17,8 @@
 | `http` | HTTP / HTTPS CONNECT | RFC 7231 / RFC 9110 | ✅ (入站+出站) | — | — | TCP / TLS |
 | `anytls` | AnyTLS | anytls-go v0.0.13 | ✅ | ✅ (UoT v2) | ✅ | TLS |
 | `tuic` | TUIC v5 | EAimTY/tuic 1.0.0 | ✅ | ✅ (native / quic) | ✅ (QUIC) | QUIC |
+| `masque` | MASQUE | RFC 9298 / RFC 9484 | ✅ (CONNECT-IP) | ✅ (CONNECT-UDP / IP) | ✅ (HTTP/3) | QUIC |
+| `shadowtls` | ShadowTLS v3 | ihciah/shadow-tls v0.2.25 | ✅ | — | — | TLS |
 | `vmess` | VMess | Xray-core | ⚠️ stub | ⚠️ | ⚠️ | — |
 
 ## 不是外部协议

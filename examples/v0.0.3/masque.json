@@ -1,0 +1,54 @@
+{
+  "inbounds": [
+    {
+      "tag": "masque-in",
+      "listen": { "address": "0.0.0.0", "port": 8443 },
+      "protocol": {
+        "type": "masque",
+        "mode": "both",
+        "users": [
+          { "token": "change-me-masque-token" }
+        ],
+        "cidr_pool": [
+          "10.199.0.0/24",
+          "fd00:199::/64"
+        ],
+        "mtu": 1280,
+        "cert_path": "server.crt",
+        "key_path": "server.key",
+        "congestion_control": "bbr",
+        "alpn": ["h3"]
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "direct",
+      "protocol": { "type": "direct" }
+    },
+    {
+      "tag": "block",
+      "protocol": { "type": "block" }
+    },
+    {
+      "tag": "masque-out",
+      "protocol": {
+        "type": "masque",
+        "server": "example.com",
+        "port": 8443,
+        "mode": "both",
+        "auth_token": "change-me-masque-token",
+        "udp_uri_template": "/.well-known/masque/udp/{target_host}/{target_port}/",
+        "ip_uri_template": "/.well-known/masque/ip/{target}/{ipproto}/",
+        "mtu": 1280,
+        "congestion_control": "bbr",
+        "alpn": ["h3"],
+        "server_name": "example.com"
+      }
+    }
+  ],
+  "route": {
+    "rules": [],
+    "final": { "type": "direct" }
+  }
+}

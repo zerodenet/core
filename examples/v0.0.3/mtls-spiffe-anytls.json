@@ -1,0 +1,61 @@
+{
+  "inbounds": [
+    {
+      "tag": "anytls-mtls-in",
+      "listen": { "address": "0.0.0.0", "port": 8443 },
+      "protocol": {
+        "type": "anytls",
+        "users": [
+          {
+            "password": "change-me",
+            "principal_key": "workload-gateway"
+          }
+        ],
+        "tls": {
+          "cert_path": "server.crt",
+          "key_path": "server.key",
+          "options": {
+            "backend": "rustls",
+            "client_ca_paths": [
+              "spiffe-bundle.pem"
+            ],
+            "require_client_cert": true,
+            "allowed_spiffe_trust_domains": [
+              "prod.internal"
+            ],
+            "allowed_client_sans": [
+              "spiffe://prod.internal/ns/edge/sa/zero-gateway"
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "direct",
+      "protocol": { "type": "direct" }
+    },
+    {
+      "tag": "block",
+      "protocol": { "type": "block" }
+    },
+    {
+      "tag": "anytls-mtls-out",
+      "protocol": {
+        "type": "anytls",
+        "server": "gateway.prod.internal",
+        "port": 8443,
+        "password": "change-me",
+        "tls": {
+          "server_name": "gateway.prod.internal",
+          "ca_cert_path": "spiffe-bundle.pem"
+        }
+      }
+    }
+  ],
+  "route": {
+    "rules": [],
+    "final": { "type": "direct" }
+  }
+}

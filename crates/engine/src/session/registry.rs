@@ -1,7 +1,9 @@
 //! Active session registry, accounting, cancellation, and snapshots.
 
 mod principal;
+mod principals;
 mod query;
+pub(crate) use principals::PrincipalDetailQueryRows;
 pub(crate) use query::{ActiveQueryRows, SessionQueryGuard};
 mod traffic;
 

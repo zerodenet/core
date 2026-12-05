@@ -41,6 +41,10 @@ mod extensions;
 mod hello_retry;
 mod server_hello;
 
+/// Optional mutator applied to the serialized initial ClientHello handshake
+/// message before framing and transcript hashing.
+pub type ClientHelloMutator = Arc<dyn Fn(&mut [u8]) + Send + Sync>;
+
 /// Configuration for a generic TLS 1.3 client.
 #[derive(Clone)]
 pub struct Tls13Config {
@@ -62,7 +66,7 @@ pub struct Tls13Config {
     pub server_verifier: Option<Arc<dyn ServerCertVerifier>>,
     /// Optional mutator applied to the serialized initial ClientHello handshake
     /// message before it is framed into a TLS record and fed into the transcript.
-    pub client_hello_mutator: Option<Arc<dyn Fn(&mut [u8]) + Send + Sync>>,
+    pub client_hello_mutator: Option<ClientHelloMutator>,
     /// Handshake timeout in milliseconds.
     pub handshake_timeout_ms: u64,
 }
