@@ -18,6 +18,8 @@ pub(super) fn inbound_protocol_name(config: &InboundProtocolConfig) -> &'static 
         InboundProtocolConfig::Wireguard { .. } => "wireguard",
         InboundProtocolConfig::Anytls { .. } => "anytls",
         InboundProtocolConfig::Tuic { .. } => "tuic",
+        InboundProtocolConfig::Masque { .. } => "masque",
+        InboundProtocolConfig::Shadowtls { .. } => "shadowtls",
     }
 }
 
@@ -165,6 +167,38 @@ pub(super) fn compiled_in_inbound_configs() -> Vec<InboundProtocolConfig> {
         gc_lifetime_secs: None,
         max_udp_relay_packet_size: None,
         alpn: Vec::new(),
+        up_bps: None,
+        down_bps: None,
+    });
+    #[cfg(feature = "masque")]
+    configs.push(InboundProtocolConfig::Masque {
+        mode: None,
+        auth_token: Some("masque-fixture-token".to_string()),
+        users: Vec::new(),
+        allow_anonymous: false,
+        cidr_pool: Vec::new(),
+        mtu: None,
+        cert_path: None,
+        key_path: None,
+        congestion_control: None,
+        zero_rtt_handshake: false,
+        max_idle_time_secs: None,
+        alpn: Vec::new(),
+        up_bps: None,
+        down_bps: None,
+    });
+    #[cfg(feature = "shadowtls")]
+    configs.push(InboundProtocolConfig::Shadowtls {
+        version: 3,
+        password: "password".to_string(),
+        users: Vec::new(),
+        handshake: zero_config::ShadowtlsHandshakeConfig {
+            server: "127.0.0.1".to_string(),
+            port: 443,
+        },
+        handshake_for_server_name: Default::default(),
+        detour_server: "127.0.0.1".to_string(),
+        detour_port: 8388,
         up_bps: None,
         down_bps: None,
     });
@@ -446,6 +480,52 @@ pub(super) fn compiled_in_outbound_leaves(
                 client_fingerprint: None,
                 ca_cert_path: None,
                 tls_options: Default::default(),
+            },
+        ),
+        proxy_leaf(),
+        1,
+    ));
+    #[cfg(feature = "masque")]
+    leaves.push((
+        config_with_outbound(
+            "masque",
+            OutboundProtocolConfig::Masque {
+                server: "127.0.0.1".to_owned(),
+                port: 8443,
+                mode: None,
+                auth_token: Some("masque-fixture-token".to_owned()),
+                udp_uri_template: None,
+                ip_uri_template: None,
+                mtu: None,
+                congestion_control: None,
+                zero_rtt_handshake: false,
+                max_idle_time_secs: None,
+                alpn: Vec::new(),
+                server_name: None,
+                disable_sni: false,
+                insecure: false,
+                client_fingerprint: None,
+                ca_cert_path: None,
+                tls_options: Default::default(),
+            },
+        ),
+        proxy_leaf(),
+        1,
+    ));
+    #[cfg(feature = "shadowtls")]
+    leaves.push((
+        config_with_outbound(
+            "shadowtls",
+            OutboundProtocolConfig::Shadowtls {
+                server: "127.0.0.1".to_owned(),
+                port: 8443,
+                version: 3,
+                password: "password".to_owned(),
+                sni: "localhost".to_owned(),
+                strict_mode: false,
+                client_fingerprint: None,
+                insecure: false,
+                ca_cert_path: None,
             },
         ),
         proxy_leaf(),

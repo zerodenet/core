@@ -320,6 +320,16 @@ fn shape(config: &RuntimeConfig, input: &OutboundConfig) -> Option<Shape> {
             packet_underlay: true,
             ..Shape::pool(true)
         }),
+        #[cfg(feature = "masque")]
+        P::Masque { .. } => Some(Shape {
+            reentrant: false,
+            packet_carrier: true,
+            root_only: true,
+            packet_underlay: true,
+            ..Shape::pool(true)
+        }),
+        #[cfg(feature = "shadowtls")]
+        P::Shadowtls { .. } => Some(Shape::stream(false)),
         #[cfg(feature = "shadowsocks")]
         P::Shadowsocks { plugin, .. }
             if super::super::shadowsocks::component::registered_input(input) =>

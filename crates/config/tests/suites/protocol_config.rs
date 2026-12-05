@@ -8,12 +8,16 @@ mod http_outbound;
 mod hysteria2;
 #[path = "../hysteria2_website.rs"]
 mod hysteria2_website;
+#[path = "../masque.rs"]
+mod masque;
 #[path = "../mieru_transport.rs"]
 mod mieru_transport;
 #[path = "../reality_config.rs"]
 mod reality_config;
 #[path = "../shadowsocks_options.rs"]
 mod shadowsocks_options;
+#[path = "../shadowtls.rs"]
+mod shadowtls;
 #[path = "../tuic.rs"]
 mod tuic;
 #[path = "../vless_encryption.rs"]

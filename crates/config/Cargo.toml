@@ -11,6 +11,7 @@ homepage.workspace = true
 [dependencies]
 anytls = { path = "../../protocols/anytls", default-features = false, features = ["validation"] }
 http = { path = "../../protocols/http", default-features = false, features = ["validation"] }
+masque = { path = "../../protocols/masque", default-features = false, features = ["validation"] }
 mieru-config = { path = "../../protocols/mieru/config" }
 hysteria2 = { path = "../../protocols/hysteria2", default-features = false, features = ["validation"] }
 ipnet.workspace = true
@@ -23,6 +24,7 @@ zero-core = { path = "../core" }
 zero-router = { path = "../router" }
 zero-traits = { path = "../traits" }
 shadowsocks = { path = "../../protocols/shadowsocks", default-features = false, features = ["validation", "blake3"] }
+shadowtls = { path = "../../protocols/shadowtls", default-features = false, features = ["validation"] }
 socks5 = { path = "../../protocols/socks5", default-features = false, features = ["validation"] }
 trojan = { path = "../../protocols/trojan", default-features = false, features = ["validation"] }
 tuic = { path = "../../protocols/tuic", default-features = false, features = ["validation"] }

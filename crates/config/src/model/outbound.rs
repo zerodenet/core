@@ -138,6 +138,58 @@ pub enum OutboundProtocolConfig {
         #[serde(default)]
         tls_options: super::ClientTlsOptionsConfig,
     },
+    #[serde(rename = "masque")]
+    Masque {
+        server: String,
+        port: u16,
+        #[serde(default)]
+        mode: Option<String>,
+        #[serde(default)]
+        auth_token: Option<String>,
+        #[serde(default)]
+        udp_uri_template: Option<String>,
+        #[serde(default)]
+        ip_uri_template: Option<String>,
+        #[serde(default)]
+        mtu: Option<u16>,
+        #[serde(default)]
+        congestion_control: Option<String>,
+        #[serde(default)]
+        zero_rtt_handshake: bool,
+        #[serde(default)]
+        max_idle_time_secs: Option<u64>,
+        #[serde(default)]
+        alpn: Vec<String>,
+        #[serde(default)]
+        server_name: Option<String>,
+        #[serde(default)]
+        disable_sni: bool,
+        #[serde(default)]
+        insecure: bool,
+        #[serde(default)]
+        client_fingerprint: Option<String>,
+        #[serde(default)]
+        ca_cert_path: Option<String>,
+        #[serde(default)]
+        tls_options: super::ClientTlsOptionsConfig,
+    },
+    #[serde(rename = "shadowtls")]
+    Shadowtls {
+        server: String,
+        port: u16,
+        #[serde(default = "default_shadowtls_version")]
+        version: u8,
+        password: String,
+        sni: String,
+        #[serde(default)]
+        strict_mode: bool,
+        #[serde(default)]
+        client_fingerprint: Option<String>,
+        #[serde(default)]
+        insecure: bool,
+        #[serde(default)]
+        ca_cert_path: Option<String>,
+    },
     #[serde(rename = "vless")]
     Vless {
         #[serde(default)]
@@ -319,6 +371,8 @@ impl OutboundProtocolConfig {
             Self::Http { .. } => "http",
             Self::Anytls { .. } => "anytls",
             Self::Tuic { .. } => "tuic",
+            Self::Masque { .. } => "masque",
+            Self::Shadowtls { .. } => "shadowtls",
             Self::Vless { .. } | Self::VlessReverse => "vless",
             Self::Hysteria2 { .. } => "hysteria2",
             Self::Shadowsocks { .. } => "shadowsocks",
@@ -343,6 +397,8 @@ impl OutboundProtocolConfig {
             | Self::Http { server, port, .. }
             | Self::Anytls { server, port, .. }
             | Self::Tuic { server, port, .. }
+            | Self::Masque { server, port, .. }
+            | Self::Shadowtls { server, port, .. }
             | Self::Vless { server, port, .. }
             | Self::Hysteria2 { server, port, .. }
             | Self::Shadowsocks { server, port, .. }
@@ -361,7 +417,8 @@ impl OutboundProtocolConfig {
             Self::Hysteria2 { .. }
             | Self::Shadowsocks { .. }
             | Self::Trojan { .. }
-            | Self::Anytls { .. } => PasswordOnly,
+            | Self::Anytls { .. }
+            | Self::Shadowtls { .. } => PasswordOnly,
             Self::Direct | Self::Block | Self::VlessReverse => None,
             _ => Other,
         }
@@ -397,6 +454,8 @@ impl OutboundProtocolConfig {
             | Self::Block
             | Self::Anytls { .. }
             | Self::Tuic { .. }
+            | Self::Masque { .. }
+            | Self::Shadowtls { .. }
             | Self::Vless { .. }
             | Self::VlessReverse
             | Self::Hysteria2 { .. }
@@ -427,6 +486,10 @@ fn default_vmess_cipher() -> String {
 
 const fn default_wireguard_mtu() -> u16 {
     ::wireguard::validation::DEFAULT_MTU
+}
+
+const fn default_shadowtls_version() -> u8 {
+    ::shadowtls::validation::SUPPORTED_VERSION
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

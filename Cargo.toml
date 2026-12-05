@@ -22,6 +22,8 @@ full = [
     "mieru",
     "anytls",
     "tuic",
+    "masque",
+    "shadowtls",
     "dns",
 ]
 dns = ["zero-proxy/dns"]
@@ -36,6 +38,8 @@ vmess = ["zero-proxy/vmess"]
 mieru = ["zero-proxy/mieru"]
 anytls = ["zero-proxy/anytls"]
 tuic = ["zero-proxy/tuic"]
+masque = ["zero-proxy/masque"]
+shadowtls = ["zero-proxy/shadowtls"]
 wireguard = ["zero-proxy/wireguard"]
 host-network-stats = ["zero-proxy/host-network-stats"]
 status-api = ["dep:percent-encoding"]
@@ -78,6 +82,8 @@ members = [
     "protocols/wireguard",
     "protocols/anytls",
     "protocols/tuic",
+    "protocols/masque",
+    "protocols/shadowtls",
     "crates/dns",
     "crates/engine",
     "crates/ffi",

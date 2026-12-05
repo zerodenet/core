@@ -18,7 +18,7 @@ mod setup;
 pub use protocol::{default_metadata_limits, QuicPoolLimits, QuicPoolProtocol};
 pub use role::{
     NoQuicPoolDatagram, QuicPoolDatagramProtocol, QuicPoolRoleFactory, QuicPoolRoleOptions,
-    QuicPoolRoleProtocol, QuicPooledStream,
+    QuicPoolRoleProtocol, QuicPooledIo, QuicPooledStream,
 };
 
 use entry::{error, Entry, EntryState, Key, OriginalChannel};

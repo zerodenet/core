@@ -4,9 +4,9 @@ pub(super) use tls::validate_ech_name;
 
 use crate::{
     AnytlsUserConfig, ConfigError, Hysteria2UserConfig, InboundProtocolConfig,
-    InboundRealityConfig, MieruUserConfig, OutboundProtocolConfig, RealityConfig,
-    ShadowsocksUserConfig, Socks5UserConfig, TrojanUserConfig, TuicUserConfig, VlessUserConfig,
-    VmessUserConfig, WireguardSecret,
+    InboundRealityConfig, MasqueUserConfig, MieruUserConfig, OutboundProtocolConfig, RealityConfig,
+    ShadowsocksUserConfig, ShadowtlsUserConfig, Socks5UserConfig, TrojanUserConfig, TuicUserConfig,
+    VlessUserConfig, VmessUserConfig, WireguardSecret,
 };
 
 pub(super) fn validate_inbound_protocol(
@@ -484,6 +484,81 @@ pub(super) fn validate_inbound_protocol(
                 .map_err(|e| ConfigError::InvalidInbound(e.to_owned()))?;
             Ok(())
         }
+        InboundProtocolConfig::Masque {
+            mode,
+            auth_token,
+            users,
+            allow_anonymous,
+            cidr_pool,
+            mtu,
+            cert_path,
+            key_path,
+            congestion_control,
+            max_idle_time_secs,
+            alpn,
+            ..
+        } => {
+            if let Some(mode) = mode {
+                ::masque::validation::validate_mode(mode)
+                    .map_err(|e| ConfigError::InvalidInbound(e.to_owned()))?;
+            }
+            validate_masque_users(auth_token.as_deref(), users, *allow_anonymous)?;
+            if !cidr_pool.is_empty() {
+                ::masque::validation::validate_cidr_pool(cidr_pool)
+                    .map_err(|e| ConfigError::InvalidInbound(e.to_owned()))?;
+            }
+            if let Some(mtu) = mtu {
+                ::masque::validation::validate_mtu(*mtu)
+                    .map_err(|e| ConfigError::InvalidInbound(e.to_owned()))?;
+            }
+            if cert_path.is_some() != key_path.is_some() {
+                return Err(ConfigError::InvalidInbound(
+                    "masque tls requires both cert_path and key_path, or neither".to_owned(),
+                ));
+            }
+            if let Some(cert_path) = cert_path {
+                validate_inbound_optional_non_empty("masque cert_path", cert_path)?;
+            }
+            if let Some(key_path) = key_path {
+                validate_inbound_optional_non_empty("masque key_path", key_path)?;
+            }
+            if let Some(cc) = congestion_control {
+                ::masque::validation::validate_congestion_control(cc)
+                    .map_err(|e| ConfigError::InvalidInbound(e.to_owned()))?;
+            }
+            if let Some(v) = max_idle_time_secs {
+                ::masque::validation::validate_max_idle_time(*v)
+                    .map_err(|e| ConfigError::InvalidInbound(e.to_owned()))?;
+            }
+            ::masque::validation::validate_alpn(alpn)
+                .map_err(|e| ConfigError::InvalidInbound(e.to_owned()))?;
+            Ok(())
+        }
+        InboundProtocolConfig::Shadowtls {
+            version,
+            password,
+            users,
+            handshake,
+            handshake_for_server_name,
+            detour_server,
+            detour_port,
+            ..
+        } => {
+            ::shadowtls::validation::validate_version(*version)
+                .map_err(|e| ConfigError::InvalidInbound(e.to_owned()))?;
+            validate_shadowtls_users(password, users)?;
+            ::shadowtls::validation::validate_handshake_server(&handshake.server, handshake.port)
+                .map_err(|e| ConfigError::InvalidInbound(e.to_owned()))?;
+            for (sni, target) in handshake_for_server_name {
+                ::shadowtls::validation::validate_server_name(sni)
+                    .map_err(|e| ConfigError::InvalidInbound(e.to_owned()))?;
+                ::shadowtls::validation::validate_handshake_server(&target.server, target.port)
+                    .map_err(|e| ConfigError::InvalidInbound(e.to_owned()))?;
+            }
+            ::shadowtls::validation::validate_detour_target(detour_server, *detour_port)
+                .map_err(|e| ConfigError::InvalidInbound(e.to_owned()))?;
+            Ok(())
+        }
     }
 }
 
@@ -627,6 +702,96 @@ pub(super) fn validate_outbound_protocol(
                 server_name.as_deref().or(Some(server.as_str())),
                 *disable_sni,
             )?;
+            Ok(())
+        }
+        OutboundProtocolConfig::Masque {
+            server,
+            port,
+            mode,
+            auth_token,
+            udp_uri_template,
+            ip_uri_template,
+            mtu,
+            congestion_control,
+            max_idle_time_secs,
+            alpn,
+            server_name,
+            disable_sni,
+            ca_cert_path,
+            tls_options,
+            ..
+        } => {
+            validate_outbound_endpoint("masque", server, *port)?;
+            if let Some(mode) = mode {
+                ::masque::validation::validate_mode(mode)
+                    .map_err(|e| ConfigError::InvalidOutbound(e.to_owned()))?;
+            }
+            if let Some(token) = auth_token {
+                ::masque::validation::validate_auth_token(token)
+                    .map_err(|e| ConfigError::InvalidOutbound(e.to_owned()))?;
+            }
+            if let Some(template) = udp_uri_template {
+                ::masque::validation::validate_uri_template(template)
+                    .map_err(|e| ConfigError::InvalidOutbound(e.to_owned()))?;
+            }
+            if let Some(template) = ip_uri_template {
+                ::masque::validation::validate_uri_template(template)
+                    .map_err(|e| ConfigError::InvalidOutbound(e.to_owned()))?;
+            }
+            if let Some(mtu) = mtu {
+                ::masque::validation::validate_mtu(*mtu)
+                    .map_err(|e| ConfigError::InvalidOutbound(e.to_owned()))?;
+            }
+            if let Some(cc) = congestion_control {
+                ::masque::validation::validate_congestion_control(cc)
+                    .map_err(|e| ConfigError::InvalidOutbound(e.to_owned()))?;
+            }
+            if let Some(v) = max_idle_time_secs {
+                ::masque::validation::validate_max_idle_time(*v)
+                    .map_err(|e| ConfigError::InvalidOutbound(e.to_owned()))?;
+            }
+            ::masque::validation::validate_alpn(alpn)
+                .map_err(|e| ConfigError::InvalidOutbound(e.to_owned()))?;
+            if let Some(name) = server_name {
+                validate_outbound_optional_non_empty("masque server_name", name)?;
+            }
+            if let Some(path) = ca_cert_path {
+                validate_outbound_optional_non_empty("masque ca_cert_path", path)?;
+            }
+            let options = tls_options.to_options();
+            ztls::settings::validate_client(&options, true)
+                .map_err(ConfigError::InvalidOutbound)?;
+            validate_ech_name(
+                &options,
+                server_name.as_deref().or(Some(server.as_str())),
+                *disable_sni,
+            )?;
+            Ok(())
+        }
+        OutboundProtocolConfig::Shadowtls {
+            server,
+            port,
+            version,
+            password,
+            sni,
+            client_fingerprint,
+            ca_cert_path,
+            ..
+        } => {
+            validate_outbound_endpoint("shadowtls", server, *port)?;
+            ::shadowtls::validation::validate_version(*version)
+                .map_err(|e| ConfigError::InvalidOutbound(e.to_owned()))?;
+            ::shadowtls::validation::validate_password(password)
+                .map_err(|e| ConfigError::InvalidOutbound(e.to_owned()))?;
+            ::shadowtls::validation::validate_server_name(sni)
+                .map_err(|e| ConfigError::InvalidOutbound(e.to_owned()))?;
+            if let Some(fp) = client_fingerprint {
+                fp.parse::<ztls::fingerprint::ClientHelloProfile>()
+                    .map_err(ConfigError::InvalidOutbound)?;
+            }
+            if let Some(path) = ca_cert_path {
+                validate_outbound_optional_non_empty("shadowtls ca_cert_path", path)?;
+            }
             Ok(())
         }
         OutboundProtocolConfig::Vless {
@@ -1397,6 +1562,87 @@ fn validate_tuic_users(
             if !principals.insert(principal_key) {
                 return Err(ConfigError::InvalidInbound(format!(
                     "`tuic` inbound contains duplicate principal_key `{principal_key}`"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_masque_users(
+    legacy_token: Option<&str>,
+    users: &[MasqueUserConfig],
+    allow_anonymous: bool,
+) -> Result<(), ConfigError> {
+    if users.is_empty() {
+        if let Some(token) = legacy_token {
+            ::masque::validation::validate_auth_token(token)
+                .map_err(|e| ConfigError::InvalidInbound(e.to_owned()))?;
+            return Ok(());
+        }
+        if allow_anonymous {
+            return Ok(());
+        }
+        return Err(ConfigError::InvalidInbound(
+            "`masque` inbound requires `auth_token`, `users`, or `allow_anonymous: true`"
+                .to_owned(),
+        ));
+    }
+    if legacy_token.is_some() {
+        return Err(ConfigError::InvalidInbound(
+            "`masque` inbound cannot configure both legacy `auth_token` and `users`".to_owned(),
+        ));
+    }
+    let mut tokens = HashSet::new();
+    let mut principals = HashSet::new();
+    for user in users {
+        ::masque::validation::validate_auth_token(&user.token)
+            .map_err(|e| ConfigError::InvalidInbound(e.to_owned()))?;
+        if !tokens.insert(user.token.as_str()) {
+            return Err(ConfigError::InvalidInbound(
+                "`masque` inbound contains duplicate user token".to_owned(),
+            ));
+        }
+        if let Some(principal_key) = user.principal_key.as_deref() {
+            validate_inbound_optional_non_empty("masque principal_key", principal_key)?;
+            if !principals.insert(principal_key) {
+                return Err(ConfigError::InvalidInbound(format!(
+                    "`masque` inbound contains duplicate principal_key `{principal_key}`"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_shadowtls_users(
+    legacy_password: &str,
+    users: &[ShadowtlsUserConfig],
+) -> Result<(), ConfigError> {
+    if users.is_empty() {
+        return ::shadowtls::validation::validate_password(legacy_password)
+            .map_err(|e| ConfigError::InvalidInbound(e.to_owned()));
+    }
+    if !legacy_password.is_empty() {
+        return Err(ConfigError::InvalidInbound(
+            "`shadowtls` inbound cannot configure both legacy `password` and `users`".to_owned(),
+        ));
+    }
+    let mut passwords = HashSet::new();
+    let mut principals = HashSet::new();
+    for user in users {
+        ::shadowtls::validation::validate_password(&user.password)
+            .map_err(|e| ConfigError::InvalidInbound(e.to_owned()))?;
+        if !passwords.insert(user.password.as_str()) {
+            return Err(ConfigError::InvalidInbound(
+                "`shadowtls` inbound contains duplicate user password".to_owned(),
+            ));
+        }
+        if let Some(principal_key) = user.principal_key.as_deref() {
+            validate_inbound_optional_non_empty("shadowtls principal_key", principal_key)?;
+            if !principals.insert(principal_key) {
+                return Err(ConfigError::InvalidInbound(format!(
+                    "`shadowtls` inbound contains duplicate principal_key `{principal_key}`"
                 )));
             }
         }

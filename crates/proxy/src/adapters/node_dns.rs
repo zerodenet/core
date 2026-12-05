@@ -47,9 +47,9 @@ fn bootstrap_path(
                 | P::Vmess { tls, .. }
                 | P::Http { tls, .. }
                 | P::Anytls { tls, .. } => tls.as_ref().map(|tls| tls.options.to_options()),
-                P::Tuic { tls_options, .. } | P::Hysteria2 { tls_options, .. } => {
-                    Some(tls_options.to_options())
-                }
+                P::Tuic { tls_options, .. }
+                | P::Hysteria2 { tls_options, .. }
+                | P::Masque { tls_options, .. } => Some(tls_options.to_options()),
                 _ => None,
             };
             if let Some(options) = tls_options {

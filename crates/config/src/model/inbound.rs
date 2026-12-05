@@ -269,10 +269,63 @@ pub enum InboundProtocolConfig {
         #[serde(default)]
         down_bps: Option<u64>,
     },
+    #[serde(rename = "masque")]
+    Masque {
+        #[serde(default)]
+        mode: Option<String>,
+        #[serde(default)]
+        auth_token: Option<String>,
+        #[serde(default)]
+        users: Vec<MasqueUserConfig>,
+        #[serde(default)]
+        allow_anonymous: bool,
+        #[serde(default)]
+        cidr_pool: Vec<String>,
+        #[serde(default)]
+        mtu: Option<u16>,
+        #[serde(default)]
+        cert_path: Option<String>,
+        #[serde(default)]
+        key_path: Option<String>,
+        #[serde(default)]
+        congestion_control: Option<String>,
+        #[serde(default)]
+        zero_rtt_handshake: bool,
+        #[serde(default)]
+        max_idle_time_secs: Option<u64>,
+        #[serde(default)]
+        alpn: Vec<String>,
+        #[serde(default)]
+        up_bps: Option<u64>,
+        #[serde(default)]
+        down_bps: Option<u64>,
+    },
+    #[serde(rename = "shadowtls")]
+    Shadowtls {
+        #[serde(default = "default_shadowtls_inbound_version")]
+        version: u8,
+        #[serde(default)]
+        password: String,
+        #[serde(default)]
+        users: Vec<ShadowtlsUserConfig>,
+        handshake: ShadowtlsHandshakeConfig,
+        #[serde(default)]
+        handshake_for_server_name: std::collections::BTreeMap<String, ShadowtlsHandshakeConfig>,
+        detour_server: String,
+        detour_port: u16,
+        #[serde(default)]
+        up_bps: Option<u64>,
+        #[serde(default)]
+        down_bps: Option<u64>,
+    },
 }
 
 const fn default_wireguard_inbound_mtu() -> u16 {
     ::wireguard::validation::DEFAULT_MTU
+}
+
+const fn default_shadowtls_inbound_version() -> u8 {
+    ::shadowtls::validation::SUPPORTED_VERSION
 }
 
 impl InboundProtocolConfig {
@@ -293,6 +346,8 @@ impl InboundProtocolConfig {
             Self::Wireguard { .. } => "wireguard",
             Self::Anytls { .. } => "anytls",
             Self::Tuic { .. } => "tuic",
+            Self::Masque { .. } => "masque",
+            Self::Shadowtls { .. } => "shadowtls",
         }
     }
 
@@ -324,6 +379,12 @@ impl InboundProtocolConfig {
                 up_bps, down_bps, ..
             }
             | Self::Tuic {
+                up_bps, down_bps, ..
+            }
+            | Self::Masque {
+                up_bps, down_bps, ..
+            }
+            | Self::Shadowtls {
                 up_bps, down_bps, ..
             } => (*up_bps, *down_bps),
             _ => (None, None),
@@ -366,6 +427,14 @@ impl InboundProtocolConfig {
                 .iter()
                 .filter_map(|user| Some((user.principal_key.as_deref()?, user.policy_revision?)))
                 .collect(),
+            Self::Masque { users, .. } => users
+                .iter()
+                .filter_map(|user| Some((user.principal_key.as_deref()?, user.policy_revision?)))
+                .collect(),
+            Self::Shadowtls { users, .. } => users
+                .iter()
+                .filter_map(|user| Some((user.principal_key.as_deref()?, user.policy_revision?)))
+                .collect(),
             _ => Vec::new(),
         }
     }
@@ -392,7 +461,9 @@ impl InboundProtocolConfig {
             | Self::Mieru { .. }
             | Self::Wireguard { .. }
             | Self::Anytls { .. }
-            | Self::Tuic { .. } => &[],
+            | Self::Tuic { .. }
+            | Self::Masque { .. }
+            | Self::Shadowtls { .. } => &[],
         }
     }
 
@@ -501,7 +572,8 @@ impl InboundProtocolConfig {
             Self::Hysteria2 { .. }
             | Self::Shadowsocks { .. }
             | Self::Trojan { .. }
-            | Self::Anytls { .. } => PasswordOnly,
+            | Self::Anytls { .. }
+            | Self::Shadowtls { .. } => PasswordOnly,
             Self::HttpConnect | Self::Direct { .. } | Self::Tproxy { .. } | Self::Redirect => None,
             _ => Other,
         }
@@ -536,7 +608,9 @@ impl InboundProtocolConfig {
             | Self::Redirect
             | Self::Wireguard { .. }
             | Self::Anytls { .. }
-            | Self::Tuic { .. } => {}
+            | Self::Tuic { .. }
+            | Self::Masque { .. }
+            | Self::Shadowtls { .. } => {}
         }
     }
 }
@@ -672,6 +746,49 @@ pub struct TuicUserConfig {
     pub quota_remaining_bytes: Option<u64>,
     #[serde(default)]
     pub policy_revision: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MasqueUserConfig {
+    pub token: String,
+    #[serde(default)]
+    pub principal_key: Option<String>,
+    #[serde(default)]
+    pub up_bps: Option<u64>,
+    #[serde(default)]
+    pub down_bps: Option<u64>,
+    #[serde(default)]
+    pub device_limit: Option<u32>,
+    #[serde(default)]
+    pub quota_remaining_bytes: Option<u64>,
+    #[serde(default)]
+    pub policy_revision: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShadowtlsUserConfig {
+    pub password: String,
+    #[serde(default)]
+    pub principal_key: Option<String>,
+    #[serde(default)]
+    pub up_bps: Option<u64>,
+    #[serde(default)]
+    pub down_bps: Option<u64>,
+    #[serde(default)]
+    pub device_limit: Option<u32>,
+    #[serde(default)]
+    pub quota_remaining_bytes: Option<u64>,
+    #[serde(default)]
+    pub policy_revision: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShadowtlsHandshakeConfig {
+    pub server: String,
+    pub port: u16,
 }
 
 /// Underlying carrier; business TCP and UDP work over either variant.

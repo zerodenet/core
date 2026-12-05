@@ -96,6 +96,12 @@ pub(crate) fn compiled_registries_with_network(
     components
         .declare("tuic", "tuic")
         .expect("unique TUIC declaration");
+    components
+        .declare("masque", "masque")
+        .expect("unique MASQUE declaration");
+    components
+        .declare("shadowtls", "shadowtls")
+        .expect("unique ShadowTLS declaration");
     let mut registry = ProtocolRegistry::default();
     registry
         .inbounds
@@ -164,8 +170,10 @@ pub(crate) fn compiled_registries_with_network(
     stream_protocols::register_vless(&mut bundle);
     packet_and_quic::register_hysteria2(&mut bundle);
     packet_and_quic::register_tuic(&mut bundle);
+    packet_and_quic::register_masque(&mut bundle);
     stream_protocols::register_shadowsocks_trojan_vmess(&mut bundle);
     stream_protocols::register_anytls(&mut bundle);
+    stream_protocols::register_shadowtls(&mut bundle);
     packet_and_quic::register_mieru_and_wireguard(&mut bundle);
     standard::register_mixed(&mut bundle);
 

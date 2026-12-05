@@ -10,6 +10,8 @@ pub(crate) mod http;
 #[cfg(feature = "hysteria2")]
 pub(crate) mod hysteria2;
 mod identity;
+#[cfg(feature = "masque")]
+pub(crate) mod masque;
 pub(crate) mod metadata;
 #[cfg(feature = "mieru")]
 pub(crate) mod mieru;
@@ -21,6 +23,8 @@ pub(crate) mod node_dns;
 pub(crate) mod security_budgets;
 #[cfg(feature = "shadowsocks")]
 pub(crate) mod shadowsocks;
+#[cfg(feature = "shadowtls")]
+pub(crate) mod shadowtls;
 #[cfg(feature = "socks5")]
 pub(crate) mod socks5;
 pub(crate) mod transparent;

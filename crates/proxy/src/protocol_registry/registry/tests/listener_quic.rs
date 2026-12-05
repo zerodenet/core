@@ -1,5 +1,10 @@
 //! Real IPv6 bind and handshake coverage through each QUIC inbound adapter.
-#![cfg(any(feature = "hysteria2", feature = "vless", feature = "tuic"))]
+#![cfg(any(
+    feature = "hysteria2",
+    feature = "vless",
+    feature = "tuic",
+    feature = "masque"
+))]
 
 use std::net::{Ipv6Addr, SocketAddr};
 use std::time::Duration;
@@ -36,6 +41,17 @@ async fn quic_adapters_bind_bare_and_bracketed_ipv6() {
             "type": "tuic",
             "uuid": "00000000-0000-0000-0000-000000000001",
             "password": "test",
+            "cert_path": cert_path,
+            "key_path": key_path,
+            "alpn": ["h3"],
+        }),
+        b"h3".to_vec(),
+    ));
+    #[cfg(feature = "masque")]
+    protocols.push((
+        json!({
+            "type": "masque",
+            "auth_token": "test-token",
             "cert_path": cert_path,
             "key_path": key_path,
             "alpn": ["h3"],

@@ -165,6 +165,89 @@ pub(super) fn register_tuic(bundle: &mut RegistrationBundle) {
     }
 }
 
+pub(super) fn register_masque(bundle: &mut RegistrationBundle) {
+    let _ = bundle;
+    #[cfg(feature = "masque")]
+    {
+        use crate::adapters::masque::MasqueAdapter;
+        use std::sync::Arc;
+        use zero_traits::ProtocolMetadata;
+        let adapter = Arc::new(MasqueAdapter::default());
+        let projected = adapter.clone();
+        bundle
+            .registry
+            .inbounds
+            .register_with_resources(
+                ::masque::MasqueProtocol.descriptor(),
+                ::masque::component::Factory,
+                move |input, resources| {
+                    let defaults = zero_config::RuntimeOptionsConfig::default();
+                    let runtime = resources
+                        .candidate()
+                        .map(|candidate| &candidate.runtime)
+                        .unwrap_or(&defaults);
+                    let options = match resources.candidate() {
+                        Some(candidate) => projected.inbound_options_in_runtime(
+                            input,
+                            resources.source_dir(),
+                            &candidate.runtime,
+                        ),
+                        None => projected.inbound_options(input, resources.source_dir()),
+                    }?;
+                    let limits =
+                        crate::adapters::source_budgets::limits(runtime, options.source_limits());
+                    options
+                        .with_inbound_source_limits(limits)?
+                        .with_tls_file_limit(
+                            std::num::NonZeroUsize::new(
+                                runtime.effective_tls_material_max_file_bytes(),
+                            )
+                            .unwrap(),
+                        )?
+                        .with_inbound_work_limits(
+                            std::num::NonZeroUsize::new(
+                                runtime.effective_inbound_max_tasks_per_carrier(520),
+                            )
+                            .unwrap(),
+                            runtime.effective_inbound_max_resources_per_carrier(257),
+                            std::num::NonZeroUsize::new(
+                                runtime.effective_inbound_max_in_flight_requests(256),
+                            )
+                            .unwrap(),
+                        )
+                        .map_err(crate::component::RegistrationError::Planning)
+                },
+            )
+            .expect("unique standard MASQUE inbound registration");
+        if let Some(network) = bundle
+            .node_network
+            .clone()
+            .or_else(|| bundle.background.clone())
+        {
+            let factory = Arc::new(crate::adapters::masque::outbound::Factory::new(network));
+            let projected = adapter.clone();
+            bundle
+                .components
+                .register_with_resources(
+                    ::masque::MasqueProtocol.descriptor(),
+                    ::masque::outbound::RoleFactory,
+                    move |input, resources| {
+                        let options =
+                            projected.outbound_options(input, resources, factory.clone())?;
+                        projected.declare_packet_path(input, &options, resources)?;
+                        Ok(options)
+                    },
+                )
+                .expect("unique standard MASQUE outbound registration");
+            bundle.components.set_legacy_connect_stage(
+                "masque",
+                crate::adapters::masque::outbound::LEGACY_CONNECT_STAGE,
+            );
+        }
+        bundle.registry.register_standard_protocol(adapter);
+    }
+}
+
 pub(super) fn register_mieru_and_wireguard(bundle: &mut RegistrationBundle) {
     let _ = bundle;
     #[cfg(feature = "mieru")]

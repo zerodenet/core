@@ -19,6 +19,7 @@ pub(super) fn validate_auxiliary_listeners(config: &RuntimeConfig) -> Result<(),
             &inbound.protocol,
             InboundProtocolConfig::Hysteria2 { .. }
                 | InboundProtocolConfig::Tuic { .. }
+                | InboundProtocolConfig::Masque { .. }
                 | InboundProtocolConfig::Vless { quic: Some(_), .. }
                 | InboundProtocolConfig::Tproxy {
                     network: crate::TransparentNetwork::Udp

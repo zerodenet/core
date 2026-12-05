@@ -700,8 +700,16 @@ fn engine_and_transport_sources_do_not_name_concrete_proxy_protocols() {
                 {
                     continue;
                 }
+                // The English word "masquerade" (used by Hysteria's cover HTTP
+                // responder) shares the prefix "masque"; strip it so any actual
+                // reference to the MASQUE protocol is still rejected everywhere.
+                let checked = if protocol == "masque" {
+                    source.replace("masquerade", "")
+                } else {
+                    source.clone()
+                };
                 assert!(
-                    !source.contains(protocol.as_str()),
+                    !checked.contains(protocol.as_str()),
                     "{} must not know concrete protocol `{protocol}`",
                     path.display()
                 );

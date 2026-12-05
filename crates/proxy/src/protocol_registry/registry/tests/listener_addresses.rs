@@ -185,6 +185,7 @@ async fn registered_tcp_adapters_bind_ipv6_literals() {
             protocol,
             zero_config::InboundProtocolConfig::Hysteria2 { .. }
                 | zero_config::InboundProtocolConfig::Tuic { .. }
+                | zero_config::InboundProtocolConfig::Masque { .. }
                 | zero_config::InboundProtocolConfig::Wireguard { .. }
         ) {
             continue;
