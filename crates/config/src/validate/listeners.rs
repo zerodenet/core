@@ -18,6 +18,7 @@ pub(super) fn validate_auxiliary_listeners(config: &RuntimeConfig) -> Result<(),
         let quic = matches!(
             &inbound.protocol,
             InboundProtocolConfig::Hysteria2 { .. }
+                | InboundProtocolConfig::Tuic { .. }
                 | InboundProtocolConfig::Vless { quic: Some(_), .. }
         );
         if !quic {

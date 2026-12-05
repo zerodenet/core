@@ -73,6 +73,71 @@ pub enum OutboundProtocolConfig {
         #[serde(default)]
         password: Option<String>,
     },
+    #[serde(rename = "http")]
+    Http {
+        server: String,
+        port: u16,
+        #[serde(default)]
+        username: Option<String>,
+        #[serde(default)]
+        password: Option<String>,
+        #[serde(default)]
+        headers: std::collections::BTreeMap<String, String>,
+        #[serde(default)]
+        tls: Option<Box<ClientTlsConfig>>,
+    },
+    #[serde(rename = "anytls")]
+    Anytls {
+        server: String,
+        port: u16,
+        password: String,
+        #[serde(default)]
+        idle_session_check_interval_secs: Option<u64>,
+        #[serde(default)]
+        idle_session_timeout_secs: Option<u64>,
+        #[serde(default)]
+        min_idle_session: Option<usize>,
+        #[serde(default)]
+        tls: Option<Box<ClientTlsConfig>>,
+    },
+    #[serde(rename = "tuic")]
+    Tuic {
+        server: String,
+        port: u16,
+        uuid: String,
+        #[serde(default)]
+        password: String,
+        #[serde(default)]
+        congestion_control: Option<String>,
+        #[serde(default)]
+        udp_relay_mode: Option<String>,
+        #[serde(default)]
+        zero_rtt_handshake: bool,
+        #[serde(default)]
+        heartbeat_secs: Option<u64>,
+        #[serde(default)]
+        gc_interval_secs: Option<u64>,
+        #[serde(default)]
+        gc_lifetime_secs: Option<u64>,
+        #[serde(default)]
+        max_idle_time_secs: Option<u64>,
+        #[serde(default)]
+        max_udp_relay_packet_size: Option<usize>,
+        #[serde(default)]
+        alpn: Vec<String>,
+        #[serde(default)]
+        server_name: Option<String>,
+        #[serde(default)]
+        disable_sni: bool,
+        #[serde(default)]
+        insecure: bool,
+        #[serde(default)]
+        client_fingerprint: Option<String>,
+        #[serde(default)]
+        ca_cert_path: Option<String>,
+        #[serde(default)]
+        tls_options: super::ClientTlsOptionsConfig,
+    },
     #[serde(rename = "vless")]
     Vless {
         #[serde(default)]
@@ -251,6 +316,9 @@ impl OutboundProtocolConfig {
             Self::Direct => "direct",
             Self::Block => "block",
             Self::Socks5 { .. } => "socks5",
+            Self::Http { .. } => "http",
+            Self::Anytls { .. } => "anytls",
+            Self::Tuic { .. } => "tuic",
             Self::Vless { .. } | Self::VlessReverse => "vless",
             Self::Hysteria2 { .. } => "hysteria2",
             Self::Shadowsocks { .. } => "shadowsocks",
@@ -272,6 +340,9 @@ impl OutboundProtocolConfig {
     pub fn endpoint(&self) -> Option<(&str, u16)> {
         match self {
             Self::Socks5 { server, port, .. }
+            | Self::Http { server, port, .. }
+            | Self::Anytls { server, port, .. }
+            | Self::Tuic { server, port, .. }
             | Self::Vless { server, port, .. }
             | Self::Hysteria2 { server, port, .. }
             | Self::Shadowsocks { server, port, .. }
@@ -286,8 +357,11 @@ impl OutboundProtocolConfig {
     pub fn auth_requirement(&self) -> crate::auth::AuthRequirement {
         use crate::auth::AuthRequirement::*;
         match self {
-            Self::Socks5 { .. } | Self::Mieru { .. } => UsernamePassword,
-            Self::Hysteria2 { .. } | Self::Shadowsocks { .. } | Self::Trojan { .. } => PasswordOnly,
+            Self::Socks5 { .. } | Self::Http { .. } | Self::Mieru { .. } => UsernamePassword,
+            Self::Hysteria2 { .. }
+            | Self::Shadowsocks { .. }
+            | Self::Trojan { .. }
+            | Self::Anytls { .. } => PasswordOnly,
             Self::Direct | Self::Block | Self::VlessReverse => None,
             _ => Other,
         }
@@ -296,6 +370,9 @@ impl OutboundProtocolConfig {
     pub(super) fn normalize(&mut self) {
         match self {
             Self::Socks5 {
+                username, password, ..
+            }
+            | Self::Http {
                 username, password, ..
             } => {
                 let resolved = crate::auth::resolve_username_password(
@@ -318,6 +395,8 @@ impl OutboundProtocolConfig {
             }
             Self::Direct
             | Self::Block
+            | Self::Anytls { .. }
+            | Self::Tuic { .. }
             | Self::Vless { .. }
             | Self::VlessReverse
             | Self::Hysteria2 { .. }

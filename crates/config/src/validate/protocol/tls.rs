@@ -26,9 +26,9 @@ fn server_material(
 
 pub(super) fn inbound(protocol: &InboundProtocolConfig) -> Result<(), ConfigError> {
     let tls = match protocol {
-        InboundProtocolConfig::Vless { tls, .. } | InboundProtocolConfig::Vmess { tls, .. } => {
-            tls.as_deref()
-        }
+        InboundProtocolConfig::Vless { tls, .. }
+        | InboundProtocolConfig::Vmess { tls, .. }
+        | InboundProtocolConfig::Anytls { tls, .. } => tls.as_deref(),
         InboundProtocolConfig::Trojan { tls, .. } => tls.as_ref(),
         _ => None,
     };
@@ -66,7 +66,9 @@ pub(super) fn inbound(protocol: &InboundProtocolConfig) -> Result<(), ConfigErro
 }
 pub(super) fn outbound(protocol: &OutboundProtocolConfig) -> Result<(), ConfigError> {
     let (tls, default_server) = match protocol {
-        OutboundProtocolConfig::Vless { tls, server, .. }
+        OutboundProtocolConfig::Http { tls, server, .. }
+        | OutboundProtocolConfig::Anytls { tls, server, .. }
+        | OutboundProtocolConfig::Vless { tls, server, .. }
         | OutboundProtocolConfig::Vmess { tls, server, .. } => {
             (tls.as_deref(), Some(server.as_str()))
         }

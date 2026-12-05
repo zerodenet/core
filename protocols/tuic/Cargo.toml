@@ -1,0 +1,55 @@
+[package]
+autotests = false
+name = "tuic"
+# EAimTY/tuic tuic-client-1.0.0 / tuic-server-1.0.0, commit a299ef02d9f4ab5a0edbf58b9998f41bf768b332
+version = "1.0.0"
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[features]
+default = []
+validation = []
+runtime = [
+    "validation",
+    "dep:bytes",
+    "dep:futures-util",
+    "dep:quinn",
+    "dep:quinn-proto",
+    "dep:rustls",
+    "dep:subtle",
+    "dep:tokio",
+    "dep:tracing",
+    "dep:zero-platform-tokio",
+    "dep:zero-transport",
+]
+
+[dependencies]
+bytes = { version = "1", optional = true }
+futures-util = { version = "0.3", optional = true }
+quinn = { workspace = true, features = ["rustls-ring"], optional = true }
+quinn-proto = { version = "=0.11.14", default-features = false, optional = true }
+rustls = { workspace = true, optional = true }
+subtle = { version = "2.6", optional = true }
+tokio = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+zero-core = { path = "../../crates/core" }
+zero-platform-tokio = { path = "../../crates/platform/tokio", optional = true }
+zero-traits = { path = "../../crates/traits" }
+zero-transport = { path = "../../crates/transport", default-features = false, features = ["quic", "tls"], optional = true }
+
+[dev-dependencies]
+rcgen = "0.14"
+rustls.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+zero-packet-memory = { path = "../../crates/packet-memory" }
+zero-platform-tokio = { path = "../../crates/platform/tokio", features = ["test-support"] }
+
+# Integration suites are explicit; scripts/check-test-layout.py guards coverage.
+
+[[test]]
+name = "tuic_contracts"
+path = "tests/suites/tuic_contracts.rs"

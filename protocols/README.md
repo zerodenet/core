@@ -14,7 +14,9 @@
 | `hysteria2` | Hysteria2 | hysteria | ✅ | ⚠️ | — | QUIC |
 | `mieru` | Mieru | mieru v3.33.0 | ✅ | ✅ | ✅ | TCP / UDP |
 | `socks5` | SOCKS5 | RFC 1928 | ✅ | ✅ | — | TCP |
-| `http` | HTTP CONNECT | RFC 7231 | ✅ | — | — | TCP |
+| `http` | HTTP / HTTPS CONNECT | RFC 7231 / RFC 9110 | ✅ (入站+出站) | — | — | TCP / TLS |
+| `anytls` | AnyTLS | anytls-go v0.0.13 | ✅ | ✅ (UoT v2) | ✅ | TLS |
+| `tuic` | TUIC v5 | EAimTY/tuic 1.0.0 | ✅ | ✅ (native / quic) | ✅ (QUIC) | QUIC |
 | `vmess` | VMess | Xray-core | ⚠️ stub | ⚠️ | ⚠️ | — |
 
 ## 不是外部协议

@@ -495,3 +495,74 @@ pub(super) fn register_shadowsocks_trojan_vmess(bundle: &mut RegistrationBundle)
         bundle.registry.register_standard_protocol(adapter);
     }
 }
+
+pub(super) fn register_anytls(bundle: &mut RegistrationBundle) {
+    let _ = bundle;
+    #[cfg(feature = "anytls")]
+    {
+        use crate::adapters::anytls::AnytlsAdapter;
+        use std::sync::Arc;
+        use zero_traits::ProtocolMetadata;
+        let adapter = Arc::new(AnytlsAdapter::default());
+        let pool_factory = bundle
+            .background
+            .clone()
+            .or_else(|| bundle.node_network.clone())
+            .map(|network| Arc::new(crate::component::background::pool::Factory::new(network)));
+        let outbound_adapter = adapter.clone();
+        bundle
+            .components
+            .register_with_resources(
+                ::anytls::AnytlsProtocol.descriptor(),
+                ::anytls::component::RoleFactory,
+                move |input, resources| {
+                    outbound_adapter.outbound_options(input, resources, pool_factory.clone())
+                },
+            )
+            .expect("unique AnyTLS outbound registration");
+        bundle.components.set_legacy_connect_stage(
+            "anytls",
+            crate::adapters::anytls::outbound::LEGACY_CONNECT_STAGE,
+        );
+        let inbound_adapter = adapter.clone();
+        bundle
+            .registry
+            .inbounds
+            .register_with_resources(
+                ::anytls::AnytlsProtocol.descriptor(),
+                ::anytls::component::InboundFactory,
+                move |input, resources| {
+                    let defaults = zero_config::RuntimeOptionsConfig::default();
+                    let runtime = resources
+                        .candidate()
+                        .map(|candidate| &candidate.runtime)
+                        .unwrap_or(&defaults);
+                    let options = inbound_adapter.inbound_options(input, resources.source_dir())?;
+                    let limits =
+                        crate::adapters::source_budgets::limits(runtime, options.source_limits());
+                    options
+                        .with_inbound_source_limits(limits)?
+                        .with_tls_file_limit(
+                            std::num::NonZeroUsize::new(
+                                runtime.effective_tls_material_max_file_bytes(),
+                            )
+                            .unwrap(),
+                        )?
+                        .with_inbound_work_limits(
+                            std::num::NonZeroUsize::new(
+                                runtime.effective_inbound_max_tasks_per_carrier(516),
+                            )
+                            .unwrap(),
+                            runtime.effective_inbound_max_resources_per_carrier(257),
+                            std::num::NonZeroUsize::new(
+                                runtime.effective_inbound_max_in_flight_requests(256),
+                            )
+                            .unwrap(),
+                        )
+                        .map_err(crate::component::RegistrationError::Planning)
+                },
+            )
+            .expect("unique AnyTLS inbound registration");
+        bundle.registry.register_standard_protocol(adapter);
+    }
+}

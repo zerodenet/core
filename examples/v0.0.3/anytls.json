@@ -1,0 +1,52 @@
+{
+  "inbounds": [
+    {
+      "tag": "anytls-in",
+      "listen": { "address": "0.0.0.0", "port": 8443 },
+      "protocol": {
+        "type": "anytls",
+        "users": [
+          { "password": "change-me" }
+        ],
+        "padding_scheme": [
+          "stop=8",
+          "0=30-30",
+          "1=100-400"
+        ],
+        "tls": {
+          "cert_path": "server.crt",
+          "key_path": "server.key"
+        }
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "direct",
+      "protocol": { "type": "direct" }
+    },
+    {
+      "tag": "block",
+      "protocol": { "type": "block" }
+    },
+    {
+      "tag": "anytls-out",
+      "protocol": {
+        "type": "anytls",
+        "server": "example.com",
+        "port": 8443,
+        "password": "change-me",
+        "idle_session_check_interval_secs": 30,
+        "idle_session_timeout_secs": 30,
+        "min_idle_session": 2,
+        "tls": {
+          "server_name": "example.com"
+        }
+      }
+    }
+  ],
+  "route": {
+    "rules": [],
+    "final": { "type": "direct" }
+  }
+}

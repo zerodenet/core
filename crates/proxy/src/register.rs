@@ -13,22 +13,7 @@ pub(super) struct RegistrationBundle {
     pub(super) registry: ProtocolRegistry,
     pub(super) components: crate::component::ComponentRegistry<zero_config::OutboundConfig>,
     pub(super) devices: crate::adapters::devices::Devices,
-    #[cfg(any(
-        feature = "vless",
-        feature = "shadowsocks",
-        feature = "trojan",
-        feature = "vmess"
-    ))]
     pub(super) background: Option<Arc<crate::component::background::BackgroundNetwork>>,
-    #[cfg(any(
-        feature = "socks5",
-        feature = "vless",
-        feature = "hysteria2",
-        feature = "shadowsocks",
-        feature = "trojan",
-        feature = "vmess",
-        feature = "mieru"
-    ))]
     pub(super) node_network: Option<Arc<crate::component::background::BackgroundNetwork>>,
     #[cfg(feature = "browser-dialer-runtime")]
     pub(super) browser_registry:
@@ -94,6 +79,9 @@ pub(crate) fn compiled_registries_with_network(
         .declare("socks5", "socks5")
         .expect("unique SOCKS5 declaration");
     components
+        .declare("http", "http")
+        .expect("unique HTTP declaration");
+    components
         .declare("trojan", "trojan")
         .expect("unique Trojan declaration");
     components
@@ -102,6 +90,12 @@ pub(crate) fn compiled_registries_with_network(
     components
         .declare("vless", "vless")
         .expect("unique VLESS declaration");
+    components
+        .declare("anytls", "anytls")
+        .expect("unique AnyTLS declaration");
+    components
+        .declare("tuic", "tuic")
+        .expect("unique TUIC declaration");
     let mut registry = ProtocolRegistry::default();
     registry
         .inbounds
@@ -124,22 +118,7 @@ pub(crate) fn compiled_registries_with_network(
         registry,
         components,
         devices: crate::adapters::devices::Devices::default(),
-        #[cfg(any(
-            feature = "vless",
-            feature = "shadowsocks",
-            feature = "trojan",
-            feature = "vmess"
-        ))]
         background,
-        #[cfg(any(
-            feature = "socks5",
-            feature = "vless",
-            feature = "hysteria2",
-            feature = "shadowsocks",
-            feature = "trojan",
-            feature = "vmess",
-            feature = "mieru"
-        ))]
         node_network,
         // Cold and allocation-free until an individual compiled adapter requests it.
         #[cfg(feature = "browser-dialer-runtime")]
@@ -147,28 +126,14 @@ pub(crate) fn compiled_registries_with_network(
             zero_transport::browser_dialer::registry::Registry::default,
         ),
     };
-    #[cfg(not(any(
-        feature = "vless",
-        feature = "shadowsocks",
-        feature = "trojan",
-        feature = "vmess"
-    )))]
-    let _ = &background;
-    #[cfg(not(any(
-        feature = "socks5",
-        feature = "vless",
-        feature = "hysteria2",
-        feature = "shadowsocks",
-        feature = "trojan",
-        feature = "vmess",
-        feature = "mieru"
-    )))]
-    let _ = &node_network;
+    let _ = (&bundle.background, &bundle.node_network);
 
     standard::register_socks5_and_http(&mut bundle);
     stream_protocols::register_vless(&mut bundle);
     packet_and_quic::register_hysteria2(&mut bundle);
+    packet_and_quic::register_tuic(&mut bundle);
     stream_protocols::register_shadowsocks_trojan_vmess(&mut bundle);
+    stream_protocols::register_anytls(&mut bundle);
     packet_and_quic::register_mieru_and_wireguard(&mut bundle);
     standard::register_mixed(&mut bundle);
 

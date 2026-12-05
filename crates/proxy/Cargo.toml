@@ -36,7 +36,14 @@ standard-stream-inbound-runtime = []
 tcp-session-runtime = []
 tcp-transport-session-runtime = []
 socks5 = ["standard-stream-inbound-runtime", "udp-response-runtime", "upstream-association-runtime", "tcp-tunnel-runtime", "dep:socks5", "socks5/runtime"]
-http = ["standard-stream-inbound-runtime", "dep:http", "http/runtime"]
+http = [
+    "standard-stream-inbound-runtime",
+    "managed-stream-runtime",
+    "tcp-tunnel-runtime",
+    "zero-transport/tls",
+    "dep:http",
+    "http/runtime",
+]
 mixed = ["socks5", "http"]
 inbound-listener-group-runtime = []
 transport_quic = ["zero-transport/quic", "dep:quinn"]
@@ -108,6 +115,25 @@ mieru = [
     "dep:mieru",
     "mieru/runtime",
 ]
+anytls = [
+    "standard-stream-inbound-runtime",
+    "managed-datagram-runtime",
+    "managed-stream-runtime",
+    "tcp-tunnel-runtime",
+    "zero-transport/tls",
+    "dep:anytls",
+    "anytls/runtime",
+]
+tuic = [
+    "quic_packet_path",
+    "standard-stream-inbound-runtime",
+    "managed-datagram-runtime",
+    "managed-stream-runtime",
+    "transport_quic",
+    "tcp-transport-session-runtime",
+    "dep:tuic",
+    "tuic/runtime",
+]
 wireguard = ["peer-raw-ip-runtime", "datagram-route-runtime", "dep:sha2", "dep:wireguard", "wireguard/runtime"]
 dns = ["zero-dns/udp", "zero-dns/doh", "zero-dns/dot", "zero-dns/doq", "zero-transport/quic", "dep:quinn"]
 
@@ -136,6 +162,8 @@ shadowsocks = { path = "../../protocols/shadowsocks", optional = true, default-f
 trojan = { path = "../../protocols/trojan", optional = true, default-features = false }
 vmess = { path = "../../protocols/vmess", optional = true, default-features = false }
 mieru = { path = "../../protocols/mieru", optional = true, default-features = false }
+anytls = { path = "../../protocols/anytls", optional = true, default-features = false }
+tuic = { path = "../../protocols/tuic", optional = true, default-features = false }
 wireguard = { path = "../../protocols/wireguard", optional = true, default-features = false }
 zero-api = { path = "../api" }
 serde_json.workspace = true
@@ -198,6 +226,10 @@ path = "tests/suites/proxy_shadowsocks.rs"
 [[test]]
 name = "proxy_hysteria2"
 path = "tests/suites/proxy_hysteria2.rs"
+
+[[test]]
+name = "proxy_http_anytls_tuic"
+path = "tests/suites/proxy_http_anytls_tuic.rs"
 
 [[test]]
 name = "proxy_wireguard"

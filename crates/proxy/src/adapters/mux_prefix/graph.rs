@@ -228,6 +228,10 @@ fn shape(config: &RuntimeConfig, input: &OutboundConfig) -> Option<Shape> {
             packet_carrier: true,
             ..Shape::stream(true)
         }),
+        #[cfg(feature = "http")]
+        P::Http { .. } => Some(Shape::stream(false)),
+        #[cfg(feature = "anytls")]
+        P::Anytls { .. } => Some(Shape::pool(true)),
         #[cfg(feature = "vless")]
         P::VlessReverse => Some(Shape {
             root_only: true,
@@ -303,6 +307,14 @@ fn shape(config: &RuntimeConfig, input: &OutboundConfig) -> Option<Shape> {
             reentrant: false,
             // One protocol anchor retains the real current wire/endpoint
             // handoff through port rotation. HY2 has no Associated grammar.
+            packet_carrier: true,
+            root_only: true,
+            packet_underlay: true,
+            ..Shape::pool(true)
+        }),
+        #[cfg(feature = "tuic")]
+        P::Tuic { .. } => Some(Shape {
+            reentrant: false,
             packet_carrier: true,
             root_only: true,
             packet_underlay: true,

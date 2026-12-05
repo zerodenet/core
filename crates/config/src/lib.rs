@@ -9,8 +9,8 @@ pub use auth::AuthRequirement;
 pub use error::ConfigError;
 pub use mieru_config::{MieruTrafficPatternConfig, MieruTransportOptions};
 pub use model::{
-    ApiConfig, BrowserDialerConfig, ClientTlsConfig, ControlApiConfig, ControlGrpcConfig,
-    ControlGrpcTlsConfig, DirectPacketDeviceBackend, DirectPacketDeviceConfig,
+    AnytlsUserConfig, ApiConfig, BrowserDialerConfig, ClientTlsConfig, ControlApiConfig,
+    ControlGrpcConfig, ControlGrpcTlsConfig, DirectPacketDeviceBackend, DirectPacketDeviceConfig,
     DnsAddressFamilyPolicy, DnsAnswerConfig, DnsCacheConfig, DnsConfig, DnsDispatchRuleConfig,
     DnsPolicyConfig, DnsRcodeConfig, DnsReverseMappingConfig, DnsServerConfig,
     EndpointBindingConfig, EndpointConfig, EndpointProtocolConfig, EventDispatcherConfig,
@@ -29,10 +29,10 @@ pub use model::{
     RouteRuleConfig, RouteRuleSetConfig, RuleConditionConfig, RuleSetConfig, RuleSetFormatConfig,
     RuleSetSourceType, RuntimeConfig, RuntimeOptionsConfig, ShadowsocksUserConfig,
     Socks5UserConfig, SplitHttpConfig, SplitHttpDownloadConfig, SplitHttpRangeConfig,
-    SplitHttpXmuxConfig, TcpMaskConfig, TcpMaskItemConfig, TlsConfig, TrojanUserConfig, TunConfig,
-    UdpHopConfig, UdpMaskConfig, UrlRewriteRule, VlessUserConfig, VmessUserConfig, WebSocketConfig,
-    WireguardInboundPeerConfig, WireguardPeerConfig, WireguardSecret, DEFAULT_EVENT_LOG_CAPACITY,
-    DEFAULT_LATENCY_TEST_URL,
+    SplitHttpXmuxConfig, TcpMaskConfig, TcpMaskItemConfig, TlsConfig, TrojanUserConfig,
+    TuicUserConfig, TunConfig, UdpHopConfig, UdpMaskConfig, UrlRewriteRule, VlessUserConfig,
+    VmessUserConfig, WebSocketConfig, WireguardInboundPeerConfig, WireguardPeerConfig,
+    WireguardSecret, DEFAULT_EVENT_LOG_CAPACITY, DEFAULT_LATENCY_TEST_URL,
 };
 pub use model::{EndpointRoleBindingRef, UdpReceiveQueueConfig};
 pub use zero_api::CONFIG_SCHEMA_VERSION;

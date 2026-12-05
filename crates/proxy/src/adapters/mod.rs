@@ -2,6 +2,8 @@
 pub(crate) mod inbound_work_budgets;
 pub(crate) mod source_budgets;
 
+#[cfg(feature = "anytls")]
+pub(crate) mod anytls;
 pub(crate) mod direct;
 #[cfg(feature = "http")]
 pub(crate) mod http;
@@ -23,6 +25,8 @@ pub(crate) mod shadowsocks;
 pub(crate) mod socks5;
 #[cfg(feature = "trojan")]
 pub(crate) mod trojan;
+#[cfg(feature = "tuic")]
+pub(crate) mod tuic;
 #[cfg(feature = "vless")]
 pub(crate) mod vless;
 #[cfg(feature = "vmess")]
