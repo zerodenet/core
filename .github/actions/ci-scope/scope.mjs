@@ -39,6 +39,7 @@ export function selectScope(paths) {
     'crates/transport/', 'crates/runtime/', 'crates/ztls/',
     'src/application/inspect.rs', 'crates/proxy/src/validation.rs',
     'crates/proxy/src/adapters/wireguard',
+    'crates/proxy/src/adapters/tailscale',
     'crates/proxy/src/runtime/inbound_operation/raw_ip',
     'crates/proxy/src/runtime/raw_ip',
     'tests/validate_isolation.rs',

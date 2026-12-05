@@ -45,7 +45,7 @@ impl Serialize for Body<'_> {
                 "generation",
                 &observed.projection.generation.or(row.generation()),
             )?;
-            out.serialize_field("schema_id", "zero.endpoint.wireguard.v1")?;
+            out.serialize_field("schema_id", observed.facts.schema_id())?;
             out.serialize_field("schema_version", &1u32)?;
             out.serialize_field(
                 "details",

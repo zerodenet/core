@@ -2,21 +2,37 @@
 use super::Devices;
 use zero_config::{EndpointBindingConfig, RuntimeConfig};
 use zero_runtime::configuration::ControlBudgetPermit;
+
+enum EndpointProtocolRows {
+    #[cfg(feature = "wireguard")]
+    Wireguard(super::super::wireguard::EndpointObservationRows),
+    #[cfg(feature = "tailscale")]
+    Tailscale(super::super::tailscale::TailscaleObservationRows),
+    #[cfg(not(any(feature = "wireguard", feature = "tailscale")))]
+    #[allow(dead_code)]
+    None,
+}
+
 pub(crate) struct EndpointDeviceRows {
     pub(crate) state: zero_api::EndpointRuntimeState,
     pub(crate) health: zero_api::EndpointHealthState,
-    #[cfg(feature = "wireguard")]
-    pub(crate) wireguard: super::super::wireguard::EndpointObservationRows,
+    protocol: EndpointProtocolRows,
 }
+
 impl Devices {
     pub(crate) fn endpoint_observer_present(&self, binding: &EndpointBindingConfig) -> bool {
         #[cfg(feature = "wireguard")]
         if binding.protocol == "wireguard" {
             return self.wireguard.is_some();
         }
+        #[cfg(feature = "tailscale")]
+        if binding.protocol == "tailscale" {
+            return self.tailscale.is_some();
+        }
         let _ = binding;
         false
     }
+
     pub(crate) fn control_endpoint_rows(
         &self,
         binding: &EndpointBindingConfig,
@@ -30,7 +46,18 @@ impl Devices {
                 return Ok(Some(EndpointDeviceRows {
                     state: facts.state,
                     health: facts.health,
-                    wireguard: facts,
+                    protocol: EndpointProtocolRows::Wireguard(facts),
+                }));
+            }
+        }
+        #[cfg(feature = "tailscale")]
+        if binding.protocol == "tailscale" {
+            if let Some(owner) = &self.tailscale {
+                let facts = owner.control_endpoint_rows(binding, config, workspace)?;
+                return Ok(Some(EndpointDeviceRows {
+                    state: facts.state,
+                    health: facts.health,
+                    protocol: EndpointProtocolRows::Tailscale(facts),
                 }));
             }
         }
@@ -40,27 +67,41 @@ impl Devices {
 }
 
 impl EndpointDeviceRows {
+    pub(crate) fn schema_id(&self) -> &'static str {
+        match &self.protocol {
+            #[cfg(feature = "wireguard")]
+            EndpointProtocolRows::Wireguard(_) => "zero.endpoint.wireguard.v1",
+            #[cfg(feature = "tailscale")]
+            EndpointProtocolRows::Tailscale(_) => "zero.endpoint.tailscale.v1",
+            #[cfg(not(any(feature = "wireguard", feature = "tailscale")))]
+            EndpointProtocolRows::None => "",
+        }
+    }
+
     pub(crate) fn serialize_details<S: serde::Serializer>(
         &self,
         config: &RuntimeConfig,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        #[cfg(feature = "wireguard")]
-        {
-            serde::Serialize::serialize(
-                &super::super::wireguard::endpoint_details::Details {
-                    facts: &self.wireguard,
-                    config,
-                },
+        let _ = config;
+        match &self.protocol {
+            #[cfg(feature = "wireguard")]
+            EndpointProtocolRows::Wireguard(facts) => serde::Serialize::serialize(
+                &super::super::wireguard::endpoint_details::Details { facts, config },
                 serializer,
-            )
-        }
-        #[cfg(not(feature = "wireguard"))]
-        {
-            let _ = (self, config, serializer);
-            Err(serde::ser::Error::custom(
-                "endpoint protocol has no registered detail observer",
-            ))
+            ),
+            #[cfg(feature = "tailscale")]
+            EndpointProtocolRows::Tailscale(facts) => serde::Serialize::serialize(
+                &super::super::tailscale::endpoint_details::Details { facts },
+                serializer,
+            ),
+            #[cfg(not(any(feature = "wireguard", feature = "tailscale")))]
+            EndpointProtocolRows::None => {
+                let _ = (config, serializer);
+                Err(serde::ser::Error::custom(
+                    "endpoint protocol has no registered detail observer",
+                ))
+            }
         }
     }
 }

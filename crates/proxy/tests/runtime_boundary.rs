@@ -523,7 +523,9 @@ fn concrete_protocol_feature_gates_exist_only_in_adapters_and_registration() {
         }
         let relative = path.strip_prefix(&proxy).expect("proxy-relative path");
         assert!(
-            relative == Path::new("register.rs") || relative.starts_with("adapters"),
+            relative == Path::new("register.rs")
+                || relative.starts_with("register")
+                || relative.starts_with("adapters"),
             "{} must gate generic code by capabilities instead of concrete protocols",
             path.display()
         );
@@ -545,7 +547,7 @@ fn runtime_protocol_crates_adapters_manifests_and_registration_share_one_feature
     let full_feature = &full_feature[..full_feature
         .find(']')
         .expect("root manifest full feature must close")];
-    let register = read(&proxy_src().join("register.rs"));
+    let register = read_module(&proxy_src().join("register.rs"));
     // Each compiled protocol has one assembly entry; no second handler table
     // or executable-provider inventory may enumerate it again.
     for feature in adapter_features {
@@ -576,10 +578,10 @@ fn runtime_protocol_crates_adapters_manifests_and_registration_share_one_feature
             root_forward.contains(&format!("zero-proxy/{feature}")),
             "root feature `{feature}` must forward to zero-proxy"
         );
-        if feature == "wireguard" {
+        if feature == "wireguard" || feature == "tailscale" {
             assert!(
-                !full_feature.contains("\"wireguard\""),
-                "experimental WireGuard must remain opt-in until its audit closes"
+                !full_feature.contains(&format!("\"{feature}\"")),
+                "experimental {feature} must remain opt-in until its audit closes"
             );
         } else {
             assert!(
@@ -596,7 +598,7 @@ fn runtime_protocol_crates_adapters_manifests_and_registration_share_one_feature
 
 #[test]
 fn registration_uses_protocol_features_only_for_individual_entries() {
-    let register = read(&proxy_src().join("register.rs"));
+    let register = read_module(&proxy_src().join("register.rs"));
     let protocol_feature_tokens = adapter_feature_tokens();
     let mut remaining = register.as_str();
     while let Some(start) = remaining.find("#[cfg(any(") {
@@ -943,7 +945,7 @@ fn protocol_crates_do_not_depend_on_proxy_or_config_union_crates() {
 
 #[test]
 fn protocol_registration_is_the_only_compiled_adapter_collection() {
-    let register = read(&proxy_src().join("register.rs"));
+    let register = read_module(&proxy_src().join("register.rs"));
     let inventory = rust_sources(&proxy_src().join("inventory"))
         .into_iter()
         .map(|path| read(&path))

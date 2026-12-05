@@ -328,6 +328,11 @@ fn shape(config: &RuntimeConfig, input: &OutboundConfig) -> Option<Shape> {
             root_only: true,
             ..Shape::stream(true)
         }),
+        #[cfg(feature = "tailscale")]
+        P::Tailscale { .. } => Some(Shape {
+            root_only: true,
+            ..Shape::stream(true)
+        }),
         _ => None,
     }
 }

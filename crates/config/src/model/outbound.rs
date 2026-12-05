@@ -243,6 +243,35 @@ pub enum OutboundProtocolConfig {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         outer_udp_proxy: Option<String>,
     },
+    #[serde(rename = "tailscale")]
+    Tailscale {
+        #[serde(default = "default_tailscale_control_url")]
+        control_url: String,
+        #[serde(default)]
+        auth_key: Option<TailscaleSecret>,
+        #[serde(default)]
+        hostname: Option<String>,
+        #[serde(default)]
+        state_path: Option<String>,
+        #[serde(default)]
+        ephemeral: bool,
+        #[serde(default)]
+        exit_node: Option<String>,
+        #[serde(default)]
+        exit_node_allow_lan_access: bool,
+        #[serde(default)]
+        accept_routes: bool,
+        #[serde(default)]
+        advertise_routes: Vec<String>,
+        #[serde(default)]
+        advertise_exit_node: bool,
+        #[serde(default = "default_tailscale_accept_dns")]
+        accept_dns: bool,
+        #[serde(default = "default_tailscale_mtu")]
+        mtu: u16,
+        #[serde(default)]
+        udp_port: u16,
+    },
 }
 
 impl OutboundProtocolConfig {
@@ -258,6 +287,7 @@ impl OutboundProtocolConfig {
             Self::Vmess { .. } => "vmess",
             Self::Mieru { .. } => "mieru",
             Self::Wireguard { .. } => "wireguard",
+            Self::Tailscale { .. } => "tailscale",
         }
     }
 
@@ -278,7 +308,11 @@ impl OutboundProtocolConfig {
             | Self::Trojan { server, port, .. }
             | Self::Vmess { server, port, .. }
             | Self::Mieru { server, port, .. } => Some((server, *port)),
-            Self::Direct | Self::Block | Self::VlessReverse | Self::Wireguard { .. } => None,
+            Self::Direct
+            | Self::Block
+            | Self::VlessReverse
+            | Self::Wireguard { .. }
+            | Self::Tailscale { .. } => None,
         }
     }
 
@@ -323,7 +357,8 @@ impl OutboundProtocolConfig {
             | Self::Hysteria2 { .. }
             | Self::Shadowsocks { .. }
             | Self::Trojan { .. }
-            | Self::Wireguard { .. } => {}
+            | Self::Wireguard { .. }
+            | Self::Tailscale { .. } => {}
         }
     }
 }

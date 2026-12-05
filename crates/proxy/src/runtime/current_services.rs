@@ -83,7 +83,7 @@ impl CurrentServiceSource {
         &self.engine
     }
 
-    pub(super) fn protocols(&self) -> io::Result<ProtocolInventory> {
+    pub(crate) fn protocols(&self) -> io::Result<ProtocolInventory> {
         self.protocols
             .upgrade()
             .ok_or_else(|| unavailable("proxy runtime is shutting down"))

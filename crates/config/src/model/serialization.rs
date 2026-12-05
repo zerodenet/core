@@ -11,7 +11,7 @@ impl Serialize for RuntimeConfig {
             .iter()
             .filter(|inbound| {
                 !self.endpoints.iter().any(|endpoint| {
-                    endpoint.listen.is_some() && endpoint.inbound_tag() == inbound.tag
+                    endpoint.has_inbound_listener() && endpoint.inbound_tag() == inbound.tag
                 })
             })
             .collect();

@@ -33,6 +33,7 @@ trojan = ["zero-proxy/trojan"]
 vmess = ["zero-proxy/vmess"]
 mieru = ["zero-proxy/mieru"]
 wireguard = ["zero-proxy/wireguard"]
+tailscale = ["zero-proxy/tailscale"]
 host-network-stats = ["zero-proxy/host-network-stats"]
 status-api = ["dep:percent-encoding"]
 event-dispatcher = [
@@ -72,6 +73,7 @@ members = [
     "protocols/mieru",
     "protocols/mieru/config",
     "protocols/wireguard",
+    "protocols/tailscale",
     "crates/dns",
     "crates/engine",
     "crates/ffi",

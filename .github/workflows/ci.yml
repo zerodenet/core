@@ -262,6 +262,9 @@ jobs:
       - name: Check opt-in WireGuard endpoint on this platform
         run: cargo check -p zero-proxy --no-default-features --features wireguard
 
+      - name: Check opt-in Tailscale endpoint on this platform
+        run: cargo check -p zero-proxy --no-default-features --features tailscale
+
       - name: Verify validation alongside a running kernel
         run: cargo test --test validate_isolation
 
@@ -396,7 +399,7 @@ jobs:
         shell: bash
         run: |
           failed=0
-          for feature in core-only http socks5 mixed shadowsocks hysteria2 trojan vless vmess mieru wireguard dns; do
+          for feature in core-only http socks5 mixed shadowsocks hysteria2 trojan vless vmess mieru wireguard tailscale dns; do
             echo "::group::Minimal proxy feature: $feature"
             args=(--no-default-features)
             if [[ "$feature" != core-only ]]; then

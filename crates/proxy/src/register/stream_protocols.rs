@@ -1,17 +1,7 @@
 //! VLESS, Shadowsocks, Trojan, and VMess protocol registrations.
-#[cfg(any(
-    feature = "vless",
-    feature = "shadowsocks",
-    feature = "trojan",
-    feature = "vmess"
-))]
+#[allow(unused_imports)]
 use std::sync::Arc;
-#[cfg(any(
-    feature = "vless",
-    feature = "shadowsocks",
-    feature = "trojan",
-    feature = "vmess"
-))]
+#[allow(unused_imports)]
 use zero_traits::ProtocolMetadata;
 
 use super::RegistrationBundle;

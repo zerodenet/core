@@ -61,7 +61,10 @@ fn bootstrap_path(
             }
             // Device bootstrap and its retained outer dependency graph have a
             // separate provider; do not turn TEMP-WG into anonymous Node I/O.
-            if matches!(node.protocol, P::Wireguard { .. } | P::Block) {
+            if matches!(
+                node.protocol,
+                P::Wireguard { .. } | P::Tailscale { .. } | P::Block
+            ) {
                 return Err(unsupported(
                     "Node DNS detour lacks an independent carrier bootstrap",
                 ));

@@ -1,7 +1,7 @@
-//! Hysteria2, Mieru, and WireGuard protocol registrations.
-#[cfg(any(feature = "hysteria2", feature = "mieru", feature = "wireguard"))]
+//! Hysteria2, Mieru, WireGuard, and Tailscale protocol registrations.
+#[allow(unused_imports)]
 use std::sync::Arc;
-#[cfg(any(feature = "hysteria2", feature = "mieru", feature = "wireguard"))]
+#[allow(unused_imports)]
 use zero_traits::ProtocolMetadata;
 
 use super::RegistrationBundle;
@@ -204,6 +204,30 @@ pub(super) fn register_mieru_and_wireguard(bundle: &mut RegistrationBundle) {
                     },
                 )
             });
+        bundle.registry.register_standard_protocol(adapter);
+    }
+}
+
+pub(super) fn register_tailscale(bundle: &mut RegistrationBundle) {
+    let _ = bundle;
+    #[cfg(feature = "tailscale")]
+    {
+        use crate::adapters::tailscale::TailscaleAdapter;
+        let adapter = Arc::new(TailscaleAdapter::default());
+        bundle.registry.register_endpoint_observer(adapter.clone());
+        bundle
+            .registry
+            .register_endpoint_controller(adapter.clone());
+        bundle.devices.tailscale = Some(adapter.clone());
+        let outbound_adapter = adapter.clone();
+        bundle
+            .components
+            .register_with_resources(
+                adapter.descriptor(),
+                crate::adapters::tailscale::component::Factory,
+                move |input, resources| outbound_adapter.outbound_options(input, resources),
+            )
+            .expect("unique canonical Tailscale outbound registration");
         bundle.registry.register_standard_protocol(adapter);
     }
 }
