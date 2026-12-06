@@ -22,6 +22,7 @@ const DEFAULT_RTT_SECS: f64 = 0.020;
 #[derive(Debug, Clone)]
 pub(super) struct CubicState {
     epoch_start: Option<Instant>,
+    paused_at: Option<Instant>,
     /// Target window (in MSS segments) recorded at the last congestion event.
     w_max: f64,
     /// Previous `w_max` (in MSS segments) for RFC 9438 §4.7 fast convergence.
@@ -36,10 +37,28 @@ impl CubicState {
     pub(super) const fn new() -> Self {
         Self {
             epoch_start: None,
+            paused_at: None,
             w_max: 0.0,
             w_last_max: 0.0,
             k: 0.0,
             w_est: 0.0,
+        }
+    }
+
+    /// RFC 9438 §4.2 excludes idle and application-limited time from the epoch.
+    pub(super) fn observe_flight(
+        &mut self,
+        flight: u32,
+        cwnd: u32,
+        peer_window: u32,
+        now: Instant,
+    ) {
+        if flight >= cwnd && peer_window >= cwnd {
+            if let (Some(start), Some(paused)) = (self.epoch_start, self.paused_at.take()) {
+                self.epoch_start = Some(start + now.saturating_duration_since(paused));
+            }
+        } else {
+            self.paused_at.get_or_insert(now);
         }
     }
 
@@ -62,6 +81,9 @@ impl CubicState {
         if cwnd < ssthresh {
             let increase = acked_bytes.min(mss_u32);
             return cwnd.saturating_add(increase).min(MAX_CONGESTION_WINDOW);
+        }
+        if self.paused_at.is_some() {
+            return cwnd;
         }
 
         let mss_f = f64::from(mss_u32);
@@ -135,21 +157,18 @@ impl CubicState {
         (ssthresh, recovery_cwnd)
     }
 
-    /// Handle an RTO timeout (RFC 9438 §4.8): reset epoch, retain `beta * cwnd` as `ssthresh`,
-    /// and restart slow start from 1 MSS. Returns `(ssthresh, cwnd)`.
-    pub(super) fn on_timeout(&mut self, current_cwnd: u32, mss: u32) -> (u32, u32) {
+    /// After RTO, slow start resumes at 1 MSS with a threshold based on the
+    /// full flight size. The next avoidance epoch starts with K = 0.
+    pub(super) fn on_timeout(&mut self, flight_size: u32, mss: u32) -> (u32, u32) {
         let mss_u32 = mss.max(1);
-        let mss_f = f64::from(mss_u32);
-        let cwnd_segs = f64::from(current_cwnd.max(mss_u32)) / mss_f;
-
-        self.w_max = cwnd_segs;
-        self.w_last_max = cwnd_segs;
+        self.w_last_max = f64::from(flight_size) / f64::from(mss_u32);
+        self.w_max = 0.0;
         self.epoch_start = None;
         self.k = 0.0;
         self.w_est = 0.0;
 
         let ssthresh =
-            ((f64::from(current_cwnd) * CUBIC_BETA).round() as u32).max(mss_u32.saturating_mul(2));
+            ((f64::from(flight_size) * CUBIC_BETA).round() as u32).max(mss_u32.saturating_mul(2));
         (ssthresh, mss_u32)
     }
 
