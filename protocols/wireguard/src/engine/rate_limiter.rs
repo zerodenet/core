@@ -35,6 +35,21 @@ struct RateLimiterState {
     count: u64,
 }
 
+impl RateLimiterState {
+    fn reset_window(&mut self, now: Instant) {
+        if now.duration_since(self.window_started_at) >= Duration::from_secs(1) {
+            self.window_started_at = now;
+            self.count = 0;
+        }
+    }
+
+    fn count_handshake(&mut self, now: Instant) -> u64 {
+        self.reset_window(now);
+        self.count = self.count.saturating_add(1);
+        self.count
+    }
+}
+
 impl RateLimiter {
     pub(crate) fn new(public_key: &PublicKey, limit_per_sec: u64) -> Self {
         let mac1_key = b2s_hash(LABEL_MAC1, public_key.as_bytes());
@@ -58,10 +73,7 @@ impl RateLimiter {
     pub(crate) fn try_reset_count(&self) {
         let mut state = self.state.lock().unwrap();
         let now = Instant::now();
-        if now.duration_since(state.window_started_at) >= Duration::from_secs(1) {
-            state.window_started_at = now;
-            state.count = 0;
-        }
+        state.reset_window(now);
         if now.duration_since(state.secret_rotated_at) >= COOKIE_SECRET_LIFETIME {
             rand::rng().fill_bytes(&mut *state.secret);
             state.secret_rotated_at = now;
@@ -114,13 +126,7 @@ impl RateLimiter {
         mac2: &[u8; 16],
     ) -> bool {
         let mut state = self.state.lock().unwrap();
-        let now = Instant::now();
-        if now.duration_since(state.window_started_at) >= Duration::from_secs(1) {
-            state.window_started_at = now;
-            state.count = 0;
-        }
-        state.count = state.count.saturating_add(1);
-        if state.count <= self.limit_per_sec {
+        if state.count_handshake(Instant::now()) <= self.limit_per_sec {
             return true;
         }
         let cookie = Self::compute_cookie(&state.secret, src_addr);
@@ -157,3 +163,7 @@ impl RateLimiter {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/runtime/rate_limiter.rs"]
+mod tests;
