@@ -15,7 +15,7 @@ use std::{
 
 use socket2::SockRef;
 
-use super::{cmsg, offload, UdpSocketState, BATCH_SIZE, CMSG_LEN};
+use super::{cmsg, offload, UdpSocketState, CMSG_LEN};
 use crate::controlled_datagram::metadata::{
     DatagramEcn, MetadataReceive, MetadataSendOutcome, MetadataTransmit,
 };
@@ -138,6 +138,8 @@ pub(super) fn recv_into(
     bufs: &mut [IoSliceMut<'_>],
     meta: &mut [MetadataReceive],
 ) -> io::Result<usize> {
+    use super::BATCH_SIZE;
+
     let mut names = [MaybeUninit::<libc::sockaddr_storage>::uninit(); BATCH_SIZE];
     let mut ctrls = [cmsg::Aligned(MaybeUninit::<[u8; CMSG_LEN]>::uninit()); BATCH_SIZE];
     let mut hdrs = unsafe { mem::zeroed::<[libc::mmsghdr; BATCH_SIZE]>() };

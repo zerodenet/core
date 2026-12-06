@@ -60,4 +60,30 @@ fn cubic_timeout_resets_cwnd_to_one_mss_and_preserves_beta_ssthresh() {
     assert_eq!(cwnd, MSS);
     assert_eq!(ssthresh, 28 * MSS);
     assert!(cubic.epoch_start.is_none());
+    assert_eq!(cubic.w_max, 0.0);
+}
+
+#[test]
+fn application_limited_time_does_not_grow_the_congestion_window() {
+    let mut cubic = CubicState::new();
+    let start = Instant::now();
+    let rtt = Duration::from_millis(50);
+    let threshold = 100 * MSS;
+    let cwnd = cubic.on_ack(threshold, threshold, MSS, MSS, Some(rtt), start);
+    let mut active = cubic.clone();
+
+    let paused = start + rtt / 2;
+    let resumed = paused + Duration::from_secs(60);
+    cubic.observe_flight(0, cwnd, u32::MAX, paused);
+    assert_eq!(
+        cubic.on_ack(cwnd, threshold, MSS, MSS, Some(rtt), resumed),
+        cwnd,
+        "application-limited ACKs do not grow cwnd"
+    );
+    cubic.observe_flight(cwnd, cwnd, u32::MAX, resumed);
+
+    assert_eq!(
+        cubic.on_ack(cwnd, threshold, MSS, MSS, Some(rtt), resumed + rtt / 2),
+        active.on_ack(cwnd, threshold, MSS, MSS, Some(rtt), start + rtt)
+    );
 }

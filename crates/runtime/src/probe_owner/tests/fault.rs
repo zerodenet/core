@@ -33,7 +33,7 @@ async fn no_request_receiver_keeps_original_fault_until_canonical_delivery_and_h
         );
         owner.poll(&target);
         assert!(!receipt.joined().registration_released());
-        let entry = lock(&owner.entries)[0].clone();
+        let entry = lock(&owner.admission).entries[0].clone();
         assert!(
             lock(&entry.pending).is_empty(),
             "this real panic performed no native acquisition"
@@ -56,7 +56,7 @@ async fn no_request_receiver_keeps_original_fault_until_canonical_delivery_and_h
         owner.poll(&target);
         assert!(entry.complete.load(Ordering::Acquire));
         assert!(lock(&entry.credit).is_none());
-        assert!(lock(&owner.entries).is_empty());
+        assert!(lock(&owner.admission).entries.is_empty());
         assert!(
             Arc::ptr_eq(same.original(), &original),
             "returned actual supervisor receiver retains source after reclaim"

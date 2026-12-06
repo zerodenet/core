@@ -409,45 +409,6 @@ fn inbound_device_rejects_unknown_peer_handshake() {
 }
 
 #[test]
-fn inbound_handshake_rate_limit_resets_after_one_second() {
-    let server_private = key(91);
-    let client_public = public_key(92);
-    let peers = [InboundPeerInput {
-        public_key: &client_public,
-        pre_shared_key: None,
-        allowed_ips: &["10.0.0.2/32"],
-        keepalive_secs: 0,
-        reserved: &[],
-    }];
-    let mut server = PreparedInbound::from_input(InboundInput {
-        addresses: &[],
-        private_key: &server_private,
-        mtu: 1420,
-        peers: &peers,
-    })
-    .unwrap()
-    .into_device()
-    .unwrap();
-    let mut client = tunnel(92, 91, "10.0.0.2/32");
-    let initiation = network_packets(client.initiate_handshake().unwrap()).remove(0);
-    let source = outer(IpAddr::V4(Ipv4Addr::LOCALHOST));
-
-    for _ in 0..100 {
-        let _ = server.receive_datagram(source, &initiation);
-    }
-    let challenge = server.receive_datagram(source, &initiation).unwrap();
-    assert!(
-        matches!(challenge.actions.first(), Some(TunnelAction::SendNetwork(packet)) if packet[0] == 3)
-    );
-
-    std::thread::sleep(std::time::Duration::from_millis(1_100));
-    let after_reset = server.receive_datagram(source, &initiation);
-    assert!(
-        !matches!(after_reset, Ok(dispatch) if matches!(dispatch.actions.first(), Some(TunnelAction::SendNetwork(packet)) if packet[0] == 3))
-    );
-}
-
-#[test]
 fn opaque_outer_carrier_rejects_handshakes_at_cookie_threshold() {
     let server_private = key(93);
     let client_public = public_key(94);

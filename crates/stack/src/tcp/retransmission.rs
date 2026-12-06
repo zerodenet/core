@@ -410,6 +410,12 @@ impl TcpSendControl {
             let current_cwnd = self.congestion_window.load(Ordering::Acquire);
             let current_ssthresh = self.slow_start_threshold.load(Ordering::Acquire);
             let srtt = retransmission.estimator.srtt();
+            retransmission.cubic.observe_flight(
+                snd_nxt.wrapping_sub(snd_una),
+                current_cwnd,
+                prev_window,
+                now,
+            );
             let next_cwnd = retransmission.cubic.on_ack(
                 current_cwnd,
                 current_ssthresh,
@@ -419,6 +425,12 @@ impl TcpSendControl {
                 now,
             );
             self.congestion_window.store(next_cwnd, Ordering::Release);
+            retransmission.cubic.observe_flight(
+                snd_nxt.wrapping_sub(acknowledgement),
+                next_cwnd,
+                scaled_window,
+                now,
+            );
             // Forward progress refreshes the next unacknowledged segment's deadline.
             let next_timeout = retransmission.estimator.timeout;
             if let Some(front) = retransmission.segments.front_mut() {
@@ -449,14 +461,17 @@ impl TcpSendControl {
                     seg.fast_retransmitted = false;
                 }
             }
-        } else if acknowledgement == snd_una && (scaled_window == prev_window || sack_active) {
+        } else {
             // RFC 5681 §2 + RFC 6675: count identical-window ACKs (and SACK-carrying dupACKs)
             // as duplicate ACKs, update the SACK scoreboard, and fast-retransmit lost holes.
             let mut retransmission = self
                 .retransmission
                 .lock()
                 .expect("TCP retransmission lock poisoned");
-            if !retransmission.segments.is_empty() {
+            let now = Instant::now();
+            let outstanding = snd_nxt.wrapping_sub(snd_una);
+            if (scaled_window == prev_window || sack_active) && !retransmission.segments.is_empty()
+            {
                 let newly_sacked = if sack_active {
                     apply_sack_blocks(&mut retransmission.segments, sack_blocks)
                 } else {
@@ -472,7 +487,6 @@ impl TcpSendControl {
                     in_recovery,
                 ) {
                     if !in_recovery {
-                        let outstanding = snd_nxt.wrapping_sub(snd_una);
                         let (threshold, recovery_cwnd) = retransmission
                             .cubic
                             .on_congestion_event(outstanding, self.segment_size);
@@ -483,9 +497,15 @@ impl TcpSendControl {
                         retransmission.recovery_point = Some(snd_nxt);
                     }
                     retransmission.fast_retransmit_pending = true;
-                    retransmission.segments[target_idx].retry_at = Instant::now();
+                    retransmission.segments[target_idx].retry_at = now;
                 }
             }
+            retransmission.cubic.observe_flight(
+                outstanding,
+                self.congestion_window.load(Ordering::Acquire),
+                scaled_window,
+                now,
+            );
         }
         self.retransmission_notify.notify_one();
         self.wake_writer();
@@ -599,6 +619,13 @@ impl TcpSendControl {
             sacked: false,
             fast_retransmitted: false,
         });
+        let flight_size = sequence_end.wrapping_sub(self.snd_una.load(Ordering::Acquire));
+        retransmission.cubic.observe_flight(
+            flight_size,
+            self.congestion_window.load(Ordering::Acquire),
+            self.peer_window.load(Ordering::Acquire),
+            now,
+        );
         drop(retransmission);
         self.retransmission_notify.notify_one();
     }
@@ -777,9 +804,12 @@ impl TcpSendControl {
                 return RetransmissionResult::Failed;
             }
             if !is_fast_retransmit && segment.retransmissions == 0 {
-                let outstanding = segment
-                    .sequence_end
-                    .wrapping_sub(self.snd_una.load(Ordering::Acquire));
+                let end = retransmission
+                    .segments
+                    .back()
+                    .expect("nonempty flight")
+                    .sequence_end;
+                let outstanding = end.wrapping_sub(self.snd_una.load(Ordering::Acquire));
                 let (threshold, next_cwnd) = retransmission
                     .cubic
                     .on_timeout(outstanding, self.segment_size);
@@ -939,3 +969,7 @@ fn next_sack_retransmit_index(
     }
     None
 }
+
+#[cfg(test)]
+#[path = "retransmission/tests.rs"]
+mod tests;

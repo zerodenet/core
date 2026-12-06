@@ -100,7 +100,7 @@ impl ProbeOwner {
     /// Called only by the existing catalog's actual failure observer. Construct
     /// the strongly typed returned source before recording that real delivery.
     pub(crate) fn original_failure(&self) -> Option<ChannelError> {
-        let entries = lock(&self.entries).clone();
+        let entries = lock(&self.admission).entries.clone();
         for entry in entries {
             if entry.fault_received.load(Ordering::Acquire) {
                 continue;
