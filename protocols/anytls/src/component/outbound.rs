@@ -139,6 +139,14 @@ fn compute_outbound_identity(
         tls.insecure.hash(&mut h);
         tls.alpn.hash(&mut h);
         tls.client_fingerprint.hash(&mut h);
+        format!("{:?}", tls.options.backend).hash(&mut h);
+        format!("{:?}", tls.options.parameters).hash(&mut h);
+        tls.options.disable_system_roots.hash(&mut h);
+        tls.options.pinned_peer_cert_sha256.hash(&mut h);
+        tls.options.verify_peer_names.hash(&mut h);
+        tls.options.ech.config_list.hash(&mut h);
+        format!("{:?}", tls.options.ech.force_query).hash(&mut h);
+        tls.options.ech.prepared_config_list.hash(&mut h);
         timing.hash(&mut h);
         binding.hash(&mut h);
         out.extend_from_slice(&h.finish().to_le_bytes());

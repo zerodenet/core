@@ -218,43 +218,6 @@ impl Proxy {
             dns.with_native_query_queries(node_network.query_dns.clone())
                 .with_native_node_queries(node_network.native_dns.clone()),
         );
-        {
-            let engine = engine.clone();
-            resolver.set_query_observer(Arc::new(move |obs| {
-                engine.observe_dns_query(zero_api::DnsQueryRecord {
-                    query_id: 0,
-                    occurred_at_unix_ms: obs.occurred_at_unix_ms,
-                    origin: match obs.origin {
-                        zero_dns::DnsObservedOrigin::Wire => zero_api::DnsQueryOrigin::Wire,
-                        zero_dns::DnsObservedOrigin::Internal => zero_api::DnsQueryOrigin::Internal,
-                        zero_dns::DnsObservedOrigin::NodeBootstrap => {
-                            zero_api::DnsQueryOrigin::NodeBootstrap
-                        }
-                    },
-                    qname: obs.qname,
-                    qtype: obs.qtype,
-                    server_tag: obs.server_tag,
-                    outcome: match obs.outcome {
-                        zero_dns::DnsObservedOutcome::CacheHit => {
-                            zero_api::DnsQueryOutcome::CacheHit
-                        }
-                        zero_dns::DnsObservedOutcome::FakeIp => zero_api::DnsQueryOutcome::FakeIp,
-                        zero_dns::DnsObservedOutcome::UpstreamAnswer => {
-                            zero_api::DnsQueryOutcome::UpstreamAnswer
-                        }
-                        zero_dns::DnsObservedOutcome::NxDomain => {
-                            zero_api::DnsQueryOutcome::NxDomain
-                        }
-                        zero_dns::DnsObservedOutcome::Error => zero_api::DnsQueryOutcome::Error,
-                    },
-                    rcode: obs.rcode,
-                    answers: obs.answers,
-                    ttl_secs: obs.ttl_secs,
-                    latency_ms: obs.latency_ms,
-                    error: obs.error,
-                });
-            }));
-        }
         protocols
             .runtime_host()
             .components()
@@ -288,6 +251,52 @@ impl Proxy {
             &retired_datagrams,
             &inbound_owners,
         ));
+        {
+            let services = Arc::downgrade(&current_services);
+            resolver.set_query_observer(Arc::new(move |obs| {
+                let Some(services) = services.upgrade() else {
+                    return;
+                };
+                services
+                    .engine()
+                    .observe_dns_query(zero_api::DnsQueryRecord {
+                        query_id: 0,
+                        occurred_at_unix_ms: obs.occurred_at_unix_ms,
+                        origin: match obs.origin {
+                            zero_dns::DnsObservedOrigin::Wire => zero_api::DnsQueryOrigin::Wire,
+                            zero_dns::DnsObservedOrigin::Internal => {
+                                zero_api::DnsQueryOrigin::Internal
+                            }
+                            zero_dns::DnsObservedOrigin::NodeBootstrap => {
+                                zero_api::DnsQueryOrigin::NodeBootstrap
+                            }
+                        },
+                        qname: obs.qname,
+                        qtype: obs.qtype,
+                        server_tag: obs.server_tag,
+                        outcome: match obs.outcome {
+                            zero_dns::DnsObservedOutcome::CacheHit => {
+                                zero_api::DnsQueryOutcome::CacheHit
+                            }
+                            zero_dns::DnsObservedOutcome::FakeIp => {
+                                zero_api::DnsQueryOutcome::FakeIp
+                            }
+                            zero_dns::DnsObservedOutcome::UpstreamAnswer => {
+                                zero_api::DnsQueryOutcome::UpstreamAnswer
+                            }
+                            zero_dns::DnsObservedOutcome::NxDomain => {
+                                zero_api::DnsQueryOutcome::NxDomain
+                            }
+                            zero_dns::DnsObservedOutcome::Error => zero_api::DnsQueryOutcome::Error,
+                        },
+                        rcode: obs.rcode,
+                        answers: obs.answers,
+                        ttl_secs: obs.ttl_secs,
+                        latency_ms: obs.latency_ms,
+                        error: obs.error,
+                    });
+            }));
+        }
         node_network.install(&resolver, Arc::downgrade(&current_services));
         let proxy = Self {
             config,

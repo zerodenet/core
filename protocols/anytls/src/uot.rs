@@ -32,8 +32,6 @@ pub fn detect_uot_version(dest: &Destination) -> Option<UotVersion> {
         Some(UotVersion::V2)
     } else if host.eq_ignore_ascii_case(UOT_V1_MAGIC_HOST) {
         Some(UotVersion::V1)
-    } else if host.contains("udp-over-tcp.arpa") {
-        Some(UotVersion::V2)
     } else {
         None
     }

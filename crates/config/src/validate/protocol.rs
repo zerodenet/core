@@ -439,17 +439,14 @@ pub(super) fn validate_inbound_protocol(
             ..
         } => {
             validate_tuic_users(uuid.as_deref(), password, users)?;
-            if cert_path.is_some() != key_path.is_some() {
+            let (Some(cert_path), Some(key_path)) = (cert_path.as_deref(), key_path.as_deref())
+            else {
                 return Err(ConfigError::InvalidInbound(
-                    "tuic tls requires both cert_path and key_path, or neither".to_owned(),
+                    "tuic inbound requires both cert_path and key_path".to_owned(),
                 ));
-            }
-            if let Some(cert_path) = cert_path {
-                validate_inbound_optional_non_empty("tuic cert_path", cert_path)?;
-            }
-            if let Some(key_path) = key_path {
-                validate_inbound_optional_non_empty("tuic key_path", key_path)?;
-            }
+            };
+            validate_inbound_optional_non_empty("tuic cert_path", cert_path)?;
+            validate_inbound_optional_non_empty("tuic key_path", key_path)?;
             if let Some(cc) = congestion_control {
                 ::tuic::validation::validate_congestion_control(cc)
                     .map_err(|e| ConfigError::InvalidInbound(e.to_owned()))?;
@@ -572,6 +569,7 @@ pub(super) fn validate_outbound_protocol(
             alpn,
             server_name,
             disable_sni,
+            client_fingerprint,
             ca_cert_path,
             tls_options,
             ..
@@ -616,6 +614,12 @@ pub(super) fn validate_outbound_protocol(
             }
             if let Some(path) = ca_cert_path {
                 validate_outbound_optional_non_empty("tuic ca_cert_path", path)?;
+            }
+            if let Some(fp) = client_fingerprint {
+                fp.parse::<ztls::fingerprint::ClientHelloProfile>()
+                    .map_err(|err| {
+                        ConfigError::InvalidOutbound(format!("tuic client_fingerprint: {err}"))
+                    })?;
             }
             let options = tls_options.to_options();
             ztls::settings::validate_client(&options, true)

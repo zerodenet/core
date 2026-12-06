@@ -1,7 +1,7 @@
 //! Standard built-in, SOCKS5, HTTP, and Mixed protocol registrations.
-#[cfg(any(feature = "socks5", feature = "http", feature = "mixed"))]
+#[allow(unused_imports)]
 use std::sync::Arc;
-#[cfg(any(feature = "socks5", feature = "http", feature = "mixed"))]
+#[allow(unused_imports)]
 use zero_traits::ProtocolMetadata;
 
 use super::RegistrationBundle;

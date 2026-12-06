@@ -82,10 +82,12 @@ fn tuic_inbound_parses_users_and_legacy_uuid() {
         with_users
     );
 
-    // TUIC v5 permits legacy uuid with empty default password and self-signed cert/key omitted
+    // TUIC v5 permits legacy uuid with empty default password (cert_path/key_path are required)
     let legacy = parse_inbound(json!({
         "type": "tuic",
-        "uuid": VALID_UUID
+        "uuid": VALID_UUID,
+        "cert_path": "server.crt",
+        "key_path": "server.key"
     }))
     .unwrap();
     let InboundProtocolConfig::Tuic {
@@ -131,7 +133,8 @@ fn tuic_inbound_rejects_invalid_credentials_tls_and_parameters() {
                 {"uuid": VALID_UUID_2, "principal_key": "same"}
             ]
         }),
-        // Unpaired or empty cert_path / key_path
+        // Missing, unpaired, or empty cert_path / key_path
+        json!({"type": "tuic", "uuid": VALID_UUID}),
         json!({"type": "tuic", "uuid": VALID_UUID, "cert_path": "server.crt"}),
         json!({"type": "tuic", "uuid": VALID_UUID, "key_path": "server.key"}),
         json!({"type": "tuic", "uuid": VALID_UUID, "cert_path": "", "key_path": "server.key"}),
@@ -230,6 +233,7 @@ fn tuic_outbound_parses_and_validates_fields() {
         json!({"type": "tuic", "server": "example.com", "port": 8443, "uuid": VALID_UUID, "alpn": [""]}),
         json!({"type": "tuic", "server": "example.com", "port": 8443, "uuid": VALID_UUID, "server_name": ""}),
         json!({"type": "tuic", "server": "example.com", "port": 8443, "uuid": VALID_UUID, "ca_cert_path": "  "}),
+        json!({"type": "tuic", "server": "example.com", "port": 8443, "uuid": VALID_UUID, "client_fingerprint": "invalid-fp"}),
         // QUIC requires TLS 1.3 (max_version 1.2 is rejected)
         json!({
             "type": "tuic",
@@ -275,7 +279,9 @@ fn tuic_quic_inbound_allows_auxiliary_tcp_listener_on_same_port() {
                     "listen": {"address": "127.0.0.1", "port": 8443},
                     "protocol": {
                         "type": "tuic",
-                        "uuid": VALID_UUID
+                        "uuid": VALID_UUID,
+                        "cert_path": "server.crt",
+                        "key_path": "server.key"
                     }
                 },
                 {
