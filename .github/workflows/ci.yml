@@ -237,11 +237,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+          components: clippy
 
       - uses: Swatinem/rust-cache@v2
 
       - name: Check native TUN and socket backends
-        run: cargo check -p zero-tun -p zero-platform-tokio
+        run: cargo clippy --locked --all-targets --all-features --no-deps -p zero-tun -p zero-platform-tokio -- -D warnings
 
       - name: Test native Direct dial policy and socket binding
         env:
