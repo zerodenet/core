@@ -3,10 +3,10 @@ name: WireGuard Reference Interop
 on:
   push:
     branches: [develop]
-    paths: ['protocols/wireguard/**', 'vendor/gotatun/**', 'tests/reference/wireguard_go/**', 'crates/stack/**', 'crates/proxy/**', 'crates/runtime/**', 'crates/config/**', 'crates/core/**', 'crates/dns/**', 'crates/engine/**', 'crates/platform/**', 'crates/traits/**', 'Cargo.toml', 'Cargo.lock', 'scripts/prepare-xhttp-interop.py', '.github/workflows/wireguard-interop.yml']
+    paths: ['protocols/wireguard/**', 'tests/reference/wireguard_go/**', 'crates/stack/**', 'crates/proxy/**', 'crates/runtime/**', 'crates/config/**', 'crates/core/**', 'crates/dns/**', 'crates/engine/**', 'crates/platform/**', 'crates/traits/**', 'Cargo.toml', 'Cargo.lock', 'scripts/prepare-xhttp-interop.py', '.github/workflows/wireguard-interop.yml']
   pull_request:
     branches: [develop]
-    paths: ['protocols/wireguard/**', 'vendor/gotatun/**', 'tests/reference/wireguard_go/**', 'crates/stack/**', 'crates/proxy/**', 'crates/runtime/**', 'crates/config/**', 'crates/core/**', 'crates/dns/**', 'crates/engine/**', 'crates/platform/**', 'crates/traits/**', 'Cargo.toml', 'Cargo.lock', 'scripts/prepare-xhttp-interop.py', '.github/workflows/wireguard-interop.yml']
+    paths: ['protocols/wireguard/**', 'tests/reference/wireguard_go/**', 'crates/stack/**', 'crates/proxy/**', 'crates/runtime/**', 'crates/config/**', 'crates/core/**', 'crates/dns/**', 'crates/engine/**', 'crates/platform/**', 'crates/traits/**', 'Cargo.toml', 'Cargo.lock', 'scripts/prepare-xhttp-interop.py', '.github/workflows/wireguard-interop.yml']
   workflow_dispatch:
 
 permissions:
@@ -31,14 +31,14 @@ jobs:
         with:
           go-version-file: tests/reference/wireguard_go/go.mod
           cache-dependency-path: tests/reference/wireguard_go/go.sum
-      - name: Protocol timer deadlines and pinned engine regression
+      - name: Generate workspace lockfile
+        run: cargo generate-lockfile
+      - name: First-party WireGuard engine and runtime regression
         env:
           RUST_MIN_STACK: '16777216'
-        run: cargo test --manifest-path vendor/gotatun/Cargo.toml --target-dir target --no-default-features --features zeroized-rustcrypto,mock_instant --lib
+        run: cargo test --locked -p wireguard --features runtime --lib --test runtime
       - name: Prepare fixed official Xray reference
-        run: |
-          cargo generate-lockfile
-          python3 scripts/prepare-xhttp-interop.py --output "$RUNNER_TEMP/xray-reference"
+        run: python3 scripts/prepare-xhttp-interop.py --output "$RUNNER_TEMP/xray-reference"
       - name: Bidirectional Zero and Xray WireGuard TCP and UDP interop
         env:
           XRAY_BIN: ${{ runner.temp }}/xray-reference/xray
@@ -74,7 +74,3 @@ jobs:
           RUST_MIN_STACK: '16777216'
         run: |
           cargo test --locked -p zero-proxy --all-features --test proxy_wireguard wireguard_packet_non_echo:: -- --test-threads=1 --nocapture
-      - name: Malformed packet from one peer leaves another peer usable
-        env:
-          RUST_MIN_STACK: '16777216'
-        run: cargo test --locked -p wireguard --features runtime --test runtime malformed_data_from_one_peer_does_not_break_another_authenticated_peer -- --nocapture

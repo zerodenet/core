@@ -40,7 +40,7 @@ use std::{
         Arc, Mutex, OnceLock,
     },
 };
-pub use transaction::PreparedComponentStart;
+pub use transaction::{PreparedComponentCommit, PreparedComponentStart};
 use zero_config::{OutboundConfig, RuntimeConfig};
 use zero_core::component::{ComponentId, ResourceGeneration};
 use zero_platform_tokio::contract::{ChannelError, Reason};

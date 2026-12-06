@@ -87,11 +87,15 @@ fn root_filesystem() -> Option<Capacity> {
     }
     // SAFETY: successful statvfs initialized the result.
     let stat = unsafe { stat.assume_init() };
-    let unit = stat.f_frsize as u64;
     Capacity::new(
-        (stat.f_blocks as u64).checked_mul(unit)?,
-        (stat.f_bfree as u64).checked_mul(unit)?,
-        (stat.f_bavail as u64).checked_mul(unit)?,
+        filesystem_bytes(stat.f_blocks, stat.f_frsize)?,
+        filesystem_bytes(stat.f_bfree, stat.f_frsize)?,
+        filesystem_bytes(stat.f_bavail, stat.f_frsize)?,
         "process_visible_root_filesystem",
     )
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn filesystem_bytes(blocks: impl Into<u64>, block_size: impl Into<u64>) -> Option<u64> {
+    blocks.into().checked_mul(block_size.into())
 }

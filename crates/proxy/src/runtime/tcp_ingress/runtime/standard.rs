@@ -55,17 +55,37 @@ impl TcpIngressRuntime {
         Ok(session)
     }
 
-    /// Active MUX Source replies are already implicit, and sniffing-enabled
-    /// inbounds reply early so inspection may peek the client's first bytes
-    /// before the shared route/relay pipeline runs.
+    /// When the protocol exposes payload before its reply, inspect pipelined
+    /// bytes within the sniff timeout and preserve the actual dispatch outcome.
     pub(crate) async fn serve_sniffed_service_stream(
         &self,
-        accepted: Box<dyn AcceptedStream>,
+        mut accepted: Box<dyn AcceptedStream>,
         authentication: Option<SessionAuth>,
         identity: zero_engine::SessionIdentity,
         policy: &crate::runtime::sniff::SniffingPolicy,
     ) -> Result<(), EngineError> {
         let mut session = self.accepted_session(accepted.facts(), authentication, &identity)?;
+        let fake_dns = policy
+            .apply_fake_dns_metadata(self.resolver(), &mut session)
+            .await;
+        let read_prefix = session.target_host_source != Some(zero_core::TargetHostSource::FakeIp);
+        if let Some(reader) = accepted.before_reply_reader() {
+            let prefix = if read_prefix {
+                crate::runtime::sniff::sniff_service_stream(policy, &mut session, reader, fake_dns)
+                    .await
+            } else {
+                Vec::new()
+            };
+            return super::super::lifecycle::serve::serve_with_identity(
+                self,
+                session,
+                io::PendingStream::new(accepted, prefix),
+                &io::Protocol,
+                Some(&identity),
+            )
+            .await;
+        }
+
         let mut stream = accepted
             .respond(zero_platform_tokio::contract::inbound::ReplyOutcome::LocalChannelReady)
             .await
@@ -73,14 +93,11 @@ impl TcpIngressRuntime {
             .ok_or_else(|| {
                 std::io::Error::other("implicit Service stream omitted its actual view")
             })?;
-        let fake_dns = policy
-            .apply_fake_dns_metadata(self.resolver(), &mut session)
-            .await;
-        let prefix = if session.target_host_source == Some(zero_core::TargetHostSource::FakeIp) {
-            Vec::new()
-        } else {
+        let prefix = if read_prefix {
             crate::runtime::sniff::sniff_service_stream(policy, &mut session, &mut stream, fake_dns)
                 .await
+        } else {
+            Vec::new()
         };
         let replay = crate::transport::ReplayStream::new(stream, prefix);
         super::super::lifecycle::serve::serve_with_identity(
@@ -102,7 +119,7 @@ impl TcpIngressRuntime {
         super::super::lifecycle::serve::serve_with_identity(
             self,
             session,
-            io::PendingStream::new(accepted),
+            io::PendingStream::new(accepted, Vec::new()),
             &io::Protocol,
             Some(&identity),
         )

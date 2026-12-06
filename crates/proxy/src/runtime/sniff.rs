@@ -344,7 +344,7 @@ fn sniff_ssh(prefix: &[u8]) -> SniffProgress {
 pub(crate) async fn sniff_service_stream(
     policy: &SniffingPolicy,
     session: &mut Session,
-    stream: &mut zero_platform_tokio::contract::stream::BoxStream,
+    stream: &mut (dyn tokio::io::AsyncRead + Send + Unpin),
     fake_dns_fallback: bool,
 ) -> Vec<u8> {
     use tokio::io::AsyncReadExt;

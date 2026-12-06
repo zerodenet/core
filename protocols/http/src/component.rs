@@ -45,6 +45,9 @@ impl StreamReply for ConnectReply {
     fn facts(&self) -> &RequestFacts {
         &self.facts
     }
+    fn before_reply_reader(&mut self) -> Option<&mut (dyn tokio::io::AsyncRead + Send + Unpin)> {
+        Some(self.socket.stream())
+    }
     async fn respond(mut self, outcome: ReplyOutcome) -> Result<Option<BoxStream>, ChannelError> {
         let reply = match outcome {
             ReplyOutcome::LocalChannelReady => crate::HttpConnectResponse::ConnectionEstablished,

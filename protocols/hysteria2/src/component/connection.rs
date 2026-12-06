@@ -202,6 +202,9 @@ impl StreamReply for Reply {
     fn facts(&self) -> &zero_core::request::RequestFacts {
         &self.facts
     }
+    fn before_reply_reader(&mut self) -> Option<&mut (dyn tokio::io::AsyncRead + Send + Unpin)> {
+        Some(&mut self.stream)
+    }
     async fn respond(mut self, outcome: ReplyOutcome) -> Result<Option<BoxStream>, ChannelError> {
         let bytes = match outcome {
             ReplyOutcome::LocalChannelReady => crate::shared::build_connect_ok(),

@@ -4,7 +4,7 @@
 use crate::component::instance::{MonitorWake, WaitTarget};
 use std::{
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc, Mutex, OnceLock, Weak,
     },
     task::{Context, Poll, Waker},
@@ -33,31 +33,35 @@ pub(crate) struct ProtocolProbeBudget {
 }
 #[derive(Default)]
 pub(crate) struct ProbeOwner {
-    entries: Mutex<Vec<Arc<Entry>>>,
-    /// Pending reload ceiling (0 = none), read and written only under `entries`.
-    pending_limit: AtomicUsize,
+    admission: Mutex<AdmissionState>,
     wake: Arc<MonitorWake>,
     stopping: AtomicBool,
 }
+#[derive(Default)]
+struct AdmissionState {
+    entries: Vec<Arc<Entry>>,
+    committed_limit: Option<usize>,
+    pending_limit: Option<usize>,
+}
+
 /// Admission fence held from publication preparation until the new snapshot
-/// commits (or rolls back on `Drop`), closing the validate-to-commit TOCTOU gap.
-pub struct ProbeBudgetCandidate {
+/// commits (or rolls back on `Drop`). Keep the committed limit for probes that
+/// already resolved a reused registrar against an earlier plan.
+pub(crate) struct ProbeBudgetCandidate {
     owner: Arc<ProbeOwner>,
     active: bool,
 }
 impl ProbeBudgetCandidate {
-    pub fn commit(mut self) {
-        let _entries = lock(&self.owner.entries);
-        self.owner.pending_limit.store(0, Ordering::Release);
+    pub(crate) fn commit(mut self) {
+        let mut admission = lock(&self.owner.admission);
+        admission.committed_limit = admission.pending_limit.take();
         self.active = false;
     }
 }
 impl Drop for ProbeBudgetCandidate {
     fn drop(&mut self) {
         if self.active {
-            let _entries = lock(&self.owner.entries);
-            self.owner.pending_limit.store(0, Ordering::Release);
-            self.active = false;
+            lock(&self.owner.admission).pending_limit = None;
         }
     }
 }
@@ -216,7 +220,7 @@ impl ProbeOwner {
         self.wake.bind(target);
         let waker = Waker::from(self.wake.clone());
         let mut cx = Context::from_waker(&waker);
-        let entries = lock(&self.entries).clone();
+        let entries = lock(&self.admission).entries.clone();
         for entry in entries {
             let Some(joined) = entry.witness.get().and_then(TaskJoinWitness::try_joined) else {
                 continue;
@@ -337,7 +341,8 @@ impl ProbeOwner {
         let credit = lock(&entry.credit).take();
         drop(credit);
         let removed = {
-            let mut entries = lock(&self.entries);
+            let mut admission = lock(&self.admission);
+            let entries = &mut admission.entries;
             entries
                 .iter()
                 .position(|actual| Arc::ptr_eq(actual, entry))
@@ -347,8 +352,8 @@ impl ProbeOwner {
         entry.changed.notify_waiters();
     }
     pub(crate) fn validate_limit(&self, limit: usize) -> Result<(), ChannelError> {
-        let entries = lock(&self.entries);
-        if limit == 0 || limit > MAX_PROBE_OPERATIONS || entries.len() > limit {
+        let admission = lock(&self.admission);
+        if limit == 0 || limit > MAX_PROBE_OPERATIONS || admission.entries.len() > limit {
             Err(failure(Reason::Capacity))
         } else {
             Ok(())
@@ -358,25 +363,25 @@ impl ProbeOwner {
         self: &Arc<Self>,
         limit: usize,
     ) -> Result<ProbeBudgetCandidate, ChannelError> {
-        let entries = lock(&self.entries);
+        let mut admission = lock(&self.admission);
         if limit == 0
             || limit > MAX_PROBE_OPERATIONS
-            || self.pending_limit.load(Ordering::Acquire) != 0
-            || entries.len() > limit
+            || admission.pending_limit.is_some()
+            || admission.entries.len() > limit
         {
             return Err(failure(Reason::Capacity));
         }
-        self.pending_limit.store(limit, Ordering::Release);
+        admission.pending_limit = Some(limit);
         Ok(ProbeBudgetCandidate {
             owner: self.clone(),
             active: true,
         })
     }
     pub(crate) fn reopen_after_retirement(&self) -> Result<(), ChannelError> {
-        let entries = lock(&self.entries);
+        let admission = lock(&self.admission);
         // Entries leave only after their original users, cleanup, joins and
         // actual registration ACK. Never discard a busy or faulted original.
-        if !entries.is_empty() {
+        if !admission.entries.is_empty() {
             return Err(failure(Reason::Revoked));
         }
         self.stopping.store(false, Ordering::Release);
@@ -387,14 +392,14 @@ impl ProbeOwner {
         self.cancel_all();
     }
     pub(crate) fn cancel_all(&self) {
-        let entries = lock(&self.entries).clone();
+        let entries = lock(&self.admission).entries.clone();
         for entry in entries {
             ProbeCall(entry).cancel();
         }
     }
     pub(crate) async fn drain(&self, deadline: Instant) -> Result<(), ChannelError> {
         loop {
-            let entries = lock(&self.entries).clone();
+            let entries = lock(&self.admission).entries.clone();
             if entries.is_empty() {
                 return Ok(());
             }
@@ -407,7 +412,7 @@ impl ProbeOwner {
             let changed = entries[0].changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if lock(&self.entries).is_empty() {
+            if lock(&self.admission).entries.is_empty() {
                 return Ok(());
             }
             tokio::time::timeout_at(deadline, changed)

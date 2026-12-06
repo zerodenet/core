@@ -78,12 +78,12 @@ impl ProbeOwner {
         {
             let deferred = self.wake.enter();
             let callbacks = registrar.defer_callbacks();
-            let mut entries = lock(&self.entries);
-            let effective_limit = match self.pending_limit.load(Ordering::Acquire) {
-                0 => limit.get(),
-                pending => limit.get().min(pending),
-            };
-            if self.stopping.load(Ordering::Acquire) || entries.len() >= effective_limit {
+            let mut admission = lock(&self.admission);
+            let effective_limit = limit
+                .get()
+                .min(admission.committed_limit.unwrap_or(MAX_PROBE_OPERATIONS))
+                .min(admission.pending_limit.unwrap_or(MAX_PROBE_OPERATIONS));
+            if self.stopping.load(Ordering::Acquire) || admission.entries.len() >= effective_limit {
                 return Err(failure(Reason::Capacity));
             }
             let running = call.clone();
@@ -104,8 +104,8 @@ impl ProbeOwner {
                 .witness
                 .set(witness)
                 .unwrap_or_else(|_| unreachable!("one actual probe task"));
-            entries.push(entry.clone());
-            drop(entries);
+            admission.entries.push(entry.clone());
+            drop(admission);
             drop(callbacks);
             drop(deferred);
         }

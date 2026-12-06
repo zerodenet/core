@@ -36,11 +36,6 @@ impl ProxyHandle {
             .configuration_source()
             .prepare_quota_memory(&component_config.runtime)
             .map_err(|error| error.to_string())?;
-        let probe_budget = self
-            .proxy
-            .host
-            .prepare_probe_candidate(&component_config)
-            .map_err(|error| error.to_string())?;
         if let Some(quota) = &quota {
             quota.seal().map_err(|error| error.to_string())?;
         }
@@ -53,6 +48,11 @@ impl ProxyHandle {
             .configuration_source()
             .defer_persistence_notifications();
         let committed = self.proxy.host.apply().commit(|| {
+            let components = self
+                .proxy
+                .host
+                .components()
+                .prepare_commit(&component_config)?;
             if persist {
                 self.proxy
                     .engine
@@ -74,26 +74,23 @@ impl ProxyHandle {
                     )
                     .map_err(|error| format!("configuration persistence failed: {error}"))?;
             }
-            self.proxy
-                .protocols
-                .commit_components(&component_config, || {
-                    self.proxy
-                        .resolver
-                        .commit_reload_resources(&token)
-                        .map_err(|error| format!("DNS config commit failed: {error}"))?;
-                    self.proxy
-                        .engine
-                        .publish_prepared_snapshot_with_budgets(
-                            snapshot.clone(),
-                            control.as_ref(),
-                            wire.map(|wire| wire.policy()),
-                            quota.as_ref(),
-                        )
-                        .map_err(|error| error.to_string())?;
-                    self.proxy.engine.commit_config_change();
-                    Ok(())
-                })?;
-            probe_budget.commit();
+            self.proxy.protocols.publish_components(components, || {
+                self.proxy
+                    .resolver
+                    .commit_reload_resources(&token)
+                    .map_err(|error| format!("DNS config commit failed: {error}"))?;
+                self.proxy
+                    .engine
+                    .publish_prepared_snapshot_with_budgets(
+                        snapshot.clone(),
+                        control.as_ref(),
+                        wire.map(|wire| wire.policy()),
+                        quota.as_ref(),
+                    )
+                    .map_err(|error| error.to_string())?;
+                self.proxy.engine.commit_config_change();
+                Ok(())
+            })?;
             self.proxy
                 .inbound_owners
                 .finish_recovery_transition(&component_config);

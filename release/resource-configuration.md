@@ -254,12 +254,12 @@ and runtime-ownership closure items on `develop` were completed:
    and `static_identity` so hot-reload changes trigger confirmed
    `StopOld`-before-`BuildNew` replacement. Paired TCP+UDP lifecycle shutdown
    uses `zero_transport::runner::LifecycleChain`.
-2. **`diagnostic_max_operations` TOCTOU closed (Domain 17)**:
-   `ProbeOwner::prepare_limit` (`crates/runtime/src/probe_owner.rs`) installs a
-   pending limit fence under the `entries` mutex via `ProbeBudgetCandidate`,
-   acquired in `ProxyHandle::commit_configuration` alongside `ControlBudget` and
-   quota preparation and released on commit or rollback `Drop`. Concurrent probes
-   using the pre-reload snapshot are fenced to `min(old_limit, pending_limit)`.
+2. **`diagnostic_max_operations` publication (Domain 17)**:
+   The component catalog stages the candidate limit on the existing `ProbeOwner`
+   before Source persistence and component publication. Probe registration uses the lowest of the
+   request, committed, and pending limits under the same admission mutex. Successful
+   publication retains the committed limit for callers with an older plan.
+   Rejection releases the pending limit by dropping the candidate.
 3. **Cross-lane `HostOriginalBudgets::install_original_limits` atomicity (Domains 1, 2, 8)**:
    `crates/runtime/src/original_budgets.rs` snapshots prior limits for all
    shared Host lanes (`component_tasks`, `carrier` preparation/originals/buffers,
