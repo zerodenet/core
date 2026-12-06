@@ -13,6 +13,8 @@ pub struct InboundConfig {
     #[serde(default)]
     pub idle_timeout_secs: Option<u64>,
     /// Enable first-packet protocol and destination sniffing for accepted streams and datagrams.
+    /// For CONNECT clients that wait for the outcome reply before sending payload,
+    /// routing uses the request target once the sniff timeout expires.
     #[serde(default, skip_serializing_if = "is_false")]
     pub sniff: bool,
     /// When sniffing recovers a domain (TLS SNI / HTTP Host / QUIC SNI), override

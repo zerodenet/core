@@ -21,7 +21,7 @@ impl Socket {
     pub(super) fn into_inner(self) -> BoxStream {
         self.io.into_inner().expect("no shared lock access")
     }
-    fn stream(&mut self) -> &mut BoxStream {
+    pub(super) fn stream(&mut self) -> &mut BoxStream {
         self.io.get_mut().expect("exclusive protocol access")
     }
     fn capture<T>(&mut self, result: io::Result<T>) -> io::Result<T> {

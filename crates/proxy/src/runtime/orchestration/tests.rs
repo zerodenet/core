@@ -210,7 +210,7 @@ mod direct_budgets;
 ))]
 mod source_limits;
 
-#[cfg(all(feature = "vless", feature = "hysteria2"))]
+#[cfg(any(feature = "mixed", all(feature = "vless", feature = "hysteria2")))]
 mod inbound_receipts;
 #[cfg(all(feature = "vless", feature = "hysteria2"))]
 mod inbound_targets;
@@ -226,6 +226,9 @@ mod dns_wire;
     feature = "hysteria2"
 ))]
 mod standard_stream;
+
+#[cfg(feature = "mixed")]
+mod sniffed_connect;
 
 #[cfg(all(
     feature = "socks5",
