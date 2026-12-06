@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import test from 'node:test';
 import { scopeForEvent, selectScope } from './scope.mjs';
+
+const readText = path => readFileSync(path, 'utf8').replaceAll('\r\n', '\n');
+const bashBin = process.platform === 'win32'
+  ? (['C:\\Program Files\\Git\\bin\\bash.exe', 'C:\\Program Files\\Git\\usr\\bin\\bash.exe'].find(existsSync) ?? 'bash')
+  : 'bash';
 
 const full = { code: true, compatibility: true, tun: true, exhaustive: true };
 const selectedFull = { code: true, compatibility: true, tun: true, exhaustive: false };
@@ -90,6 +95,13 @@ test('WireGuard endpoint changes keep the cross-platform build gate', () => {
   ]) assert.equal(selectScope([path]).compatibility, true, path);
 });
 
+test('Tailscale endpoint changes keep the cross-platform build gate', () => {
+  for (const path of [
+    'crates/proxy/src/adapters/tailscale/component.rs',
+    'protocols/tailscale/src/lib.rs',
+  ]) assert.equal(selectScope([path]).compatibility, true, path);
+});
+
 test('manual and scheduled qualification always run everything', () => {
   const noGit = () => assert.fail('full qualification must not depend on a diff');
   assert.deepEqual(scopeForEvent('workflow_dispatch', {}, noGit), full);
@@ -158,18 +170,20 @@ test('large diffs and unusual filenames do not lose relevant paths', () => {
 });
 
 test('workflow contracts preserve coverage and avoid root-owned build artifacts', () => {
-  const ci = readFileSync('.github/workflows/ci.yml', 'utf8');
-  const tun = readFileSync('.github/workflows/tun-e2e.yml', 'utf8');
+  const ci = readText('.github/workflows/ci.yml');
+  const tun = readText('.github/workflows/tun-e2e.yml');
   for (const workflow of [ci, tun]) {
     assert.doesNotMatch(workflow, /^\s+paths(-ignore)?:/m);
     assert.match(workflow, /fetch-depth: 0/);
     assert.match(workflow, /if: always\(\)/);
   }
   assert.match(ci, /bash scripts\/test-workspace\.sh/);
-  const testEntry = readFileSync('scripts/test-workspace.sh', 'utf8');
+  const testEntry = readText('scripts/test-workspace.sh');
   assert.match(testEntry, /cargo test --locked --workspace --all-features --no-fail-fast/);
   assert.match(testEntry, /check-test-layout\.py/);
   assert.match(ci, /cargo clippy --workspace --all-targets --all-features/);
+  assert.match(ci, /cargo clippy --locked --all-targets --all-features --no-deps -p zero-tun -p zero-platform-tokio -- -D warnings/);
+  assert.match(ci, /cargo check -p zero-proxy --no-default-features --features tailscale/);
   assert.match(ci, /Check representative minimal feature surfaces/);
   assert.equal(ci.match(/if: needs\.scope\.outputs\.exhaustive == 'true'/g)?.length, 1);
   assert.match(ci, /proxy-feature-compat:[^]*?if: needs.scope.outputs.code == 'true'/);
@@ -187,8 +201,8 @@ test('workflow contracts preserve coverage and avoid root-owned build artifacts'
 });
 
 test('tag and artifact publishing reuse CI for the same commit', () => {
-  const publish = readFileSync('.github/workflows/publish-release.yml', 'utf8');
-  const release = readFileSync('.github/workflows/release.yml', 'utf8');
+  const publish = readText('.github/workflows/publish-release.yml');
+  const release = readText('.github/workflows/release.yml');
   assert.match(publish, /actions: write/);
   assert.match(publish, /SOURCE_SHA=\$\(git rev-parse HEAD\)/);
   assert.match(publish, /workflows\/ci\.yml\/runs\?head_sha=\$SOURCE_SHA&branch=\$SOURCE_BRANCH/);
@@ -206,7 +220,7 @@ test('tag and artifact publishing reuse CI for the same commit', () => {
 
 test('both result gates propagate failures and cancellations but accept intentional skips', () => {
   for (const file of ['ci.yml', 'tun-e2e.yml']) {
-    const workflow = readFileSync(`.github/workflows/${file}`, 'utf8');
+    const workflow = readText(`.github/workflows/${file}`);
     const script = workflow.match(/node -e '([^']+)'/)[1];
     for (const [result, exitCode] of [
       ['success', 0], ['skipped', 0], ['failure', 1], ['cancelled', 1],
@@ -224,7 +238,7 @@ test('both result gates propagate failures and cancellations but accept intentio
 });
 
 test('release gate accepts only successful CI for its exact source commit', async () => {
-  const workflow = readFileSync('.github/workflows/release.yml', 'utf8');
+  const workflow = readText('.github/workflows/release.yml');
   const source = workflow.match(/          script: \|\n((?:            [^\n]*\n)+)/)[1]
     .split('\n').map(line => line.slice(12)).join('\n');
   const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
@@ -272,11 +286,11 @@ test('release gate accepts only successful CI for its exact source commit', asyn
 
 
 test('minimal feature checks report every result after an earlier failure', () => {
-  const ci = readFileSync('.github/workflows/ci.yml', 'utf8');
+  const ci = readText('.github/workflows/ci.yml');
   const block = ci.match(/- name: Check every minimal proxy protocol feature\n[^]*?run: \|\n([^]*?)(?=\n      - name:)/)[1];
   const script = block.split('\n').map(line => line.replace(/^          /, '')).join('\n');
   for (const failedFeature of ['', 'hysteria2']) {
-    const child = spawnSync('bash', ['-e', '-c', `
+    const child = spawnSync(bashBin, ['-e', '-c', `
       cargo() {
         echo "MOCK_CHECK $*"
         [[ "$*" != *"--features $FAILED_FEATURE" ]] || [[ -z "$FAILED_FEATURE" ]]
@@ -286,8 +300,8 @@ test('minimal feature checks report every result after an earlier failure', () =
       encoding: 'utf8',
       env: { ...process.env, GITHUB_STEP_SUMMARY: '/dev/null', FAILED_FEATURE: failedFeature },
     });
-    assert.equal(child.status, failedFeature ? 1 : 0, child.stderr);
-    const checks = child.stdout.split('\n').filter(line => line.startsWith('MOCK_CHECK '));
+    assert.equal(child.status, failedFeature ? 1 : 0, child.stderr || child.stdout);
+    const checks = child.stdout.replaceAll('\r\n', '\n').split('\n').filter(line => line.startsWith('MOCK_CHECK '));
     assert.equal(checks.length, 13);
     for (const feature of ['hysteria2', 'trojan', 'vless', 'vmess', 'mieru', 'wireguard', 'tailscale', 'dns']) {
       assert.ok(checks.some(line => line.endsWith(`--features ${feature}`)), feature);

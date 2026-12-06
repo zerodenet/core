@@ -1,6 +1,7 @@
 #!/bin/sh
 # Pre-commit hook — mirrors the CI static job (.github/workflows/ci.yml).
-# Runs `cargo fmt --all --check` and `cargo clippy --workspace --all-targets --features full`
+# Runs `cargo fmt --all --check` and
+# `cargo clippy --workspace --all-targets --all-features --no-deps -- -D warnings`
 # before every commit so formatting / clippy failures never reach CI.
 #
 # Install (one-time, per clone):
@@ -32,12 +33,18 @@ EOF
   exit 1
 fi
 
-# ── cargo clippy (slower; mirrors CI exactly, no -D warnings) ────
+# On Windows Git Bash, MSYS2 perl lacks Locale::Maketext::Simple required by
+# openssl-src; prefer Strawberry Perl when installed and not explicitly set.
+if [ -z "${OPENSSL_SRC_PERL:-}" ] && [ -x "/c/Strawberry/perl/bin/perl.exe" ]; then
+  export OPENSSL_SRC_PERL="C:/Strawberry/perl/bin/perl.exe"
+fi
+
+# ── cargo clippy (slower; mirrors CI static job exactly) ─────────
 if [ -n "${ZERO_SKIP_CLIPPY:-}" ]; then
   echo "[pre-commit] ZERO_SKIP_CLIPPY set, skipping clippy."
 else
-  echo "[pre-commit] cargo clippy --workspace --all-targets --features full"
-  if ! cargo clippy --workspace --all-targets --features full; then
+  echo "[pre-commit] cargo clippy --workspace --all-targets --all-features --no-deps -- -D warnings"
+  if ! cargo clippy --workspace --all-targets --all-features --no-deps -- -D warnings; then
     cat >&2 <<'EOF'
 
 [pre-commit] ✗ clippy failed.
