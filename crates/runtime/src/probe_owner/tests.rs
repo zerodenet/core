@@ -37,7 +37,8 @@ async fn body_and_actual_join_do_not_refund_the_same_probe_before_host_ack() {
         })
         .await;
         {
-            let entries = lock(&owner.entries);
+            let admission = lock(&owner.admission);
+            let entries = &admission.entries;
             assert_eq!(entries.len(), 1, "N1 still retains this exact original");
             assert!(!entries[0].complete.load(Ordering::Acquire));
             assert!(
@@ -58,7 +59,7 @@ async fn body_and_actual_join_do_not_refund_the_same_probe_before_host_ack() {
         .await
         .unwrap();
         assert_eq!(result, 42);
-        assert!(lock(&owner.entries).is_empty());
+        assert!(lock(&owner.admission).entries.is_empty());
         scope.begin_shutdown();
         assert!(scope.next_receipt().await.is_none());
         assert!(scope.is_drained());
@@ -68,7 +69,7 @@ async fn body_and_actual_join_do_not_refund_the_same_probe_before_host_ack() {
 }
 
 #[tokio::test]
-async fn prepare_limit_fences_concurrent_probe_admission_until_commit_or_drop() {
+async fn pending_and_committed_limits_fence_probes_from_the_previous_plan() {
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         let two = NonZeroUsize::new(2).unwrap();
         let mut scope = TaskScope::suspended_hosted(tokio::runtime::Handle::current(), Some(two));
@@ -130,6 +131,19 @@ async fn prepare_limit_fences_concurrent_probe_admission_until_commit_or_drop() 
             .expect("dropping uncommitted candidate allows next prepare");
         second_candidate.commit();
 
+        let stale = owner
+            .run(
+                scope.registrar(),
+                reserve_probe().await.unwrap(),
+                two,
+                ServicePurpose::DiagnosticProbe,
+                Instant::now() + std::time::Duration::from_secs(2),
+                |_| async { 100 },
+            )
+            .await
+            .expect_err("committed ceiling must still fence a stale probe");
+        assert_eq!(stale.reason, Reason::Capacity);
+
         // Release first probe and drain cleanly.
         let _ = release_tx.send(());
         let receipt = scope.next_receipt().await.unwrap();
@@ -149,6 +163,48 @@ async fn prepare_limit_fences_concurrent_probe_admission_until_commit_or_drop() 
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn catalog_publication_commits_probe_limit_only_after_success() {
+    use crate::component::catalog::ComponentCatalog;
+    use zero_config::RuntimeConfig;
+
+    let catalog = ComponentCatalog::default();
+    let owner = Arc::new(ProbeOwner::default());
+    catalog.attach_probe_owner(Arc::downgrade(&owner));
+    let end = || Instant::now() + std::time::Duration::from_secs(5);
+    catalog
+        .drive_supervised(async {
+            let mut initial =
+                RuntimeConfig::parse(r#"{"route":{"final":{"type":"direct"}}}"#).unwrap();
+            initial.runtime.diagnostic_max_operations = Some(2);
+            let mut updated = initial.clone();
+            updated.runtime.diagnostic_max_operations = Some(1);
+            let initial = Arc::new(initial);
+            let updated = Arc::new(updated);
+            catalog.start(initial.clone(), end()).await.unwrap();
+            catalog.commit(&initial, || Ok(())).unwrap();
+
+            catalog.start(updated.clone(), end()).await.unwrap();
+            let attempt = catalog.prepare_commit(&updated).unwrap();
+            assert_eq!(lock(&owner.admission).pending_limit, Some(1));
+            assert!(attempt
+                .commit(|| Err::<(), _>("publication rejected".into()))
+                .is_err());
+            {
+                let admission = lock(&owner.admission);
+                assert_eq!(admission.pending_limit, None);
+                assert_eq!(admission.committed_limit, Some(2));
+            }
+            assert!(catalog.current(&initial).is_some());
+
+            catalog.commit(&updated, || Ok(())).unwrap();
+            assert_eq!(lock(&owner.admission).committed_limit, Some(1));
+            assert!(catalog.current(&updated).is_some());
+            catalog.shutdown(end()).await.unwrap();
+        })
+        .await;
 }
 
 #[path = "tests/fault.rs"]

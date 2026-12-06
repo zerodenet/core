@@ -1,6 +1,24 @@
 //! Persisted staging and explicit confirmation; cold readers cannot publish.
 use super::*;
 
+/// Holds probe admission across Source persistence and the exact catalog
+/// publication. Dropping a failed attempt restores the previous ceiling.
+#[must_use]
+pub struct PreparedComponentCommit<'a> {
+    catalog: &'a ComponentCatalog,
+    config: &'a Arc<RuntimeConfig>,
+    probe_budget: Option<crate::probe_owner::ProbeBudgetCandidate>,
+}
+impl<'a> PreparedComponentCommit<'a> {
+    pub fn config(&self) -> &'a Arc<RuntimeConfig> {
+        self.config
+    }
+    pub fn commit<T>(self, commit: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        self.catalog
+            .commit_prepared(self.config, self.probe_budget, commit)
+    }
+}
+
 /// The same retained replacement after actual old closure and policy install,
 /// before any new component owner is constructed. Drop releases only serial
 /// coordination; the catalog continues to own the candidate and cleanup fence.
@@ -331,6 +349,37 @@ impl ComponentCatalog {
         config: &Arc<RuntimeConfig>,
         commit: impl FnOnce() -> Result<T, String>,
     ) -> Result<T, String> {
+        self.prepare_commit(config)?.commit(commit)
+    }
+
+    /// Fence probe admission before source persistence or publication. Keep
+    /// any preparatory I/O outside the catalog lock.
+    pub fn prepare_commit<'a>(
+        &'a self,
+        config: &'a Arc<RuntimeConfig>,
+    ) -> Result<PreparedComponentCommit<'a>, String> {
+        let probe_budget = self
+            .probes
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .map(|probes| {
+                probes.prepare_limit(config.runtime.effective_diagnostic_max_operations())
+            })
+            .transpose()
+            .map_err(|source| source.to_string())?;
+        Ok(PreparedComponentCommit {
+            catalog: self,
+            config,
+            probe_budget,
+        })
+    }
+
+    fn commit_prepared<T>(
+        &self,
+        config: &Arc<RuntimeConfig>,
+        probe_budget: Option<crate::probe_owner::ProbeBudgetCandidate>,
+        commit: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
         let mut state = self.state.lock().expect("component catalog poisoned");
         if state.maintenance {
             return Err("Service maintenance cannot publish Business admission".to_owned());
@@ -397,6 +446,9 @@ impl ComponentCatalog {
             config: config.clone(),
             plan: Ok(plan),
         });
+        if let Some(probe_budget) = probe_budget {
+            probe_budget.commit();
+        }
         state.staged = None;
         state.cold = None;
         let retired_replacement = state.replacement.take();

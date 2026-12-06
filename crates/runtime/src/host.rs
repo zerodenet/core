@@ -157,13 +157,6 @@ impl<A> RuntimeHost<A> {
         self.probes
             .validate_limit(config.runtime.effective_diagnostic_max_operations())
     }
-    pub fn prepare_probe_candidate(
-        &self,
-        config: &zero_config::RuntimeConfig,
-    ) -> Result<crate::ProbeBudgetCandidate, zero_platform_tokio::contract::ChannelError> {
-        self.probes
-            .prepare_limit(config.runtime.effective_diagnostic_max_operations())
-    }
     pub fn cancel_probes(&self) {
         self.probes.cancel_all();
     }

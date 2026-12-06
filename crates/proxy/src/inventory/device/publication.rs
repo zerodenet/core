@@ -7,6 +7,7 @@ use std::sync::{
 };
 use zero_config::RuntimeConfig;
 use zero_engine::EngineError;
+use zero_runtime::component::catalog::PreparedComponentCommit;
 pub(in crate::inventory) type PublicationSlot = Arc<Mutex<Option<Arc<Publication>>>>;
 pub(in crate::inventory) struct Publication {
     config: Weak<RuntimeConfig>,
@@ -112,7 +113,7 @@ impl ProtocolInventory {
     }
     pub(in crate::inventory) fn commit_device_publication<T>(
         &self,
-        config: &Arc<RuntimeConfig>,
+        candidate: PreparedComponentCommit<'_>,
         commit: impl FnOnce() -> Result<T, String>,
     ) -> Result<T, String> {
         let publication = self
@@ -121,9 +122,9 @@ impl ProtocolInventory {
             .expect("device publication poisoned")
             .clone();
         let Some(publication) = publication else {
-            return self.host.components().commit(config, commit);
+            return candidate.commit(commit);
         };
-        if !publication.matches(config) {
+        if !publication.matches(candidate.config()) {
             return Err("another exact device publication remains owned".into());
         }
         let mut prepared = publication
@@ -135,7 +136,7 @@ impl ProtocolInventory {
             .ok_or_else(|| "device candidate has been stopped before commit".to_owned())?;
         // No await or caller-owned temporary separates catalog success from
         // confirmation of this very guard. The slot retains it across Ready ACK.
-        let result = self.host.components().commit(config, || {
+        let result = candidate.commit(|| {
             let result = commit()?;
             prepared.publish_sync();
             Ok(result)
