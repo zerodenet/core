@@ -113,6 +113,9 @@ impl StreamReply for Reply {
     fn facts(&self) -> &RequestFacts {
         &self.facts
     }
+    fn before_reply_reader(&mut self) -> Option<&mut (dyn tokio::io::AsyncRead + Send + Unpin)> {
+        Some(&mut self.io)
+    }
     async fn respond(
         mut self,
         outcome: ReplyOutcome,

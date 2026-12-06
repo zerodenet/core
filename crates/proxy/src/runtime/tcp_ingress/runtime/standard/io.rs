@@ -16,12 +16,14 @@ use zero_platform_tokio::contract::{
 pub(super) struct PendingStream {
     reply: Option<Box<dyn AcceptedStream>>,
     io: Option<BoxStream>,
+    prefix: Vec<u8>,
 }
 impl PendingStream {
-    pub(super) fn new(reply: Box<dyn AcceptedStream>) -> Self {
+    pub(super) fn new(reply: Box<dyn AcceptedStream>, prefix: Vec<u8>) -> Self {
         Self {
             reply: Some(reply),
             io: None,
+            prefix,
         }
     }
     async fn respond(&mut self, outcome: ReplyOutcome) -> Result<(), EngineError> {
@@ -31,7 +33,20 @@ impl PendingStream {
                 "inbound response was already consumed",
             )
         })?;
-        self.io = reply.respond(outcome).await.map_err(io::Error::other)?;
+        self.io = reply
+            .respond(outcome)
+            .await
+            .map_err(io::Error::other)?
+            .map(|io| {
+                if self.prefix.is_empty() {
+                    io
+                } else {
+                    Box::pin(crate::transport::ReplayStream::new(
+                        io,
+                        std::mem::take(&mut self.prefix),
+                    )) as BoxStream
+                }
+            });
         if matches!(outcome, ReplyOutcome::LocalChannelReady) && self.io.is_none() {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,

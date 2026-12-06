@@ -1,4 +1,5 @@
 use std::future::Future;
+use tokio::io::AsyncRead;
 use zero_core::{packet::PacketFacts, request::RequestFacts};
 
 use super::super::{
@@ -15,6 +16,11 @@ use super::{
 
 pub trait AcceptedStream: Send {
     fn facts(&self) -> &RequestFacts;
+    /// Borrow readable payload while the protocol's outcome reply is pending.
+    /// The caller retains any consumed prefix for replay after a successful reply.
+    fn before_reply_reader(&mut self) -> Option<&mut (dyn AsyncRead + Send + Unpin)> {
+        None
+    }
     fn respond(
         self: Box<Self>,
         outcome: ReplyOutcome,
@@ -25,6 +31,9 @@ pub trait AcceptedStream: Send {
 pub trait StreamReply: Send + 'static {
     type Stream: StreamIo + 'static;
     fn facts(&self) -> &RequestFacts;
+    fn before_reply_reader(&mut self) -> Option<&mut (dyn AsyncRead + Send + Unpin)> {
+        None
+    }
     fn respond(
         self,
         outcome: ReplyOutcome,
@@ -34,6 +43,9 @@ struct Stream<T>(T);
 impl<T: StreamReply> AcceptedStream for Stream<T> {
     fn facts(&self) -> &RequestFacts {
         self.0.facts()
+    }
+    fn before_reply_reader(&mut self) -> Option<&mut (dyn AsyncRead + Send + Unpin)> {
+        self.0.before_reply_reader()
     }
     fn respond(
         self: Box<Self>,

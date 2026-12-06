@@ -34,6 +34,9 @@ impl StreamReply for TcpReply {
     fn facts(&self) -> &RequestFacts {
         &self.facts
     }
+    fn before_reply_reader(&mut self) -> Option<&mut (dyn tokio::io::AsyncRead + Send + Unpin)> {
+        Some(&mut self.io)
+    }
     async fn respond(mut self, outcome: ReplyOutcome) -> Result<Option<BoxStream>, ChannelError> {
         if matches!(outcome, ReplyOutcome::LocalChannelReady) {
             let result = async {

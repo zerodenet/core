@@ -4,6 +4,7 @@ use crate::component::{
 };
 use std::sync::Arc;
 use zero_config::RuntimeConfig;
+use zero_runtime::component::catalog::PreparedComponentCommit;
 impl super::ProtocolInventory {
     pub(crate) fn retiring_accepted_sources(
         &self,
@@ -220,13 +221,20 @@ impl super::ProtocolInventory {
         config: &Arc<RuntimeConfig>,
         commit: impl FnOnce() -> Result<T, String>,
     ) -> Result<T, String> {
+        self.publish_components(self.host.components().prepare_commit(config)?, commit)
+    }
+    pub(crate) fn publish_components<T>(
+        &self,
+        candidate: PreparedComponentCommit<'_>,
+        commit: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
         #[cfg(feature = "raw-ip-runtime")]
         {
-            self.commit_device_publication(config, commit)
+            self.commit_device_publication(candidate, commit)
         }
         #[cfg(not(feature = "raw-ip-runtime"))]
         {
-            self.host.components().commit(config, commit)
+            candidate.commit(commit)
         }
     }
     pub(crate) async fn shutdown_components(

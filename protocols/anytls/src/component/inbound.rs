@@ -351,6 +351,10 @@ impl StreamReply for AnytlsStreamReply {
         &self.facts
     }
 
+    fn before_reply_reader(&mut self) -> Option<&mut (dyn tokio::io::AsyncRead + Send + Unpin)> {
+        Some(&mut self.stream)
+    }
+
     async fn respond(self, outcome: ReplyOutcome) -> Result<Option<BoxStream>, ChannelError> {
         match outcome {
             ReplyOutcome::LocalChannelReady => {
