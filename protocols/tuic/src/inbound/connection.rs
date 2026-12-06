@@ -659,6 +659,10 @@ impl StreamReply for Reply {
         &self.facts
     }
 
+    fn before_reply_reader(&mut self) -> Option<&mut (dyn tokio::io::AsyncRead + Send + Unpin)> {
+        Some(&mut self.stream)
+    }
+
     async fn respond(mut self, outcome: ReplyOutcome) -> Result<Option<BoxStream>, ChannelError> {
         // TUIC v5 has NO server Connect response header.
         match outcome {
