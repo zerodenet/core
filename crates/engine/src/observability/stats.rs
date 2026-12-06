@@ -148,12 +148,11 @@ impl EngineStats {
             .expect("per-outbound lock poisoned");
         if let Some(old_tag) = previous {
             if let Some(entry) = map.get(old_tag) {
-                let _ =
-                    entry
-                        .active_flows
-                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                            Some(n.saturating_sub(1))
-                        });
+                let _ = entry
+                    .active_flows
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                        Some(n.saturating_sub(1))
+                    });
             }
         }
         if let Some(new_tag) = next {
