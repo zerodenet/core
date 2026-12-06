@@ -63,12 +63,14 @@ pub(super) struct InboundPump {
     udp: Arc<UserUdpStack>,
 }
 
+pub(super) type TrackedBindings = Arc<Mutex<Vec<(TaskId, TaskJoinWitness, Arc<HostPeerBinding>)>>>;
+
 /// Post-join cleanup handle retained by `TailscaleLifecycleOwner` without
 /// keeping strong references to `UserTcpStack` or `UserUdpStack`.
 pub(super) struct InboundPumpClose {
     tcp: Weak<UserTcpStack>,
     native: NativeObligations,
-    tracked_bindings: Arc<Mutex<Vec<(TaskId, TaskJoinWitness, Arc<HostPeerBinding>)>>>,
+    tracked_bindings: TrackedBindings,
     udp_retained: Arc<Mutex<Option<udp::UdpRetainedClose>>>,
 }
 
@@ -229,7 +231,7 @@ fn spawn_inbound_tcp(
     native: NativeObligations,
     spawner: Arc<HostTaskSpawner>,
     cancel: CancellationToken,
-    tracked_bindings: Arc<Mutex<Vec<(TaskId, TaskJoinWitness, Arc<HostPeerBinding>)>>>,
+    tracked_bindings: TrackedBindings,
 ) -> io::Result<()> {
     let conn_spawner = spawner.clone();
     spawner.spawn(

@@ -147,22 +147,18 @@ impl NodeTransport for HostNodeTransport {
                 .as_ref()
                 .and_then(|net| net.egress.current_for(false));
             let v4 = TokioDatagramSocket::bind_addr_on(bind_v4, egress_v4.as_ref()).await?;
+            let actual_port = v4.local_addr()?.port();
 
             let egress_v6 = self
                 .network
                 .as_ref()
                 .and_then(|net| net.egress.current_for(true));
-            let bind_v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), bind_port);
-            let v6 = match TokioDatagramSocket::bind_addr_on(bind_v6, egress_v6.as_ref()).await {
-                Ok(sock) => Some(sock),
-                Err(_) if bind_port != 0 => {
-                    let fallback = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
-                    TokioDatagramSocket::bind_addr_on(fallback, egress_v6.as_ref())
-                        .await
-                        .ok()
-                }
-                Err(_) => None,
-            };
+            // Bind the IPv6 socket to the exact port owned by the IPv4 socket so
+            // advertised dual-stack local endpoints carry a single consistent port.
+            let bind_v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), actual_port);
+            let v6 = TokioDatagramSocket::bind_addr_on(bind_v6, egress_v6.as_ref())
+                .await
+                .ok();
 
             Ok(Arc::new(HostUdpSocket {
                 v4,

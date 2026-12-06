@@ -318,7 +318,7 @@ fn transport_does_not_own_proxy_execution_contracts() {
     }
     let adapter = read(&proxy_src().join("adapters/hysteria2.rs"));
     assert!(!adapter.contains("impl InboundListenerCapability"));
-    let registry = read(&proxy_src().join("register.rs"));
+    let registry = read_module(&proxy_src().join("register.rs"));
     assert!(registry.contains("::hysteria2::component::Factory"));
 }
 
@@ -4354,7 +4354,7 @@ fn migrated_protocols_have_no_parallel_private_tcp_udp_executors() {
             assert!(!source.contains(forbidden), "{relative}: {forbidden}");
         }
     }
-    let registry = read(&proxy_src().join("register.rs"));
+    let registry = read_module(&proxy_src().join("register.rs"));
     for protocol in ["Vless", "Vmess", "Trojan", "Mieru"] {
         assert!(!registry.contains(&format!("{protocol}Adapter::claim_outbound_leaf_impl")));
     }
@@ -4874,7 +4874,7 @@ fn inbound_listener_domain_has_no_retired_execution_spi_or_legacy_fallback() {
 fn hysteria2_outbound_uses_one_actual_standard_pool_for_all_existing_callers() {
     let adapter = read(&proxy_src().join("adapters/hysteria2.rs"));
     let projection = read(&proxy_src().join("adapters/hysteria2/outbound.rs"));
-    let registry = read(&proxy_src().join("register.rs"));
+    let registry = read_module(&proxy_src().join("register.rs"));
     assert!(adapter.contains("Arc<::hysteria2::transport::owned::Pool>"));
     for retired in [
         "claim_outbound_leaf_impl",

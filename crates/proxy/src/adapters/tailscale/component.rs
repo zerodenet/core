@@ -427,15 +427,24 @@ impl ResourceLifecycle for TailscaleLifecycleOwner {
 
         if let Some(close) = self.inbound_close.take() {
             match close.shutdown(deadline).await {
-                Ok(inbound_report) => report.append(inbound_report),
+                Ok(inbound_report) => {
+                    let keep_for_retry = !inbound_report.unfinished.is_empty();
+                    report.append(inbound_report);
+                    if keep_for_retry {
+                        self.inbound_close = Some(close);
+                    }
+                }
                 Err(source) => {
+                    self.inbound_close = Some(close);
                     first_error.get_or_insert(source);
                 }
             }
         }
 
-        // Release logical workspace grants once all device/stack users and workers stopped.
-        self.logical_grants.take();
+        // Release logical workspace grants only once every device/stack user and worker has stopped.
+        if report.unfinished.is_empty() && first_error.is_none() {
+            self.logical_grants.take();
+        }
 
         if let Some(adapter) = self.options.adapter.upgrade() {
             adapter.unregister_node(&self.options.tag, &self.live);

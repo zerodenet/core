@@ -11,13 +11,10 @@ use std::{
 };
 
 use zero_core::{
-    component::{ComponentInstanceId, InboundId, RoleId, RoleInstanceId, TaskId},
+    component::{ComponentInstanceId, InboundId, RoleId, RoleInstanceId},
     Address, InboundUdpDispatch, ProtocolType,
 };
-use zero_platform_tokio::contract::{
-    scope::{TaskJoinWitness, TaskScopeIdentity},
-    CancellationToken,
-};
+use zero_platform_tokio::contract::{scope::TaskScopeIdentity, CancellationToken};
 use zero_stack::{udp::UdpStackDatagram, UserUdpStack};
 use zero_traits::{IpAddress, SocketAddress, UdpStack};
 
@@ -53,7 +50,7 @@ pub(super) struct InboundUdpParams {
     pub(super) spawner: Arc<HostTaskSpawner>,
     pub(super) cancel: CancellationToken,
     pub(super) retained: Arc<Mutex<Option<UdpRetainedClose>>>,
-    pub(super) tracked_bindings: Arc<Mutex<Vec<(TaskId, TaskJoinWitness, Arc<HostPeerBinding>)>>>,
+    pub(super) tracked_bindings: super::TrackedBindings,
 }
 
 pub(super) fn spawn_inbound_udp(params: InboundUdpParams) -> io::Result<()> {

@@ -67,6 +67,15 @@ impl Devices {
 }
 
 impl EndpointDeviceRows {
+    #[cfg(all(test, feature = "wireguard"))]
+    pub(crate) fn wireguard(&self) -> &super::super::wireguard::EndpointObservationRows {
+        match &self.protocol {
+            EndpointProtocolRows::Wireguard(facts) => facts,
+            #[allow(unreachable_patterns)]
+            _ => panic!("expected WireGuard endpoint observation rows"),
+        }
+    }
+
     pub(crate) fn schema_id(&self) -> &'static str {
         match &self.protocol {
             #[cfg(feature = "wireguard")]
