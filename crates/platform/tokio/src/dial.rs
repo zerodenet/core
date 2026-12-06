@@ -39,7 +39,7 @@ pub(crate) fn apply_routing_mark(
     let Some(mark) = mark else {
         return Ok(());
     };
-    let mark = mark as libc::c_uint;
+    let mark: libc::c_uint = mark;
     // SAFETY: `mark` is a valid `c_uint` passed with its exact byte size to `setsockopt(SO_MARK)`.
     let rc = unsafe {
         libc::setsockopt(

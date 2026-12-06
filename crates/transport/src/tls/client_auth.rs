@@ -55,6 +55,7 @@ pub fn extract_client_identity(der: &[u8]) -> io::Result<Option<String>> {
     let (_, parsed) = x509_parser::parse_x509_certificate(der)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
 
+    let mut spiffe_uri: Option<String> = None;
     let mut fallback_san: Option<String> = None;
     if let Some(san) = parsed
         .subject_alternative_name()
@@ -64,7 +65,13 @@ pub fn extract_client_identity(der: &[u8]) -> io::Result<Option<String>> {
             match name {
                 GeneralName::URI(uri) => {
                     if parse_spiffe_uri(uri).is_some() {
-                        return Ok(Some((*uri).to_owned()));
+                        if spiffe_uri.is_some() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "SPIFFE X.509-SVID must contain at most one SPIFFE URI SAN",
+                            ));
+                        }
+                        spiffe_uri = Some((*uri).to_owned());
                     }
                 }
                 GeneralName::DNSName(dns) if fallback_san.is_none() && !dns.is_empty() => {
@@ -76,6 +83,9 @@ pub fn extract_client_identity(der: &[u8]) -> io::Result<Option<String>> {
                 _ => {}
             }
         }
+    }
+    if spiffe_uri.is_some() {
+        return Ok(spiffe_uri);
     }
     if fallback_san.is_some() {
         return Ok(fallback_san);
@@ -126,6 +136,13 @@ pub fn verify_allowed_identity(
                 _ => {}
             }
         }
+    }
+
+    if spiffe_uris.len() > 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "SPIFFE X.509-SVID must contain at most one SPIFFE URI SAN",
+        ));
     }
 
     let common_names: Vec<&str> = parsed

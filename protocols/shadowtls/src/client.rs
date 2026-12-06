@@ -119,7 +119,7 @@ where
     let wrapper = HandshakeWrapper::new(stream, password_bytes.clone(), config.strict_mode);
     let tls = Tls13Stream::connect_async(wrapper, tls_config).await?;
     let tls_server_random = tls.server_random();
-    let (wrapper, ztls_buffered) = tls.into_inner();
+    let (wrapper, _ztls_buffered) = tls.into_inner();
 
     let server_random = wrapper.server_random.or(tls_server_random).ok_or_else(|| {
         io::Error::new(
@@ -137,12 +137,12 @@ where
 
     let hmac_sr_c = HmacEngine::new(&password_bytes, &[&server_random, b"C"]);
     let hmac_sr_s = HmacEngine::new(&password_bytes, &[&server_random, b"S"]);
-    let (inner, mut remaining_raw, decoy_hmac) = wrapper.into_parts();
-    if !ztls_buffered.is_empty() {
-        let mut combined = ztls_buffered;
-        combined.extend_from_slice(&remaining_raw);
-        remaining_raw = combined;
-    }
+    // Any bytes already unwrapped into `_ztls_buffered` or `wrapper.out_buf` are decoy
+    // TLS records (e.g. post-Finished NewSessionTicket) whose `hmac_sr` tag was already
+    // stripped by `HandshakeWrapper`. The server cannot switch to `hmac_sr_s` before
+    // the client sends its first `hmac_sr_c` record, so only untouched `remaining_raw`
+    // wire bytes belong in `ShadowTlsV3Stream`.
+    let (inner, remaining_raw, decoy_hmac) = wrapper.into_parts();
 
     Ok(ShadowTlsV3Stream::new_client(
         inner,

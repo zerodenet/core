@@ -187,15 +187,12 @@ async fn registered_tcp_adapters_bind_ipv6_literals() {
                 | zero_config::InboundProtocolConfig::Tuic { .. }
                 | zero_config::InboundProtocolConfig::Masque { .. }
                 | zero_config::InboundProtocolConfig::Wireguard { .. }
+                | zero_config::InboundProtocolConfig::Tproxy { .. }
         ) {
             continue;
         }
         #[cfg(not(target_os = "linux"))]
-        if matches!(
-            protocol,
-            zero_config::InboundProtocolConfig::Tproxy { .. }
-                | zero_config::InboundProtocolConfig::Redirect
-        ) {
+        if matches!(protocol, zero_config::InboundProtocolConfig::Redirect) {
             continue;
         }
         for address in ["::1", "[::1]", "::", "[::]"] {

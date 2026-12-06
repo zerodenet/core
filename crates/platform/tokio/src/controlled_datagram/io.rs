@@ -4,6 +4,9 @@ use std::{
     net::SocketAddr,
     task::{Context, Poll},
 };
+#[cfg(target_os = "linux")]
+pub(super) type RecvWithOrigDstPoll = Poll<std_io::Result<(usize, SocketAddr, SocketAddr)>>;
+
 impl ControlledDatagramSocket {
     pub(super) fn prepare_poll(
         &self,
@@ -131,14 +134,18 @@ impl ControlledDatagramSocket {
         }
     }
     #[cfg(target_os = "linux")]
+    pub(super) fn observer(&self) -> super::observation::Observer {
+        match &*self.entry.lock() {
+            NativeHandleState::Live(socket) => socket.observer.clone(),
+            _ => None,
+        }
+    }
+    #[cfg(target_os = "linux")]
     pub(super) fn poll_recv_with_orig_dst_unobserved(
         &self,
         prepared: &super::wake_relay::PreparedPoll,
         bytes: &mut [u8],
-    ) -> (
-        Poll<std_io::Result<(usize, SocketAddr, SocketAddr)>>,
-        super::observation::Observer,
-    ) {
+    ) -> (RecvWithOrigDstPoll, super::observation::Observer) {
         use std::os::fd::AsRawFd;
         match &*self.entry.lock() {
             NativeHandleState::Live(socket) if !self.entry.retired.is_cancelled() => {

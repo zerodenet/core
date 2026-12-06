@@ -15,7 +15,7 @@ impl VlessInboundListenerRequest {
             effective_source: Some(source),
             local_endpoint: Some(local),
             sni: metadata.0,
-            verified_client_identity: None,
+            verified_client_identity: connection.verified_client_identity(),
         };
         if self.hysteria.is_some() || self.transport.split_http.is_some() {
             let caller = context.accepted.as_ref().ok_or_else(|| {

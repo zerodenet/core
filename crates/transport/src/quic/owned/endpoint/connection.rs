@@ -98,6 +98,9 @@ impl OwnedConnection {
     pub fn handshake_metadata(&self) -> (Option<String>, Option<String>) {
         crate::quic::handshake_metadata(&self.connection)
     }
+    pub fn verified_client_identity(&self) -> Option<String> {
+        crate::quic::verified_client_identity(&self.connection)
+    }
     pub fn close_reason(&self) -> Option<quinn::ConnectionError> {
         self.connection.close_reason()
     }

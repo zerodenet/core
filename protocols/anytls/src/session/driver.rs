@@ -100,10 +100,13 @@ async fn run_read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     if let Ok(frame) =
                         encode_frame(Command::Alert, 0, b"client did not send its settings")
                     {
-                        let _ = session
+                        if session
                             .write_tx
-                            .try_send(WriteCommand::AlertAndClose(frame));
-                        deferred_alert_close = true;
+                            .try_send(WriteCommand::AlertAndClose(frame))
+                            .is_ok()
+                        {
+                            deferred_alert_close = true;
+                        }
                     }
                     break;
                 }
@@ -226,7 +229,14 @@ async fn run_read_loop<R: AsyncRead + Unpin + Send + 'static>(
                 }
             }
             Command::Unknown(_) => {
-                // Per spec §2: unknown commands must have len == 0 and are ignored without reading data.
+                // Skip any payload bytes on unknown commands to preserve frame alignment.
+                if hdr.len > 0 {
+                    let mut discard = vec![0u8; usize::from(hdr.len)];
+                    match read_exact_cancellable(&mut reader, &mut discard, &cancel).await {
+                        Some(Ok(())) => {}
+                        _ => break,
+                    }
+                }
             }
         }
     }

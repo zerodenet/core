@@ -147,10 +147,10 @@ pub(super) async fn run_connect_ip_tunnel(
             Ok(pkt)
         };
 
-    loop {
+    'tunnel: loop {
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => break,
+            _ = cancel.cancelled() => break 'tunnel,
             Some(worker) = workers_rx.recv() => {
                 tcp_workers.push(worker);
             }
@@ -182,6 +182,11 @@ pub(super) async fn run_connect_ip_tunnel(
             frame = read_data_frame_async(&mut recv) => {
                 match frame {
                     Ok(Some(data)) => {
+                        if capsule_buf.len().saturating_add(data.len())
+                            > crate::wire::capsule::MAX_CAPSULE_PAYLOAD + 16
+                        {
+                            break 'tunnel;
+                        }
                         capsule_buf.extend_from_slice(&data);
                         loop {
                             match decode_capsule(&capsule_buf) {
@@ -236,7 +241,7 @@ pub(super) async fn run_connect_ip_tunnel(
                                                 {
                                                     if let Ok(frame) = encode_data_frame(&cap_bytes) {
                                                         if send.write_all(&frame).await.is_err() {
-                                                            break;
+                                                            break 'tunnel;
                                                         }
                                                     }
                                                 }
@@ -246,11 +251,11 @@ pub(super) async fn run_connect_ip_tunnel(
                                     }
                                 }
                                 Ok(None) => break,
-                                Err(_) => break,
+                                Err(_) => break 'tunnel,
                             }
                         }
                     }
-                    Ok(None) | Err(_) => break,
+                    Ok(None) | Err(_) => break 'tunnel,
                 }
             }
             accepted_tcp = tcp_stack.accept() => {

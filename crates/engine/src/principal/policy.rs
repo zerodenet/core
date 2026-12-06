@@ -16,7 +16,8 @@ pub(crate) struct PrincipalPolicyRegistry {
 #[derive(Debug, Clone, Copy)]
 enum PrincipalPolicyState {
     Active(u64),
-    Disabled,
+    DisabledByConfig,
+    RevokedRuntime,
 }
 
 impl PrincipalPolicyRegistry {
@@ -38,10 +39,19 @@ impl PrincipalPolicyRegistry {
             .policies
             .write()
             .unwrap_or_else(|error| error.into_inner());
-        for principal_key in policies.keys().cloned().collect::<Vec<_>>() {
-            revisions
-                .entry(principal_key)
-                .or_insert(PrincipalPolicyState::Disabled);
+        for (principal_key, state) in policies.iter() {
+            // Preserve config-tracked principals that were removed from the new
+            // config as disabled (so stale sessions/tokens fail closed), while
+            // clearing runtime-only revocations so config reload can reinstate
+            // mTLS/SPIFFE or unversioned principals per the command contract.
+            if matches!(
+                state,
+                PrincipalPolicyState::Active(_) | PrincipalPolicyState::DisabledByConfig
+            ) {
+                revisions
+                    .entry(principal_key.clone())
+                    .or_insert(PrincipalPolicyState::DisabledByConfig);
+            }
         }
         *policies = revisions;
     }
@@ -82,7 +92,10 @@ impl PrincipalPolicyRegistry {
         self.policies
             .write()
             .unwrap_or_else(|error| error.into_inner())
-            .insert(principal_key.to_owned(), PrincipalPolicyState::Disabled);
+            .insert(
+                principal_key.to_owned(),
+                PrincipalPolicyState::RevokedRuntime,
+            );
     }
 
     #[allow(dead_code)]
@@ -136,7 +149,9 @@ impl PrincipalPolicyQueryGuard<'_> {
 fn state_tuple(state: PrincipalPolicyState) -> (Option<u64>, bool) {
     match state {
         PrincipalPolicyState::Active(revision) => (Some(revision), false),
-        PrincipalPolicyState::Disabled => (None, true),
+        PrincipalPolicyState::DisabledByConfig | PrincipalPolicyState::RevokedRuntime => {
+            (None, true)
+        }
     }
 }
 

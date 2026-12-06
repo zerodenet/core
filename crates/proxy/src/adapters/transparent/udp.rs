@@ -43,10 +43,12 @@ impl InboundHandshake for Connection {
                 ),
             )
         })?;
-        if self
-            .listen_addr
-            .is_some_and(|listen| listen.port() != 0 && orig_dst == listen)
-        {
+        if self.listen_addr.is_some_and(|listen| {
+            listen.port() != 0
+                && orig_dst.port() == listen.port()
+                && (orig_dst.ip() == listen.ip()
+                    || (listen.ip().is_unspecified() && orig_dst.ip().is_loopback()))
+        }) {
             return Err(
                 ChannelError::new(Stage::Handshake, Reason::Protocol, Impact::Session).with_source(
                     std::io::Error::new(
@@ -106,13 +108,13 @@ impl DatagramReply for Reply {
                 },
                 rx: Rx {
                     io: rx,
-                    target: self.target,
+                    target: self.target.clone(),
                     sender: self.sender,
                 },
                 control,
                 limits: DatagramLimits {
                     max_payload: 65535,
-                    targets: DatagramTargets::Multiple,
+                    targets: DatagramTargets::Fixed(self.target),
                     queued_bytes: 65535,
                 },
             },

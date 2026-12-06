@@ -93,6 +93,10 @@ impl SessionRegistry {
             if by_principal.contains_key(principal_key.as_str()) {
                 continue;
             }
+            let (last_transition_revision, observed_at_unix_ms) = state
+                .principal_flows
+                .transition(principal_key)
+                .unwrap_or((0, 0));
             principals.push(PrincipalSnapshot {
                 principal_key: principal_key.clone(),
                 active_sessions: 0,
@@ -101,8 +105,8 @@ impl SessionRegistry {
                 bytes_down: 0,
                 policy_revision: *policy_revision,
                 disabled: *disabled,
-                last_transition_revision: 0,
-                observed_at_unix_ms: 0,
+                last_transition_revision,
+                observed_at_unix_ms,
             });
         }
 
@@ -258,7 +262,8 @@ impl SessionQueryGuard<'_> {
                     pi += 1;
                 }
                 Compare::Greater => {
-                    rows.push(policy_only_row(pk, policy_rev, disabled));
+                    let transition = self.0.principal_flows.transition(pk).unwrap_or((0, 0));
+                    rows.push(policy_only_row(pk, policy_rev, disabled, transition));
                     pi += 1;
                 }
             }
@@ -271,7 +276,8 @@ impl SessionQueryGuard<'_> {
         }
         while pi < policy_refs.len() {
             let (pk, policy_rev, disabled) = policy_refs[pi];
-            rows.push(policy_only_row(pk, policy_rev, disabled));
+            let transition = self.0.principal_flows.transition(pk).unwrap_or((0, 0));
+            rows.push(policy_only_row(pk, policy_rev, disabled, transition));
             pi += 1;
         }
 
@@ -333,6 +339,7 @@ fn policy_only_row<'a>(
     principal_key: &'a str,
     policy_revision: Option<u64>,
     disabled: bool,
+    (last_transition_revision, observed_at_unix_ms): (u64, u64),
 ) -> PrincipalDetailRow<'a> {
     PrincipalDetailRow {
         principal_key,
@@ -342,8 +349,8 @@ fn policy_only_row<'a>(
         bytes_down: 0,
         policy_revision,
         disabled,
-        last_transition_revision: 0,
-        observed_at_unix_ms: 0,
+        last_transition_revision,
+        observed_at_unix_ms,
     }
 }
 

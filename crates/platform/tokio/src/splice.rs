@@ -15,7 +15,10 @@ use std::{
     future::poll_fn,
     io,
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     task::{Context, Poll, Waker},
 };
 
@@ -167,7 +170,7 @@ struct SplicePipe {
 
 impl SplicePipe {
     fn new() -> io::Result<Self> {
-        let mut fds = [0 as libc::c_int; 2];
+        let mut fds: [libc::c_int; 2] = [0; 2];
         // SAFETY: `fds` is a valid 2-element array for `pipe2`.
         let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
         if rc != 0 {
@@ -245,6 +248,7 @@ where
         }
     })?;
 
+    let any_bytes_moved = AtomicBool::new(false);
     tokio::try_join!(
         splice_one_way(
             &left,
@@ -255,6 +259,7 @@ where
             left_to_right,
             upload_limiter,
             activity.as_ref(),
+            &any_bytes_moved,
         ),
         splice_one_way(
             &right,
@@ -265,6 +270,7 @@ where
             right_to_left,
             download_limiter,
             activity.as_ref(),
+            &any_bytes_moved,
         ),
     )
 }
@@ -279,6 +285,7 @@ async fn splice_one_way<F>(
     mut on_bytes: F,
     limiter: Option<SharedRateLimiter>,
     activity: Option<&StreamActivity>,
+    any_bytes_moved: &AtomicBool,
 ) -> Result<u64, SpliceError>
 where
     F: FnMut(u64),
@@ -290,7 +297,11 @@ where
     loop {
         let pulled = match src.splice_to_pipe(pipe_wr, SPLICE_CHUNK_BYTES).await {
             Ok(n) => n,
-            Err(error) if total == 0 && is_splice_unsupported(&error) => {
+            Err(error)
+                if total == 0
+                    && !any_bytes_moved.load(Ordering::Acquire)
+                    && is_splice_unsupported(&error) =>
+            {
                 return Err(SpliceError::Unsupported);
             }
             Err(error) => {
@@ -310,6 +321,7 @@ where
                 })?;
             return Ok(total);
         }
+        any_bytes_moved.store(true, Ordering::Release);
 
         if let Some(limiter) = limiter.as_ref() {
             limiter.throttle(pulled).await;

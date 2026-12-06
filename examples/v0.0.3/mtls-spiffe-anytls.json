@@ -7,8 +7,7 @@
         "type": "anytls",
         "users": [
           {
-            "password": "change-me",
-            "principal_key": "workload-gateway"
+            "password": "change-me"
           }
         ],
         "tls": {

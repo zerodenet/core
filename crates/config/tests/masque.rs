@@ -78,7 +78,9 @@ fn masque_inbound_parses_users_legacy_token_and_anonymous() {
 
     let legacy = parse_inbound(json!({
         "type": "masque",
-        "auth_token": "single-token"
+        "auth_token": "single-token",
+        "cert_path": "server.crt",
+        "key_path": "server.key"
     }))
     .unwrap();
     let InboundProtocolConfig::Masque {
@@ -96,7 +98,9 @@ fn masque_inbound_parses_users_legacy_token_and_anonymous() {
 
     let anon = parse_inbound(json!({
         "type": "masque",
-        "allow_anonymous": true
+        "allow_anonymous": true,
+        "cert_path": "server.crt",
+        "key_path": "server.key"
     }))
     .unwrap();
     assert_eq!(anon.inbounds[0].protocol.protocol_name(), "masque");
@@ -131,7 +135,8 @@ fn masque_inbound_rejects_invalid_credentials_tls_and_parameters() {
         json!({"type": "masque", "auth_token": "tok", "congestion_control": "brutal"}),
         json!({"type": "masque", "auth_token": "tok", "max_idle_time_secs": 0}),
         json!({"type": "masque", "auth_token": "tok", "alpn": [""]}),
-        // Unpaired or empty cert_path / key_path
+        // Missing, unpaired, or empty cert_path / key_path
+        json!({"type": "masque", "auth_token": "tok"}),
         json!({"type": "masque", "auth_token": "tok", "cert_path": "server.crt"}),
         json!({"type": "masque", "auth_token": "tok", "key_path": "server.key"}),
         json!({"type": "masque", "auth_token": "tok", "cert_path": "", "key_path": "server.key"}),
@@ -237,7 +242,8 @@ fn masque_outbound_parses_and_validates_fields() {
             "port": 443,
             "tls_options": {"ech_config_list": "udp://1.1.1.1"}
         }),
-        // Unknown field
+        // Unknown field / invalid client_fingerprint
+        json!({"type": "masque", "server": "example.com", "port": 443, "client_fingerprint": "invalid-fp"}),
         json!({"type": "masque", "server": "example.com", "port": 443, "unknown": true}),
     ] {
         assert!(
@@ -257,7 +263,9 @@ fn masque_quic_inbound_allows_auxiliary_tcp_listener_on_same_port() {
                     "listen": {"address": "127.0.0.1", "port": 8443},
                     "protocol": {
                         "type": "masque",
-                        "auth_token": "tok-1"
+                        "auth_token": "tok-1",
+                        "cert_path": "server.crt",
+                        "key_path": "server.key"
                     }
                 },
                 {

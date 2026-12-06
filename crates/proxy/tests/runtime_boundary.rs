@@ -318,7 +318,7 @@ fn transport_does_not_own_proxy_execution_contracts() {
     }
     let adapter = read(&proxy_src().join("adapters/hysteria2.rs"));
     assert!(!adapter.contains("impl InboundListenerCapability"));
-    let registry = read(&proxy_src().join("register.rs"));
+    let registry = read_module(&proxy_src().join("register.rs"));
     assert!(registry.contains("::hysteria2::component::Factory"));
 }
 
@@ -523,7 +523,9 @@ fn concrete_protocol_feature_gates_exist_only_in_adapters_and_registration() {
         }
         let relative = path.strip_prefix(&proxy).expect("proxy-relative path");
         assert!(
-            relative == Path::new("register.rs") || relative.starts_with("adapters"),
+            relative == Path::new("register.rs")
+                || relative.starts_with("register")
+                || relative.starts_with("adapters"),
             "{} must gate generic code by capabilities instead of concrete protocols",
             path.display()
         );
@@ -545,7 +547,7 @@ fn runtime_protocol_crates_adapters_manifests_and_registration_share_one_feature
     let full_feature = &full_feature[..full_feature
         .find(']')
         .expect("root manifest full feature must close")];
-    let register = read(&proxy_src().join("register.rs"));
+    let register = read_module(&proxy_src().join("register.rs"));
     // Each compiled protocol has one assembly entry; no second handler table
     // or executable-provider inventory may enumerate it again.
     for feature in adapter_features {
@@ -596,7 +598,7 @@ fn runtime_protocol_crates_adapters_manifests_and_registration_share_one_feature
 
 #[test]
 fn registration_uses_protocol_features_only_for_individual_entries() {
-    let register = read(&proxy_src().join("register.rs"));
+    let register = read_module(&proxy_src().join("register.rs"));
     let protocol_feature_tokens = adapter_feature_tokens();
     let mut remaining = register.as_str();
     while let Some(start) = remaining.find("#[cfg(any(") {
@@ -619,6 +621,7 @@ fn production_protocol_registry_is_assembled_only_in_register() {
     for path in rust_sources(&proxy) {
         let relative = path.strip_prefix(&proxy).expect("proxy-relative path");
         if relative == Path::new("register.rs")
+            || relative.starts_with("register")
             || relative == Path::new("protocol_registry/registry/build.rs")
             || relative
                 .components()
@@ -943,7 +946,7 @@ fn protocol_crates_do_not_depend_on_proxy_or_config_union_crates() {
 
 #[test]
 fn protocol_registration_is_the_only_compiled_adapter_collection() {
-    let register = read(&proxy_src().join("register.rs"));
+    let register = read_module(&proxy_src().join("register.rs"));
     let inventory = rust_sources(&proxy_src().join("inventory"))
         .into_iter()
         .map(|path| read(&path))
@@ -4352,7 +4355,7 @@ fn migrated_protocols_have_no_parallel_private_tcp_udp_executors() {
             assert!(!source.contains(forbidden), "{relative}: {forbidden}");
         }
     }
-    let registry = read(&proxy_src().join("register.rs"));
+    let registry = read_module(&proxy_src().join("register.rs"));
     for protocol in ["Vless", "Vmess", "Trojan", "Mieru"] {
         assert!(!registry.contains(&format!("{protocol}Adapter::claim_outbound_leaf_impl")));
     }
@@ -4872,7 +4875,7 @@ fn inbound_listener_domain_has_no_retired_execution_spi_or_legacy_fallback() {
 fn hysteria2_outbound_uses_one_actual_standard_pool_for_all_existing_callers() {
     let adapter = read(&proxy_src().join("adapters/hysteria2.rs"));
     let projection = read(&proxy_src().join("adapters/hysteria2/outbound.rs"));
-    let registry = read(&proxy_src().join("register.rs"));
+    let registry = read_module(&proxy_src().join("register.rs"));
     assert!(adapter.contains("Arc<::hysteria2::transport::owned::Pool>"));
     for retired in [
         "claim_outbound_leaf_impl",

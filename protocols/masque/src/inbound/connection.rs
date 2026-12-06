@@ -97,6 +97,9 @@ impl InboundHandshake for Incoming {
         // 2. Read peer HTTP/3 control uni-stream SETTINGS within auth_timeout.
         let auth_deadline = tokio::time::Instant::now() + self.active.settings.auth_timeout;
         let mut peer_unis = Vec::new();
+        type UniTypeFuture =
+            BoxFuture<'static, Result<(OwnedRecvStream, Option<u64>), ChannelError>>;
+        let mut in_flight_unis: FuturesUnordered<UniTypeFuture> = FuturesUnordered::new();
         let peer_settings = loop {
             tokio::select! {
                 biased;
@@ -108,11 +111,18 @@ impl InboundHandshake for Incoming {
                     connection.close(quinn::VarInt::from_u32(H3_NO_ERROR), b"");
                     return Err(ChannelError::new(Stage::Handshake, Reason::Timeout, Impact::Session));
                 }
-                uni = connection.accept_uni() => {
+                uni = connection.accept_uni(), if in_flight_unis.len() < 8 => {
                     let mut recv = uni?;
-                    let Some(stream_type) = varint::read_async(&mut recv).await.map_err(|source| {
-                        ChannelError::new(Stage::Handshake, Reason::Io, Impact::Session).with_source(source)
-                    })? else {
+                    in_flight_unis.push(Box::pin(async move {
+                        let stream_type = varint::read_async(&mut recv).await.map_err(|source| {
+                            ChannelError::new(Stage::Handshake, Reason::Io, Impact::Session)
+                                .with_source(source)
+                        })?;
+                        Ok((recv, stream_type))
+                    }));
+                }
+                Some(res) = in_flight_unis.next(), if !in_flight_unis.is_empty() => {
+                    let (mut recv, Some(stream_type)) = res? else {
                         continue;
                     };
                     match stream_type {
@@ -127,7 +137,9 @@ impl InboundHandshake for Incoming {
                             peer_unis.push(recv);
                             break settings;
                         }
-                        UNI_STREAM_QPACK_ENCODER | UNI_STREAM_QPACK_DECODER => {
+                        UNI_STREAM_QPACK_ENCODER | UNI_STREAM_QPACK_DECODER
+                            if peer_unis.len() < 8 =>
+                        {
                             peer_unis.push(recv);
                         }
                         _ => {
@@ -180,7 +192,9 @@ async fn run_connection_pump(
 ) {
     let dg_routes: Arc<Mutex<HashMap<u64, mpsc::Sender<InboundUdpPacket>>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    type PumpUniFuture = BoxFuture<'static, Option<(OwnedRecvStream, u64)>>;
     let mut stream_tasks: FuturesUnordered<BoxFuture<'static, ()>> = FuturesUnordered::new();
+    let mut uni_readers: FuturesUnordered<PumpUniFuture> = FuturesUnordered::new();
 
     loop {
         tokio::select! {
@@ -191,6 +205,16 @@ async fn run_connection_pump(
                 break;
             }
             Some(()) = stream_tasks.next(), if !stream_tasks.is_empty() => {}
+            Some(uni_res) = uni_readers.next(), if !uni_readers.is_empty() => {
+                if let Some((recv, stream_type)) = uni_res {
+                    if matches!(
+                        stream_type,
+                        UNI_STREAM_CONTROL | UNI_STREAM_QPACK_ENCODER | UNI_STREAM_QPACK_DECODER
+                    ) && peer_unis.len() < 8 {
+                        peer_unis.push(recv);
+                    }
+                }
+            }
             dg = conn.read_datagram() => {
                 match dg {
                     Ok(bytes) => {
@@ -239,17 +263,25 @@ async fn run_connection_pump(
                     }
                 }
             }
-            uni = conn.accept_uni() => {
+            uni = conn.accept_uni(), if uni_readers.len() < 8 => {
                 match uni {
                     Ok(mut recv) => {
-                        if let Ok(Some(stream_type)) = varint::read_async(&mut recv).await {
-                            if matches!(
-                                stream_type,
-                                UNI_STREAM_CONTROL | UNI_STREAM_QPACK_ENCODER | UNI_STREAM_QPACK_DECODER
-                            ) && peer_unis.len() < 8 {
-                                peer_unis.push(recv);
+                        let uni_cancel = cancel.clone();
+                        uni_readers.push(Box::pin(async move {
+                            tokio::select! {
+                                biased;
+                                _ = uni_cancel.cancelled() => None,
+                                res = tokio::time::timeout(
+                                    std::time::Duration::from_secs(5),
+                                    varint::read_async(&mut recv),
+                                ) => {
+                                    match res {
+                                        Ok(Ok(Some(stream_type))) => Some((recv, stream_type)),
+                                        _ => None,
+                                    }
+                                }
                             }
-                        }
+                        }));
                     }
                     Err(_) => {
                         cancel.cancel();
@@ -379,7 +411,7 @@ async fn handle_incoming_bidi(
 
             // Read RFC 9297 DATAGRAM capsule fallback frames on this CONNECT-UDP stream.
             let mut capsule_buf = Vec::new();
-            loop {
+            'udp_capsules: loop {
                 let frame = tokio::select! {
                     biased;
                     _ = stream_cancel.cancelled() => break,
@@ -388,6 +420,12 @@ async fn handle_incoming_bidi(
                 let Ok(Some(data)) = frame else {
                     break;
                 };
+                if capsule_buf.len().saturating_add(data.len())
+                    > crate::wire::capsule::MAX_CAPSULE_PAYLOAD + 16
+                {
+                    stream_cancel.cancel();
+                    break 'udp_capsules;
+                }
                 capsule_buf.extend_from_slice(&data);
                 loop {
                     match decode_capsule(&capsule_buf) {
@@ -407,14 +445,14 @@ async fn handle_incoming_bidi(
                                     .is_err()
                                     && dg_tx.is_closed()
                                 {
-                                    break;
+                                    break 'udp_capsules;
                                 }
                             }
                         }
                         Ok(None) => break,
                         Err(_) => {
                             stream_cancel.cancel();
-                            break;
+                            break 'udp_capsules;
                         }
                     }
                 }

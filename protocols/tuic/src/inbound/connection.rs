@@ -178,6 +178,9 @@ impl InboundHandshake for Incoming {
 
         let mut in_flight_unis: FuturesUnordered<BoxFuture<'static, Result<UniEvent, WireError>>> =
             FuturesUnordered::new();
+        let mut in_flight_connects: FuturesUnordered<
+            BoxFuture<'static, Result<(OwnedBiStream, Destination), WireError>>,
+        > = FuturesUnordered::new();
 
         // Wait for Authenticate while pausing any concurrent/0-RTT Connect, Packet,
         // Dissociate, or Heartbeat tasks.
@@ -318,21 +321,30 @@ impl InboundHandshake for Incoming {
                         }
                     }
                 }
-                bi = connection.accept_bi_with_connection(), if pre_auth_connects.len() < MAX_PRE_AUTH_CONNECTS => {
+                bi = connection.accept_bi_with_connection(), if pre_auth_connects.len() + in_flight_connects.len() < MAX_PRE_AUTH_CONNECTS => {
                     match bi {
                         Ok((conn_view, send, recv)) => {
                             let mut stream = OwnedBiStream::from_streams(conn_view, send, recv);
-                            match read_connect_header(&mut stream, negotiation_timeout).await {
-                                Ok(destination) => pre_auth_connects.push_back((stream, destination)),
-                                Err(err) => {
-                                    connection.close(quinn::VarInt::from_u32(0), b"");
-                                    return Err(protocol_err(err));
-                                }
-                            }
+                            in_flight_connects.push(Box::pin(async move {
+                                let destination =
+                                    read_connect_header(&mut stream, negotiation_timeout).await?;
+                                Ok((stream, destination))
+                            }));
                         }
                         Err(err) => {
                             connection.close(quinn::VarInt::from_u32(0), b"");
                             return Err(err);
+                        }
+                    }
+                }
+                Some(connect_res) = in_flight_connects.next(), if !in_flight_connects.is_empty() => {
+                    match connect_res {
+                        Ok((stream, destination)) => {
+                            pre_auth_connects.push_back((stream, destination));
+                        }
+                        Err(err) => {
+                            connection.close(quinn::VarInt::from_u32(0), b"");
+                            return Err(protocol_err(err));
                         }
                     }
                 }
@@ -377,6 +389,7 @@ impl InboundHandshake for Incoming {
             assocs,
             new_assocs_rx,
             pre_auth_connects,
+            in_flight_connects,
             negotiation_timeout,
             max_udp_payload: self.active.settings.max_udp_relay_packet_size,
         })))
@@ -561,6 +574,8 @@ struct Source {
     assocs: Arc<Mutex<HashMap<u16, mpsc::Sender<AssocPacket>>>>,
     new_assocs_rx: mpsc::Receiver<NewAssoc>,
     pre_auth_connects: VecDeque<(OwnedBiStream, Destination)>,
+    in_flight_connects:
+        FuturesUnordered<BoxFuture<'static, Result<(OwnedBiStream, Destination), WireError>>>,
     negotiation_timeout: Duration,
     max_udp_payload: usize,
 }
@@ -611,6 +626,20 @@ impl RequestMultiplexer for Source {
                 biased;
                 _ = self.cancel.cancelled() => Ok(None),
                 _ = context.cancel.cancelled() => Ok(None),
+                Some(connect_res) = self.in_flight_connects.next(), if !self.in_flight_connects.is_empty() => {
+                    match connect_res {
+                        Ok((stream, destination)) => Ok(Some(PendingInbound::new(PreAuthTcp {
+                            stream,
+                            destination,
+                            auth: self.auth.clone(),
+                            facts: self.facts.clone(),
+                        }))),
+                        Err(err) => {
+                            self.close("tuic pre-auth connect failed");
+                            Err(protocol_err(err))
+                        }
+                    }
+                }
                 _ = async {
                     match context.deadline {
                         Some(deadline) => tokio::time::sleep_until(deadline).await,

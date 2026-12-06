@@ -1,7 +1,7 @@
-//! Hysteria2, Mieru, and WireGuard protocol registrations.
-#[cfg(any(feature = "hysteria2", feature = "mieru", feature = "wireguard"))]
+//! Hysteria2, TUIC, Mieru, and WireGuard protocol registrations.
+#[allow(unused_imports)]
 use std::sync::Arc;
-#[cfg(any(feature = "hysteria2", feature = "mieru", feature = "wireguard"))]
+#[allow(unused_imports)]
 use zero_traits::ProtocolMetadata;
 
 use super::RegistrationBundle;
@@ -87,8 +87,6 @@ pub(super) fn register_tuic(bundle: &mut RegistrationBundle) {
     #[cfg(feature = "tuic")]
     {
         use crate::adapters::tuic::TuicAdapter;
-        use std::sync::Arc;
-        use zero_traits::ProtocolMetadata;
         let adapter = Arc::new(TuicAdapter::default());
         let projected = adapter.clone();
         bundle
@@ -170,8 +168,6 @@ pub(super) fn register_masque(bundle: &mut RegistrationBundle) {
     #[cfg(feature = "masque")]
     {
         use crate::adapters::masque::MasqueAdapter;
-        use std::sync::Arc;
-        use zero_traits::ProtocolMetadata;
         let adapter = Arc::new(MasqueAdapter::default());
         let projected = adapter.clone();
         bundle

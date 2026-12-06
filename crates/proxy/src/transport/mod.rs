@@ -40,8 +40,6 @@ pub(crate) use tcp_relay::{
     extract_box_stream_splice_handle, relay_bidirectional_metered_throttled_zero_copy,
 };
 pub(crate) use zero_transport::rate_limit::SharedRateLimiter;
-#[cfg(feature = "mixed")]
-pub(crate) use zero_transport::PrefixedSocket;
 #[cfg(feature = "raw-ip-runtime")]
 pub(crate) use zero_transport::RecordingStream;
 pub(crate) use zero_transport::ReplayStream;

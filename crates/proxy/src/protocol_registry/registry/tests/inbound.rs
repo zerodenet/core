@@ -125,9 +125,24 @@ fn tproxy_and_redirect_register_and_enforce_platform_support() {
 
     #[cfg(target_os = "linux")]
     {
-        registry
-            .validate_inbounds(&[tproxy_cfg])
-            .expect("tproxy should validate on Linux");
+        if cfg!(feature = "managed-datagram-runtime") {
+            registry
+                .validate_inbounds(&[tproxy_cfg])
+                .expect("tproxy should validate on Linux when managed-datagram-runtime is enabled");
+        } else {
+            let err = registry
+                .validate_inbounds(std::slice::from_ref(&tproxy_cfg))
+                .expect_err("tproxy UDP should require managed-datagram-runtime on Linux");
+            assert!(matches!(
+                err,
+                zero_engine::EngineError::CompiledFeatureDisabled { .. }
+            ));
+            let mut tcp_only = tproxy_cfg;
+            tcp_only.udp.enabled = false;
+            registry
+                .validate_inbounds(&[tcp_only])
+                .expect("tproxy TCP-only should validate on Linux");
+        }
         registry
             .validate_inbounds(&[redirect_cfg])
             .expect("redirect should validate on Linux");

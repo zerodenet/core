@@ -319,6 +319,15 @@ fn validate_allowed_client_san(san: &str) -> Result<(), String> {
             "invalid allowed_client_sans entry {san:?}; must be non-empty ASCII without whitespace or control characters"
         ));
     }
+    if san.starts_with("spiffe://") {
+        if let Some(prefix) = san.strip_suffix('*') {
+            if !prefix.ends_with('/') {
+                return Err(format!(
+                    "invalid SPIFFE wildcard SAN {san:?}; wildcard must terminate a path segment with `/*`"
+                ));
+            }
+        }
+    }
     Ok(())
 }
 

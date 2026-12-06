@@ -253,6 +253,8 @@ pub enum InboundProtocolConfig {
         #[serde(default)]
         congestion_control: Option<String>,
         #[serde(default)]
+        zero_rtt_handshake: bool,
+        #[serde(default)]
         auth_timeout_secs: Option<u64>,
         #[serde(default)]
         task_negotiation_timeout_secs: Option<u64>,

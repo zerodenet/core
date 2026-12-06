@@ -68,6 +68,7 @@ impl TuicAdapter {
             cert_path,
             key_path,
             congestion_control,
+            zero_rtt_handshake,
             auth_timeout_secs,
             task_negotiation_timeout_secs,
             max_idle_time_secs,
@@ -99,6 +100,7 @@ impl TuicAdapter {
         };
         let settings = TuicInboundSettings {
             congestion_control,
+            zero_rtt_handshake: *zero_rtt_handshake,
             auth_timeout: Duration::from_secs(
                 auth_timeout_secs.unwrap_or(DEFAULT_AUTH_TIMEOUT_SECS),
             ),

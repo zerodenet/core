@@ -57,6 +57,16 @@ impl NamedProtocolAdapter for TproxyAdapter {
             let InboundProtocolConfig::Tproxy { network } = &config.protocol else {
                 return Ok(());
             };
+            if matches!(network, TransparentNetwork::Udp)
+                && !cfg!(feature = "datagram-route-runtime")
+            {
+                return Err(EngineError::CompiledFeatureDisabled {
+                    kind: "standalone inbound UDP",
+                    tag: config.tag.clone(),
+                    protocol: "tproxy",
+                    feature: "datagram-route-runtime",
+                });
+            }
             let wants_udp = matches!(network, TransparentNetwork::Udp)
                 || (matches!(network, TransparentNetwork::Both) && config.udp.enabled);
             if wants_udp && !cfg!(feature = "managed-datagram-runtime") {
@@ -279,6 +289,11 @@ pub(crate) fn tproxy_options_in_runtime(
     let tcp = matches!(network, TransparentNetwork::Both | TransparentNetwork::Tcp);
     let udp = matches!(network, TransparentNetwork::Udp)
         || (matches!(network, TransparentNetwork::Both) && inbound.udp.enabled);
+    if !tcp && udp && !cfg!(feature = "datagram-route-runtime") {
+        return Err(zero_config::ConfigError::InvalidInbound(
+            "standalone TPROXY UDP requires datagram-route-runtime".into(),
+        ));
+    }
     if udp && !cfg!(feature = "managed-datagram-runtime") {
         return Err(zero_config::ConfigError::InvalidInbound(
             "TPROXY UDP requires managed-datagram-runtime".into(),
@@ -452,10 +467,12 @@ impl InboundHandshake for TransparentTcpConnection {
         .map_err(|error| {
             ChannelError::new(Stage::Handshake, Reason::Io, Impact::Session).with_source(error)
         })?;
-        if self
-            .listen_addr
-            .is_some_and(|listen| listen.port() != 0 && orig_dst == listen)
-        {
+        if self.listen_addr.is_some_and(|listen| {
+            listen.port() != 0
+                && orig_dst.port() == listen.port()
+                && (orig_dst.ip() == listen.ip()
+                    || (listen.ip().is_unspecified() && orig_dst.ip().is_loopback()))
+        }) {
             return Err(
                 ChannelError::new(Stage::Handshake, Reason::Protocol, Impact::Session).with_source(
                     io::Error::new(

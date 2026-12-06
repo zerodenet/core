@@ -1,17 +1,7 @@
-//! VLESS, Shadowsocks, Trojan, and VMess protocol registrations.
-#[cfg(any(
-    feature = "vless",
-    feature = "shadowsocks",
-    feature = "trojan",
-    feature = "vmess"
-))]
+//! VLESS, Shadowsocks, Trojan, VMess, and AnyTLS protocol registrations.
+#[allow(unused_imports)]
 use std::sync::Arc;
-#[cfg(any(
-    feature = "vless",
-    feature = "shadowsocks",
-    feature = "trojan",
-    feature = "vmess"
-))]
+#[allow(unused_imports)]
 use zero_traits::ProtocolMetadata;
 
 use super::RegistrationBundle;
@@ -501,8 +491,6 @@ pub(super) fn register_anytls(bundle: &mut RegistrationBundle) {
     #[cfg(feature = "anytls")]
     {
         use crate::adapters::anytls::AnytlsAdapter;
-        use std::sync::Arc;
-        use zero_traits::ProtocolMetadata;
         let adapter = Arc::new(AnytlsAdapter::default());
         let pool_factory = bundle
             .background
@@ -572,8 +560,6 @@ pub(super) fn register_shadowtls(bundle: &mut RegistrationBundle) {
     #[cfg(feature = "shadowtls")]
     {
         use crate::adapters::shadowtls::ShadowtlsAdapter;
-        use std::sync::Arc;
-        use zero_traits::ProtocolMetadata;
         let adapter = Arc::new(ShadowtlsAdapter::default());
         if let Some(network) = bundle
             .node_network

@@ -170,8 +170,10 @@ impl EngineEventLog {
         };
         let payload = serde_json::to_value(payload)
             .expect("principal revoked event payload should be serializable");
+        static REVOCATION_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = REVOCATION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut event = ApiEvent::new(
-            format!("principal-revoked-{now_ms}"),
+            format!("principal-revoked-{now_ms}-{seq}"),
             event_type::PRINCIPAL_REVOKED,
             now_ms,
             payload,

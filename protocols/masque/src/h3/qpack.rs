@@ -228,10 +228,11 @@ fn decode_string(
     };
     let is_huffman = (first & huffman_bit_mask) != 0;
     let (len, n) = decode_prefix_int(buf, prefix_bits)?;
-    if buf.len() < n + len {
+    let end = n.checked_add(len).ok_or(QpackError::Truncated)?;
+    if buf.len() < end {
         return Err(QpackError::Truncated);
     }
-    let raw = &buf[n..n + len];
+    let raw = &buf[n..end];
     let bytes = if is_huffman {
         huffman::decode(raw, max_len)?
     } else {
@@ -241,7 +242,7 @@ fn decode_string(
         raw.to_vec()
     };
     let text = String::from_utf8(bytes).map_err(|_| QpackError::InvalidUtf8)?;
-    Ok((text, n + len))
+    Ok((text, end))
 }
 
 /// Encode HTTP/3 headers into a QPACK static-only Encoded Field Section (RFC 9204 §4.5).
@@ -289,8 +290,9 @@ pub fn decode_field_section(buf: &[u8]) -> Result<Vec<(String, String)>, QpackEr
     if ric != 0 {
         return Err(QpackError::DynamicTableNotSupported);
     }
+    let sign_bit = (buf[n1] & 0x80) != 0;
     let (delta_base, n2) = decode_prefix_int(&buf[n1..], 7)?;
-    if delta_base != 0 {
+    if sign_bit || delta_base != 0 {
         return Err(QpackError::DynamicTableNotSupported);
     }
 

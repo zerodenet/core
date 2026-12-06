@@ -15,12 +15,19 @@ const MAX_TRANSPARENT_REPLY_SOCKETS: usize = 256;
 #[cfg(target_os = "linux")]
 #[derive(Default)]
 struct TransparentReplyPool {
+    closed: bool,
     sockets: Vec<(SocketAddr, Arc<tokio::net::UdpSocket>)>,
 }
 
 #[cfg(target_os = "linux")]
 impl TransparentReplyPool {
     fn get_or_bind(&mut self, orig_dst: SocketAddr) -> std_io::Result<Arc<tokio::net::UdpSocket>> {
+        if self.closed {
+            return Err(std_io::Error::new(
+                std_io::ErrorKind::BrokenPipe,
+                "transparent UDP listener is closed",
+            ));
+        }
         if let Some(pos) = self.sockets.iter().position(|(addr, _)| *addr == orig_dst) {
             let entry = self.sockets.remove(pos);
             let socket = entry.1.clone();
@@ -37,6 +44,7 @@ impl TransparentReplyPool {
     }
 
     fn close_all(&mut self) {
+        self.closed = true;
         self.sockets.clear();
     }
 }
@@ -249,7 +257,7 @@ impl ControlledDatagramListenerRx {
                     if let std::task::Poll::Ready(ref res) = result {
                         if let Some(observer) = observer.as_deref() {
                             match res {
-                                Ok((size, _, _)) => observer.received(*size),
+                                Ok((size, _, _)) => observer.received_datagram(*size),
                                 Err(_) => observer.error(),
                             }
                         }
@@ -341,11 +349,19 @@ impl ControlledDatagramListenerTx {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get_or_bind(orig_dst)?;
-            tokio::select! {
+            let result = tokio::select! {
                 biased;
                 _ = shared.socket.entry.retired.cancelled() => Err(shared.cancelled()),
                 result = reply_socket.send_to(bytes, client_src) => result,
+            };
+            let observer = shared.socket.observer();
+            if let Some(observer) = observer.as_deref() {
+                match &result {
+                    Ok(size) => observer.sent_datagram(*size),
+                    Err(_) => observer.error(),
+                }
             }
+            result
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -380,13 +396,13 @@ impl ControlledDatagramListenerControl {
         let mut retired = self.shared.lock();
         *retired = true;
         drop(retired);
+        self.shared.socket.entry.retire_io();
         #[cfg(target_os = "linux")]
         self.shared
             .transparent_replies
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .close_all();
-        self.shared.socket.entry.retire_io();
         self.shared.socket.close()
     }
     /// Observation mutates the already owned original, even if callbacks panic.

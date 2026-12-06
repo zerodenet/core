@@ -117,7 +117,7 @@ pub(crate) fn original_dst_from_sockref(
             return Ok(SocketAddr::V6(SocketAddrV6::new(
                 ip,
                 port,
-                addr6.sin6_flowinfo,
+                u32::from_be(addr6.sin6_flowinfo),
                 addr6.sin6_scope_id,
             )));
         }
@@ -192,7 +192,7 @@ pub(crate) fn recvmsg_with_orig_dst(
     hdr.msg_iov = &mut iov;
     hdr.msg_iovlen = 1;
     hdr.msg_control = ctrl.0.as_mut_ptr().cast();
-    hdr.msg_controllen = ctrl.0.len();
+    hdr.msg_controllen = ctrl.0.len() as _;
 
     let n = loop {
         // SAFETY: `hdr`, `iov`, `name`, and `ctrl` are valid for the duration of `recvmsg`.
@@ -217,28 +217,36 @@ pub(crate) fn recvmsg_with_orig_dst(
     while !cmsg.is_null() {
         let header = unsafe { &*cmsg };
         if header.cmsg_level == libc::SOL_IP && header.cmsg_type == libc::IP_ORIGDSTADDR {
-            let data = unsafe { libc::CMSG_DATA(cmsg) };
-            let sin: libc::sockaddr_in = unsafe { std::ptr::read_unaligned(data.cast()) };
-            let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-            let port = u16::from_be(sin.sin_port);
-            orig_dst = Some(SocketAddr::V4(SocketAddrV4::new(ip, port)));
-            break;
+            let needed =
+                unsafe { libc::CMSG_LEN(mem::size_of::<libc::sockaddr_in>() as u32) } as usize;
+            if (header.cmsg_len as usize) >= needed {
+                let data = unsafe { libc::CMSG_DATA(cmsg) };
+                let sin: libc::sockaddr_in = unsafe { std::ptr::read_unaligned(data.cast()) };
+                let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                let port = u16::from_be(sin.sin_port);
+                orig_dst = Some(SocketAddr::V4(SocketAddrV4::new(ip, port)));
+                break;
+            }
         }
         if header.cmsg_level == libc::SOL_IPV6 && header.cmsg_type == libc::IPV6_ORIGDSTADDR {
-            let data = unsafe { libc::CMSG_DATA(cmsg) };
-            let sin6: libc::sockaddr_in6 = unsafe { std::ptr::read_unaligned(data.cast()) };
-            let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
-            let port = u16::from_be(sin6.sin6_port);
-            orig_dst = Some(match ip.to_ipv4_mapped() {
-                Some(v4) => SocketAddr::V4(SocketAddrV4::new(v4, port)),
-                None => SocketAddr::V6(SocketAddrV6::new(
-                    ip,
-                    port,
-                    sin6.sin6_flowinfo,
-                    sin6.sin6_scope_id,
-                )),
-            });
-            break;
+            let needed =
+                unsafe { libc::CMSG_LEN(mem::size_of::<libc::sockaddr_in6>() as u32) } as usize;
+            if (header.cmsg_len as usize) >= needed {
+                let data = unsafe { libc::CMSG_DATA(cmsg) };
+                let sin6: libc::sockaddr_in6 = unsafe { std::ptr::read_unaligned(data.cast()) };
+                let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+                let port = u16::from_be(sin6.sin6_port);
+                orig_dst = Some(match ip.to_ipv4_mapped() {
+                    Some(v4) => SocketAddr::V4(SocketAddrV4::new(v4, port)),
+                    None => SocketAddr::V6(SocketAddrV6::new(
+                        ip,
+                        port,
+                        u32::from_be(sin6.sin6_flowinfo),
+                        sin6.sin6_scope_id,
+                    )),
+                });
+                break;
+            }
         }
         cmsg = unsafe { libc::CMSG_NXTHDR(&hdr, cmsg) };
     }
@@ -277,7 +285,7 @@ fn sockaddr_storage_to_addr(storage: &libc::sockaddr_storage) -> io::Result<Sock
                 None => SocketAddr::V6(SocketAddrV6::new(
                     ip,
                     port,
-                    sin6.sin6_flowinfo,
+                    u32::from_be(sin6.sin6_flowinfo),
                     sin6.sin6_scope_id,
                 )),
             })
