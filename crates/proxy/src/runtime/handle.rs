@@ -6,11 +6,13 @@
 mod command;
 pub(in crate::runtime) mod configuration;
 mod event;
+mod mobile;
 mod model;
 mod query;
 mod util;
 
 pub use configuration::{ConfigApplyReconciler, ConfigReconcileResult};
+pub use mobile::MemoryTrimReport;
 pub use model::ProxyHandle;
 
 mod control_query;

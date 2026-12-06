@@ -224,6 +224,8 @@ fn configure(
     v6_only: bool,
     interface: Option<&EgressInterface>,
 ) -> std_io::Result<()> {
+    crate::socket_protect::protect_std_udp_socket(original)
+        .map_err(|source| std_io::Error::other(phase("protect_socket", source)))?;
     let socket = socket2::SockRef::from(original);
     super::flags::configure(&socket)
         .map_err(|source| std_io::Error::other(phase("configure_native_flags", source)))?;

@@ -54,6 +54,12 @@ impl PendingTcpConnect {
             local_addr: None,
             error,
         })?;
+        crate::socket_protect::protect_tcp_socket(&socket).map_err(|error| TcpConnectError {
+            stage: "protect_socket",
+            interface_bound: false,
+            local_addr: None,
+            error,
+        })?;
         if let Some(source) = dial.source {
             socket.bind(source).map_err(|error| TcpConnectError {
                 stage: "bind_source",

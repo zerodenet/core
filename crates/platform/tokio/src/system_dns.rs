@@ -1,5 +1,29 @@
 use std::io;
 use std::net::IpAddr;
+use std::sync::RwLock;
+
+static SYSTEM_DNS_OVERRIDE: RwLock<Option<Vec<IpAddr>>> = RwLock::new(None);
+
+/// Install or clear a host-provided system DNS server list.
+///
+/// Mobile sandboxes (Android `LinkProperties.getDnsServers()`, iOS
+/// `NEPacketTunnelProvider` / `NWPath`) do not expose `/etc/resolv.conf`.
+/// Hosts inject the active upstream DNS servers here so Zero's DNS and TUN
+/// subsystems discover them without platform-specific files.
+pub fn set_system_dns_override(servers: Option<Vec<IpAddr>>) -> Option<Vec<IpAddr>> {
+    let mut slot = SYSTEM_DNS_OVERRIDE
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    std::mem::replace(&mut *slot, servers)
+}
+
+/// Inspect the currently installed host system DNS override, if any.
+pub fn system_dns_override() -> Option<Vec<IpAddr>> {
+    SYSTEM_DNS_OVERRIDE
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
 
 #[cfg(target_os = "linux")]
 #[path = "system_dns/linux.rs"]
@@ -17,7 +41,10 @@ mod platform;
 /// before publishing capture routes. Local stubs are intentionally rejected:
 /// their real upstreams must be discovered so the stub cannot re-enter TUN.
 pub fn system_dns_servers() -> io::Result<Vec<IpAddr>> {
-    let mut servers = platform::system_dns_servers()?;
+    let mut servers = match system_dns_override() {
+        Some(override_servers) => override_servers,
+        None => platform::system_dns_servers()?,
+    };
     servers.retain(|address| usable_upstream(*address));
     servers.sort_unstable();
     servers.dedup();

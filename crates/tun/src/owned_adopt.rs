@@ -7,8 +7,13 @@ use std::{
 };
 #[cfg(target_os = "linux")]
 type Backend = crate::LinuxTun;
+#[cfg(target_os = "android")]
+type Backend = crate::AndroidTun;
 #[cfg(target_os = "macos")]
 type Backend = crate::Utun;
+#[cfg(target_os = "ios")]
+type Backend = crate::IosUtun;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod create;
 mod io_view;
 #[cfg(target_os = "macos")]
@@ -238,7 +243,7 @@ impl AdoptedTunOwner {
         name: String,
         identity: OwnedTunIdentity,
     ) -> Result<Backend, (OwnedFd, io::Error)> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "ios"))]
         {
             Backend::register_adopted_retained(fd, name, identity)
         }
@@ -318,5 +323,5 @@ fn close_state(state: &mut State, interface: &str) -> Result<Arc<TunCloseReceipt
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests;

@@ -78,6 +78,14 @@ impl DnsCache {
         }
     }
 
+    pub(crate) async fn clear(&self) -> usize {
+        let mut state = self.inner.state.lock().await;
+        let cleared = state.entries.len();
+        state.entries.clear();
+        state.entries.shrink_to_fit();
+        cleared
+    }
+
     pub(crate) async fn get(
         &self,
         scope: QueryScope,

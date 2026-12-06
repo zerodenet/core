@@ -27,7 +27,7 @@ pub use model::{
     PortSpecConfig, QuicConfig, QuicParametersConfig, RealityConfig, RealityFallbackRateConfig,
     RealityTargetConfig, ReverseSniffingConfig, RouteActionConfig, RouteConfig, RouteModeConfig,
     RouteRuleConfig, RouteRuleSetConfig, RuleConditionConfig, RuleSetConfig, RuleSetFormatConfig,
-    RuleSetSourceType, RuntimeConfig, RuntimeOptionsConfig, ShadowsocksUserConfig,
+    RuleSetSourceType, RuntimeConfig, RuntimeOptionsConfig, RuntimeProfile, ShadowsocksUserConfig,
     Socks5UserConfig, SplitHttpConfig, SplitHttpDownloadConfig, SplitHttpRangeConfig,
     SplitHttpXmuxConfig, TcpMaskConfig, TcpMaskItemConfig, TlsConfig, TrojanUserConfig, TunConfig,
     UdpHopConfig, UdpMaskConfig, UrlRewriteRule, VlessUserConfig, VmessUserConfig, WebSocketConfig,

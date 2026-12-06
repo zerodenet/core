@@ -100,6 +100,8 @@ impl InboundTargetNativeOwner {
         }
         let socket = state.slots[&index].raw.as_ref().unwrap();
         let configured = (|| {
+            crate::socket_protect::protect_tcp_socket(socket)
+                .map_err(|source| error("protect_socket", source))?;
             if let Some(source) = dial.source {
                 socket
                     .bind(source)

@@ -15,12 +15,15 @@ pub struct OwnedTunIdentity {
 #[derive(Debug)]
 struct HandleIdentity {
     closed: OnceLock<Arc<NativeClosed>>,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    descriptor: std::os::fd::RawFd,
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    ))]
+    descriptor: Option<std::os::fd::RawFd>,
     #[cfg(target_os = "windows")]
-    session: wintun::SessionIdentity,
-    #[cfg(target_os = "windows")]
-    adapter: wintun::AdapterIdentity,
+    wintun: Option<(wintun::SessionIdentity, wintun::AdapterIdentity)>,
 }
 impl OwnedTunIdentity {
     #[cfg(target_os = "windows")]
@@ -31,21 +34,46 @@ impl OwnedTunIdentity {
         Self {
             inner: Arc::new(HandleIdentity {
                 closed: OnceLock::new(),
-                session,
-                adapter,
+                wintun: Some((session, adapter)),
             }),
         }
     }
     #[cfg(windows)]
     pub(crate) fn matches_wintun_session_end(&self, receipt: &wintun::EndSessionReceipt) -> bool {
-        self.inner.session.same_owner(receipt.identity())
+        self.inner
+            .wintun
+            .as_ref()
+            .is_some_and(|(session, _)| session.same_owner(receipt.identity()))
     }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    ))]
     pub(crate) fn from_fd(descriptor: std::os::fd::RawFd) -> Self {
         Self {
             inner: Arc::new(HandleIdentity {
                 closed: OnceLock::new(),
-                descriptor,
+                descriptor: Some(descriptor),
+            }),
+        }
+    }
+    /// Identity for an in-process host packet bridge (such as iOS
+    /// `NEPacketTunnelFlow` or cross-platform FFI TUN tests).
+    pub(crate) fn from_host_bridge() -> Self {
+        Self {
+            inner: Arc::new(HandleIdentity {
+                closed: OnceLock::new(),
+                #[cfg(any(
+                    target_os = "linux",
+                    target_os = "android",
+                    target_os = "macos",
+                    target_os = "ios"
+                ))]
+                descriptor: None,
+                #[cfg(target_os = "windows")]
+                wintun: None,
             }),
         }
     }
@@ -68,9 +96,7 @@ impl OwnedTunIdentity {
 struct NativeClosed {
     interface: String,
     #[cfg(target_os = "windows")]
-    session: Arc<wintun::EndSessionReceipt>,
-    #[cfg(target_os = "windows")]
-    adapter: wintun::CloseAdapterReceipt,
+    wintun: Option<(Arc<wintun::EndSessionReceipt>, wintun::CloseAdapterReceipt)>,
 }
 /// Sealed evidence for this original native handle only. Unique view return,
 /// native worker/Scope joins and route recovery are independent obligations.
@@ -93,11 +119,21 @@ impl OwnedTunClosed {
     }
     #[cfg(target_os = "windows")]
     pub fn ended_session(&self) -> &wintun::EndSessionReceipt {
-        &self.native.session
+        &self
+            .native
+            .wintun
+            .as_ref()
+            .expect("Wintun close receipt retains ended session")
+            .0
     }
     #[cfg(target_os = "windows")]
     pub fn closed_adapter(&self) -> &wintun::CloseAdapterReceipt {
-        &self.native.adapter
+        &self
+            .native
+            .wintun
+            .as_ref()
+            .expect("Wintun close receipt retains closed adapter")
+            .1
     }
 }
 
@@ -108,18 +144,24 @@ pub struct TunCloseReceipt {
     interface: String,
     identity: OwnedTunIdentity,
     #[cfg(target_os = "windows")]
-    session: Arc<wintun::EndSessionReceipt>,
-    #[cfg(target_os = "windows")]
-    adapter: wintun::CloseAdapterReceipt,
+    wintun: Option<(Arc<wintun::EndSessionReceipt>, wintun::CloseAdapterReceipt)>,
 }
 impl TunCloseReceipt {
     #[cfg(target_os = "windows")]
     pub fn ended_session(&self) -> &wintun::EndSessionReceipt {
-        &self.session
+        &self
+            .wintun
+            .as_ref()
+            .expect("Wintun close receipt retains ended session")
+            .0
     }
     #[cfg(target_os = "windows")]
     pub fn closed_adapter(&self) -> &wintun::CloseAdapterReceipt {
-        &self.adapter
+        &self
+            .wintun
+            .as_ref()
+            .expect("Wintun close receipt retains closed adapter")
+            .1
     }
     #[cfg(target_os = "windows")]
     pub(crate) fn from_wintun(
@@ -128,8 +170,14 @@ impl TunCloseReceipt {
         session: Arc<wintun::EndSessionReceipt>,
         adapter: wintun::CloseAdapterReceipt,
     ) -> io::Result<Self> {
-        if !session.identity().same_owner(&identity.inner.session)
-            || !adapter.identity().same_owner(&identity.inner.adapter)
+        let Some((expected_session, expected_adapter)) = &identity.inner.wintun else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Wintun original close identity is missing Wintun handle metadata",
+            ));
+        };
+        if !session.identity().same_owner(expected_session)
+            || !adapter.identity().same_owner(expected_adapter)
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -138,15 +186,26 @@ impl TunCloseReceipt {
         }
         let _ = identity.inner.closed.set(Arc::new(NativeClosed {
             interface: interface.clone(),
-            session: session.clone(),
-            adapter: adapter.clone(),
+            wintun: Some((session.clone(), adapter.clone())),
         }));
         Ok(Self {
             interface,
             identity,
-            session,
-            adapter,
+            wintun: Some((session, adapter)),
         })
+    }
+    pub(crate) fn from_host_bridge(interface: String, identity: OwnedTunIdentity) -> Self {
+        let _ = identity.inner.closed.set(Arc::new(NativeClosed {
+            interface: interface.clone(),
+            #[cfg(target_os = "windows")]
+            wintun: None,
+        }));
+        Self {
+            interface,
+            identity,
+            #[cfg(target_os = "windows")]
+            wintun: None,
+        }
     }
     pub fn identity(&self) -> &OwnedTunIdentity {
         &self.identity
@@ -165,13 +224,18 @@ pub trait OwnedTunDevice: crate::TunDevice + Sized {
     fn close_owned(self) -> io::Result<TunCloseReceipt>;
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
 pub(crate) fn close_fd(
     fd: impl std::os::fd::IntoRawFd + std::os::fd::AsRawFd,
     interface: String,
     identity: OwnedTunIdentity,
 ) -> io::Result<TunCloseReceipt> {
-    if fd.as_raw_fd() != identity.inner.descriptor {
+    if identity.inner.descriptor != Some(fd.as_raw_fd()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "owned TUN handle identity mismatch",

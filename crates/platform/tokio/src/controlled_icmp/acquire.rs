@@ -77,6 +77,7 @@ impl ControlledIcmpOwner {
                 socket.set_cloexec(true)?;
                 #[cfg(target_vendor = "apple")]
                 socket.set_nosigpipe(true)?;
+                crate::socket_protect::protect_std_udp_socket(original)?;
                 socket.bind(&SocketAddr::new(address, 0).into())?;
                 original.set_nonblocking(true)?;
                 if let Some(interface) = egress {

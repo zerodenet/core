@@ -35,6 +35,7 @@ async fn route_source_known_owned_arrays_and_last_weak_header_remain_on_the_actu
         },
         managed_config: None,
         dns_hijacked_queries: Arc::default(),
+        binding_override: None,
     };
     let layout = OwnedRoutes::layout(&start).unwrap();
     let credit = memory.reserve(layout).unwrap();

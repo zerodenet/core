@@ -17,10 +17,27 @@ type TunPacketSender = tokio::sync::mpsc::Sender<Vec<u8>>;
 #[cfg(feature = "device")]
 type TunPacketReceiver = tokio::sync::mpsc::Receiver<Vec<u8>>;
 
-#[cfg(all(feature = "device", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "device",
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    )
+))]
 mod adopt;
 #[cfg(feature = "device")]
 mod channels;
+#[cfg(feature = "device")]
+mod host_bridge;
+#[cfg(feature = "device")]
+pub use host_bridge::{
+    drop_host_packet_bridge, register_host_packet_bridge, take_host_packet_bridge, HostBridgeIo,
+    HostBridgeOwner, HostPacketBridge, HostPacketDevice, HostPacketEndpoint, HostPacketError,
+    HostPacketStats, OutboundPacketCallback, DEFAULT_BRIDGE_RX_CAPACITY,
+    DEFAULT_BRIDGE_TX_CAPACITY,
+};
 #[cfg(feature = "device")]
 mod owned;
 #[cfg(feature = "device")]
@@ -29,13 +46,37 @@ mod owned_channels;
 pub use owned_channels::OwnedTunChannels;
 #[cfg(feature = "packet-memory")]
 pub use zero_packet_memory as packet_memory;
-#[cfg(all(feature = "device", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "device",
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    )
+))]
 mod owned_adopt;
-#[cfg(all(feature = "device", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "device",
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    )
+))]
 pub use adopt::adopt;
 #[cfg(feature = "device")]
 pub use owned::{OwnedTunClosed, OwnedTunDevice, OwnedTunIdentity, TunCloseReceipt};
-#[cfg(all(feature = "device", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "device",
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    )
+))]
 pub use owned_adopt::{AdoptedTunIo, AdoptedTunOwner, TunAcquisitionError, TunAcquisitionOutcome};
 #[cfg(feature = "device")]
 mod route;
@@ -156,6 +197,16 @@ mod linux;
 #[cfg(all(feature = "device", target_os = "linux"))]
 pub use linux::LinuxTun;
 
+#[cfg(all(feature = "device", target_os = "android"))]
+mod android;
+#[cfg(all(feature = "device", target_os = "android"))]
+pub use android::AndroidTun;
+
+#[cfg(all(feature = "device", target_os = "ios"))]
+mod ios;
+#[cfg(all(feature = "device", target_os = "ios"))]
+pub use ios::IosUtun;
+
 #[cfg(all(feature = "device", target_os = "macos"))]
 mod macos;
 #[cfg(all(feature = "device", target_os = "macos"))]
@@ -186,21 +237,22 @@ pub use windows::{
 pub fn create(name: Option<&str>) -> io::Result<impl TunDevice> {
     #[cfg(target_os = "linux")]
     {
-        return linux::LinuxTun::create(name);
+        linux::LinuxTun::create(name)
     }
     #[cfg(target_os = "macos")]
     {
-        return macos::Utun::create(name);
+        macos::Utun::create(name)
     }
     #[cfg(target_os = "windows")]
     {
-        return windows::WindowsTun::create(name);
+        windows::WindowsTun::create(name)
     }
-    #[allow(unreachable_code)]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
-        Err(io::Error::new(
+        let _ = name;
+        Err::<HostPacketDevice, _>(io::Error::new(
             io::ErrorKind::Unsupported,
-            "TUN is not yet supported on this platform",
+            "TUN creation is unsupported on this platform; adopt a host fd or use HostPacketBridge",
         ))
     }
 }

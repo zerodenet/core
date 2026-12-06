@@ -28,6 +28,7 @@ impl IcmpSocket {
             }
             Err(error) => return Err(error),
         };
+        crate::socket_protect::protect_socket2(&socket)?;
         socket.bind(&SocketAddr::new(address, 0).into())?;
         socket.set_nonblocking(true)?;
         let socket: std::net::UdpSocket = socket.into();

@@ -18,6 +18,10 @@ impl RunningProxy {
         self.proxy.engine()
     }
 
+    pub fn proxy(&self) -> &Proxy {
+        &self.proxy
+    }
+
     /// Observe the original startup publication, after Sources are ready and
     /// the actual component generation is committed. A bound port alone can
     /// precede that publication. This grants no native or task close receipt.

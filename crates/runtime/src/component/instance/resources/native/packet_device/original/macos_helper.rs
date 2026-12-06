@@ -196,11 +196,12 @@ impl Original {
         let acquired = match binding {
             PacketDeviceBinding::Descriptor { fd, interface } => self.owner.acquire(*fd, interface),
             PacketDeviceBinding::Create { name, .. } => self.owner.create(name.as_deref()),
-            PacketDeviceBinding::ExistingWindows { .. } => {
+            PacketDeviceBinding::ExistingWindows { .. }
+            | PacketDeviceBinding::HostBridge { .. } => {
                 return Err(error(
                     component,
                     Reason::Unsupported,
-                    "Windows original unavailable on macOS",
+                    "requested Packet device binding unavailable in macOS utun helper",
                 ))
             }
         };

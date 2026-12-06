@@ -19,6 +19,13 @@ pub enum PacketDeviceBinding {
         addresses: Vec<std::net::IpAddr>,
         mtu: u16,
     },
+    /// Consume one pre-registered in-process host packet bridge (e.g. iOS
+    /// `NEPacketTunnelFlow` or cross-platform FFI TUN tests).
+    HostBridge {
+        bridge_id: u64,
+        interface: Arc<str>,
+        mtu: u16,
+    },
 }
 
 pub type PacketDeviceIo = Pin<Box<dyn StreamIo + Sync>>;

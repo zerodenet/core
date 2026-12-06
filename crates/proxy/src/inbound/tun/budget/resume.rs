@@ -83,6 +83,7 @@ impl Proxy {
                     },
                     managed_config: Some(desired.clone()),
                     prepared_network: None,
+                    binding_override: None,
                 },
                 TunStartPreparation {
                     config: Some(config.clone()),

@@ -14,6 +14,7 @@ pub(super) struct Start {
     pub options: TunRuntimeOptions,
     pub managed_config: Option<zero_config::TunConfig>,
     pub dns_hijacked_queries: Arc<AtomicU64>,
+    pub binding_override: Option<PacketDeviceBinding>,
 }
 impl Proxy {
     pub(super) async fn prepare_live_tun_network(
@@ -60,6 +61,16 @@ impl Proxy {
             .iter()
             .map(|address| (address.address, address.netmask))
             .collect::<Vec<_>>();
+        let binding =
+            start
+                .binding_override
+                .clone()
+                .unwrap_or_else(|| PacketDeviceBinding::Create {
+                    name: start.name.clone().map(Into::into),
+                    addresses: address_pairs.clone(),
+                    mtu: start.mtu,
+                });
+        let creates_native_device = matches!(binding, PacketDeviceBinding::Create { .. });
         let actual_tasks =
             crate::runtime::inbound_operation::raw_ip::RawIpSourceLimits::from_runtime(
                 &config.runtime,
@@ -72,10 +83,14 @@ impl Proxy {
                 tasks.checked_add({
                     #[cfg(target_os = "macos")]
                     {
-                        usize::from(zero_tun::macos_utun_create_needs_helper_worker())
+                        usize::from(
+                            creates_native_device
+                                && zero_tun::macos_utun_create_needs_helper_worker(),
+                        )
                     }
                     #[cfg(not(target_os = "macos"))]
                     {
+                        let _ = creates_native_device;
                         0
                     }
                 })
@@ -86,11 +101,7 @@ impl Proxy {
         let native_io = statistics::TunTraffic::prepare(self.engine(), &start.tag);
         let source = source::SystemTunSourceOptions::new(
             "system.tun.original".into(),
-            PacketDeviceBinding::Create {
-                name: start.name.clone().map(Into::into),
-                addresses: address_pairs.clone(),
-                mtu: start.mtu,
-            },
+            binding,
             address_pairs,
             start.mtu,
             start.tag.clone(),
@@ -175,8 +186,10 @@ impl Proxy {
         });
         let result=async {
             #[cfg(target_os="macos")]
-            metadata.install_macos_helper(lease.prepare_macos_helper(config.runtime.effective_file_read_max_bytes(),helper_request_capacity)?)
-                .map_err(std::io::Error::other)?;
+            if creates_native_device {
+                metadata.install_macos_helper(lease.prepare_macos_helper(config.runtime.effective_file_read_max_bytes(),helper_request_capacity)?)
+                    .map_err(std::io::Error::other)?;
+            }
             let (route_recovery,recovery)=tokio::sync::mpsc::channel(1);
             let prepared=if let Some(routes)=&routes{
                 let tasks=lease.preparation_tasks()?;

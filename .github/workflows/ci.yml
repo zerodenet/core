@@ -237,11 +237,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+          components: clippy
 
       - uses: Swatinem/rust-cache@v2
 
       - name: Check native TUN and socket backends
-        run: cargo check -p zero-tun -p zero-platform-tokio
+        run: cargo clippy --locked --all-targets --all-features --no-deps -p zero-tun -p zero-platform-tokio -- -D warnings
 
       - name: Test native Direct dial policy and socket binding
         env:
@@ -261,6 +262,11 @@ jobs:
 
       - name: Check opt-in WireGuard endpoint on this platform
         run: cargo check -p zero-proxy --no-default-features --features wireguard
+
+      - name: Test mobile FFI surface on this platform
+        env:
+          RUST_MIN_STACK: "16777216"
+        run: cargo test --locked -p zero-ffi --test mobile_ffi
 
       - name: Verify validation alongside a running kernel
         run: cargo test --test validate_isolation

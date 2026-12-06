@@ -541,6 +541,30 @@ impl EgressInterfaceControl {
             bump_generation(&mut interfaces);
         }
     }
+
+    /// Trigger an explicit physical network-change generation bump.
+    ///
+    /// Mobile hosts (`ConnectivityManager.NetworkCallback` on Android,
+    /// `NWPathMonitor` on iOS) invoke this on Wi-Fi <-> cellular transitions,
+    /// VPN rebinds, or wake-from-sleep so Zero's orchestration layer retires
+    /// stale carriers and rebuilds them on the new network path.
+    pub fn notify_network_change(
+        &self,
+        ipv4: Option<EgressInterface>,
+        ipv6: Option<EgressInterface>,
+    ) -> u64 {
+        let mut interfaces = self.0.write().expect("egress interface lock poisoned");
+        if ipv4.is_some() {
+            interfaces.ipv4 = ipv4;
+            interfaces.ipv4_unavailable_reason = None;
+        }
+        if ipv6.is_some() {
+            interfaces.ipv6 = ipv6;
+            interfaces.ipv6_unavailable_reason = None;
+        }
+        bump_generation(&mut interfaces);
+        interfaces.generation
+    }
 }
 
 fn bump_generation(interfaces: &mut EgressInterfaces) {
@@ -553,7 +577,7 @@ fn bump_generation(interfaces: &mut EgressInterfaces) {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn bind_tcp_to_interface(
     socket: &TcpSocket,
     _peer: SocketAddr,
@@ -563,7 +587,7 @@ pub(crate) fn bind_tcp_to_interface(
     bind_fd_to_interface(socket.as_raw_fd(), interface)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn bind_udp_to_interface(
     socket: &std::net::UdpSocket,
     _local: SocketAddr,
@@ -573,7 +597,7 @@ pub(crate) fn bind_udp_to_interface(
     bind_fd_to_interface(socket.as_raw_fd(), interface)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn bind_fd_to_interface(fd: std::os::fd::RawFd, interface: &EgressInterface) -> io::Result<()> {
     if let Some(mark) = interface.socket_mark() {
         set_socket_mark(fd, mark)?;
@@ -600,7 +624,7 @@ fn bind_fd_to_interface(fd: std::os::fd::RawFd, interface: &EgressInterface) -> 
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn set_socket_mark(fd: std::os::fd::RawFd, mark: u32) -> io::Result<()> {
     let result = unsafe {
         libc::setsockopt(
@@ -618,7 +642,7 @@ fn set_socket_mark(fd: std::os::fd::RawFd, mark: u32) -> io::Result<()> {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub(crate) fn bind_tcp_to_interface(
     socket: &TcpSocket,
     peer: SocketAddr,
@@ -628,7 +652,7 @@ pub(crate) fn bind_tcp_to_interface(
     bind_fd_to_index(socket.as_raw_fd(), peer.is_ipv6(), interface.index())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub(crate) fn bind_udp_to_interface(
     socket: &std::net::UdpSocket,
     local: SocketAddr,
@@ -638,7 +662,7 @@ pub(crate) fn bind_udp_to_interface(
     bind_fd_to_index(socket.as_raw_fd(), local.is_ipv6(), interface.index())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub(crate) fn bind_fd_to_index(fd: std::os::fd::RawFd, ipv6: bool, index: u32) -> io::Result<()> {
     let (level, option) = if ipv6 {
         (libc::IPPROTO_IPV6, libc::IPV6_BOUND_IF)
@@ -835,7 +859,13 @@ fn wildcard_address(peer: SocketAddr) -> SocketAddr {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    windows
+)))]
 pub(crate) fn bind_tcp_to_interface(
     _socket: &TcpSocket,
     _peer: SocketAddr,
@@ -847,7 +877,13 @@ pub(crate) fn bind_tcp_to_interface(
     ))
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    windows
+)))]
 pub(crate) fn bind_udp_to_interface(
     _socket: &std::net::UdpSocket,
     _local: SocketAddr,

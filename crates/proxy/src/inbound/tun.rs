@@ -95,6 +95,8 @@ struct TunStartSpec<'a> {
     options: TunRuntimeOptions,
     managed_config: Option<zero_config::TunConfig>,
     prepared_network: Option<PreparedTunNetwork>,
+    #[cfg(feature = "raw-ip-runtime")]
+    binding_override: Option<zero_platform_tokio::contract::component::PacketDeviceBinding>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -158,6 +160,118 @@ impl Proxy {
             options,
             managed_config: None,
             prepared_network: None,
+            #[cfg(feature = "raw-ip-runtime")]
+            binding_override: None,
+        })
+        .await
+    }
+
+    /// Start the TUN inbound over an in-process [`zero_tun::HostPacketDevice`]
+    /// (e.g. iOS `NEPacketTunnelFlow` or cross-platform mobile FFI bridge).
+    ///
+    /// Automatic host routing and strict firewall guards are disabled because
+    /// the mobile VPN framework owns interface addresses and route tables.
+    #[cfg(feature = "raw-ip-runtime")]
+    pub async fn start_host_packet_tun(
+        &self,
+        device: zero_tun::HostPacketDevice,
+        interface: TunInterfaceOptions<'_>,
+        mtu: u16,
+        tag: &str,
+        dual_stack: bool,
+        dns_hijack: bool,
+    ) -> Result<(), EngineError> {
+        use zero_tun::TunDevice;
+        let iface_name: Arc<str> = Arc::from(
+            interface
+                .name
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| device.name()),
+        );
+        let bridge_id = zero_tun::register_host_packet_bridge(device);
+        let result = self
+            .start_tun_internal(TunStartSpec {
+                name: Some(&iface_name),
+                addr: interface.addr,
+                mask: interface.mask,
+                secondary_addr: interface.secondary_addr,
+                mtu,
+                tag,
+                options: TunRuntimeOptions {
+                    auto_route: false,
+                    include_cidrs: Vec::new(),
+                    exclude_cidrs: Vec::new(),
+                    dual_stack,
+                    strict_route: false,
+                    dns_hijack,
+                },
+                managed_config: None,
+                prepared_network: None,
+                binding_override: Some(
+                    zero_platform_tokio::contract::component::PacketDeviceBinding::HostBridge {
+                        bridge_id,
+                        interface: iface_name.clone(),
+                        mtu,
+                    },
+                ),
+            })
+            .await;
+        if result.is_err() {
+            zero_tun::drop_host_packet_bridge(bridge_id);
+        }
+        result
+    }
+
+    /// Start the TUN inbound by adopting a host-owned native TUN descriptor
+    /// (Android `VpnService.Builder.establish()` fd, iOS `utun` fd, or
+    /// pre-opened Linux/macOS TUN fd).
+    #[cfg(all(
+        feature = "raw-ip-runtime",
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )
+    ))]
+    pub async fn start_adopted_tun(
+        &self,
+        fd: i32,
+        interface: TunInterfaceOptions<'_>,
+        mtu: u16,
+        tag: &str,
+        dual_stack: bool,
+        dns_hijack: bool,
+    ) -> Result<(), EngineError> {
+        let iface_name: Arc<str> = Arc::from(
+            interface
+                .name
+                .filter(|name| !name.is_empty())
+                .unwrap_or("tun0"),
+        );
+        self.start_tun_internal(TunStartSpec {
+            name: Some(&iface_name),
+            addr: interface.addr,
+            mask: interface.mask,
+            secondary_addr: interface.secondary_addr,
+            mtu,
+            tag,
+            options: TunRuntimeOptions {
+                auto_route: false,
+                include_cidrs: Vec::new(),
+                exclude_cidrs: Vec::new(),
+                dual_stack,
+                strict_route: false,
+                dns_hijack,
+            },
+            managed_config: None,
+            prepared_network: None,
+            binding_override: Some(
+                zero_platform_tokio::contract::component::PacketDeviceBinding::Descriptor {
+                    fd,
+                    interface: iface_name.clone(),
+                },
+            ),
         })
         .await
     }
@@ -185,6 +299,8 @@ impl Proxy {
             options,
             managed_config,
             prepared_network,
+            #[cfg(feature = "raw-ip-runtime")]
+            binding_override,
         } = spec;
         let TunRuntimeOptions {
             auto_route,
@@ -276,7 +392,13 @@ impl Proxy {
                     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
                     let _ = completion.wait_main(deadline).await;
                     let _ = completion.wait_routes(deadline).await;
-                    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+                    #[cfg(any(
+                        target_os = "linux",
+                        target_os = "android",
+                        target_os = "macos",
+                        target_os = "ios",
+                        target_os = "windows"
+                    ))]
                     let _ = completion.wait_native(deadline).await;
                     if completion.resources_complete().await {
                         let retired = {
@@ -429,6 +551,7 @@ impl Proxy {
                     },
                     managed_config,
                     dns_hijacked_queries: Arc::new(AtomicU64::new(0)),
+                    binding_override,
                 },
                 prepared
                     .config

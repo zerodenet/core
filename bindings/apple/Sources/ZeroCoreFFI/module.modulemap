@@ -1,0 +1,4 @@
+module ZeroCoreFFI {
+    header "include/zero_ffi_umbrella.h"
+    export *
+}

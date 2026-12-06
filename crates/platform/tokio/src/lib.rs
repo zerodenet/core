@@ -76,6 +76,7 @@ pub use cpu::{cpu_topology, CpuTopology};
 
 mod egress;
 mod process;
+pub mod socket_protect;
 mod system_dns;
 use egress::{bind_tcp_to_interface, bind_udp_to_interface, datagram_bind_address};
 pub use egress::{
@@ -87,7 +88,11 @@ pub use process::proc_net;
 pub use process::{
     LocalProcessInfo, LocalProcessLookup, LocalProcessLookupStart, LocalProcessTransport,
 };
-pub use system_dns::system_dns_servers;
+pub use socket_protect::{
+    current_socket_protector, protect_raw_fd, set_socket_protector, SocketProtector,
+    SocketProtectorGuard,
+};
+pub use system_dns::{set_system_dns_override, system_dns_override, system_dns_servers};
 
 #[derive(Debug)]
 pub struct TokioSocket {
@@ -199,6 +204,12 @@ impl TokioSocket {
         }
         .map_err(|error| TcpConnectError {
             stage: "create_socket",
+            interface_bound: false,
+            local_addr: None,
+            error,
+        })?;
+        socket_protect::protect_tcp_socket(&socket).map_err(|error| TcpConnectError {
+            stage: "protect_socket",
             interface_bound: false,
             local_addr: None,
             error,
@@ -532,16 +543,18 @@ impl TokioDatagramSocket {
         addr: SocketAddr,
         interface: Option<&EgressInterface>,
     ) -> io::Result<Self> {
-        if interface.is_none() {
+        if interface.is_none() && current_socket_protector().is_none() {
             return Self::bind_addr(addr).await;
         }
-        let interface = interface.expect("checked above");
         let socket = std::net::UdpSocket::bind(addr)?;
-        bind_udp_to_interface(&socket, addr, interface)?;
+        socket_protect::protect_std_udp_socket(&socket)?;
+        if let Some(interface) = interface {
+            bind_udp_to_interface(&socket, addr, interface)?;
+        }
         socket.set_nonblocking(true)?;
         UdpSocket::from_std(socket).map(|inner| Self {
             inner,
-            egress_interface: Some(interface.clone()),
+            egress_interface: interface.cloned(),
             observer: None,
         })
     }
@@ -627,6 +640,7 @@ pub fn bind_std_datagram_socket_for_peer_with_port(
         }
         Err(error) => return Err(error),
     };
+    socket_protect::protect_std_udp_socket(&socket)?;
     if let Some(interface) = interface.filter(|_| !peer.ip().is_loopback()) {
         bind_udp_to_interface(&socket, local, interface)?;
     }
