@@ -162,16 +162,22 @@ async fn typed_response_ignores_unknown_root_value_fields_but_validates_its_actu
         assert_eq!(book.usage().response_bytes, 0);
     }
     let book = new_book(65536);
-    let raw = br#"{"ok":true,"result":{"$serde_json::private::RawValue":"bad"}}"#;
-    assert!(serde_json::from_slice::<crate::ipc::protocol::IpcResponse>(raw).is_err());
-    let frame = frames::Frame::read(&mut &raw[..], &book)
-        .await
-        .unwrap()
-        .unwrap();
-    let error = Reply::new_response(frame, book.clone()).err().unwrap();
-    assert!(book.usage().response_bytes > 0);
-    drop(error);
-    assert_eq!(book.usage().response_bytes, 0);
+    let nested = serde_json::json!({"$serde_json::private::RawValue": "null"});
+    for embedded in ["bad".to_owned(), nested.to_string()] {
+        let raw = serde_json::json!({"ok": true, "result": {
+            "$serde_json::private::RawValue": embedded,
+        }})
+        .to_string();
+        assert!(serde_json::from_str::<crate::ipc::protocol::IpcResponse>(&raw).is_err());
+        let frame = frames::Frame::read(&mut raw.as_bytes(), &book)
+            .await
+            .unwrap()
+            .unwrap();
+        let error = Reply::new_response(frame, book.clone()).err().unwrap();
+        assert!(book.usage().response_bytes > 0);
+        drop(error);
+        assert_eq!(book.usage().response_bytes, 0);
+    }
 }
 
 #[tokio::test]

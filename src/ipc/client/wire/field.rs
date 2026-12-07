@@ -67,6 +67,13 @@ fn length(raw: &RawValue) -> Result<usize, serde_json::Error> {
 }
 impl Reply {
     pub(crate) fn print_status(&self, socket: &str, json: bool) -> io::Result<()> {
+        if let Some(owned) = &self.owned {
+            return print_original_status(
+                owned.value.result().unwrap_or(&Value::Null),
+                socket,
+                json,
+            );
+        }
         let credit = self.book.reserve(ControlCharge::ResponseBytes(
             self.layout.workspace(self.frame.bytes.len())?,
         ))?;

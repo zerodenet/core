@@ -12,16 +12,20 @@ impl<T> std::ops::Deref for Typed<T> {
 }
 impl Reply {
     pub(crate) fn tun_status(&self) -> io::Result<Typed<zero_api::TunStatusSnapshot>> {
+        if let Some(owned) = &self.owned {
+            let original = owned.value.result().ok_or_else(unexpected_tun_status)?;
+            let bytes = &self.frame.bytes;
+            let storage = semantic::owned_storage(bytes, &self.book, semantic::Memory::Response)?;
+            let credit = self.book.reserve(ControlCharge::ResponseBytes(
+                storage.checked_mul(2).ok_or_else(capacity)?,
+            ))?;
+            return original_tun_status(original.clone(), credit);
+        }
         let workspace = self.book.reserve(ControlCharge::ResponseBytes(
             self.layout.workspace(self.frame.bytes.len())?,
         ))?;
         let header = self.header()?;
-        let result = header.result.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unexpected response to TUN status query",
-            )
-        })?;
+        let result = header.result.ok_or_else(unexpected_tun_status)?;
         if semantic::has_marker(result).map_err(io::Error::other)? {
             let mut original = semantic::value(result, &self.book)?;
             let extra = zero_runtime::configuration::control_json_response_storage_bound(
@@ -36,26 +40,11 @@ impl Reply {
                     .ok_or_else(capacity)?,
             )?;
             let Guard { _credit, value } = original;
-            let decoded = match serde_json::from_value::<zero_api::QueryResponse>(value) {
-                Ok(decoded) => decoded,
-                Err(error) => return Err(workspace_error(error, _credit)),
-            };
-            let zero_api::QueryResponse::TunStatus(value) = decoded else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "unexpected response to TUN status query",
-                ));
-            };
             drop(header);
             drop(workspace);
-            return Ok(Typed { value, _credit });
+            return original_tun_status(value, _credit);
         }
-        let raw = format::tun_value(result)?.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unexpected response to TUN status query",
-            )
-        })?;
+        let raw = format::tun_value(result)?.ok_or_else(unexpected_tun_status)?;
         let wire = format::Wire::new(raw, &self.book)?;
         let canonical = frames::Frame::project(&wire, &self.book)?;
         let raw =
@@ -79,4 +68,27 @@ impl Reply {
             _credit: credit,
         })
     }
+}
+
+fn unexpected_tun_status() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "unexpected response to TUN status query",
+    )
+}
+fn original_tun_status(
+    value: Value,
+    credit: ControlBudgetPermit,
+) -> io::Result<Typed<zero_api::TunStatusSnapshot>> {
+    let decoded = match serde_json::from_value::<zero_api::QueryResponse>(value) {
+        Ok(decoded) => decoded,
+        Err(error) => return Err(workspace_error(error, credit)),
+    };
+    let zero_api::QueryResponse::TunStatus(value) = decoded else {
+        return Err(unexpected_tun_status());
+    };
+    Ok(Typed {
+        value,
+        _credit: credit,
+    })
 }

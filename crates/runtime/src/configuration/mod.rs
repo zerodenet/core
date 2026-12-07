@@ -27,6 +27,17 @@ use std::sync::Arc;
 use zero_config::{ConfigError, RuntimeConfig};
 use zero_router::{DomainDispatcher, RuleSet};
 
+/// A borrowed RawValue refused a map containing serde_json's reserved tag.
+/// The caller can retry with its original, budgeted owned decoder. The owned
+/// decoder still applies serde_json's validation to the embedded raw text.
+pub fn raw_json_requires_owned_decode(source: &serde_json::Error) -> bool {
+    // serde_json does not expose the NestedRawValue code in its public API.
+    source.is_data()
+        && source
+            .to_string()
+            .starts_with("unsupported nesting of RawValue")
+}
+
 /// One actual resource preparation shared by traffic, bypass and DNS plans.
 /// Clones retain the same compiled/mapped rule matchers and GeoIP database.
 #[derive(Debug, Clone)]

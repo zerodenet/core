@@ -1,7 +1,10 @@
 //! Borrow the original wire frame; never materialize a response Value tree.
 use super::*;
-use serde_json::value::RawValue;
-use zero_runtime::configuration::{ControlBudgetPermit, ControlCharge};
+use serde_json::{value::RawValue, Value};
+use zero_runtime::configuration::{
+    raw_json_requires_owned_decode, ControlBudgetPermit, ControlCharge,
+};
+mod compat;
 mod count;
 mod field;
 pub(super) mod format;
@@ -13,6 +16,7 @@ pub(crate) struct Reply {
     pub(super) frame: frames::Frame,
     book: Arc<ControlBudget>,
     pub(super) layout: Layout,
+    owned: Option<Guard<compat::OwnedReply>>,
 }
 pub(super) struct Guard<T> {
     pub(super) value: T,
@@ -36,14 +40,22 @@ impl Reply {
         let credit = book.reserve(ControlCharge::ResponseBytes(scratch))?;
         match count::layout(&frame.bytes, 0) {
             Ok(layout) => {
-                let raw =
-                    serde_json::from_slice::<&RawValue>(&frame.bytes).map_err(io::Error::other)?;
-                semantic::validate(raw, &book)?;
+                let owned = match serde_json::from_slice::<&RawValue>(&frame.bytes) {
+                    Ok(raw) => {
+                        semantic::validate(raw, &book)?;
+                        None
+                    }
+                    Err(error) if raw_json_requires_owned_decode(&error) => {
+                        Some(compat::owned_json(&frame.bytes, &book)?)
+                    }
+                    Err(error) => return Err(workspace_error(error, credit)),
+                };
                 drop(credit);
                 Ok(Self {
                     frame,
                     book,
                     layout,
+                    owned,
                 })
             }
             Err(error) => Err(io::Error::new(
@@ -78,13 +90,27 @@ impl Reply {
             }
             Ok(layout)
         })();
-        match result {
-            Ok(layout) => {
+        let decoded = match result {
+            Ok(layout) => Ok((layout, None)),
+            Err(source)
+                if source
+                    .get_ref()
+                    .and_then(|source| source.downcast_ref())
+                    .is_some_and(raw_json_requires_owned_decode) =>
+            {
+                let layout = count::scan(&frame.bytes)?;
+                compat::owned_response(&frame.bytes, &book).map(|owned| (layout, Some(owned)))
+            }
+            Err(source) => Err(source),
+        };
+        match decoded {
+            Ok((layout, owned)) => {
                 drop(credit);
                 Ok(Self {
                     frame,
                     book,
                     layout,
+                    owned,
                 })
             }
             Err(source) => Err(io::Error::new(
@@ -117,6 +143,20 @@ impl Reply {
         })
     }
     pub(crate) fn ensure_ok(self, fallback: &'static str) -> io::Result<Self> {
+        if let Some(owned) = &self.owned {
+            if matches!(owned.value.ok(), Some(true)) {
+                return Ok(self);
+            }
+            let message = owned.value.error_message().unwrap_or(fallback);
+            let credit = self.book.reserve(ControlCharge::ResponseBytes(
+                message.len().checked_mul(3).ok_or_else(capacity)?,
+            ))?;
+            return Err(io::Error::other(CommandFailure {
+                message: message.to_owned(),
+                _reply: self,
+                _credit: credit,
+            }));
+        }
         let header = self.header()?;
         if header.ok {
             drop(header);
@@ -138,10 +178,20 @@ impl Reply {
             _credit: credit,
         }))
     }
-    pub(crate) fn print(&self, pretty: bool, result_only: bool) -> io::Result<()> {
-        let credit = self.book.reserve(ControlCharge::ResponseBytes(
+    fn write(
+        &self,
+        output: &mut impl io::Write,
+        pretty: bool,
+        result_only: bool,
+    ) -> io::Result<bool> {
+        let _credit = self.book.reserve(ControlCharge::ResponseBytes(
             self.layout.workspace(self.frame.bytes.len())?,
         ))?;
+        if let Some(owned) = &self.owned {
+            return owned
+                .value
+                .write(output, pretty, result_only, &self.frame.bytes, &self.book);
+        }
         let raw = if result_only {
             self.header()?.result
         } else {
@@ -149,13 +199,18 @@ impl Reply {
         };
         if let Some(raw) = raw {
             let wire = format::Wire::new(raw, &self.book)?;
-            let output = std::io::stdout();
-            let mut output = output.lock();
-            format::write(&mut output, &wire, pretty)?;
+            format::write(output, &wire, pretty)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+    pub(crate) fn print(&self, pretty: bool, result_only: bool) -> io::Result<()> {
+        let stdout = std::io::stdout();
+        let mut output = stdout.lock();
+        if self.write(&mut output, pretty, result_only)? {
             std::io::Write::write_all(&mut output, b"\n")?;
             std::io::Write::flush(&mut output)?;
         }
-        drop(credit);
         Ok(())
     }
 }
@@ -201,12 +256,19 @@ impl std::fmt::Display for CommandFailure {
 impl std::error::Error for CommandFailure {}
 
 pub(crate) struct RawInput<'a> {
-    wire: format::Wire<'a>,
+    wire: RawInputWire<'a>,
     _credit: ControlBudgetPermit,
+}
+enum RawInputWire<'a> {
+    Borrowed(format::Wire<'a>),
+    Owned(Guard<Value>),
 }
 impl serde::Serialize for RawInput<'_> {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        serde::Serialize::serialize(&self.wire, s)
+        match &self.wire {
+            RawInputWire::Borrowed(wire) => serde::Serialize::serialize(wire, s),
+            RawInputWire::Owned(wire) => serde::Serialize::serialize(&wire.value, s),
+        }
     }
 }
 impl<'a> RawInput<'a> {
@@ -216,8 +278,13 @@ impl<'a> RawInput<'a> {
         ))?;
         let layout = count::layout(text.as_bytes(), 0).map_err(io::Error::other)?;
         credit.grow(layout.workspace(text.len())?)?;
-        let raw = serde_json::from_str(text).map_err(io::Error::other)?;
-        let wire = format::Wire::new_request(raw, book)?;
+        let wire = match serde_json::from_str(text) {
+            Ok(raw) => RawInputWire::Borrowed(format::Wire::new_request(raw, book)?),
+            Err(error) if raw_json_requires_owned_decode(&error) => RawInputWire::Owned(
+                semantic::decode_owned(text.as_bytes(), book, semantic::Memory::Request)?,
+            ),
+            Err(error) => return Err(workspace_error(error, credit)),
+        };
         Ok(Self {
             wire,
             _credit: credit,
@@ -228,13 +295,7 @@ impl<'a> RawInput<'a> {
 #[cfg(test)]
 impl Reply {
     pub(super) fn test_write(&self, writer: &mut impl io::Write, pretty: bool) -> io::Result<()> {
-        let credit = self.book.reserve(ControlCharge::ResponseBytes(
-            self.layout.workspace(self.frame.bytes.len())?,
-        ))?;
-        let wire = format::Wire::new(self.raw()?, &self.book)?;
-        format::write(writer, &wire, pretty)?;
-        drop(credit);
-        Ok(())
+        self.write(writer, pretty, false).map(|_| ())
     }
 }
 

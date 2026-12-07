@@ -21,16 +21,12 @@ impl Memory {
             Self::Response => ControlCharge::ResponseBytes(bytes),
         })
     }
-    fn bound(self, raw: &RawValue, book: &Arc<ControlBudget>) -> io::Result<usize> {
+    fn bound(self, bytes: &[u8], book: &Arc<ControlBudget>) -> io::Result<usize> {
         match self {
-            Self::Request => {
-                control_json_storage_bound(raw.get().as_bytes(), book, ControlJsonStorage::Value)
+            Self::Request => control_json_storage_bound(bytes, book, ControlJsonStorage::Value),
+            Self::Response => {
+                control_json_response_storage_bound(bytes, book, ControlJsonStorage::Value)
             }
-            Self::Response => control_json_response_storage_bound(
-                raw.get().as_bytes(),
-                book,
-                ControlJsonStorage::Value,
-            ),
         }
     }
 }
@@ -86,8 +82,16 @@ fn value_for(
     book: &Arc<ControlBudget>,
     memory: Memory,
 ) -> io::Result<Guard<serde_json::Value>> {
-    let credit = memory.reserve(book, working_value_bytes(raw, book, memory)?)?;
-    let value = match serde_json::from_str(raw.get()) {
+    decode_owned(raw.get().as_bytes(), book, memory)
+}
+
+pub(super) fn decode_owned<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+    book: &Arc<ControlBudget>,
+    memory: Memory,
+) -> io::Result<Guard<T>> {
+    let credit = memory.reserve(book, owned_storage(bytes, book, memory)?)?;
+    let value = match serde_json::from_slice(bytes) {
         Ok(value) => value,
         Err(error) => return Err(workspace_error(error, credit)),
     };
@@ -197,10 +201,18 @@ fn working_value_bytes(
     book: &Arc<ControlBudget>,
     memory: Memory,
 ) -> io::Result<usize> {
+    owned_storage(raw.get().as_bytes(), book, memory)
+}
+
+pub(super) fn owned_storage(
+    bytes: &[u8],
+    book: &Arc<ControlBudget>,
+    memory: Memory,
+) -> io::Result<usize> {
     memory
-        .bound(raw, book)?
-        .checked_add(control_json_decoder_workspace(raw.get().as_bytes())?)
-        .and_then(|n| n.checked_add(raw.get().len()))
+        .bound(bytes, book)?
+        .checked_add(control_json_decoder_workspace(bytes)?)
+        .and_then(|n| n.checked_add(bytes.len()))
         .and_then(|n| n.checked_add(4096))
         .ok_or_else(capacity)
 }
