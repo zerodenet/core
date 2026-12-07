@@ -118,6 +118,12 @@ pub(super) async fn run(
             _=&mut changed=>{},
         }
     };
+    // A nested carrier can reject a final H2 control write after the local
+    // return has already fenced the donor. With no logical work left, the
+    // rejection belongs to that return, since no frame was submitted.
+    let returned = returning
+        && !state.runtime.has_logical_work()
+        && result.as_ref().is_err_and(unsent_write_on_retired_carrier);
     // Release Hyper's completed request dispatch before polling logical work.
     // H1 senders can otherwise wait on a receiver that will never be polled
     // again. Keep the extracted original IO/loan through the logical drain.
@@ -131,7 +137,7 @@ pub(super) async fn run(
     // the logical work using this driver. Retain the same actual task until
     // that work returns. A real wire failure still cancels affected work and
     // remains the original task's failure below.
-    if result.is_ok() {
+    if result.is_ok() || returned {
         state.runtime.drain().await;
     } else {
         state.runtime.ledger.cancel_logical();
@@ -149,11 +155,42 @@ pub(super) async fn run(
     drop(driver);
     match result {
         Ok(()) => Ok(()),
+        Err(_) if returned => Ok(()),
         Err(source) => {
             let source = state.causes.record(1, source);
             Err(failure(Stage::Receive, Reason::Io).with_metadata_source(source))
         }
     }
+}
+
+fn unsent_write_on_retired_carrier(error: &io::Error) -> bool {
+    use std::error::Error;
+    use zero_platform_tokio::contract::DeliveryState;
+
+    let Some(transport) = error
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<h2::Error>())
+        .and_then(h2::Error::get_io)
+    else {
+        return false;
+    };
+    let cause = transport
+        .get_ref()
+        .map(|source| source as &(dyn Error + 'static));
+    std::iter::successors(cause, |source| {
+        if let Some(io) = source.downcast_ref::<io::Error>() {
+            io.get_ref().map(|inner| inner as &(dyn Error + 'static))
+        } else {
+            (*source).source()
+        }
+    })
+    .take(16)
+    .filter_map(|source| source.downcast_ref::<ChannelError>())
+    .any(|source| {
+        source.stage == Stage::Prepare
+            && source.reason == Reason::StalePlan
+            && source.delivery == DeliveryState::NotSubmitted
+    })
 }
 
 #[cfg(test)]
