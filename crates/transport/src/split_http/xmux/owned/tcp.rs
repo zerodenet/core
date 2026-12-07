@@ -7,7 +7,7 @@ use crate::split_http::{body::Body, client::carrier};
 use driver::run;
 use hyper_util::rt::TokioIo;
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Mutex,
 };
 use tokio::sync::{oneshot, Notify};
@@ -40,6 +40,7 @@ struct State {
     runtime: PacketMetadataArc<Runtime>,
     causes: PacketMetadataArc<sources::RequestCauses>,
     delegates: AtomicUsize,
+    unsent_h2_write: AtomicBool,
     changed: Notify,
 }
 pub struct PendingXhttpTcp {
@@ -93,6 +94,7 @@ impl PreparedXhttpTcp {
                 runtime: Runtime::prepare(book, memory.clone(), limit)?,
                 causes: sources::RequestCauses::prepare(&memory)?,
                 delegates: AtomicUsize::new(0),
+                unsent_h2_write: AtomicBool::new(false),
                 changed: Notify::new(),
             },
             header,

@@ -1,5 +1,6 @@
 //! Same actual connection future and original delegate drain.
 use super::*;
+use crate::split_http::managed_h2::{IoOperation, ObservedIo};
 use std::{
     future::Future,
     pin::Pin,
@@ -77,6 +78,18 @@ pub(super) async fn run(
             builder
                 .keep_alive_interval(period)
                 .keep_alive_timeout(std::time::Duration::from_secs(15));
+            // h2 keeps the I/O kind and display text, so observe the original
+            // structured rejection on this same carrier before h2 converts it.
+            let state_ref = PacketMetadataArc::downgrade(&state);
+            let io = ObservedIo::new(io, move |operation, error| {
+                if let Some(state) = state_ref.upgrade() {
+                    let unsent = operation != IoOperation::Read
+                        && state.runtime.stopped.is_cancelled()
+                        && unsent_write_on_retired_carrier(&error);
+                    state.unsent_h2_write.store(unsent, Ordering::Release);
+                }
+                error
+            });
             let (sender, driver) = builder.handshake::<_, Body>(io).await.map_err(|source| {
                 failure(Stage::Handshake, Reason::Protocol).with_source(source)
             })?;
@@ -123,7 +136,13 @@ pub(super) async fn run(
     // rejection belongs to that return, since no frame was submitted.
     let returned = returning
         && !state.runtime.has_logical_work()
-        && result.as_ref().is_err_and(unsent_write_on_retired_carrier);
+        && state.unsent_h2_write.load(Ordering::Acquire)
+        && result.as_ref().is_err_and(|source| {
+            source
+                .get_ref()
+                .and_then(|source| source.downcast_ref::<h2::Error>())
+                .is_some_and(h2::Error::is_io)
+        });
     // Release Hyper's completed request dispatch before polling logical work.
     // H1 senders can otherwise wait on a receiver that will never be polled
     // again. Keep the extracted original IO/loan through the logical drain.
@@ -167,21 +186,14 @@ fn unsent_write_on_retired_carrier(error: &io::Error) -> bool {
     use std::error::Error;
     use zero_platform_tokio::contract::DeliveryState;
 
-    let Some(transport) = error
-        .get_ref()
-        .and_then(|source| source.downcast_ref::<h2::Error>())
-        .and_then(h2::Error::get_io)
-    else {
-        return false;
-    };
-    let cause = transport
+    let cause = error
         .get_ref()
         .map(|source| source as &(dyn Error + 'static));
     std::iter::successors(cause, |source| {
         if let Some(io) = source.downcast_ref::<io::Error>() {
             io.get_ref().map(|inner| inner as &(dyn Error + 'static))
         } else {
-            (*source).source()
+            Error::source(*source)
         }
     })
     .take(16)
