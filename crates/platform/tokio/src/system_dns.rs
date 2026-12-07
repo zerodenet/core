@@ -44,9 +44,14 @@ fn usable_upstream(address: IpAddr) -> bool {
             !address.is_unspecified()
                 && !address.is_loopback()
                 && !address.is_unicast_link_local()
+                && !is_deprecated_ipv6_site_local(address)
                 && !address.is_multicast()
         }
     }
+}
+
+fn is_deprecated_ipv6_site_local(address: std::net::Ipv6Addr) -> bool {
+    (address.segments()[0] & 0xffc0) == 0xfec0
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

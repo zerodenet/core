@@ -14,6 +14,17 @@ pub(in crate::runtime) struct Override {
     pub directions: Option<EndpointDirections>,
 }
 
+impl Override {
+    pub fn normalize(&mut self, binding: &EndpointBindingConfig) {
+        if self.enabled == Some(binding.enabled) {
+            self.enabled = None;
+        }
+        if self.directions == Some(binding.directions) {
+            self.directions = None;
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(in crate::runtime) struct Intent {
     pub binding: EndpointBindingConfig,
@@ -61,20 +72,35 @@ impl EndpointIntents {
         };
         for binding in config.endpoint_bindings() {
             let old = previous.and_then(|state| state.entries.get(&binding.endpoint_id));
-            let overlay = old.map_or_else(Override::default, |entry| entry.overlay.clone());
-            if !binding
-                .supported_directions
-                .permits(overlay.directions.unwrap_or(binding.directions))
+            let mut overlay = match old {
+                Some(entry) => {
+                    // Explicit config changes take precedence over stale
+                    // RuntimeOnly overrides; unchanged config fields retain
+                    // active runtime overrides when still supported.
+                    let enabled = if binding.enabled == entry.binding.enabled {
+                        entry.overlay.enabled
+                    } else {
+                        None
+                    };
+                    let directions = if binding.directions == entry.binding.directions {
+                        entry
+                            .overlay
+                            .directions
+                            .filter(|directions| binding.supported_directions.permits(*directions))
+                    } else {
+                        None
+                    };
+                    Override {
+                        enabled,
+                        directions,
+                    }
+                }
+                None => Override::default(),
+            };
+            overlay.normalize(&binding);
+            let revision = if let Some(old) =
+                old.filter(|old| old.binding == binding && old.overlay == overlay)
             {
-                return Err(ApiError::new(
-                    ApiErrorCode::InvalidArgument,
-                    format!(
-                        "endpoint `{}` reload cannot satisfy its retained direction override",
-                        binding.endpoint_id
-                    ),
-                ));
-            }
-            let revision = if let Some(old) = old.filter(|old| old.binding == binding) {
                 old.revision
             } else {
                 next.allocate_revision()?
@@ -97,6 +123,28 @@ impl EndpointIntents {
             );
         }
         Ok(next)
+    }
+
+    pub fn resource_config_for(&self, base: &Arc<RuntimeConfig>) -> Option<Arc<RuntimeConfig>> {
+        let needs_projection = base.endpoints.iter().any(|endpoint| {
+            self.entries
+                .get(&endpoint.endpoint_id())
+                .is_some_and(|intent| {
+                    intent.enabled() != endpoint.enabled
+                        || intent.directions() != endpoint.directions
+                })
+        });
+        if !needs_projection {
+            return None;
+        }
+        let mut projected = (**base).clone();
+        for endpoint in &mut projected.endpoints {
+            if let Some(intent) = self.entries.get(&endpoint.endpoint_id()) {
+                endpoint.enabled = intent.enabled();
+                endpoint.directions = intent.directions();
+            }
+        }
+        Some(Arc::new(projected))
     }
 
     pub fn inbound(&self, tag: &str) -> Option<&Intent> {

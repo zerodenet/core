@@ -251,3 +251,30 @@ fn scoped_cleanup_preserves_native_default_and_other_interfaces() {
     assert!(os.borrow().iter().any(|row| row.interface == "en0"));
     assert!(os.borrow().iter().any(|row| !row.flags.contains('I')));
 }
+
+#[test]
+fn scoped_cleanup_succeeds_without_deleting_new_dhcp_gateway_after_same_interface_switch() {
+    let prefix = "0.0.0.0/0".parse().unwrap();
+    let replacement = table::RouteEntry {
+        prefix,
+        interface: "en0".into(),
+        gateway: "10.20.0.1".into(),
+        flags: "UGSI".into(),
+    };
+    let os = RefCell::new(vec![replacement]);
+    remove_with(
+        prefix,
+        "en0",
+        Some("192.168.1.1"),
+        true,
+        || Ok(os.borrow().clone()),
+        || panic!("must not delete replacement DHCP scoped route"),
+    )
+    .expect("superseded scoped default route must not wedge reconcile or cleanup");
+    let remaining = os.borrow();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].prefix, prefix);
+    assert_eq!(remaining[0].interface, "en0");
+    assert_eq!(remaining[0].gateway, "10.20.0.1");
+    assert_eq!(remaining[0].flags, "UGSI");
+}

@@ -148,8 +148,11 @@ impl DnsSystem {
             .as_ref()
         {
             if lease.bound() {
-                if let Some((instance, _)) = lease.grant()?.host_scope() {
-                    instances.insert(instance);
+                let grant = lease.grant()?;
+                if !grant.native_closed() {
+                    if let Some((instance, _)) = grant.host_scope() {
+                        instances.insert(instance);
+                    }
                 }
             }
         }

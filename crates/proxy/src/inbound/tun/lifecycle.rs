@@ -280,20 +280,12 @@ impl Proxy {
         completion.request_source_stop();
         // Both notifications and the actual original JoinHandles remain in
         // this same published control if this waiter is cancelled or expires.
-        let stopped = completion
-            .wait_main(tokio::time::Instant::now() + Duration::from_secs(15))
-            .await;
-        let route_cleanup = completion
-            .wait_routes(tokio::time::Instant::now() + Duration::from_secs(15))
-            .await;
+        let stop_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let stopped = completion.wait_main(stop_deadline).await;
+        let route_cleanup = completion.wait_routes(stop_deadline).await;
         let result = completion::join_results(stopped, route_cleanup);
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-        let result = completion::join_results(
-            result,
-            completion
-                .wait_native(tokio::time::Instant::now() + Duration::from_secs(15))
-                .await,
-        );
+        let result = completion::join_results(result, completion.wait_native(stop_deadline).await);
         let result = result.map_err(EngineError::Io);
         if completion.resources_complete().await {
             let retired = {

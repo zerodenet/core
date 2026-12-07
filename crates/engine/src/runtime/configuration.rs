@@ -156,11 +156,13 @@ impl Engine {
             &plan,
             Some((&current.plan, &current.outbound_group_state)),
         );
+        let config = Arc::new(config);
+        let resource_config = endpoint_intents.resource_config_for(&config);
         Ok(Arc::new(super::EngineRuntimeSnapshot {
             config_revision: Arc::new(std::sync::atomic::AtomicU64::new(current.config_revision())),
             publication: super::ConfigurationPublication::pending(),
-            config: Arc::new(config),
-            resource_config: None,
+            config,
+            resource_config,
             endpoint_intents,
             plan,
             router: routing.router,
@@ -348,6 +350,7 @@ impl Engine {
             .store(revision, std::sync::atomic::Ordering::Release);
         self.stats.reconcile_outbounds(&self.config());
         self.traffic.reconcile(&self.config(), revision);
+        self.notify_packet_route_policy_changed();
         self.event_log.push_config_changed(revision);
         revision
     }
@@ -377,6 +380,7 @@ impl Engine {
         });
         self.stats.reconcile_outbounds(&self.config());
         self.traffic.reconcile(&self.config(), revision);
+        self.notify_packet_route_policy_changed();
         self.event_log.push_config_changed(revision);
         revision
     }

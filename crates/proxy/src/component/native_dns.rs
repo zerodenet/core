@@ -146,7 +146,12 @@ fn prepare_purpose(
                     ))
                 })?
                 .fake_ip_journal_path()
-                .map(std::path::Path::to_owned),
+                .map(std::path::Path::to_owned)
+                .or_else(|| {
+                    candidate
+                        .source_dir()
+                        .map(zero_dns::default_fake_ip_state_path)
+                }),
             None => candidate
                 .source_dir()
                 .map(zero_dns::default_fake_ip_state_path),

@@ -58,7 +58,7 @@ impl ProxyHandle {
                     .engine
                     .configuration_source()
                     .persist_ready_with_budget(
-                        &component_config,
+                        snapshot.config(),
                         &format!(
                             "{}:{}",
                             self.proxy.engine.core_instance_id(),
@@ -133,6 +133,7 @@ impl ProxyHandle {
         self.proxy.confirm_tun_packet_budget(&component_config)
             .map_err(|error| format!("configuration committed; System TUN completion remains owned: {error}; query current state"))?;
         self.proxy.publish_endpoint_facts(&snapshot);
+        self.proxy.engine.notify_packet_route_policy_changed();
         self.proxy.engine.configuration_source().finalize_committed()
             .map_err(|error| format!("configuration committed; source finalization failed: {error}; query current state"))
     }

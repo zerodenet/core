@@ -11,7 +11,7 @@ mod limits;
 mod query;
 mod signal;
 pub(crate) use query::{PacketQueryGuard, PacketQueryRows};
-use signal::Signal;
+use signal::{PolicyGeneration, Signal};
 use zero_api::*;
 const MAX_ROUTES: usize = 4_096;
 #[derive(Debug)]
@@ -19,6 +19,7 @@ pub(super) struct PacketRoutes {
     next: AtomicU64,
     limit: AtomicUsize,
     entries: Mutex<BTreeMap<String, Weak<Control>>>,
+    policy: PolicyGeneration,
 }
 #[derive(Debug)]
 struct Control {
@@ -72,6 +73,15 @@ impl Engine {
     /// admission also applies the configured limit on the same original map.
     pub fn packet_route_capacity(&self) -> std::num::NonZeroUsize {
         std::num::NonZeroUsize::new(MAX_ROUTES).expect("packet route capacity is nonzero")
+    }
+    pub fn packet_route_policy_generation(&self) -> u64 {
+        self.packet_routes.policy.current()
+    }
+    pub async fn wait_packet_route_policy_changed(&self, seen: &mut u64) {
+        self.packet_routes.policy.wait_changed(seen).await;
+    }
+    pub fn notify_packet_route_policy_changed(&self) {
+        self.packet_routes.policy.bump();
     }
     pub fn register_packet_route(
         &self,

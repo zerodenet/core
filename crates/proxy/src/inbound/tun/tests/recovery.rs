@@ -22,7 +22,9 @@ async fn manual_recovery_requires_a_running_route_runtime() {
 async fn manual_recovery_waits_for_the_audit_and_returns_its_failure() {
     for outcome in [
         Ok(()),
-        Err("physical default route is still unavailable".to_owned()),
+        Err(std::io::Error::other(
+            "physical default route is still unavailable",
+        )),
     ] {
         let proxy = proxy();
         let (requests, mut receiver) = tokio::sync::mpsc::channel(1);
@@ -42,7 +44,7 @@ async fn manual_recovery_waits_for_the_audit_and_returns_its_failure() {
             result = &mut recovery => panic!("returned before route audit: {result:?}"),
             request = receiver.recv() => request.unwrap(),
         };
-        let expected = outcome.clone();
+        let expected = outcome.as_ref().map(|_| ()).map_err(|e| e.to_string());
         acknowledgement.send(outcome).unwrap();
         let result = recovery.await;
         match expected {
@@ -392,4 +394,84 @@ async fn stopped_tun_with_unconfirmed_cleanup_reports_consistent_status_and_reap
     );
     assert!(proxy.tun_control.lock().unwrap().is_none());
     assert!(proxy.tun_last_error.lock().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn recover_tun_preserves_permission_denied_error_kind_for_api_mapping() {
+    use zero_api::{ApiErrorCode, CommandRequest, CommandService, TunRecoverCommand};
+    let proxy = proxy();
+    let handle = crate::ProxyHandle::new(
+        zero_engine::EngineHandle::new(proxy.engine().clone()),
+        proxy.clone(),
+    );
+    let (requests, mut receiver) = tokio::sync::mpsc::channel(1);
+    let (shutdown, _) = tokio::sync::watch::channel(false);
+    let (_done, done) = tokio::sync::oneshot::channel();
+    *proxy.tun_control.lock().unwrap() = Some(TunControl {
+        id: 91,
+        shutdown,
+        completion: super::super::completion::TunCompletion::new(done, None),
+        #[cfg(feature = "raw-ip-runtime")]
+        budget_recovery: None,
+        route_recovery: Some(requests),
+    });
+    let task = tokio::spawn(async move {
+        handle
+            .execute_acknowledged(CommandRequest::TunRecover(TunRecoverCommand {}))
+            .await
+    });
+    let reply = receiver.recv().await.unwrap();
+    reply
+        .send(Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "route table update requires elevation",
+        )))
+        .unwrap();
+    let err = task
+        .await
+        .unwrap()
+        .expect_err("permission denied must fail");
+    assert_eq!(err.code, ApiErrorCode::InsufficientOsPrivilege);
+}
+
+#[cfg(feature = "udp-runtime")]
+#[tokio::test]
+async fn non_strict_start_tun_rejects_dns_hijack_without_dns_and_leaves_clean_state() {
+    let proxy = proxy();
+    let err = proxy
+        .start_tun(
+            super::super::TunInterfaceOptions {
+                name: Some("zero-nonstrict-nodns"),
+                addr: "10.66.0.1/24",
+                mask: "255.255.255.0",
+                secondary_addr: None,
+            },
+            1500,
+            "tun-test",
+            super::super::TunRuntimeOptions {
+                auto_route: false,
+                include_cidrs: Vec::new(),
+                exclude_cidrs: Vec::new(),
+                dual_stack: false,
+                strict_route: false,
+                dns_hijack: true,
+            },
+        )
+        .await
+        .expect_err("dns_hijack without configured DNS must fail even when strict_route=false");
+    assert!(
+        err.to_string()
+            .contains("TUN DNS hijack requires a configured DNS server"),
+        "{err}"
+    );
+    assert!(proxy.tun_control.lock().unwrap().is_none());
+    assert!(proxy.tun_info.lock().unwrap().is_none());
+    // Outbound egress must remain connectable (no stale tunnel_addresses published).
+    let peer = "192.0.2.1:443".parse().unwrap();
+    assert!(!proxy.egress_interface.select_for_peer(peer).tun_active());
+    proxy
+        .egress_interface
+        .select_for_peer(peer)
+        .ensure_connectable()
+        .unwrap();
 }

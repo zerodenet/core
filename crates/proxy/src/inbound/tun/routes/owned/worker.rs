@@ -26,6 +26,7 @@ pub(super) fn run(original: PacketMetadataArc<Shared>) -> Result<(), ChannelErro
         .unwrap_or_else(|error| error.into_inner())
         .diagnostics();
     let mut fault = None;
+    let mut last_exclusions: Option<Vec<IpAddr>> = None;
     let operation = unwind::attempt(|| -> Result<(), ChannelError> {
         #[cfg(target_os = "macos")]
         if original
@@ -55,11 +56,19 @@ pub(super) fn run(original: PacketMetadataArc<Shared>) -> Result<(), ChannelErro
                         (native.spec.dns_hijack, native.spec.strict_route)
                     };
                     let result = prepare(&config, hijack, &original).or_else(|source| {
-                    if strict { Err(source) } else {
-                        tracing::warn!(%source,"TUN DNS interception disabled after preparation failure");
-                        Ok(crate::inbound::tun::PreparedTunNetwork {dns_hijack:false,route_exclusions:vec![]})
+                        if strict || hijack {
+                            Err(source)
+                        } else {
+                            tracing::warn!(%source,"TUN DNS route discovery failed without strict_route; continuing with explicit DNS exclusions");
+                            Ok(crate::inbound::tun::PreparedTunNetwork {
+                                dns_hijack: false,
+                                route_exclusions: fallback_explicit_exclusions(&config, &original),
+                            })
+                        }
+                    });
+                    if let Ok(prepared) = &result {
+                        last_exclusions = Some(prepared.route_exclusions.clone());
                     }
-                });
                     if let Err(source) = &result {
                         fault.get_or_insert_with(|| source.clone());
                         diagnostics.record_operation(source.clone());
@@ -109,28 +118,30 @@ pub(super) fn run(original: PacketMetadataArc<Shared>) -> Result<(), ChannelErro
                     let _ = completed.send(result);
                 }
                 Job::Reconcile(config, completed) => {
-                    let (hijack, strict) = {
-                        let native = original
-                            .native
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner());
-                        (native.spec.dns_hijack, native.spec.strict_route)
-                    };
+                    let hijack = original
+                        .native
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .spec
+                        .dns_hijack;
                     let (exclusions, prepare_error) = match prepare(&config, hijack, &original) {
-                        Ok(prepared) => (prepared.route_exclusions, None),
-                        Err(source) if strict => {
-                            let _ = completed.send(Err(source));
-                            continue;
+                        Ok(prepared) => {
+                            last_exclusions = Some(prepared.route_exclusions.clone());
+                            (prepared.route_exclusions, None)
                         }
                         Err(source) => {
                             tracing::warn!(
                                 %source,
-                                "TUN DNS discovery failed during route reconciliation; continuing with explicit DNS exclusions"
+                                "TUN DNS discovery failed during route reconciliation; retaining known-good DNS exclusions while continuing route reconciliation"
                             );
-                            (
-                                fallback_explicit_exclusions(&config, &original),
-                                Some(source.to_string()),
-                            )
+                            let mut retained = fallback_explicit_exclusions(&config, &original);
+                            if let Some(previous) = &last_exclusions {
+                                retained.extend(previous.iter().copied());
+                                if filter_tun_exclusions(&mut retained, &original).is_err() {
+                                    retained = fallback_explicit_exclusions(&config, &original);
+                                }
+                            }
+                            (retained, Some(source.to_string()))
                         }
                     };
                     let notifications = route_memory.notifications();
@@ -208,19 +219,30 @@ fn prepare(
     hijack: bool,
     original: &Shared,
 ) -> Result<crate::inbound::tun::PreparedTunNetwork, SourceError> {
-    let (dns_hijack, mut route_exclusions) =
-        crate::inbound::tun::config::prepare_dns_routes(config, hijack, true, || {
+    let discover = || -> io::Result<Vec<IpAddr>> {
+        let mut servers = {
             #[cfg(target_os = "macos")]
             {
-                original.metadata.macos_system_dns_servers()
+                original.metadata.macos_system_dns_servers()?
             }
             #[cfg(not(target_os = "macos"))]
             {
-                let _ = original;
-                zero_platform_tokio::system_dns_servers()
+                zero_platform_tokio::system_dns_servers()?
             }
-        })
-        .map_err(Arc::new)?;
+        };
+        filter_tun_exclusions(&mut servers, original)
+            .map_err(|source| io::Error::new(source.kind(), source.to_string()))?;
+        if servers.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "system DNS discovery yielded only TUN-local or non-routable addresses; configure an explicit UDP, DoH, DoT, or DoQ backend to prevent a TUN DNS loop",
+            ));
+        }
+        Ok(servers)
+    };
+    let (dns_hijack, mut route_exclusions) =
+        crate::inbound::tun::config::prepare_dns_routes(config, hijack, true, discover)
+            .map_err(Arc::new)?;
     filter_tun_exclusions(&mut route_exclusions, original)?;
     Ok(crate::inbound::tun::PreparedTunNetwork {
         dns_hijack,

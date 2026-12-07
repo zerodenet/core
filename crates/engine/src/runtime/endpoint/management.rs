@@ -103,9 +103,16 @@ impl Engine {
                 .iter_mut()
                 .find(|endpoint| endpoint.endpoint_id() == id)
                 .expect("canonical endpoint binding");
+            let mut persisted_overlay = entry.overlay.clone();
             match change {
-                EndpointChange::Enabled(enabled) => endpoint.enabled = enabled,
-                EndpointChange::Directions(directions) => endpoint.directions = directions,
+                EndpointChange::Enabled(enabled) => {
+                    endpoint.enabled = enabled;
+                    persisted_overlay.enabled = None;
+                }
+                EndpointChange::Directions(directions) => {
+                    endpoint.directions = directions;
+                    persisted_overlay.directions = None;
+                }
                 _ => {
                     return Err(ApiError::new(
                         ApiErrorCode::InvalidArgument,
@@ -114,7 +121,19 @@ impl Engine {
                 }
             }
             intents = EndpointIntents::for_config(&candidate, Some(&intents))?;
-            intents.replace_override(id, Override::default(), false)?;
+            let binding = &intents.entries[id].binding;
+            persisted_overlay.normalize(binding);
+            if intents.entries[id].overlay != persisted_overlay {
+                if intents.entries[id].revision == entry.revision {
+                    intents.replace_override(id, persisted_overlay, false)?;
+                } else {
+                    intents
+                        .entries
+                        .get_mut(id)
+                        .expect("validated endpoint")
+                        .overlay = persisted_overlay;
+                }
+            }
             config = Arc::new(candidate);
         } else {
             let mut overlay = entry.overlay.clone();
@@ -124,6 +143,7 @@ impl Engine {
                 EndpointChange::ClearOverrides => overlay = Override::default(),
                 EndpointChange::Restart => {}
             }
+            overlay.normalize(&entry.binding);
             intents.replace_override(id, overlay, matches!(change, EndpointChange::Restart))?;
         }
         if Arc::ptr_eq(&config, &current.config)
@@ -131,16 +151,14 @@ impl Engine {
         {
             return Ok(current.clone());
         }
+        let intents = Arc::new(intents);
+        let resource_config = intents.resource_config_for(&config);
         Ok(Arc::new(EngineRuntimeSnapshot {
             config_revision: Arc::new(std::sync::atomic::AtomicU64::new(current.config_revision())),
             publication: super::super::ConfigurationPublication::pending(),
-            resource_config: if persist {
-                None
-            } else {
-                current.resource_config.clone()
-            },
+            resource_config,
             config,
-            endpoint_intents: Arc::new(intents),
+            endpoint_intents: intents,
             plan: current.plan.clone(),
             dns_dispatch: current.dns_dispatch.clone(),
             router: current.router.clone(),

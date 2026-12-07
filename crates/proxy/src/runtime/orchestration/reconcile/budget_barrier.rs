@@ -731,6 +731,7 @@ impl OrchestrationState {
                     "; active Source cold recovery remains unconfirmed: {error}"
                 ));
             }
+            self.publish_endpoint_facts(proxy);
             self.publish_rejected_endpoints(proxy, rejected, &message);
             proxy.complete_reload(rejected, Err(message));
         })

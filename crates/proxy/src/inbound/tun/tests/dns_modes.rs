@@ -103,3 +103,69 @@ fn publishing_host_capture_never_turns_our_dns_peer_into_a_physical_exclusion() 
         }
     }
 }
+
+#[test]
+fn prepare_dns_routes_rejects_system_dns_with_dns_hijack_when_auto_route_disabled() {
+    let cfg = RuntimeConfig::parse(
+        r#"{
+            "runtime": {
+                "dns": {
+                    "servers": { "sys": { "type": "system" } },
+                    "default_server": "sys"
+                }
+            },
+            "route": { "rules": [], "final": { "type": "direct" } }
+        }"#,
+    )
+    .unwrap();
+    let err = prepare_dns_routes(&cfg, true, false, || unreachable!("no auto_route"))
+        .expect_err("system DNS + dns_hijack without auto_route must fail closed");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    assert!(
+        err.to_string().contains("requires `auto_route: true`"),
+        "{err}"
+    );
+}
+
+#[cfg(all(feature = "udp-runtime", feature = "dns"))]
+#[tokio::test]
+async fn tun_start_command_rejects_system_dns_without_auto_route_with_invalid_argument() {
+    use zero_api::{ApiErrorCode, CommandRequest, CommandService, TunStartCommand};
+    let cfg = RuntimeConfig::parse(
+        r#"{
+            "runtime": {
+                "dns": {
+                    "servers": { "sys": { "type": "system" } },
+                    "default_server": "sys"
+                }
+            },
+            "route": { "rules": [], "final": { "type": "direct" } }
+        }"#,
+    )
+    .unwrap();
+    let proxy = crate::Proxy::new(cfg).unwrap();
+    let handle = crate::ProxyHandle::new(
+        zero_engine::EngineHandle::new(proxy.engine().clone()),
+        proxy.clone(),
+    );
+    let start: TunStartCommand = serde_json::from_value(serde_json::json!({
+        "addr": "10.66.0.1/24",
+        "mask": "255.255.255.0",
+        "tag": "tun-loop-check",
+        "auto_route": false,
+        "strict_route": false,
+        "dns_hijack": true
+    }))
+    .unwrap();
+    let err = handle
+        .execute_acknowledged(CommandRequest::TunStart(start))
+        .await
+        .expect_err("unsafe system DNS + dns_hijack + auto_route=false must be rejected");
+    assert_eq!(err.code, ApiErrorCode::InvalidArgument);
+    assert!(
+        err.message.contains("requires `auto_route: true`"),
+        "{}",
+        err.message
+    );
+    assert!(proxy.tun_control.lock().unwrap().is_none());
+}

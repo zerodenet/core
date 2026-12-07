@@ -128,9 +128,14 @@ impl ProxyHandle {
             return Err(ApiError::new(ApiErrorCode::Unsupported,
                 "live outbound direction contraction requires packet-path cancellation; disable the endpoint before changing directions"));
         }
+        let next_allowed = if next.enabled {
+            next.allowed
+        } else {
+            EndpointDirections::default()
+        };
         let revoked = EndpointDirections {
-            inbound: old.enabled && old.allowed.inbound && !next.allowed.inbound,
-            outbound: old.enabled && old.allowed.outbound && !next.allowed.outbound,
+            inbound: old.enabled && old.allowed.inbound && !next_allowed.inbound,
+            outbound: old.enabled && old.allowed.outbound && !next_allowed.outbound,
         };
         if let Some(reconciler) = &self.config_reconciler {
             reconciler
@@ -192,7 +197,7 @@ impl ProxyHandle {
                             .engine
                             .configuration_source()
                             .persist_ready_with_budget(
-                                &component_config,
+                                candidate.config(),
                                 &format!(
                                     "{}:endpoint:{}",
                                     self.proxy.engine.core_instance_id(),
@@ -231,9 +236,11 @@ impl ProxyHandle {
             self.proxy.protocols.finish_device_publication(&component_config).await
                 .map_err(|error| ApiError::new(ApiErrorCode::Internal, format!("endpoint committed; device completion remains owned: {error}")))?;
             self.proxy.publish_endpoint_facts(&candidate);
+            self.proxy.engine.notify_packet_route_policy_changed();
             // Revocation is irreversible. Failed application readiness or
             // source persistence must leave the old business sessions intact.
             if revoked.inbound || revoked.outbound {
+                self.proxy.engine.cancel_endpoint_flows(&binding, revoked);
                 self.wait_endpoint_flows_ended(&binding, revoked).await?;
             }
             if let Some(reconciler) = &self.config_reconciler {

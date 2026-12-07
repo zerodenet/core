@@ -113,6 +113,14 @@ impl SystemRouteGuard {
     /// Re-resolve the physical interface, reconcile intent, and verify/repair
     /// actual OS routes without replacing the TUN device.
     pub fn reconcile(&mut self, excluded: &[IpAddr]) -> io::Result<bool> {
+        let mut tun_index_changed = false;
+        if let Ok(live_index) = interface_by_name(&self.journal.tun_name) {
+            if live_index != 0 && live_index != self.tun_index {
+                self.tun_index = live_index;
+                self.journal.tun_index = live_index;
+                tun_index_changed = true;
+            }
+        }
         let selected = select_physical_egress(self.ipv6, self.tun_index)?;
         let desired_exclusions =
             family_exclusions_for_egress(excluded, self.ipv6, &selected.family);
@@ -120,7 +128,7 @@ impl SystemRouteGuard {
         let changed =
             reconcile_route_state(self, selected.carrier, selected.gateway, desired_exclusions)?;
         self.family_egress = selected.family;
-        Ok(changed || family_changed)
+        Ok(changed || family_changed || tun_index_changed)
     }
 
     pub fn close(mut self) -> io::Result<()> {

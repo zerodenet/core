@@ -21,6 +21,7 @@ use windows_sys::Win32::Networking::WinSock::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct InterfaceState {
+    pub(super) interface_index: u32,
     pub(super) connected: bool,
     pub(super) metric: u32,
     pub(super) nl_mtu: u32,
@@ -280,6 +281,7 @@ fn seed_topology_cache(cache: &mut TopologyCache) {
             cache.interfaces.insert(
                 key,
                 InterfaceState {
+                    interface_index: row.InterfaceIndex,
                     connected: row.Connected,
                     metric: row.Metric,
                     nl_mtu: row.NlMtu,
@@ -446,6 +448,7 @@ unsafe extern "system" fn interface_changed(
         entry.InterfaceLuid = row.InterfaceLuid;
         entry.InterfaceIndex = row.InterfaceIndex;
         (GetIpInterfaceEntry(&mut entry) == 0).then_some(InterfaceState {
+            interface_index: entry.InterfaceIndex,
             connected: entry.Connected,
             metric: entry.Metric,
             nl_mtu: entry.NlMtu,

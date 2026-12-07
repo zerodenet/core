@@ -198,3 +198,133 @@ async fn ordinary_default_journal_is_cold_bounded_and_replaced_only_after_origin
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn cold_start_without_dns_then_reload_to_fake_ip_persists_across_toggles_and_restart() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let directory = tempfile::tempdir().unwrap();
+        let path = zero_dns::default_fake_ip_state_path(directory.path());
+        let no_dns = RuntimeConfig::parse(r#"{"route":{"final":{"type":"direct"}}}"#).unwrap();
+        assert!(no_dns.source_dir().is_none());
+        let fake_ip = config(directory.path(), 8192);
+        let real_dns = RuntimeConfig::parse_with_source_dir(
+            &serde_json::json!({
+                "runtime":{"file_read_max_bytes":8192,"dns":{
+                    "servers":{"system":{"type":"system"}},"default_server":"system",
+                    "answer":{"type":"real"}
+                }},
+                "route":{"final":{"type":"direct"}}
+            })
+            .to_string(),
+            Some(directory.path().to_owned()),
+        )
+        .unwrap();
+
+        // 1. Cold start without DNS or source_dir -> reload to Fake-IP with source_dir.
+        let proxy = Proxy::new(no_dns.clone()).unwrap();
+        assert!(proxy.resolver.fake_ip_journal_path().is_none());
+        let running = proxy.spawn();
+        let handle = handle(&proxy);
+        handle
+            .apply_runtime_config_and_wait(no_dns, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(proxy.resolver.fake_ip_journal_path().is_none());
+
+        handle
+            .apply_runtime_config_and_wait(fake_ip.clone(), Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(proxy.resolver.fake_ip_journal_path(), Some(path.as_path()));
+        let assigned = proxy
+            .resolver
+            .resolve("reload-persist.example")
+            .await
+            .unwrap();
+        assert_eq!(assigned.len(), 1);
+        assert_eq!(
+            proxy.resolver.lookup_fake_ip(&assigned[0]).await.as_deref(),
+            Some("reload-persist.example")
+        );
+        assert!(path.exists(), "journal must be persisted to disk");
+
+        // 2. Fake-IP -> Real DNS -> Fake-IP preserves mapping without leaking retired donor.
+        handle
+            .apply_runtime_config_and_wait(real_dns, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(!proxy.resolver.fake_ip_enabled());
+        let plan = proxy.tcp_runtime_services().components.clone().unwrap();
+        for instance in proxy.resolver.native_donor_instances().unwrap() {
+            let slot = plan
+                .component(instance.component)
+                .expect("donor must exist in current plan");
+            assert_eq!(slot.instance_id(), instance);
+        }
+        handle
+            .apply_runtime_config_and_wait(fake_ip.clone(), Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(
+            proxy
+                .resolver
+                .resolve("reload-persist.example")
+                .await
+                .unwrap(),
+            assigned
+        );
+        assert_eq!(
+            proxy.resolver.lookup_fake_ip(&assigned[0]).await.as_deref(),
+            Some("reload-persist.example")
+        );
+        running.shutdown().await.unwrap();
+
+        // 3. Simulate ungraceful crash with an incomplete trailing JSON line on disk.
+        {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            file.write_all(br#"{"record":"upsert","domain":"partial.crash"#)
+                .unwrap();
+        }
+
+        // 4. Fresh process instance with same source_dir recovers exact mapping.
+        let restarted = Proxy::new(
+            RuntimeConfig::parse_with_source_dir(
+                r#"{"route":{"final":{"type":"direct"}}}"#,
+                Some(directory.path().to_owned()),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let restarted_running = restarted.spawn();
+        self::handle(&restarted)
+            .apply_runtime_config_and_wait(fake_ip, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(
+            restarted
+                .resolver
+                .resolve("reload-persist.example")
+                .await
+                .unwrap(),
+            assigned
+        );
+        assert_eq!(
+            restarted
+                .resolver
+                .lookup_fake_ip(&assigned[0])
+                .await
+                .as_deref(),
+            Some("reload-persist.example")
+        );
+        restarted_running.shutdown().await.unwrap();
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(path.with_extension("lock")).unwrap();
+    })
+    .await
+    .unwrap();
+}

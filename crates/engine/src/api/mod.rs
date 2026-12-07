@@ -276,6 +276,15 @@ fn execute_engine_command(
                     "closed": true,
                 })),
             }),
+            Err(EngineError::Io(ref io_err)) if io_err.kind() == std::io::ErrorKind::NotFound => {
+                Err(ApiError {
+                    code: ApiErrorCode::NotFound,
+                    message: io_err.to_string(),
+                    field_path: Some("flow_id".to_owned()),
+                    cause: Some(io_err.to_string()),
+                    details: Vec::new(),
+                })
+            }
             Err(error) => Err(engine_error_to_api(error)),
         },
         CommandRequest::PolicyProbe(command) => {
@@ -407,12 +416,20 @@ fn apply_runtime_config_command(
     })
 }
 
+fn effective_source_dir(engine: &Engine) -> Option<std::path::PathBuf> {
+    engine.config().source_dir.clone().or_else(|| {
+        engine
+            .config_path()
+            .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
+    })
+}
+
 fn parse_config_apply(
     engine: &Engine,
     command: ConfigApplyCommand,
 ) -> zero_api::ApiResult<RuntimeConfig> {
     let raw = serde_json::to_string(&command.config).map_err(to_internal_error)?;
-    RuntimeConfig::parse_with_source_dir(&raw, engine.config().source_dir.clone())
+    RuntimeConfig::parse_with_source_dir(&raw, effective_source_dir(engine))
         .map_err(config_error_to_api)
 }
 
@@ -431,7 +448,7 @@ impl Engine {
         &self,
         raw: &str,
     ) -> zero_api::ApiResult<CommandResponse> {
-        let config = RuntimeConfig::parse_with_source_dir(raw, self.config().source_dir.clone())
+        let config = RuntimeConfig::parse_with_source_dir(raw, effective_source_dir(self))
             .map_err(config_error_to_api)?;
         zero_runtime::configuration::PreparedRouting::prepare_owned(
             &config,
@@ -585,7 +602,7 @@ fn to_internal_error(error: serde_json::Error) -> ApiError {
     }
 }
 
-fn config_error_to_api(error: zero_config::ConfigError) -> ApiError {
+pub fn config_error_to_api(error: zero_config::ConfigError) -> ApiError {
     use zero_config::ConfigError;
     // Map each ConfigError variant to a structured, field-level diagnostic
     // so GUIs can highlight the offending config field. The variant's
@@ -619,21 +636,48 @@ fn config_error_to_api(error: zero_config::ConfigError) -> ApiError {
         }
         ConfigError::ReadConfig { path, .. } => detail(Some("config"), format!("failed to read config `{path}`")),
         ConfigError::ReadRuleSet { path, .. } => detail(Some("rule_sets"), format!("failed to read rule set `{path}`")),
-        // The `Invalid*` string variants already embed a scope prefix like
-        // `inbounds[0] \`tag\`: ...`; use the prefix (up to the first space
-        // or backtick) as the field-path hint.
-        ConfigError::InvalidRuleCondition(msg)
-        | ConfigError::InvalidInbound(msg)
-        | ConfigError::InvalidOutbound(msg)
-        | ConfigError::InvalidRuleSet(msg)
-        | ConfigError::InvalidRouteAction(msg)
-        | ConfigError::InvalidOutboundGroup(msg)
-        | ConfigError::InvalidRuntime(msg)
-        | ConfigError::InvalidApi(msg)
-        | ConfigError::InvalidMode(msg)
-        | ConfigError::InvalidDns(msg) => {
-            let field = invalid_config_field_path(msg);
-            detail(field.as_deref(), msg.clone())
+        ConfigError::InvalidRuleCondition(msg) | ConfigError::InvalidRouteAction(msg) => {
+            let field = invalid_config_field_path(msg).unwrap_or_else(|| "route".to_owned());
+            detail(Some(&field), msg.clone())
+        }
+        ConfigError::InvalidInbound(msg) => {
+            let field = invalid_config_field_path(msg).unwrap_or_else(|| "inbounds".to_owned());
+            detail(Some(&field), msg.clone())
+        }
+        ConfigError::InvalidOutbound(msg) => {
+            let field = invalid_config_field_path(msg).unwrap_or_else(|| "outbounds".to_owned());
+            detail(Some(&field), msg.clone())
+        }
+        ConfigError::InvalidRuleSet(msg) => {
+            let fallback = if msg.to_ascii_lowercase().contains("geoip") {
+                "route.geoip_database"
+            } else {
+                "rule_sets"
+            };
+            let field = invalid_config_field_path(msg).unwrap_or_else(|| fallback.to_owned());
+            detail(Some(&field), msg.clone())
+        }
+        ConfigError::InvalidOutboundGroup(msg) => {
+            let field =
+                invalid_config_field_path(msg).unwrap_or_else(|| "outbound_groups".to_owned());
+            detail(Some(&field), msg.clone())
+        }
+        ConfigError::InvalidRuntime(msg) => {
+            let field = invalid_config_field_path(msg).unwrap_or_else(|| "runtime".to_owned());
+            detail(Some(&field), msg.clone())
+        }
+        ConfigError::InvalidApi(msg) => {
+            let field = invalid_config_field_path(msg).unwrap_or_else(|| "api".to_owned());
+            detail(Some(&field), msg.clone())
+        }
+        ConfigError::InvalidMode(msg) => {
+            let field = invalid_config_field_path(msg).unwrap_or_else(|| "mode".to_owned());
+            detail(Some(&field), msg.clone())
+        }
+        ConfigError::InvalidDns(msg) => {
+            let field =
+                invalid_config_field_path(msg).unwrap_or_else(|| "runtime.dns".to_owned());
+            detail(Some(&field), msg.clone())
         }
     };
     let mut api = ApiError {
@@ -662,14 +706,19 @@ fn config_error_to_api(error: zero_config::ConfigError) -> ApiError {
 fn invalid_config_field_path(message: &str) -> Option<String> {
     if let Some((prefix, _)) = message.split_once(':') {
         let token = prefix.split_whitespace().next()?.trim_matches('`');
-        if !token.is_empty() {
+        if !token.is_empty()
+            && !matches!(
+                token.to_ascii_lowercase().as_str(),
+                "failed" | "invalid" | "cannot" | "missing" | "rule" | "unsupported"
+            )
+        {
             return Some(token.to_owned());
         }
     }
     let mut parts = message.split('`');
     parts.next()?; // text before the first backtick
     let inner = parts.next()?.trim();
-    if inner.is_empty() || inner.contains(' ') {
+    if inner.is_empty() || inner.contains(' ') || !(inner.contains('.') || inner.contains('[')) {
         None
     } else {
         Some(inner.to_owned())
@@ -709,10 +758,20 @@ fn engine_error_to_api(error: EngineError) -> ApiError {
                 details: Vec::new(),
             }
         }
+        EngineError::InvalidPlan { message } => {
+            let field_path = infer_subsystem_field_path(&message);
+            ApiError {
+                code: ApiErrorCode::InvalidArgument,
+                message: message.clone(),
+                field_path: field_path.clone(),
+                cause: Some(message),
+                details: Vec::new(),
+            }
+        }
         EngineError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::NotFound => ApiError {
             code: ApiErrorCode::NotFound,
             message: io_err.to_string(),
-            field_path: Some("flow_id".to_owned()),
+            field_path: None,
             cause: Some(error.to_string()),
             details: Vec::new(),
         },
@@ -730,6 +789,25 @@ fn engine_error_to_api(error: EngineError) -> ApiError {
             cause: Some(error.to_string()),
             details: Vec::new(),
         },
+    }
+}
+
+fn infer_subsystem_field_path(message: &str) -> Option<String> {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("endpoint") {
+        Some("endpoints".to_owned())
+    } else if lower.contains("dns") || lower.contains("fake-ip") || lower.contains("fake_ip") {
+        Some("runtime.dns".to_owned())
+    } else if lower.contains("geoip") {
+        Some("route.geoip_database".to_owned())
+    } else if lower.contains("rule set") || lower.contains("rule_set") {
+        Some("rule_sets".to_owned())
+    } else if lower.contains("route") {
+        Some("route".to_owned())
+    } else if lower.contains("runtime.") || lower.contains("quota") {
+        Some("runtime".to_owned())
+    } else {
+        None
     }
 }
 

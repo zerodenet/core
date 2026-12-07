@@ -80,3 +80,65 @@ fn details_serialize_when_present() {
     let json = serde_json::to_value(&plain).expect("serialize");
     assert!(json.get("details").is_none());
 }
+
+#[test]
+fn parse_config_apply_preserves_source_dir_from_config_path_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("zero.json");
+    let mut initial =
+        RuntimeConfig::parse(r#"{"route":{"rules":[],"final":{"type":"direct"}}}"#).unwrap();
+    initial.source_dir = None;
+    let engine = Engine::new_with_config_path(initial, &path).unwrap();
+    let parsed = parse_config_apply(
+        &engine,
+        ConfigApplyCommand {
+            config: serde_json::json!({
+                "runtime": {
+                    "dns": {
+                        "servers": { "sys": { "type": "system" } },
+                        "default_server": "sys",
+                        "answer": { "type": "fake_ip" }
+                    }
+                },
+                "route": { "rules": [], "final": { "type": "direct" } }
+            }),
+        },
+    )
+    .unwrap();
+    assert_eq!(parsed.source_dir(), Some(dir.path()));
+}
+
+#[test]
+fn error_diagnostics_preserve_subsystem_field_paths_and_avoid_false_flow_id() {
+    let geoip = config_error_to_api(ConfigError::InvalidRuleSet(
+        "failed to read geoip database at /missing.mmdb: not found".to_owned(),
+    ));
+    assert_eq!(geoip.code, ApiErrorCode::InvalidArgument);
+    assert_eq!(
+        geoip.details[0].field_path.as_deref(),
+        Some("route.geoip_database")
+    );
+
+    let rule_set = config_error_to_api(ConfigError::InvalidRuleSet(
+        "rule set `ads` cannot be compiled: bad syntax".to_owned(),
+    ));
+    assert_eq!(rule_set.details[0].field_path.as_deref(), Some("rule_sets"));
+
+    let dns = config_error_to_api(ConfigError::InvalidDns(
+        "invalid DNS upstream configuration".to_owned(),
+    ));
+    assert_eq!(dns.details[0].field_path.as_deref(), Some("runtime.dns"));
+
+    let plan = engine_error_to_api(EngineError::InvalidPlan {
+        message: "endpoint `endpoint:a` reload conflict".to_owned(),
+    });
+    assert_eq!(plan.code, ApiErrorCode::InvalidArgument);
+    assert_eq!(plan.field_path.as_deref(), Some("endpoints"));
+
+    let not_found_io = engine_error_to_api(EngineError::Io(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "missing config file",
+    )));
+    assert_eq!(not_found_io.code, ApiErrorCode::NotFound);
+    assert_eq!(not_found_io.field_path, None);
+}

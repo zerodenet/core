@@ -295,3 +295,187 @@ async fn source_file_control_persists_canonical_config_and_clears_runtime_overri
     assert!(!endpoint(&handle, "a").enabled);
     running.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn reload_explicit_endpoint_change_supersedes_runtime_override_and_preserves_orthogonal_source_file_writes(
+) {
+    let (a, b) = (free_udp_port(), free_udp_port());
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.json");
+    let initial = config(a, b);
+    std::fs::write(&path, serde_json::to_vec(&initial).unwrap()).unwrap();
+    let proxy =
+        Proxy::from_engine(Engine::new_with_config_path(initial.clone(), &path).unwrap()).unwrap();
+    let handle = handle(&proxy);
+    let running = spawn_engine(proxy.clone());
+    ready(&handle).await;
+
+    // 1. Apply RuntimeOnly override: disable `a`, then reload with explicit config `enabled: false`.
+    //    State source must converge cleanly back to `Config`.
+    handle
+        .execute_acknowledged(set_state("a", false))
+        .await
+        .unwrap();
+    assert_eq!(
+        endpoint(&handle, "a").state_source,
+        EndpointStateSource::RuntimeOverride
+    );
+    let mut disabled_cfg = initial.clone();
+    disabled_cfg.endpoints[0].enabled = false;
+    handle
+        .apply_runtime_config_and_wait(disabled_cfg.clone(), Duration::from_secs(5))
+        .await
+        .unwrap();
+    let converged = endpoint(&handle, "a");
+    assert!(!converged.enabled);
+    assert_eq!(converged.state_source, EndpointStateSource::Config);
+
+    // 2. RuntimeOnly enable `a`, then reload with explicit config change `enabled: true` vs `false`:
+    //    when config explicitly flips `enabled`, the new config takes precedence.
+    handle
+        .execute_acknowledged(set_state("a", true))
+        .await
+        .unwrap();
+    assert!(endpoint(&handle, "a").enabled);
+    assert_eq!(
+        endpoint(&handle, "a").state_source,
+        EndpointStateSource::RuntimeOverride
+    );
+    // Toggle RuntimeOnly back to config value (`false`) -> normalizes back to Config!
+    handle
+        .execute_acknowledged(set_state("a", false))
+        .await
+        .unwrap();
+    assert!(!endpoint(&handle, "a").enabled);
+    assert_eq!(
+        endpoint(&handle, "a").state_source,
+        EndpointStateSource::Config
+    );
+
+    // 3. Re-enable in config, set RuntimeOnly directions = inbound_only, then persist `enabled: false`
+    //    to SourceFile: orthogonal RuntimeOnly directions override must survive.
+    handle
+        .apply_runtime_config_and_wait(initial.clone(), Duration::from_secs(5))
+        .await
+        .unwrap();
+    handle
+        .execute_acknowledged(CommandRequest::EndpointSetDirections(
+            EndpointSetDirectionsCommand {
+                endpoint_id: "endpoint:a".into(),
+                directions: EndpointDirections {
+                    inbound: true,
+                    outbound: false,
+                },
+                persistence: EndpointPersistence::RuntimeOnly,
+                expected_intent_revision: None,
+                expected_core_instance_id: None,
+            },
+        ))
+        .await
+        .unwrap();
+    handle
+        .execute_acknowledged(CommandRequest::EndpointSetState(EndpointSetStateCommand {
+            endpoint_id: "endpoint:a".into(),
+            enabled: false,
+            persistence: EndpointPersistence::SourceFile,
+            expected_intent_revision: None,
+            expected_core_instance_id: None,
+        }))
+        .await
+        .unwrap();
+    let after_persist = endpoint(&handle, "a");
+    assert!(!after_persist.enabled);
+    assert!(after_persist.allowed.inbound && !after_persist.allowed.outbound);
+    assert_eq!(
+        after_persist.state_source,
+        EndpointStateSource::RuntimeOverride
+    );
+
+    // 4. Reload narrowing `supported_directions` (removing inbound listen) must supersede stale
+    //    RuntimeOnly inbound direction override cleanly instead of rejecting the reload.
+    let mut outbound_only = initial.clone();
+    outbound_only.inbounds.clear();
+    outbound_only.outbounds.clear();
+    outbound_only.endpoints[0].enabled = false;
+    outbound_only.endpoints[0].listen = None;
+    outbound_only.endpoints[0].directions = EndpointDirections::outbound_only();
+    handle
+        .apply_runtime_config_and_wait(outbound_only, Duration::from_secs(5))
+        .await
+        .expect("narrowing supported_directions must reconcile stale RuntimeOnly override");
+    let narrowed = endpoint(&handle, "a");
+    assert!(!narrowed.allowed.inbound && narrowed.allowed.outbound);
+    assert_eq!(narrowed.state_source, EndpointStateSource::Config);
+
+    running.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn disabling_endpoint_cancels_active_sessions_and_failed_reload_reports_subsystem() {
+    let (a, b) = (free_udp_port(), free_udp_port());
+    let initial = config(a, b);
+    let proxy = Proxy::new(initial.clone()).unwrap();
+    let handle = handle(&proxy);
+    let running = spawn_engine(proxy.clone());
+    ready(&handle).await;
+
+    // Register an active TCP session routed through endpoint `a`.
+    let mut session = zero_core::Session::new(
+        0,
+        zero_core::Address::Ipv4([198, 51, 100, 1]),
+        443,
+        zero_core::Network::Tcp,
+        zero_core::ProtocolType::new("wireguard"),
+    );
+    proxy
+        .engine()
+        .prepare_session(&mut session, "endpoint/a")
+        .unwrap();
+    session.outbound_tag = Some("a".into());
+    proxy.engine().set_session_outbound(&session);
+    let session_handle = proxy.engine().track_session(session.id);
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+    assert!(session_handle.register_cancellation(move || {
+        let _ = cancel_tx.send(());
+    }));
+
+    // Disabling endpoint `a` via RuntimeOnly must explicitly cancel its active session.
+    let disable = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.execute_acknowledged(set_state("a", false)).await }
+    });
+    tokio::time::timeout(Duration::from_secs(3), cancel_rx)
+        .await
+        .expect("disabling endpoint must cancel active sessions")
+        .unwrap();
+    drop(session_handle);
+    disable.await.unwrap().unwrap();
+
+    // Failed ConfigApplyRuntime with missing rule_set must preserve old state and report `rule_sets`.
+    let bad_doc = serde_json::json!({
+        "route": {
+            "rule_sets": [{
+                "tag": "missing-set",
+                "type": "file",
+                "path": "definitely-does-not-exist-rule-set.json",
+                "format": "domain_list"
+            }],
+            "rules": [{
+                "condition": { "type": "rule_set", "tag": "missing-set" },
+                "action": { "type": "direct" }
+            }],
+            "final": { "type": "direct" }
+        }
+    });
+    let err = handle
+        .execute_acknowledged(CommandRequest::ConfigApplyRuntime(
+            zero_api::ConfigApplyCommand { config: bad_doc },
+        ))
+        .await
+        .expect_err("missing rule_set must fail atomically");
+    assert_eq!(err.code, ApiErrorCode::InvalidArgument);
+    assert_eq!(err.field_path.as_deref(), Some("rule_sets"));
+    assert_eq!(endpoint(&handle, "b").state, EndpointRuntimeState::Running);
+
+    running.shutdown().await.unwrap();
+}

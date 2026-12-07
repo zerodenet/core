@@ -49,6 +49,7 @@ struct Shared {
 struct Observed {
     prepared: Option<Result<super::super::PreparedTunNetwork, SourceError>>,
     ready: Option<Result<Snapshot, SourceError>>,
+    latest: Option<Snapshot>,
     physically_closed: bool,
 }
 enum Job {
@@ -75,7 +76,7 @@ impl OwnedRoutes {
         &self,
         tasks: &TaskRegistrar,
         config: Arc<zero_config::RuntimeConfig>,
-        recovery: mpsc::Receiver<oneshot::Sender<Result<(), String>>>,
+        recovery: mpsc::Receiver<oneshot::Sender<io::Result<()>>>,
     ) -> Result<(), ChannelError> {
         if self.0.worker.get().is_some() || self.0.monitor.get().is_some() {
             return Err(error(
@@ -166,6 +167,14 @@ impl OwnedRoutes {
         deadline: tokio::time::Instant,
     ) -> Result<Snapshot, ChannelError> {
         self.wait(deadline, |observed| observed.ready.clone()).await
+    }
+    pub(in crate::inbound::tun) fn latest_snapshot(&self) -> Option<Snapshot> {
+        self.0
+            .observed
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .latest
+            .clone()
     }
     async fn wait<T>(
         &self,

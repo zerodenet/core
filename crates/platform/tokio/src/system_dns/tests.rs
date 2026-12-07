@@ -14,6 +14,9 @@ fn upstream_filter_rejects_local_and_non_routable_addresses() {
         "::",
         "::1",
         "fe80::1",
+        "fec0:0:0:ffff::1",
+        "fec0:0:0:ffff::2",
+        "fec0:0:0:ffff::3",
         "ff02::1",
     ] {
         assert!(!usable_upstream(address.parse().unwrap()));
