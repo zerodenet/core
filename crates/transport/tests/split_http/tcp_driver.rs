@@ -9,6 +9,24 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use zero_platform_tokio::controlled_carrier::CarrierOriginalTotals;
 
+#[test]
+fn nested_runtime_io_preserves_the_typed_retired_carrier_rejection() {
+    use zero_platform_tokio::contract::DeliveryState;
+
+    for delivery in [DeliveryState::NotSubmitted, DeliveryState::Unknown] {
+        let mut rejected = ChannelError::new(Stage::Prepare, Reason::StalePlan, Impact::Component);
+        rejected.delivery = delivery;
+        let io = io::Error::other(crate::RuntimeError::Io(io::Error::other(rejected)));
+        assert_eq!(
+            unsent_on_retired_carrier(&io),
+            delivery == DeliveryState::NotSubmitted
+        );
+    }
+    assert!(!unsent_on_retired_carrier(&io::Error::other(
+        "Prepare: StalePlan (Component, NotSubmitted)"
+    )));
+}
+
 struct ObservedTcp {
     socket: TcpStream,
     pending: tokio::sync::watch::Sender<bool>,

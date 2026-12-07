@@ -83,10 +83,12 @@ pub(super) async fn run(
             let state_ref = PacketMetadataArc::downgrade(&state);
             let io = ObservedIo::new(io, move |operation, error| {
                 if let Some(state) = state_ref.upgrade() {
-                    let unsent = operation != IoOperation::Read
+                    let unsent = operation == IoOperation::Shutdown
                         && state.runtime.stopped.is_cancelled()
-                        && unsent_write_on_retired_carrier(&error);
-                    state.unsent_h2_write.store(unsent, Ordering::Release);
+                        && unsent_on_retired_carrier(&error);
+                    state
+                        .retired_h2_shutdown_rejected
+                        .store(unsent, Ordering::Release);
                 }
                 error
             });
@@ -136,7 +138,7 @@ pub(super) async fn run(
     // rejection belongs to that return, since no frame was submitted.
     let returned = returning
         && !state.runtime.has_logical_work()
-        && state.unsent_h2_write.load(Ordering::Acquire)
+        && state.retired_h2_shutdown_rejected.load(Ordering::Acquire)
         && result.as_ref().is_err_and(|source| {
             source
                 .get_ref()
@@ -182,7 +184,7 @@ pub(super) async fn run(
     }
 }
 
-fn unsent_write_on_retired_carrier(error: &io::Error) -> bool {
+fn unsent_on_retired_carrier(error: &io::Error) -> bool {
     use std::error::Error;
     use zero_platform_tokio::contract::DeliveryState;
 
@@ -192,6 +194,10 @@ fn unsent_write_on_retired_carrier(error: &io::Error) -> bool {
     std::iter::successors(cause, |source| {
         if let Some(io) = source.downcast_ref::<io::Error>() {
             io.get_ref().map(|inner| inner as &(dyn Error + 'static))
+        } else if let Some(crate::RuntimeError::Io(io)) = source.downcast_ref() {
+            // RuntimeError::Io is transparent and its Error::source skips
+            // the io::Error that owns the typed carrier rejection.
+            Some(io)
         } else {
             Error::source(*source)
         }
