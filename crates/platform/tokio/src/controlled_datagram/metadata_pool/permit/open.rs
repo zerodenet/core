@@ -171,7 +171,12 @@ impl MetadataPoolPermit {
         native.selection = Some((selection.clone(), target.egress.clone()));
         let grant = native
             .owner
-            .acquire(target.peer, &target.binding.dial, &selection)
+            .acquire_with_egress(
+                target.peer,
+                &target.binding.dial,
+                &selection,
+                Some(target.egress),
+            )
             .map_err(|source| {
                 error(Reason::Io, "metadata original acquisition failed").with_source(source)
             })?;

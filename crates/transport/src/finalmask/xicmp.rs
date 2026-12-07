@@ -19,6 +19,15 @@ pub(super) fn address(ip: &str) -> io::Result<IpAddr> {
     ip.parse()
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid XICMP bind IP"))
 }
+pub(super) fn check_legacy_wrap_allowed(ip: IpAddr, android_policy: bool) -> io::Result<()> {
+    if android_policy && !ip.is_loopback() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Android legacy XICMP requires hosted ControlledIcmpSocket with EgressInterfaceControl and SocketProtector",
+        ));
+    }
+    Ok(())
+}
 pub(super) fn wrap(
     inner: Arc<dyn AsyncUdpSocket>,
     ip: &str,
@@ -28,6 +37,7 @@ pub(super) fn wrap(
     protector: Option<&dyn zero_platform_tokio::SocketProtector>,
 ) -> io::Result<Arc<dyn AsyncUdpSocket>> {
     let ip = address(ip)?;
+    check_legacy_wrap_allowed(ip, cfg!(target_os = "android"))?;
     let ipv6 = ip.is_ipv6();
     let raw = Arc::new(IcmpSocket::bind_with_protector(ip, egress, protector)?);
     let id = if id == 0 && !server {

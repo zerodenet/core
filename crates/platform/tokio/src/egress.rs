@@ -150,6 +150,21 @@ impl EgressSelection {
             .map(crate::socket_protector::SocketProtectorHandle::as_dyn)
     }
 
+    /// Capture the bound-FD protection credential used when opening a socket
+    /// from this selection so subsequent sends can re-verify against the active
+    /// `SocketProtector` under [`EgressInterfaceControl::guard_bound_fd_send_with_protection`].
+    pub fn bound_fd_protection(&self) -> BoundFdProtection {
+        let bound_protector = self
+            .socket_protector_handle()
+            .filter(|_| crate::socket_protector::SOCKET_PROTECTOR_EFFECTIVE);
+        let protected_at_bind =
+            crate::socket_protector::SOCKET_PROTECTOR_EFFECTIVE && self.socket_protector.is_some();
+        BoundFdProtection {
+            bound_protector,
+            protected_at_bind,
+        }
+    }
+
     pub fn ensure_connectable(&self) -> io::Result<()> {
         match self.binding_reason {
             EgressBindingReason::TunEgressUnavailable => Err(io::Error::new(
@@ -250,10 +265,55 @@ struct EgressTransitionGates {
     os_dns: RwLock<()>,
 }
 
+/// Bound-FD protection credential captured at socket bind time from an
+/// [`EgressSelection`]. Used with
+/// [`EgressInterfaceControl::guard_bound_fd_send_with_protection`] to verify
+/// every subsequent non-blocking send against protector rotations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoundFdProtection {
+    bound_protector: Option<crate::socket_protector::SocketProtectorHandle>,
+    protected_at_bind: bool,
+}
+
+impl BoundFdProtection {
+    /// Unprotected sentinel for sockets created without an `EgressSelection`.
+    pub fn unprotected() -> Self {
+        Self {
+            bound_protector: None,
+            protected_at_bind: false,
+        }
+    }
+
+    /// Fail closed on Android if an unmanaged socket without an
+    /// `EgressInterfaceControl` attempts to send to a non-loopback peer
+    /// without bind-time protection.
+    pub fn verify_unmanaged_send(&self, peer: SocketAddr) -> io::Result<()> {
+        self.verify_unmanaged_send_with_policy(peer, cfg!(target_os = "android"))
+    }
+
+    pub fn verify_unmanaged_send_with_policy(
+        &self,
+        peer: SocketAddr,
+        require_protector_for_non_loopback: bool,
+    ) -> io::Result<()> {
+        if require_protector_for_non_loopback
+            && !peer.ip().is_loopback()
+            && !self.protected_at_bind
+            && self.bound_protector.is_none()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Android UDP socket FD requires SocketProtector for non-loopback send",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Synchronous guard held strictly across a single non-blocking bound-FD send
 /// syscall after verifying the FD's bound `SocketProtector` matches the active
 /// protector. Must never be held across `.await`.
-pub(crate) struct BoundFdSendGuard<'a> {
+pub struct BoundFdSendGuard<'a> {
     _guard: std::sync::RwLockReadGuard<'a, ()>,
 }
 
@@ -439,14 +499,38 @@ impl EgressInterfaceControl {
         peer: SocketAddr,
         bound_protector: Option<&crate::socket_protector::SocketProtectorHandle>,
     ) -> io::Result<BoundFdSendGuard<'_>> {
+        self.guard_bound_fd_send_with_selection(peer, bound_protector)
+            .map(|(_, guard)| guard)
+    }
+
+    /// Same single-syscall read guard as [`Self::guard_bound_fd_send`],
+    /// returning the verified [`EgressSelection`] captured under the guard.
+    pub(crate) fn guard_bound_fd_send_with_selection(
+        &self,
+        peer: SocketAddr,
+        bound_protector: Option<&crate::socket_protector::SocketProtectorHandle>,
+    ) -> io::Result<(EgressSelection, BoundFdSendGuard<'_>)> {
         let guard = self
             .1
             .send
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.select_for_packet_send(peer)
-            .verify_bound_fd_protection(peer, bound_protector)?;
-        Ok(BoundFdSendGuard { _guard: guard })
+        let selection = self.select_for_packet_send(peer);
+        selection.verify_bound_fd_protection(peer, bound_protector)?;
+        Ok((selection, BoundFdSendGuard { _guard: guard }))
+    }
+
+    /// Acquire a short synchronous read lock over the protector-transition gate
+    /// and verify that `protection` captured at bind time still matches the
+    /// active `SocketProtector` for `peer`. Callers MUST run only a single
+    /// non-blocking send syscall while holding this guard and NEVER hold it
+    /// across `.await`.
+    pub fn guard_bound_fd_send_with_protection(
+        &self,
+        peer: SocketAddr,
+        protection: &BoundFdProtection,
+    ) -> io::Result<BoundFdSendGuard<'_>> {
+        self.guard_bound_fd_send(peer, protection.bound_protector.as_ref())
     }
 
     /// Require an effective platform `SocketProtector` and pin it against being

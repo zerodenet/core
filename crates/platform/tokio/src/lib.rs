@@ -80,9 +80,9 @@ mod socket_protector;
 mod system_dns;
 use egress::{bind_tcp_to_interface, bind_udp_to_interface, datagram_bind_address};
 pub use egress::{
-    EgressBindingReason, EgressFamilySnapshot, EgressInterface, EgressInterfaceControl,
-    EgressReadObservation, EgressRouteLookupStatus, EgressSelection, OsDnsGuard,
-    SocketProtectorPin,
+    BoundFdProtection, BoundFdSendGuard, EgressBindingReason, EgressFamilySnapshot,
+    EgressInterface, EgressInterfaceControl, EgressReadObservation, EgressRouteLookupStatus,
+    EgressSelection, OsDnsGuard, SocketProtectorPin,
 };
 #[doc(hidden)]
 pub use process::proc_net;
@@ -559,25 +559,32 @@ impl AsyncWrite for PrefixedSocket {
 pub struct TokioResolver;
 
 #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
-pub(crate) fn resolve_connect_addr_literal_or_localhost(addr: &str) -> io::Result<Vec<SocketAddr>> {
+pub(crate) fn resolve_bind_addr_literal_or_localhost(
+    addr: &str,
+    denied_message: &'static str,
+) -> io::Result<Vec<SocketAddr>> {
     if let Ok(literal) = addr.parse::<SocketAddr>() {
         return Ok(vec![literal]);
     }
     let (host, port) = addr.rsplit_once(':').ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            "TCP connect address requires host:port",
+            "socket address requires host:port",
         )
     })?;
     let port = port
         .parse::<u16>()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    resolve_local_literal_or_localhost(host, port).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "Android TokioSocket::connect forbids unprotected OS DNS; pass a resolved SocketAddr with SocketProtector",
-        )
-    })
+    resolve_local_literal_or_localhost(host, port)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, denied_message))
+}
+
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+pub(crate) fn resolve_connect_addr_literal_or_localhost(addr: &str) -> io::Result<Vec<SocketAddr>> {
+    resolve_bind_addr_literal_or_localhost(
+        addr,
+        "Android TokioSocket::connect forbids unprotected OS DNS; pass a resolved SocketAddr with SocketProtector",
+    )
 }
 
 #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
@@ -682,14 +689,42 @@ impl TokioDatagramSocket {
     }
 
     pub async fn bind(addr: &str) -> io::Result<Self> {
-        UdpSocket::bind(addr).await.map(|inner| Self {
-            inner,
-            egress_interface: None,
-            egress_control: None,
-            bound_protector: None,
-            protected_at_bind: false,
-            observer: None,
-        })
+        #[cfg(target_os = "android")]
+        {
+            Self::bind_literal_or_localhost_guarded(addr).await
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            UdpSocket::bind(addr).await.map(|inner| Self {
+                inner,
+                egress_interface: None,
+                egress_control: None,
+                bound_protector: None,
+                protected_at_bind: false,
+                observer: None,
+            })
+        }
+    }
+
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    pub(crate) async fn bind_literal_or_localhost_guarded(addr: &str) -> io::Result<Self> {
+        let candidates = resolve_bind_addr_literal_or_localhost(
+            addr,
+            "Android TokioDatagramSocket::bind forbids unprotected OS DNS; pass an IP literal, localhost, or use bind_addr",
+        )?;
+        let mut last_error = None;
+        for candidate in candidates {
+            match Self::bind_addr(candidate).await {
+                Ok(socket) => return Ok(socket),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "UDP bind address resolved to no socket addresses",
+            )
+        }))
     }
 
     pub async fn bind_addr(addr: SocketAddr) -> io::Result<Self> {

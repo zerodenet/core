@@ -135,11 +135,15 @@ impl UdpSocketState {
         })
     }
 
-    pub(in super::super) fn try_send_outcome(
+    pub(in super::super) fn try_send_outcome_guarded<'a, F>(
         &self,
         socket: SockRef<'_>,
         transmit: &MetadataTransmit<'_>,
-    ) -> io::Result<MetadataSendOutcome> {
+        guard: &mut F,
+    ) -> io::Result<MetadataSendOutcome>
+    where
+        F: FnMut() -> io::Result<Option<crate::egress::BoundFdSendGuard<'a>>>,
+    {
         if transmit
             .segment_size
             .is_some_and(|size| size == 0 || size > u16::MAX as usize)
@@ -155,7 +159,7 @@ impl UdpSocketState {
                 "native ECN ancillary fallback is unavailable",
             ));
         }
-        msg::send_outcome(self, socket, transmit)
+        msg::send_outcome(self, socket, transmit, guard)
     }
 
     pub(in super::super) fn recv(

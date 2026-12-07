@@ -205,3 +205,79 @@ async fn relay_socket_preserves_packets_and_cancels_its_only_reader_on_drop() {
     .await
     .expect("socket drop releases the carrier and its pending receive future");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn open_socket_guards_quinn_try_send_against_protector_rotation() {
+    use std::io;
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use zero_platform_tokio::{RawSocketDescriptor, SocketProtector};
+
+    #[derive(Default)]
+    struct CountingProtector {
+        calls: AtomicUsize,
+    }
+    impl SocketProtector for CountingProtector {
+        fn protect_fd(&self, _fd: RawSocketDescriptor) -> io::Result<()> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let control = EgressInterfaceControl::default();
+    let p1 = Arc::new(CountingProtector::default());
+    let p2 = Arc::new(CountingProtector::default());
+    control.set_socket_protector(Some(p1.clone())).unwrap();
+
+    let remote: SocketAddr = "1.1.1.1:443".parse().unwrap();
+    let loopback_sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let loopback_peer = loopback_sink.local_addr().unwrap();
+
+    let factory = OutboundDatagramSocketFactory::new(control.clone());
+    let socket = factory
+        .open_socket(remote)
+        .await
+        .expect("open protected native Quinn UDP socket");
+    assert_eq!(p1.calls.load(Ordering::SeqCst), 1);
+
+    let mut poller = socket.clone().create_io_poller();
+    std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx))
+        .await
+        .expect("Quinn UDP socket becomes writable");
+
+    socket
+        .try_send(&quinn::udp::Transmit {
+            destination: loopback_peer,
+            contents: b"loop-ok",
+            ecn: None,
+            segment_size: None,
+            src_ip: None,
+        })
+        .expect("loopback try_send succeeds before protector rotation");
+
+    control.set_socket_protector(Some(p2)).unwrap();
+    let err = socket
+        .try_send(&quinn::udp::Transmit {
+            destination: remote,
+            contents: b"stale-quic",
+            ecn: None,
+            segment_size: None,
+            src_ip: None,
+        })
+        .expect_err("rotated protector must reject non-loopback Quinn try_send");
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+    std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx))
+        .await
+        .expect("Quinn UDP socket remains writable");
+    socket
+        .try_send(&quinn::udp::Transmit {
+            destination: loopback_peer,
+            contents: b"loop-after",
+            ecn: None,
+            segment_size: None,
+            src_ip: None,
+        })
+        .expect("loopback try_send still succeeds after rotation");
+}

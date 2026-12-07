@@ -168,7 +168,18 @@ impl DirectUdpSockets {
             self.preferred_port
         };
         let socket = if let Some(owner) = &mut self.native_owner {
-            let acquired = owner.acquire(target, preferred, &policy.dial_policy, &selection);
+            let egress = self
+                .services
+                .as_ref()
+                .expect("legacy mode")
+                .egress_control();
+            let acquired = owner.acquire_with_egress(
+                target,
+                preferred,
+                &policy.dial_policy,
+                &selection,
+                Some(egress),
+            );
             self.close.collect_controlled(owner.take_report());
             native::DirectDatagramIo::Controlled(
                 acquired.map_err(|source| EngineError::Io(std::io::Error::other(source)))?,

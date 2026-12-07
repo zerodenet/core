@@ -13,6 +13,8 @@ use std::{
 pub(super) struct OwnedRuntime {
     pub(super) owner: Weak<EndpointOwner>,
     pub(super) status: Arc<Status>,
+    pub(super) egress: Option<zero_platform_tokio::EgressInterfaceControl>,
+    pub(super) protection: zero_platform_tokio::BoundFdProtection,
 }
 impl std::fmt::Debug for OwnedRuntime {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -43,12 +45,16 @@ impl Runtime for OwnedRuntime {
         Ok(Arc::new(RecordedSocket {
             inner: quinn::TokioRuntime.wrap_udp_socket(socket)?,
             status: self.status.clone(),
+            egress: self.egress.clone(),
+            protection: self.protection.clone(),
         }))
     }
 }
 struct RecordedSocket {
     inner: Arc<dyn AsyncUdpSocket>,
     status: Arc<Status>,
+    egress: Option<zero_platform_tokio::EgressInterfaceControl>,
+    protection: zero_platform_tokio::BoundFdProtection,
 }
 impl std::fmt::Debug for RecordedSocket {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -63,9 +69,23 @@ impl AsyncUdpSocket for RecordedSocket {
         })
     }
     fn try_send(&self, transmit: &quinn::udp::Transmit) -> io::Result<()> {
-        self.inner
-            .try_send(transmit)
-            .map_err(|source| self.status.io_error(source))
+        let send_result = {
+            let _send_guard = if let Some(egress) = &self.egress {
+                match egress
+                    .guard_bound_fd_send_with_protection(transmit.destination, &self.protection)
+                {
+                    Ok(guard) => Some(guard),
+                    Err(source) => return Err(self.status.io_error(source)),
+                }
+            } else {
+                if let Err(source) = self.protection.verify_unmanaged_send(transmit.destination) {
+                    return Err(self.status.io_error(source));
+                }
+                None
+            };
+            self.inner.try_send(transmit)
+        };
+        send_result.map_err(|source| self.status.io_error(source))
     }
     fn poll_recv(
         &self,

@@ -82,11 +82,12 @@ impl ResourceAccess for HostBoundDatagramResources {
                 "original UDP capacity includes pending/retiring views and drivers",
             )));
         }
-        let acquired = state.owner.acquire(
+        let acquired = state.owner.acquire_with_egress(
             request.peer,
             binding.preferred_port(),
             binding.policy(),
             &selected,
+            binding.egress_control(),
         );
         let socket = match acquired {
             Ok(socket) => {

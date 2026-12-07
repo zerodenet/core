@@ -76,6 +76,23 @@ fn xicmp_requires_outermost_placement_and_valid_bind_address() {
     ])
     .is_ok());
 }
+#[test]
+fn legacy_xicmp_rejects_non_loopback_under_android_policy() {
+    let remote: IpAddr = "8.8.8.8".parse().unwrap();
+    let any_v4: IpAddr = "0.0.0.0".parse().unwrap();
+    let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+
+    assert_eq!(
+        check_legacy_wrap_allowed(remote, true).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        check_legacy_wrap_allowed(any_v4, true).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert!(check_legacy_wrap_allowed(loopback, true).is_ok());
+    assert!(check_legacy_wrap_allowed(remote, false).is_ok());
+}
 #[tokio::test]
 #[ignore = "requires OS permission to create raw ICMP sockets"]
 async fn raw_xicmp_carrier_exchanges_packets_over_loopback() {

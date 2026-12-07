@@ -128,11 +128,16 @@ impl UdpSocketState {
         })
     }
 
-    pub(in super::super) fn try_send_outcome(
+    pub(in super::super) fn try_send_outcome_guarded<'a, F>(
         &self,
         socket: SockRef<'_>,
         transmit: &MetadataTransmit<'_>,
-    ) -> std_io::Result<MetadataSendOutcome> {
+        guard: &mut F,
+    ) -> std_io::Result<MetadataSendOutcome>
+    where
+        F: FnMut() -> std_io::Result<Option<crate::egress::BoundFdSendGuard<'a>>>,
+    {
+        let _send_guard = guard()?;
         io::send_outcome(socket, transmit)
     }
 

@@ -93,4 +93,7 @@ impl DatagramBindingAuthorization for Binding {
         }
         self.source.note_stale_selection(expected)
     }
+    fn egress_control(&self) -> Option<&zero_platform_tokio::EgressInterfaceControl> {
+        self.source.egress_control()
+    }
 }

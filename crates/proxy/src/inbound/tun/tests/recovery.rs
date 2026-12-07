@@ -398,3 +398,38 @@ async fn stopped_tun_with_unconfirmed_cleanup_reports_consistent_status_and_reap
     assert!(proxy.tun_control.lock().unwrap().is_none());
     assert!(proxy.tun_last_error.lock().unwrap().is_none());
 }
+
+#[tokio::test]
+async fn reconcile_configured_tun_waits_for_tun_operation_lock() {
+    let config = zero_config::RuntimeConfig::parse(
+        r#"{
+            "outbounds": [{ "tag": "direct", "protocol": { "type": "direct" } }],
+            "route": { "final": { "type": "direct" } }
+        }"#,
+    )
+    .expect("parse config");
+    let proxy = Proxy::new(config.clone()).expect("create proxy");
+    let operation_guard = proxy.tun_operation_lock.lock().await;
+
+    let proxy_for_task = proxy.clone();
+    let config_for_task = std::sync::Arc::new(config);
+    let mut reconcile_task = tokio::spawn(async move {
+        proxy_for_task
+            .reconcile_configured_tun_for_config(config_for_task)
+            .await
+    });
+
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(80), &mut reconcile_task)
+            .await
+            .is_err(),
+        "config-driven TUN reconcile must wait while tun_operation_lock is held"
+    );
+
+    drop(operation_guard);
+    tokio::time::timeout(std::time::Duration::from_secs(2), reconcile_task)
+        .await
+        .expect("reconcile completes once tun_operation_lock is released")
+        .expect("reconcile task did not panic")
+        .expect("reconcile with no configured TUN succeeds cleanly");
+}

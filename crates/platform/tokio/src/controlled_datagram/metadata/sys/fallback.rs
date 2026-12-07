@@ -21,11 +21,15 @@ impl UdpSocketState {
         Ok(Self)
     }
 
-    pub(in super::super) fn try_send_outcome(
+    pub(in super::super) fn try_send_outcome_guarded<'a, F>(
         &self,
         socket: SockRef<'_>,
         transmit: &MetadataTransmit<'_>,
-    ) -> io::Result<MetadataSendOutcome> {
+        guard: &mut F,
+    ) -> io::Result<MetadataSendOutcome>
+    where
+        F: FnMut() -> io::Result<Option<crate::egress::BoundFdSendGuard<'a>>>,
+    {
         if transmit.ecn.is_some() || transmit.source_ip.is_some() || transmit.segment_size.is_some()
         {
             return Err(io::Error::new(
@@ -33,6 +37,7 @@ impl UdpSocketState {
                 "native UDP metadata unavailable",
             ));
         }
+        let _send_guard = guard()?;
         let bytes = socket.send_to(
             transmit.contents,
             &socket2::SockAddr::from(transmit.destination),

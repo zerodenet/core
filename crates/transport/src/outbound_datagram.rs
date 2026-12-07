@@ -168,7 +168,8 @@ impl OutboundDatagramSocketFactory {
                 "owned UDP wire binding belongs to a stale physical egress generation",
             )));
         }
-        let mut socket = owner.acquire(peer, None, policy, &selection)?;
+        let mut socket =
+            owner.acquire_with_egress(peer, None, policy, &selection, Some(&self.egress))?;
         let failure = if self.egress.generation() != expected_generation {
             Some(io::Error::new(
                 io::ErrorKind::Interrupted,
@@ -274,11 +275,20 @@ impl OutboundDatagramSocketFactory {
         peer: SocketAddr,
         selection: &zero_platform_tokio::EgressSelection,
     ) -> io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
-        quinn::Runtime::wrap_udp_socket(
+        let protection = selection.bound_fd_protection();
+        let socket = quinn::Runtime::wrap_udp_socket(
             &quinn::TokioRuntime,
             self.bind_std_with_selection(peer, selection)?,
-        )
-        .map(|socket| crate::observed_datagram::wrap(socket, self.observer.clone()))
+        )?;
+        let guarded: Arc<dyn quinn::AsyncUdpSocket> = Arc::new(GuardedAsyncUdpSocket {
+            inner: socket,
+            egress: self.egress.clone(),
+            protection,
+        });
+        Ok(crate::observed_datagram::wrap(
+            guarded,
+            self.observer.clone(),
+        ))
     }
     fn require_direct(&self) -> io::Result<()> {
         if self.is_relay() {
@@ -288,5 +298,50 @@ impl OutboundDatagramSocketFactory {
             ));
         }
         Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct GuardedAsyncUdpSocket {
+    inner: Arc<dyn quinn::AsyncUdpSocket>,
+    egress: EgressInterfaceControl,
+    protection: zero_platform_tokio::BoundFdProtection,
+}
+
+impl quinn::AsyncUdpSocket for GuardedAsyncUdpSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
+        self.inner.clone().create_io_poller()
+    }
+
+    fn try_send(&self, transmit: &quinn::udp::Transmit) -> io::Result<()> {
+        let _send_guard = self
+            .egress
+            .guard_bound_fd_send_with_protection(transmit.destination, &self.protection)?;
+        self.inner.try_send(transmit)
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut std::task::Context,
+        bufs: &mut [io::IoSliceMut<'_>],
+        meta: &mut [quinn::udp::RecvMeta],
+    ) -> std::task::Poll<io::Result<usize>> {
+        self.inner.poll_recv(cx, bufs, meta)
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        self.inner.max_transmit_segments()
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.inner.max_receive_segments()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.inner.may_fragment()
     }
 }

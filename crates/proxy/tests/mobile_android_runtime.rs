@@ -932,3 +932,147 @@ async fn external_tun_fd_drop_on_non_tokio_thread_self_cleans_and_preserves_next
         .unwrap()
         .unwrap();
 }
+
+#[cfg(all(
+    unix,
+    any(target_os = "linux", target_os = "android"),
+    feature = "udp-runtime"
+))]
+#[tokio::test]
+async fn config_reconcile_serializes_with_cancelled_external_tun_cleanup_and_preserves_new_tun_egress(
+) {
+    use std::future::Future;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixDatagram;
+
+    let base_config = RuntimeConfig::parse(
+        r#"{
+            "outbounds": [{ "tag": "direct", "protocol": { "type": "direct" } }],
+            "route": { "final": { "type": "direct" } }
+        }"#,
+    )
+    .expect("parse base config");
+    let proxy = Proxy::new(base_config).expect("create proxy");
+    let protector = MockProtector::new(false);
+    let handle = ProxyHandle::new(
+        zero_engine::EngineHandle::new(proxy.engine().clone()),
+        proxy.clone(),
+    );
+    let running = proxy.spawn();
+    running
+        .wait_ready(tokio::time::Instant::now() + Duration::from_secs(5))
+        .await
+        .expect("proxy ready");
+
+    handle
+        .set_socket_protector(Some(protector.clone()))
+        .expect("install protector");
+
+    let (cancel_tun_sock, cancel_peer_sock) = UnixDatagram::pair().expect("create cancel sockpair");
+    cancel_peer_sock
+        .set_nonblocking(true)
+        .expect("nonblocking cancel peer");
+    let cancel_fd: OwnedFd = cancel_tun_sock.into();
+
+    let handle_for_cancel = handle.clone();
+    let mut suspended = Box::pin(async move {
+        handle_for_cancel
+            .start_tun_with_fd(
+                cancel_fd,
+                zero_proxy::TunInterfaceOptions {
+                    name: Some("tun-reconcile-old"),
+                    addr: "10.92.0.1/24",
+                    mask: "",
+                    secondary_addr: None,
+                },
+                1500,
+                "mobile-tun-reconcile-old",
+                zero_proxy::TunRuntimeOptions {
+                    auto_route: false,
+                    include_cidrs: vec![],
+                    exclude_cidrs: vec![],
+                    dual_stack: false,
+                    strict_route: false,
+                    dns_hijack: false,
+                },
+            )
+            .await
+    });
+    let waker = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(waker);
+    assert!(
+        suspended.as_mut().poll(&mut cx).is_pending(),
+        "start_tun_with_fd must suspend mid-flight before cancellation"
+    );
+    // Drop the suspended start future to trigger StartCancelGuard cleanup, then
+    // immediately invoke config-driven TUN reconciliation via apply_config_and_wait.
+    drop(suspended);
+
+    let reloaded_config = RuntimeConfig::parse(
+        r#"{
+            "outbounds": [{ "tag": "direct", "protocol": { "type": "direct" } }],
+            "route": { "final": { "type": "direct" } },
+            "runtime": { "network": { "mtu": 1400 } }
+        }"#,
+    )
+    .expect("parse reloaded config");
+    handle
+        .apply_config_and_wait(reloaded_config, Duration::from_secs(5))
+        .await
+        .expect("config-driven reconcile must serialize cleanly with cancelled TUN cleanup");
+
+    assert!(
+        cancel_peer_sock.send(&[0x45; 20]).is_err(),
+        "cancelled old TUN FD must be closed after serialized config reconcile"
+    );
+
+    let (fresh_tun_sock, fresh_peer_sock) = UnixDatagram::pair().expect("create fresh sockpair");
+    fresh_peer_sock
+        .set_nonblocking(true)
+        .expect("nonblocking fresh peer");
+    let fresh_fd: OwnedFd = fresh_tun_sock.into();
+    handle
+        .start_tun_with_fd(
+            fresh_fd,
+            zero_proxy::TunInterfaceOptions {
+                name: Some("tun-reconcile-fresh"),
+                addr: "10.93.0.1/24",
+                mask: "",
+                secondary_addr: None,
+            },
+            1500,
+            "mobile-tun-reconcile-fresh",
+            zero_proxy::TunRuntimeOptions {
+                auto_route: false,
+                include_cidrs: vec![],
+                exclude_cidrs: vec![],
+                dual_stack: false,
+                strict_route: false,
+                dns_hijack: false,
+            },
+        )
+        .await
+        .expect("fresh start_tun_with_fd succeeds after serialized config reconcile");
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    fresh_peer_sock
+        .send(&[0x45; 20])
+        .expect("fresh TUN FD must remain live");
+    let selection = proxy
+        .egress_interface_control()
+        .select_for_peer(SocketAddr::from(([1, 1, 1, 1], 443)));
+    assert!(
+        selection.tun_active(),
+        "serialized cancel/reconcile must preserve newly started TUN egress state"
+    );
+
+    handle.stop_tun().await.expect("stop fresh TUN cleanly");
+    handle
+        .set_socket_protector(None)
+        .expect("protector pin released after stop");
+
+    tokio::time::timeout(Duration::from_secs(5), running.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+}

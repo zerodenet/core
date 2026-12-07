@@ -26,11 +26,15 @@ type IpTosTy = libc::c_uchar;
 type IpTosTy = libc::c_int;
 
 #[cfg(not(any(target_vendor = "apple", target_os = "openbsd", target_os = "netbsd")))]
-pub(super) fn send_outcome(
+pub(super) fn send_outcome<'a, F>(
     state: &UdpSocketState,
     io: SockRef<'_>,
     transmit: &MetadataTransmit<'_>,
-) -> io::Result<MetadataSendOutcome> {
+    guard: &mut F,
+) -> io::Result<MetadataSendOutcome>
+where
+    F: FnMut() -> io::Result<Option<crate::egress::BoundFdSendGuard<'a>>>,
+{
     #[allow(unused_mut)]
     let mut encode_src_ip = true;
     #[cfg(target_os = "freebsd")]
@@ -57,11 +61,21 @@ pub(super) fn send_outcome(
     );
 
     loop {
+        // Hold the protector-transition read lock strictly across a single
+        // non-blocking `sendmsg` syscall; release before EINTR/EINVAL retries
+        // and re-acquire before the next attempt.
+        let send_guard = guard()?;
         let n = unsafe { libc::sendmsg(io.as_raw_fd(), &msg_hdr, 0) };
+        let e = if n < 0 {
+            Some(io::Error::last_os_error())
+        } else {
+            None
+        };
+        drop(send_guard);
         if n >= 0 {
             return Ok(MetadataSendOutcome::from_bytes(transmit, n as usize));
         }
-        let e = io::Error::last_os_error();
+        let e = e.expect("negative sendmsg captured errno");
         match e.kind() {
             io::ErrorKind::Interrupted => continue,
             io::ErrorKind::WouldBlock => return Err(e),
@@ -95,11 +109,15 @@ pub(super) fn send_outcome(
 }
 
 #[cfg(any(target_vendor = "apple", target_os = "openbsd", target_os = "netbsd"))]
-pub(super) fn send_outcome(
+pub(super) fn send_outcome<'a, F>(
     state: &UdpSocketState,
     io: SockRef<'_>,
     transmit: &MetadataTransmit<'_>,
-) -> io::Result<MetadataSendOutcome> {
+    guard: &mut F,
+) -> io::Result<MetadataSendOutcome>
+where
+    F: FnMut() -> io::Result<Option<crate::egress::BoundFdSendGuard<'a>>>,
+{
     let mut hdr: libc::msghdr = unsafe { mem::zeroed() };
     let mut iov: libc::iovec = unsafe { mem::zeroed() };
     let mut ctrl = cmsg::Aligned([0u8; CMSG_LEN]);
@@ -114,11 +132,18 @@ pub(super) fn send_outcome(
         state.sendmsg_einval(),
     );
     loop {
+        let send_guard = guard()?;
         let n = unsafe { libc::sendmsg(io.as_raw_fd(), &hdr, 0) };
+        let e = if n < 0 {
+            Some(io::Error::last_os_error())
+        } else {
+            None
+        };
+        drop(send_guard);
         if n >= 0 {
             return Ok(MetadataSendOutcome::from_bytes(transmit, n as usize));
         }
-        let e = io::Error::last_os_error();
+        let e = e.expect("negative sendmsg captured errno");
         if e.kind() == io::ErrorKind::Interrupted {
             continue;
         }

@@ -130,6 +130,7 @@ impl EndpointOwner {
         self.ensure_open()?;
         let selection = egress.select_for_peer(peer);
         selection.ensure_connectable()?;
+        let protection = selection.bound_fd_protection();
         let protector = selection.socket_protector();
         let socket = zero_platform_tokio::bind_std_datagram_socket_for_peer_with_protector(
             peer,
@@ -139,6 +140,8 @@ impl EndpointOwner {
         let runtime = Arc::new(runtime::OwnedRuntime {
             owner: Arc::downgrade(self),
             status: self.status.clone(),
+            egress: Some(egress.clone()),
+            protection,
         });
         let mut endpoint =
             quinn::Endpoint::new(quinn::EndpointConfig::default(), None, socket, runtime)?;

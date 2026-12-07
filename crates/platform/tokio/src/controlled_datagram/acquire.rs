@@ -34,15 +34,30 @@ impl ControlledDatagramOwner {
         policy: &DialPolicy,
         selection: &EgressSelection,
     ) -> Result<ControlledDatagramSocket, DatagramAcquisitionError> {
-        let socket = self.acquire_raw(peer, preferred_port, policy, selection)?;
-        self.register_native(socket)
+        self.acquire_with_egress(peer, preferred_port, policy, selection, None)
     }
-    pub(super) fn acquire_raw(
+    /// Same persistent ownership as [`Self::acquire`], retaining `egress_control`
+    /// so every non-blocking send syscall re-verifies bound-FD protection under
+    /// the protector-transition read lock.
+    pub fn acquire_with_egress(
         &mut self,
         peer: SocketAddr,
         preferred_port: Option<u16>,
         policy: &DialPolicy,
         selection: &EgressSelection,
+        egress_control: Option<&crate::EgressInterfaceControl>,
+    ) -> Result<ControlledDatagramSocket, DatagramAcquisitionError> {
+        let socket =
+            self.acquire_raw_with_egress(peer, preferred_port, policy, selection, egress_control)?;
+        self.register_native(socket)
+    }
+    pub(super) fn acquire_raw_with_egress(
+        &mut self,
+        peer: SocketAddr,
+        preferred_port: Option<u16>,
+        policy: &DialPolicy,
+        selection: &EgressSelection,
+        egress_control: Option<&crate::EgressInterfaceControl>,
     ) -> Result<ControlledDatagramSocket, DatagramAcquisitionError> {
         let (entry, acquiring) = self.reserve()?;
         let prepared = (|| {
@@ -74,6 +89,7 @@ impl ControlledDatagramOwner {
             preferred_port,
             v6_only,
             interface,
+            egress_control.cloned(),
             selection.socket_protector_ref(),
             bound_protector,
         )
@@ -119,7 +135,9 @@ impl ControlledDatagramOwner {
         protector: Option<&dyn crate::SocketProtector>,
     ) -> Result<ControlledDatagramSocket, DatagramAcquisitionError> {
         let (entry, acquiring) = self.reserve()?;
-        self.acquire_native(entry, acquiring, source, None, false, None, protector, None)
+        self.acquire_native(
+            entry, acquiring, source, None, false, None, None, protector, None,
+        )
     }
     pub(super) fn bind_raw_listener_with_protector_handle(
         &mut self,
@@ -140,6 +158,7 @@ impl ControlledDatagramOwner {
             None,
             false,
             None,
+            None,
             protector_ref,
             bound_protector,
         )
@@ -153,6 +172,7 @@ impl ControlledDatagramOwner {
         preferred_port: Option<u16>,
         v6_only: bool,
         interface: Option<EgressInterface>,
+        egress_control: Option<crate::EgressInterfaceControl>,
         protector: Option<&dyn crate::SocketProtector>,
         bound_protector: Option<crate::socket_protector::SocketProtectorHandle>,
     ) -> Result<ControlledDatagramSocket, DatagramAcquisitionError> {
@@ -218,6 +238,7 @@ impl ControlledDatagramOwner {
         Ok(ControlledDatagramSocket {
             entry,
             interface,
+            egress_control,
             bound_protector,
             protected_at_bind,
             acquiring: Some(acquiring),
@@ -235,6 +256,7 @@ impl ControlledDatagramOwner {
             gate.arrive(entry);
         }
         let interface = &socket.interface;
+        let egress_control = socket.egress_control.clone();
         let bound_protector = socket.bound_protector.clone();
         let protected_at_bind = socket.protected_at_bind;
         {
@@ -252,7 +274,7 @@ impl ControlledDatagramOwner {
                     *native = NativeHandleState::Live(TokioDatagramSocket {
                         inner,
                         egress_interface: interface.clone(),
-                        egress_control: None,
+                        egress_control,
                         bound_protector,
                         protected_at_bind,
                         observer: None,

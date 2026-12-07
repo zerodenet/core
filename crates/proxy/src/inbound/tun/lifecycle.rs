@@ -21,7 +21,8 @@ impl Proxy {
         &self,
         config: Arc<zero_config::RuntimeConfig>,
     ) -> Result<(), EngineError> {
-        self.reconcile_configured_tun_candidate(
+        let _operation = self.tun_operation_lock.lock().await;
+        self.reconcile_configured_tun_candidate_locked(
             config.runtime.tun.as_ref(),
             config.runtime.network.mtu,
             Some(config.clone()),
@@ -29,7 +30,7 @@ impl Proxy {
         .await
     }
 
-    async fn reconcile_configured_tun_candidate(
+    async fn reconcile_configured_tun_candidate_locked(
         &self,
         desired: Option<&zero_config::TunConfig>,
         network_mtu: u16,
@@ -48,7 +49,7 @@ impl Proxy {
                 )
                 .into());
             }
-            return self.resume_tun_after_packet_budget(config).await;
+            return self.resume_tun_budget_locked(config).await;
         }
         let current = self.tun_info.lock().unwrap().clone();
         #[cfg(feature = "raw-ip-runtime")]
@@ -103,14 +104,14 @@ impl Proxy {
         // An exited body retains the original task/native control until this
         // next supervisor pass actually joins and closes it.
         if current.is_none() && self.tun_control.lock().unwrap().is_some() {
-            self.stop_tun_internal(true).await?;
+            self.stop_tun_locked(true, false).await?;
         }
         if desired.is_none() {
             if current
                 .as_ref()
                 .is_some_and(|current| current.managed_config.is_some())
             {
-                self.stop_tun_internal(true).await?;
+                self.stop_tun_locked(true, false).await?;
             }
             return Ok(());
         }
@@ -122,7 +123,7 @@ impl Proxy {
                     "cannot enable configured TUN while a command-managed TUN is running",
                 )));
             }
-            self.stop_tun_internal(true).await?;
+            self.stop_tun_locked(true, false).await?;
         }
 
         let desired = desired.expect("configured TUN desired state checked above");
@@ -158,10 +159,11 @@ impl Proxy {
     }
 
     pub(crate) async fn stop_tun_if_running(&self) -> Result<(), EngineError> {
+        let _operation = self.tun_operation_lock.lock().await;
         if self.tun_control.lock().unwrap().is_none() {
             return Ok(());
         }
-        self.stop_tun_internal(true).await
+        self.stop_tun_locked(true, false).await
     }
 
     #[cfg(not(feature = "raw-ip-runtime"))]

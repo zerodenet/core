@@ -49,25 +49,6 @@ fn send_native(
     if let Err(error) = shared.check() {
         return (Err(MetadataSendFailure::local(error)), None);
     }
-    let _send_guard = if let Some(control) = &shared.egress {
-        match control.guard_bound_fd_send(transmit.destination, shared.socket.bound_protector()) {
-            Ok(guard) => Some(guard),
-            Err(error) => return (Err(MetadataSendFailure::local(error)), None),
-        }
-    } else if cfg!(target_os = "android")
-        && !transmit.destination.ip().is_loopback()
-        && !shared.socket.is_protected_at_bind()
-    {
-        return (
-            Err(MetadataSendFailure::local(std_io::Error::new(
-                std_io::ErrorKind::PermissionDenied,
-                "Android metadata UDP listener FD requires SocketProtector for non-loopback send",
-            ))),
-            None,
-        );
-    } else {
-        None
-    };
     let NativeHandleState::Live(socket) = &*native else {
         return (
             Err(MetadataSendFailure::local(super::super::io::unavailable(
@@ -76,14 +57,55 @@ fn send_native(
             None,
         );
     };
+    let mut guard_error: Option<std_io::Error> = None;
+    let mut acquire_guard = || -> std_io::Result<Option<crate::egress::BoundFdSendGuard<'_>>> {
+        let result = if let Some(control) = &shared.egress {
+            control
+                .guard_bound_fd_send(transmit.destination, shared.socket.bound_protector())
+                .map(Some)
+        } else if cfg!(target_os = "android")
+            && !transmit.destination.ip().is_loopback()
+            && !shared.socket.is_protected_at_bind()
+        {
+            Err(std_io::Error::new(
+                std_io::ErrorKind::PermissionDenied,
+                "Android metadata UDP listener FD requires SocketProtector for non-loopback send",
+            ))
+        } else {
+            Ok(None)
+        };
+        match result {
+            Ok(guard) => Ok(guard),
+            Err(error) => {
+                let kind = error.kind();
+                guard_error = Some(error);
+                Err(std_io::Error::new(kind, "metadata send guard rejected"))
+            }
+        }
+    };
+    // Pre-check protection before `try_io` so a socket that has not yet observed
+    // WRITABLE readiness still rejects a rotated/missing protector immediately
+    // as a local failure; drop the read guard before entering `try_io` so
+    // `msg::send_outcome` holds it strictly around each individual syscall.
+    if acquire_guard().map(drop).is_err() {
+        let local = guard_error
+            .take()
+            .expect("guard rejection records original local error");
+        return (Err(MetadataSendFailure::local(local)), None);
+    }
     let result = socket
         .inner
         .try_io(Interest::WRITABLE, || {
-            shared
-                .state
-                .try_send_outcome(socket2::SockRef::from(&socket.inner), transmit)
+            shared.state.try_send_outcome_guarded(
+                socket2::SockRef::from(&socket.inner),
+                transmit,
+                &mut acquire_guard,
+            )
         })
-        .map_err(MetadataSendFailure::native);
+        .map_err(|source| match guard_error.take() {
+            Some(local) => MetadataSendFailure::local(local),
+            None => MetadataSendFailure::native(source),
+        });
     (result, socket.observer.clone())
 }
 

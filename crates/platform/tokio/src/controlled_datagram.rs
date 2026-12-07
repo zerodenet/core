@@ -153,6 +153,7 @@ impl Entry {
 pub struct ControlledDatagramSocket {
     entry: Arc<Entry>,
     interface: Option<EgressInterface>,
+    egress_control: Option<crate::EgressInterfaceControl>,
     bound_protector: Option<crate::socket_protector::SocketProtectorHandle>,
     protected_at_bind: bool,
     acquiring: Option<AcquisitionGuard>,

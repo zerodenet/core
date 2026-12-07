@@ -78,14 +78,26 @@ impl MetadataOwner {
         policy: &zero_traits::DialPolicy,
         selection: &crate::EgressSelection,
     ) -> Result<GrantedMetadataDatagram, DatagramAcquisitionError> {
+        self.acquire_with_egress(peer, policy, selection, None)
+    }
+    /// Same original/probe custody as [`Self::acquire`], retaining `egress` so
+    /// every non-blocking metadata send syscall verifies bound-FD protection
+    /// under the protector-transition gate.
+    pub fn acquire_with_egress(
+        &mut self,
+        peer: SocketAddr,
+        policy: &zero_traits::DialPolicy,
+        selection: &crate::EgressSelection,
+        egress: Option<&crate::EgressInterfaceControl>,
+    ) -> Result<GrantedMetadataDatagram, DatagramAcquisitionError> {
         self.prepare_acquisition()?;
         let socket = self
             .main
-            .acquire_raw(peer, None, policy, selection)
+            .acquire_raw_with_egress(peer, None, policy, selection, egress)
             .inspect_err(|source| {
                 self.capture_acquisition(source);
             })?;
-        self.initialize(socket, Some(peer), None)
+        self.initialize(socket, Some(peer), egress.cloned())
     }
     fn prepare_acquisition(&mut self) -> Result<(), DatagramAcquisitionError> {
         if self.pending_main.is_some() || self.pending_probes.is_some() {

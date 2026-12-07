@@ -126,7 +126,13 @@ impl NativeCarrierOpener {
         let acquired = native
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .acquire(self.peer, None, &binding.dial, &selection);
+            .acquire_with_egress(
+                self.peer,
+                None,
+                &binding.dial,
+                &selection,
+                Some(&self.egress),
+            );
         let io = match acquired {
             Ok(io) => io,
             Err(source) => {

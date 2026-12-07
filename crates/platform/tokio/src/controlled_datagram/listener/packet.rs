@@ -98,13 +98,15 @@ fn poll_packet(
             Poll::Ready(Err(error)) => break Err(error),
             Poll::Ready(Ok(())) => {}
         }
-        // Select at the actual syscall boundary, including after readiness
-        // suspension. Verify this specific bound FD was protected by the active
-        // SocketProtector before sending to any non-loopback peer.
-        let selection = control.select_for_packet_send(peer);
-        if let Err(error) = selection.verify_bound_fd_protection(peer, socket.bound_protector()) {
-            break Err(error);
-        }
+        // Hold the short synchronous protector-transition read lock across
+        // selection/protection verification and the single non-blocking
+        // `ancillary::send` syscall; release immediately on `WouldBlock` before
+        // returning to `poll_send_ready`.
+        let (selection, _send_guard) =
+            match control.guard_bound_fd_send_with_selection(peer, socket.bound_protector()) {
+                Ok(guarded) => guarded,
+                Err(error) => break Err(error),
+            };
         // macOS PF authorizes Zero's effective UID. The strict-route mark
         // identifies the published policy, and physical binding is supplied
         // by the Darwin ancillary send on this same socket.

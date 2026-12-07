@@ -140,4 +140,7 @@ impl DatagramBindingAuthorization for Source {
     fn note_stale_selection(&self, expected: NetworkGeneration) -> bool {
         self.binding.egress.invalidate_generation(expected.0)
     }
+    fn egress_control(&self) -> Option<&zero_platform_tokio::EgressInterfaceControl> {
+        Some(&self.binding.egress)
+    }
 }

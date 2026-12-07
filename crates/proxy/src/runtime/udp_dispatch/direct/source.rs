@@ -235,6 +235,9 @@ impl DatagramBindingAuthorization for DirectSocketSource {
     fn note_stale_selection(&self, expected: NetworkGeneration) -> bool {
         self.egress.invalidate_generation(expected.0)
     }
+    fn egress_control(&self) -> Option<&zero_platform_tokio::EgressInterfaceControl> {
+        Some(&self.egress)
+    }
 }
 fn unavailable() -> ChannelError {
     error(Reason::Revoked, "actual Direct host is unavailable").with_source(std::io::Error::new(

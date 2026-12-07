@@ -122,15 +122,17 @@ async fn network_change_invalidates_real_ip_reverse_mapping_without_clearing_fak
             max_domains_per_address: 4,
             max_ttl_seconds: 300,
         }),
-        answer: zero_config::DnsAnswerConfig::FakeIp(zero_config::DnsFakeIpConfig {
-            ipv4_cidr: "198.18.0.0/16".to_owned(),
+        answer: zero_config::DnsAnswerConfig::FakeIp {
+            cidr: "198.18.0.0/16".to_owned(),
             ipv6_cidr: None,
-            max_entries: 64,
             ttl_seconds: 300,
-        }),
+            max_entries: Some(64),
+            exclude_domains: Vec::new(),
+        },
         policy: zero_config::DnsPolicyConfig {
             address_family: zero_config::DnsAddressFamilyPolicy::Ipv4Only,
             timeout_ms: 2_000,
+            ..Default::default()
         },
     };
 

@@ -75,7 +75,25 @@ impl ControlledDatagramSocket {
             Ok(prepared) => prepared,
             Err(error) => return Poll::Ready(Err(error)),
         };
-        let (result, observer) = self.poll_send_unobserved(&prepared, bytes, peer);
+        let (result, observer) = {
+            let _send_guard = if let Some(control) = &self.egress_control {
+                match control.guard_bound_fd_send(peer, self.bound_protector()) {
+                    Ok(guard) => Some(guard),
+                    Err(error) => return Poll::Ready(Err(error)),
+                }
+            } else if cfg!(target_os = "android")
+                && !peer.ip().is_loopback()
+                && !self.is_protected_at_bind()
+            {
+                return Poll::Ready(Err(std_io::Error::new(
+                    std_io::ErrorKind::PermissionDenied,
+                    "Android controlled UDP socket FD requires SocketProtector for non-loopback send",
+                )));
+            } else {
+                None
+            };
+            self.poll_send_unobserved(&prepared, bytes, peer)
+        };
         super::observation::send(observer, &result);
         prepared.pending(result.is_pending());
         result

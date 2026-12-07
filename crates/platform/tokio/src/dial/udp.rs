@@ -22,11 +22,31 @@ impl TokioDatagramSocket {
         policy: &DialPolicy,
         selection: &EgressSelection,
     ) -> io::Result<Self> {
-        Self::bind_for_peer_with_policy_preserving_port_sync(
+        Self::bind_for_peer_with_policy_preserving_port_with_egress(
             peer,
             preferred_port,
             policy,
             selection,
+            None,
+        )
+        .await
+    }
+    /// Same as [`Self::bind_for_peer_with_policy_preserving_port`], retaining
+    /// `egress_control` so subsequent non-blocking sends guard against
+    /// concurrent `SocketProtector` transitions.
+    pub async fn bind_for_peer_with_policy_preserving_port_with_egress(
+        peer: SocketAddr,
+        preferred_port: Option<u16>,
+        policy: &DialPolicy,
+        selection: &EgressSelection,
+        egress_control: Option<&crate::EgressInterfaceControl>,
+    ) -> io::Result<Self> {
+        Self::bind_for_peer_with_policy_preserving_port_sync_with_egress(
+            peer,
+            preferred_port,
+            policy,
+            selection,
+            egress_control,
         )
     }
     /// Synchronous native acquisition with no observer callbacks or hidden job.
@@ -38,6 +58,23 @@ impl TokioDatagramSocket {
         preferred_port: Option<u16>,
         policy: &DialPolicy,
         selection: &EgressSelection,
+    ) -> io::Result<Self> {
+        Self::bind_for_peer_with_policy_preserving_port_sync_with_egress(
+            peer,
+            preferred_port,
+            policy,
+            selection,
+            None,
+        )
+    }
+    /// Same as [`Self::bind_for_peer_with_policy_preserving_port_sync`],
+    /// retaining `egress_control` for send-time `SocketProtector` verification.
+    pub fn bind_for_peer_with_policy_preserving_port_sync_with_egress(
+        peer: SocketAddr,
+        preferred_port: Option<u16>,
+        policy: &DialPolicy,
+        selection: &EgressSelection,
+        egress_control: Option<&crate::EgressInterfaceControl>,
     ) -> io::Result<Self> {
         let dial = prepare(peer, policy, selection)
             .map_err(|error| phase("validate_dial_policy", error))?;
@@ -73,7 +110,7 @@ impl TokioDatagramSocket {
             .map(|inner| Self {
                 inner,
                 egress_interface: dial.interface,
-                egress_control: None,
+                egress_control: egress_control.cloned(),
                 bound_protector,
                 protected_at_bind,
                 observer: None,
