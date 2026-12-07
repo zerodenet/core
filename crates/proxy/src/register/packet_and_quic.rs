@@ -1,15 +1,18 @@
 //! Hysteria2, Mieru, and WireGuard protocol registrations.
-#[cfg(any(feature = "hysteria2", feature = "mieru", feature = "wireguard"))]
 use std::sync::Arc;
-#[cfg(any(feature = "hysteria2", feature = "mieru", feature = "wireguard"))]
-use zero_traits::ProtocolMetadata;
 
-use super::RegistrationBundle;
+use super::{BackgroundNetwork, RegistrationBundle};
 
-pub(super) fn register_hysteria2(bundle: &mut RegistrationBundle) {
+pub(super) fn register_hysteria2(
+    bundle: &mut RegistrationBundle,
+    node_network: Option<&Arc<BackgroundNetwork>>,
+) {
     let _ = bundle;
+    let _ = node_network;
     #[cfg(feature = "hysteria2")]
     {
+        use zero_traits::ProtocolMetadata;
+
         use crate::adapters::hysteria2::Hysteria2Adapter;
         let adapter = Arc::new(Hysteria2Adapter::default());
         let projected = adapter.clone();
@@ -58,7 +61,7 @@ pub(super) fn register_hysteria2(bundle: &mut RegistrationBundle) {
                 },
             )
             .expect("unique standard Hysteria2 inbound registration");
-        if let Some(network) = bundle.node_network.clone() {
+        if let Some(network) = node_network.cloned() {
             let factory = Arc::new(crate::adapters::hysteria2::outbound::Factory::new(network));
             let projected = adapter.clone();
             bundle
@@ -82,13 +85,19 @@ pub(super) fn register_hysteria2(bundle: &mut RegistrationBundle) {
     }
 }
 
-pub(super) fn register_mieru_and_wireguard(bundle: &mut RegistrationBundle) {
+pub(super) fn register_mieru_and_wireguard(
+    bundle: &mut RegistrationBundle,
+    node_network: Option<&Arc<BackgroundNetwork>>,
+) {
     let _ = bundle;
+    let _ = node_network;
     #[cfg(feature = "mieru")]
     {
+        use zero_traits::ProtocolMetadata;
+
         use crate::adapters::mieru::MieruAdapter;
         let mut adapter = MieruAdapter::default();
-        adapter.native_host = bundle.node_network.is_some();
+        adapter.native_host = node_network.is_some();
         let adapter = Arc::new(adapter);
         bundle
             .registry
@@ -122,7 +131,7 @@ pub(super) fn register_mieru_and_wireguard(bundle: &mut RegistrationBundle) {
                 },
             )
             .expect("unique standard Mieru inbound registration");
-        if let Some(network) = bundle.node_network.clone() {
+        if let Some(network) = node_network.cloned() {
             let factory = Arc::new(crate::adapters::mieru::component::Factory::new(network));
             let component_adapter = adapter.clone();
             bundle
@@ -145,6 +154,8 @@ pub(super) fn register_mieru_and_wireguard(bundle: &mut RegistrationBundle) {
     }
     #[cfg(feature = "wireguard")]
     {
+        use zero_traits::ProtocolMetadata;
+
         use crate::adapters::wireguard::WireguardAdapter;
         let adapter = Arc::new(WireguardAdapter::default());
         bundle.registry.register_endpoint_observer(adapter.clone());

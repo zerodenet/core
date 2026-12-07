@@ -1,15 +1,18 @@
 //! Standard built-in, SOCKS5, HTTP, and Mixed protocol registrations.
-#[cfg(any(feature = "socks5", feature = "http", feature = "mixed"))]
 use std::sync::Arc;
-#[cfg(any(feature = "socks5", feature = "http", feature = "mixed"))]
-use zero_traits::ProtocolMetadata;
 
-use super::RegistrationBundle;
+use super::{BackgroundNetwork, RegistrationBundle};
 
-pub(super) fn register_socks5_and_http(bundle: &mut RegistrationBundle) {
+pub(super) fn register_socks5_and_http(
+    bundle: &mut RegistrationBundle,
+    node_network: Option<&Arc<BackgroundNetwork>>,
+) {
     let _ = bundle;
+    let _ = node_network;
     #[cfg(feature = "socks5")]
     {
+        use zero_traits::ProtocolMetadata;
+
         use crate::adapters::socks5::Socks5Adapter;
         bundle
             .components
@@ -17,7 +20,7 @@ pub(super) fn register_socks5_and_http(bundle: &mut RegistrationBundle) {
                 ::socks5::Socks5Protocol.descriptor(),
                 ::socks5::component::Factory,
                 {
-                    let network = bundle.node_network.clone();
+                    let network = node_network.cloned();
                     let native = network.is_some();
                     move |input, resources| {
                         let mut options = crate::adapters::socks5::component_options(input)
@@ -79,6 +82,8 @@ pub(super) fn register_socks5_and_http(bundle: &mut RegistrationBundle) {
     }
     #[cfg(feature = "http")]
     {
+        use zero_traits::ProtocolMetadata;
+
         use crate::adapters::http::HttpConnectAdapter;
         bundle
             .registry
@@ -107,6 +112,8 @@ pub(super) fn register_mixed(bundle: &mut RegistrationBundle) {
     let _ = bundle;
     #[cfg(feature = "mixed")]
     {
+        use zero_traits::ProtocolMetadata;
+
         use crate::adapters::mixed::MixedAdapter;
         bundle
             .registry

@@ -1,31 +1,26 @@
 //! VLESS, Shadowsocks, Trojan, and VMess protocol registrations.
-#[cfg(any(
-    feature = "vless",
-    feature = "shadowsocks",
-    feature = "trojan",
-    feature = "vmess"
-))]
 use std::sync::Arc;
-#[cfg(any(
-    feature = "vless",
-    feature = "shadowsocks",
-    feature = "trojan",
-    feature = "vmess"
-))]
-use zero_traits::ProtocolMetadata;
 
-use super::RegistrationBundle;
+use super::{BackgroundNetwork, RegistrationBundle};
 
-pub(super) fn register_vless(bundle: &mut RegistrationBundle) {
+pub(super) fn register_vless(
+    bundle: &mut RegistrationBundle,
+    background: Option<&Arc<BackgroundNetwork>>,
+    node_network: Option<&Arc<BackgroundNetwork>>,
+) {
     let _ = bundle;
+    let _ = node_network;
+    let _ = background;
     #[cfg(feature = "vless")]
     {
+        use zero_traits::ProtocolMetadata;
+
         use crate::adapters::vless::VlessAdapter;
         let mut adapter = VlessAdapter::default();
         adapter.set_browser_registry(bundle.browser_registry.clone());
-        adapter.native_node_dns = bundle.node_network.is_some() || bundle.background.is_some();
+        adapter.native_node_dns = node_network.is_some() || background.is_some();
         let adapter = Arc::new(adapter);
-        if let Some(network) = bundle.background.clone() {
+        if let Some(network) = background.cloned() {
             let factory = Arc::new(crate::component::background::pool::Factory::new(network));
             let projected = adapter.clone();
             let selected = adapter.clone();
@@ -67,7 +62,7 @@ pub(super) fn register_vless(bundle: &mut RegistrationBundle) {
                         true
                     }
                 });
-        } else if let Some(network) = bundle.node_network.clone() {
+        } else if let Some(network) = node_network.cloned() {
             let factory = Arc::new(crate::component::background::pool::Factory::new(network));
             let projected = adapter.clone();
             let selected = adapter.clone();
@@ -179,10 +174,18 @@ pub(super) fn register_vless(bundle: &mut RegistrationBundle) {
     }
 }
 
-pub(super) fn register_shadowsocks_trojan_vmess(bundle: &mut RegistrationBundle) {
+pub(super) fn register_shadowsocks_trojan_vmess(
+    bundle: &mut RegistrationBundle,
+    background: Option<&Arc<BackgroundNetwork>>,
+    node_network: Option<&Arc<BackgroundNetwork>>,
+) {
     let _ = bundle;
+    let _ = node_network;
+    let _ = background;
     #[cfg(feature = "shadowsocks")]
     {
+        use zero_traits::ProtocolMetadata;
+
         use crate::adapters::shadowsocks::ShadowsocksAdapter;
         let adapter = Arc::new(ShadowsocksAdapter::default());
         let inbound_adapter = adapter.clone();
@@ -205,10 +208,7 @@ pub(super) fn register_shadowsocks_trojan_vmess(bundle: &mut RegistrationBundle)
             .expect("unique native Shadowsocks inbound registration");
         let component_adapter = adapter.clone();
         let replay_factory = Arc::new(::shadowsocks::component::ReplayFactory);
-        let stream_network = bundle
-            .node_network
-            .clone()
-            .or_else(|| bundle.background.clone());
+        let stream_network = node_network.cloned().or_else(|| background.cloned());
         let packet_network = stream_network.is_some();
         bundle
             .components
@@ -240,12 +240,14 @@ pub(super) fn register_shadowsocks_trojan_vmess(bundle: &mut RegistrationBundle)
     }
     #[cfg(feature = "trojan")]
     {
+        use zero_traits::ProtocolMetadata;
+
         use crate::adapters::trojan::TrojanAdapter;
         let mut adapter = TrojanAdapter::default();
         adapter.browser = bundle.browser_registry.clone();
-        adapter.native_node_dns = bundle.node_network.is_some() || bundle.background.is_some();
+        adapter.native_node_dns = node_network.is_some() || background.is_some();
         let adapter = Arc::new(adapter);
-        if let Some(network) = bundle.background.clone() {
+        if let Some(network) = background.cloned() {
             let factory = Arc::new(crate::component::background::pool::Factory::new(network));
             let projected = adapter.clone();
             bundle
@@ -270,7 +272,7 @@ pub(super) fn register_shadowsocks_trojan_vmess(bundle: &mut RegistrationBundle)
                     },
                 )
                 .expect("unique owned trojan component registration");
-        } else if let Some(network) = bundle.node_network.clone() {
+        } else if let Some(network) = node_network.cloned() {
             let factory = Arc::new(crate::component::background::pool::Factory::new(network));
             let projected = adapter.clone();
             let selected = adapter.clone();
@@ -358,12 +360,14 @@ pub(super) fn register_shadowsocks_trojan_vmess(bundle: &mut RegistrationBundle)
     }
     #[cfg(feature = "vmess")]
     {
+        use zero_traits::ProtocolMetadata;
+
         use crate::adapters::vmess::VmessAdapter;
         let mut adapter = VmessAdapter::default();
         adapter.browser = bundle.browser_registry.clone();
-        adapter.native_node_dns = bundle.node_network.is_some() && bundle.background.is_none();
+        adapter.native_node_dns = node_network.is_some() && background.is_none();
         let adapter = Arc::new(adapter);
-        if let Some(network) = bundle.background.clone() {
+        if let Some(network) = background.cloned() {
             let factory = Arc::new(crate::component::background::pool::Factory::new(network));
             let projected = adapter.clone();
             bundle
@@ -395,7 +399,7 @@ pub(super) fn register_shadowsocks_trojan_vmess(bundle: &mut RegistrationBundle)
                     ::vmess::metadata::VmessProtocol.descriptor(),
                     crate::adapters::vmess::component::mux::Factory,
                     {
-                        let native = bundle.node_network.is_some();
+                        let native = node_network.is_some();
                         move |input| {
                             (if native {
                                 crate::adapters::vmess::component::grpc::owned_eligible(input)
@@ -406,7 +410,7 @@ pub(super) fn register_shadowsocks_trojan_vmess(bundle: &mut RegistrationBundle)
                     },
                     {
                         let adapter = adapter.clone();
-                        let network = bundle.node_network.clone();
+                        let network = node_network.cloned();
                         let pool = network.clone().map(|network| {
                             Arc::new(crate::component::background::pool::Factory::new(network))
                         });
@@ -440,8 +444,8 @@ pub(super) fn register_shadowsocks_trojan_vmess(bundle: &mut RegistrationBundle)
                 )
                 .expect("unique VMess component registration");
         }
-        if bundle.background.is_none() {
-            let native = bundle.node_network.is_some();
+        if background.is_none() {
+            let native = node_network.is_some();
             let selector = adapter.clone();
             bundle
                 .components
