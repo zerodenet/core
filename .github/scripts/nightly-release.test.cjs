@@ -1,9 +1,11 @@
+const fs = require('node:fs');
+const path = require('node:path');
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const {completeRelease, shouldBuild, requireCI} = require('./nightly-release.cjs');
 const sha = 'a'.repeat(40);
-const candidate = {branch: 'develop', sha};
-const success = {id: 8, head_sha: sha, head_branch: 'develop', event: 'workflow_dispatch',
+const candidate = {branch: 'main', sha};
+const success = {id: 8, head_sha: sha, head_branch: 'main', event: 'workflow_dispatch',
   status: 'completed', conclusion: 'success', html_url: 'https://example.invalid/ci/8'};
 
 function fixture(responses, branchSha = sha) {
@@ -24,10 +26,10 @@ test('reuse only complete-scope successful CI on the exact branch and SHA', asyn
 
 test('ordinary push success and unrelated CI cannot satisfy nightly qualification', async () => {
   const f = fixture([[{...success, event: 'push'}, {...success, head_sha: 'b'.repeat(40)},
-    {...success, head_branch: 'main'}], [], [success]]);
+    {...success, head_branch: 'develop'}], [], [success]]);
   await requireCI(f.api, candidate, f.options);
   assert.equal(f.calls.length, 1);
-  assert.equal(f.calls[0].ref, 'develop');
+  assert.equal(f.calls[0].ref, 'main');
   assert.equal(f.calls[0].workflow_id, 'ci.yml');
 });
 
@@ -53,11 +55,21 @@ test('missing run, cancellation and stale success never release a candidate', as
 });
 
 test('invalid candidate identity fails before any API calls', async () => {
-  for (const bad of [{branch: 'feature', sha}, {branch: 'main', sha: 'bad'}]) {
+  for (const bad of [{branch: 'develop', sha}, {branch: 'feature', sha}, {branch: 'main', sha: 'bad'}]) {
     const f = fixture([]);
     await assert.rejects(requireCI(f.api, bad, f.options), /Invalid candidate/);
     assert.equal(f.calls.length, 0);
   }
+});
+
+test('nightly workflow only builds main and excludes develop', () => {
+  const workflow = fs.readFileSync(
+    path.resolve(__dirname, '../workflows/nightly-release.yml'),
+    'utf8',
+  );
+  assert.match(workflow, /name:\s*Nightly \(main\)/);
+  assert.match(workflow, /BRANCH:\s*main/);
+  assert.doesNotMatch(workflow, /\bdevelop\b/);
 });
 
 const assets = ['linux-x86_64.tar.gz', 'linux-x86_64-musl.tar.gz', 'darwin-x86_64.tar.gz',
@@ -74,7 +86,7 @@ test('skip only published prerelease with all archives and checksums', async () 
   const api = {context: {repo: {}}, core: {info() {}}, github: {rest: {repos: {
     getReleaseByTag: async () => ({data: complete}),
   }, actions: {listWorkflowRuns() {}}}, paginate: async () => []}};
-  assert.equal(await shouldBuild(api, {mode: 'existing', tag: 'v0.0.3-dev.202610071200'}), false);
+  assert.equal(await shouldBuild(api, {mode: 'existing', tag: 'v0.0.2-rc.202610071100'}), false);
   assert.equal(await shouldBuild(api, {mode: 'prepare'}), true);
   assert.equal(await shouldBuild(api, {mode: 'retry'}), true);
   assert.equal(await shouldBuild(api, {mode: 'skip'}), false);
@@ -88,7 +100,7 @@ test('an active build of the same tag is not dispatched twice', async () => {
   const api = {context: {repo: {}}, core: {info() {}}, github: {rest: {
     repos: {getReleaseByTag: async () => {throw {status: 404};}},
     actions: {listWorkflowRuns() {}},
-  }, paginate: async () => [{display_title: 'Release v0.0.3-dev.202610071200', status: 'in_progress'}]}};
-  assert.equal(await shouldBuild(api, {mode: 'existing', tag: 'v0.0.3-dev.202610071200'}), false);
-  assert.equal(await shouldBuild(api, {mode: 'existing', tag: 'v0.0.3-dev.202610091917'}), true);
+  }, paginate: async () => [{display_title: 'Release v0.0.2-rc.202610071100', status: 'in_progress'}]}};
+  assert.equal(await shouldBuild(api, {mode: 'existing', tag: 'v0.0.2-rc.202610071100'}), false);
+  assert.equal(await shouldBuild(api, {mode: 'existing', tag: 'v0.0.2-rc.202610091917'}), true);
 });
