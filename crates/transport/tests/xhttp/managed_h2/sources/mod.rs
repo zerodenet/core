@@ -1,4 +1,7 @@
-use super::super::{observed_io::ObservedIo, H2ConnectionFailure, IoOperation};
+use super::super::{
+    observed_io::{managed_failure, ObservedIo},
+    H2ConnectionFailure, IoOperation,
+};
 use super::*;
 use std::io;
 use zero_platform_tokio::contract::{DeliveryState, Impact, RetryClass};
