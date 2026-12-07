@@ -64,7 +64,10 @@ impl NativeBindGrant {
         registrar: &zero_platform_tokio::contract::scope::TaskRegistrar,
         originals: Arc<zero_runtime::HostOriginalBudgets>,
         owner: Weak<InboundOwner>,
+        egress: Option<zero_platform_tokio::EgressInterfaceControl>,
     ) -> Result<Self, ChannelError> {
+        #[cfg(not(feature = "datagram-route-runtime"))]
+        let _ = &egress;
         let declaration = declarations.first().ok_or_else(|| {
             ChannelError::new(
                 zero_platform_tokio::contract::Stage::Prepare,
@@ -149,6 +152,7 @@ impl NativeBindGrant {
                 grant
                     .with_source_stop(&source)
                     .with_original_budgets(originals)
+                    .with_egress(egress)
                     .with_packet_reads(declarations)
             })
             .map(Arc::new)

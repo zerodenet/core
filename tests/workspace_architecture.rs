@@ -111,7 +111,8 @@ fn dns_owned_udp_and_dot_sockets_follow_the_shared_egress_authority() {
     assert!(dns_root.contains("build_with_egress"));
     assert!(proxy_runtime.contains("DnsSystem::build_with_native_queries"));
     assert!(udp.contains("TokioDatagramSocket::bind_for_peer_on"));
-    assert!(udp.contains("current_for_peer"));
+    assert!(udp.contains("select_for_peer"));
+    assert!(udp.contains("ensure_connectable"));
     assert!(!udp.contains("tokio::net::UdpSocket"));
     assert!(backends.contains("TokioSocket::connect_addr_on"));
     assert!(backends.contains("select_for_peer"));

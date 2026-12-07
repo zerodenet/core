@@ -86,6 +86,15 @@ pub(crate) struct InboundOwnerRegistry {
     terminals: Mutex<HashMap<String, Arc<InboundTerminal>>>,
     reservations: Mutex<bind::BindReservations>,
     retained_states: Mutex<std::collections::BTreeMap<String, state_recovery::RetainedState>>,
+    egress: Option<zero_platform_tokio::EgressInterfaceControl>,
+}
+impl InboundOwnerRegistry {
+    pub(crate) fn with_egress(egress: zero_platform_tokio::EgressInterfaceControl) -> Self {
+        Self {
+            egress: Some(egress),
+            ..Self::default()
+        }
+    }
 }
 impl std::fmt::Debug for InboundOwnerRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

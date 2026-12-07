@@ -51,6 +51,12 @@ impl DnsSystem {
             coordinator.ensure_local_open()?;
             return Ok(localhost::addresses(Default::default()));
         }
+        if self.egress_interface.has_effective_socket_protector() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "system DNS resolver is disabled while SocketProtector is active; configure an explicit protected upstream DNS server",
+            ));
+        }
         let work = coordinator.resolve(key, async move {
             match native {
                 Some(source) => {
@@ -137,6 +143,12 @@ impl DnsSystem {
                 })
                 .collect());
         }
+        if self.egress_interface.has_effective_socket_protector() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "system DNS resolver is disabled while SocketProtector is active; configure an explicit protected upstream DNS server",
+            ));
+        }
         let work = coordinator.resolve(key, async move {
             match native {
                 Some(source) => {
@@ -214,6 +226,12 @@ impl DnsSystem {
             ));
         }
         let domain = message::normalize_domain(&request.name).map_err(error)?;
+        if self.egress_interface.has_effective_socket_protector() {
+            return Err(error(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "system DNS resolver is disabled while SocketProtector is active; configure an explicit protected upstream DNS server",
+            )));
+        }
         let mut scope = QueryScope::new(request.role, generation.network.0);
         scope.config_generation = generation.resolver;
         scope.family = request.family;

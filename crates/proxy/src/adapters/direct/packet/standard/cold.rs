@@ -192,12 +192,22 @@ impl Options {
         stack: crate::runtime::raw_ip::RawIpStackOptions,
     ) -> Result<Self, ChannelError> {
         let binding = match config.backend {
-            zero_config::DirectPacketDeviceBackend::Descriptor => PacketDeviceBinding::Descriptor {
-                fd: config
-                    .fd
-                    .ok_or_else(|| error(Reason::InvalidConfig, "Direct descriptor is missing"))?,
-                interface: config.interface.clone().into(),
-            },
+            zero_config::DirectPacketDeviceBackend::Descriptor => {
+                #[cfg(target_os = "android")]
+                {
+                    return Err(error(
+                        Reason::Unsupported,
+                        "Direct descriptor backend is unsupported on Android; use start_tun_with_fd",
+                    ));
+                }
+                #[cfg(not(target_os = "android"))]
+                PacketDeviceBinding::Descriptor {
+                    fd: config.fd.ok_or_else(|| {
+                        error(Reason::InvalidConfig, "Direct descriptor is missing")
+                    })?,
+                    interface: config.interface.clone().into(),
+                }
+            }
             zero_config::DirectPacketDeviceBackend::Wintun => {
                 PacketDeviceBinding::ExistingWindows {
                     interface: config.interface.clone().into(),

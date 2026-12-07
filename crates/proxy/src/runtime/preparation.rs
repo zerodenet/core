@@ -49,8 +49,10 @@ impl ProxyPreparation {
     pub fn set_socket_protector(
         &self,
         protector: Option<Arc<dyn zero_platform_tokio::SocketProtector>>,
-    ) {
-        self.egress_interface.set_socket_protector(protector);
+    ) -> Result<(), EngineError> {
+        self.egress_interface
+            .set_socket_protector(protector)
+            .map_err(EngineError::Io)
     }
     /// Apply the loaded document before the first bootstrap native acquisition.
     /// A changed limit still refuses any retained original from an older attempt.

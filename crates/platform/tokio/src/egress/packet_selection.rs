@@ -12,7 +12,7 @@ impl EgressInterfaceControl {
             let (interface, reason) = match (
                 snapshot.tun_active,
                 &snapshot.configured_interface,
-                snapshot.socket_protector.is_some(),
+                snapshot.has_effective_protector(),
             ) {
                 (true, Some(physical), _) => {
                     (Some(physical.clone()), EgressBindingReason::TunRoute)
@@ -63,7 +63,7 @@ pub(super) fn without_probe(
         match (
             snapshot.configured_interface.clone(),
             snapshot.tun_active,
-            snapshot.socket_protector.is_some(),
+            snapshot.has_effective_protector(),
         ) {
             (None, false, false) => (None, EgressBindingReason::NoConfiguredInterface),
             (None, _, true) => (None, EgressBindingReason::SocketProtector),

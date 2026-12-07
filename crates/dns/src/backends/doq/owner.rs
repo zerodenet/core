@@ -128,11 +128,12 @@ impl EndpointOwner {
         // while shutdown cannot confirm an empty owner and permit late setup.
         let _setup = self.setup.lock().expect("DoQ setup gate poisoned");
         self.ensure_open()?;
-        let interface = egress.try_current_for_peer(peer)?;
-        let protector = egress.socket_protector();
+        let selection = egress.select_for_peer(peer);
+        selection.ensure_connectable()?;
+        let protector = selection.socket_protector();
         let socket = zero_platform_tokio::bind_std_datagram_socket_for_peer_with_protector(
             peer,
-            interface.as_ref(),
+            selection.interface(),
             protector.as_deref(),
         )?;
         let runtime = Arc::new(runtime::OwnedRuntime {

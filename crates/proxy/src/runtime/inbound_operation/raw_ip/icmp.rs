@@ -94,8 +94,21 @@ impl IcmpEchoRelay {
             reject(&self.responses, &packet, mtu);
             return;
         };
-        let egress = self.route.icmp_egress(request.destination);
-        let protector = self.route.datagram_egress().socket_protector();
+        let selection = self
+            .route
+            .datagram_egress()
+            .select_for_peer(std::net::SocketAddr::new(request.destination, 0));
+        if let Err(source) = selection.ensure_connectable() {
+            tracing::debug!(
+                ?source,
+                destination = %request.destination,
+                "ICMP echo probe blocked by fail-closed egress"
+            );
+            reject(&self.responses, &packet, mtu);
+            return;
+        }
+        let egress = selection.interface().cloned();
+        let protector = selection.socket_protector();
         let prepared = match probe::prepaid::prepare(&mut packet, mtu, &self.responses) {
             Ok(prepared) => prepared,
             Err(source) => {

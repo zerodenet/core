@@ -76,6 +76,14 @@ impl DatagramGrant {
         component: ComponentId,
         address: SocketAddr,
     ) -> Result<GrantedDatagramListener, ChannelError> {
+        self.bind_with_protector(component, address, None)
+    }
+    pub(in crate::component) fn bind_with_protector(
+        &mut self,
+        component: ComponentId,
+        address: SocketAddr,
+        protector: Option<&dyn zero_platform_tokio::SocketProtector>,
+    ) -> Result<GrantedDatagramListener, ChannelError> {
         let report = self.snapshot();
         if let Some(unknown) = report.unconfirmed.first() {
             return Err(io_failure(
@@ -102,7 +110,10 @@ impl DatagramGrant {
         })?;
         self.attempted = true;
         self.remaining -= 1;
-        match self.owner.bind_listener(address, self.max_pending_sends) {
+        match self
+            .owner
+            .bind_listener_with_protector(address, self.max_pending_sends, protector)
+        {
             Ok((rx, tx, control)) => {
                 // Owner was installed before create. Install the sole control
                 // before either view escapes, with no callback or await.

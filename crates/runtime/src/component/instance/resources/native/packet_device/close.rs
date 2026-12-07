@@ -31,6 +31,9 @@ impl PacketDeviceOwner {
     ) -> CloseReport {
         #[cfg(feature = "raw-ip-runtime")]
         self.memory.stop(&self.original);
+        if let PacketDeviceBinding::ExternalPacketFd { fd, .. } = &self.binding {
+            fd.close_unconsumed();
+        }
         let driver = {
             let mut state = self
                 .state

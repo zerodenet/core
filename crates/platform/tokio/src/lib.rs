@@ -81,14 +81,14 @@ mod system_dns;
 use egress::{bind_tcp_to_interface, bind_udp_to_interface, datagram_bind_address};
 pub use egress::{
     EgressBindingReason, EgressFamilySnapshot, EgressInterface, EgressInterfaceControl,
-    EgressReadObservation, EgressRouteLookupStatus, EgressSelection,
+    EgressReadObservation, EgressRouteLookupStatus, EgressSelection, SocketProtectorPin,
 };
 #[doc(hidden)]
 pub use process::proc_net;
 pub use process::{
     LocalProcessInfo, LocalProcessLookup, LocalProcessLookupStart, LocalProcessTransport,
 };
-pub use socket_protector::{RawSocketDescriptor, SocketProtector};
+pub use socket_protector::{RawSocketDescriptor, SocketProtector, SOCKET_PROTECTOR_EFFECTIVE};
 pub use system_dns::system_dns_servers;
 
 #[derive(Debug)]

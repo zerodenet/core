@@ -76,6 +76,7 @@ async fn projection(failed: bool) {
         #[cfg(feature = "raw-ip-runtime")]
         budget_recovery: None,
         route_recovery: None,
+        protector_pin: None,
     });
     *proxy.tun_info.lock().unwrap() = Some(snapshot(17));
     let projection = proxy.system_tun_exit_projection(true);

@@ -13,6 +13,7 @@ const MAX_LOOKUPS: usize = 16;
 #[derive(Default, Debug)]
 pub(super) struct LookupOwner {
     state: Mutex<State>,
+    egress: Option<zero_platform_tokio::EgressInterfaceControl>,
 }
 #[derive(Default, Debug)]
 struct State {
@@ -81,6 +82,12 @@ impl Job {
     }
 }
 impl LookupOwner {
+    pub(super) fn with_egress(egress: zero_platform_tokio::EgressInterfaceControl) -> Self {
+        Self {
+            state: Mutex::default(),
+            egress: Some(egress),
+        }
+    }
     pub(super) fn start(
         &self,
         work: impl FnOnce() -> io::Result<Vec<IpAddress>> + Send + 'static,
@@ -118,6 +125,14 @@ impl LookupOwner {
     }
     pub(super) async fn resolve(&self, domain: String) -> io::Result<Vec<IpAddress>> {
         use std::net::ToSocketAddrs;
+        if self.egress.as_ref().is_some_and(
+            zero_platform_tokio::EgressInterfaceControl::has_effective_socket_protector,
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "system DNS resolver is disabled while SocketProtector is active; configure an explicit protected upstream DNS server",
+            ));
+        }
         self.reap_finished().await;
         let job = self.start(move || {
             (domain.as_str(), 0).to_socket_addrs().map(|addresses| {

@@ -85,15 +85,29 @@ impl ControlledDatagramOwner {
         &mut self,
         source: SocketAddr,
     ) -> Result<ControlledDatagramSocket, DatagramAcquisitionError> {
-        let socket = self.bind_raw_listener(source)?;
+        self.bind_native_listener_with_protector(source, None)
+    }
+    pub(super) fn bind_native_listener_with_protector(
+        &mut self,
+        source: SocketAddr,
+        protector: Option<&dyn crate::SocketProtector>,
+    ) -> Result<ControlledDatagramSocket, DatagramAcquisitionError> {
+        let socket = self.bind_raw_listener_with_protector(source, protector)?;
         self.register_native(socket)
     }
     pub(super) fn bind_raw_listener(
         &mut self,
         source: SocketAddr,
     ) -> Result<ControlledDatagramSocket, DatagramAcquisitionError> {
+        self.bind_raw_listener_with_protector(source, None)
+    }
+    pub(super) fn bind_raw_listener_with_protector(
+        &mut self,
+        source: SocketAddr,
+        protector: Option<&dyn crate::SocketProtector>,
+    ) -> Result<ControlledDatagramSocket, DatagramAcquisitionError> {
         let (entry, acquiring) = self.reserve()?;
-        self.acquire_native(entry, acquiring, source, None, false, None, None)
+        self.acquire_native(entry, acquiring, source, None, false, None, protector)
     }
     #[allow(clippy::too_many_arguments)]
     fn acquire_native(

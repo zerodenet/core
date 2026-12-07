@@ -112,7 +112,9 @@ async fn tcp_outbound_paths_protect_before_connect_and_fail_closed() {
 
     let egress = EgressInterfaceControl::default();
     let ok_protector = RecordingProtector::new(false);
-    egress.set_socket_protector(Some(ok_protector.clone()));
+    egress
+        .set_socket_protector(Some(ok_protector.clone()))
+        .unwrap();
 
     // 1. TokioSocket::connect_addr_on_with_protector
     let mut s1 =
@@ -183,7 +185,9 @@ async fn tcp_outbound_paths_protect_before_connect_and_fail_closed() {
     // Fail-closed: switch protector to return error; 0 new connections may reach listener.
     let accepted_before_fail = accepted.load(Ordering::SeqCst);
     let fail_protector = RecordingProtector::new(true);
-    egress.set_socket_protector(Some(fail_protector.clone()));
+    egress
+        .set_socket_protector(Some(fail_protector.clone()))
+        .unwrap();
     let fail_selection = egress
         .select_for_peer_with_policy(peer, &DialPolicy::default())
         .unwrap();
@@ -247,7 +251,9 @@ async fn udp_outbound_paths_protect_before_bind_and_fail_closed() {
 
     let egress = EgressInterfaceControl::default();
     let ok_protector = RecordingProtector::new(false);
-    egress.set_socket_protector(Some(ok_protector.clone()));
+    egress
+        .set_socket_protector(Some(ok_protector.clone()))
+        .unwrap();
     let selection = egress
         .select_for_peer_with_policy(peer, &DialPolicy::default())
         .unwrap();
@@ -292,7 +298,9 @@ async fn udp_outbound_paths_protect_before_bind_and_fail_closed() {
 
     // Fail-closed checks across all 4 UDP factories.
     let fail_protector = RecordingProtector::new(true);
-    egress.set_socket_protector(Some(fail_protector.clone()));
+    egress
+        .set_socket_protector(Some(fail_protector.clone()))
+        .unwrap();
     let fail_selection = egress
         .select_for_peer_with_policy(peer, &DialPolicy::default())
         .unwrap();
@@ -354,17 +362,106 @@ fn tun_active_without_physical_interface_is_connectable_when_socket_protector_is
     let mut watcher = egress.subscribe_generation();
     let gen0 = egress.generation();
     let protector = RecordingProtector::new(false);
-    egress.set_socket_protector(Some(protector));
+    egress.set_socket_protector(Some(protector)).unwrap();
     let gen1 = egress.generation();
     assert!(gen1 > gen0, "installing protector must advance generation");
     assert_eq!(*watcher.borrow_and_update(), gen1);
 
     let with = egress.select_for_peer(peer);
     assert_eq!(with.binding_reason(), EgressBindingReason::SocketProtector);
+    assert_eq!(
+        with.route_lookup_status(),
+        zero_platform_tokio::EgressRouteLookupStatus::Skipped
+    );
+    assert!(with.route_source().is_none());
     assert!(with.socket_protector().is_some());
     assert!(with.ensure_connectable().is_ok());
+
+    // Even when a physical interface is configured alongside TUN, protected mode
+    // must still skip the unprotected raw UDP route probe.
+    let physical = zero_platform_tokio::EgressInterface::new("eth0", 7).unwrap();
+    egress.replace_for(false, Some(physical));
+    let with_iface = egress.select_for_peer(peer);
+    assert_eq!(
+        with_iface.binding_reason(),
+        EgressBindingReason::SocketProtector
+    );
+    assert_eq!(
+        with_iface.route_lookup_status(),
+        zero_platform_tokio::EgressRouteLookupStatus::Skipped
+    );
+    assert!(with_iface.route_source().is_none());
+    assert!(with_iface.interface().is_some());
+    assert!(with_iface.socket_protector().is_some());
 
     egress.invalidate_network();
     assert!(egress.generation() > gen1);
     assert_eq!(*watcher.borrow_and_update(), egress.generation());
+}
+
+#[test]
+fn socket_protector_pin_requires_installed_protector_and_blocks_clearing_until_drop() {
+    let egress = EgressInterfaceControl::default();
+    assert_eq!(
+        egress.pin_socket_protector().unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+
+    let first = RecordingProtector::new(false);
+    let second = RecordingProtector::new(false);
+    egress.set_socket_protector(Some(first)).unwrap();
+    let pin = egress.pin_socket_protector().expect("pin active protector");
+
+    // Clearing to None must be refused while pinned.
+    assert_eq!(
+        egress.set_socket_protector(None).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert!(egress.socket_protector().is_some());
+
+    // Replacing with another non-None protector remains allowed.
+    egress
+        .set_socket_protector(Some(second))
+        .expect("replacing active protector succeeds while pinned");
+
+    // Dropping the pin restores the ability to clear.
+    drop(pin);
+    egress
+        .set_socket_protector(None)
+        .expect("clearing protector succeeds after pin drop");
+    assert!(egress.socket_protector().is_none());
+}
+
+#[tokio::test]
+async fn controlled_datagram_listener_protects_shared_outer_fd_before_bind() {
+    let ok = RecordingProtector::new(false);
+    let mut owner = ControlledDatagramOwner::new(std::num::NonZeroUsize::new(2).unwrap());
+    let (_rx, _tx, mut control) = owner
+        .bind_listener_with_protector(
+            "127.0.0.1:0".parse().unwrap(),
+            std::num::NonZeroUsize::new(4).unwrap(),
+            Some(ok.as_ref()),
+        )
+        .expect("protected shared UDP listener binds");
+    assert_eq!(ok.calls(), 1);
+    assert!(
+        ok.saw_unbound_before_io.load(Ordering::SeqCst),
+        "shared outer UDP listener must invoke protect_fd strictly before bind()"
+    );
+    control.close().expect("close protected listener");
+
+    let fail = RecordingProtector::new(true);
+    let err = owner
+        .bind_listener_with_protector(
+            "127.0.0.1:0".parse().unwrap(),
+            std::num::NonZeroUsize::new(4).unwrap(),
+            Some(fail.as_ref()),
+        )
+        .err()
+        .expect("fail-closed protector rejects shared UDP listener bind");
+    assert_eq!(fail.calls(), 1);
+    assert!(
+        matches!(err.outcome, AcquisitionOutcome::Closed(_)),
+        "failed protect_fd on shared listener must close raw socket with receipt"
+    );
 }

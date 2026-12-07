@@ -45,6 +45,7 @@ pub(in crate::runtime::inbound_owners) struct NativeDatagramGrant {
         zero_platform_tokio::controlled_datagram::provider::NativeDatagramOrigin,
     >,
     scope: Option<zero_platform_tokio::contract::scope::TaskRegistrar>,
+    egress: Option<zero_platform_tokio::EgressInterfaceControl>,
 }
 impl NativeDatagramGrant {
     fn admission_stopped(&self) -> bool {
@@ -126,6 +127,7 @@ impl NativeDatagramGrant {
             bound: AtomicBool::new(false),
             original: std::sync::OnceLock::new(),
             scope: None,
+            egress: None,
         })
     }
     pub(super) fn with_original_budgets(
@@ -133,6 +135,13 @@ impl NativeDatagramGrant {
         originals: Arc<zero_runtime::HostOriginalBudgets>,
     ) -> Self {
         self.originals = Some(originals);
+        self
+    }
+    pub(super) fn with_egress(
+        mut self,
+        egress: Option<zero_platform_tokio::EgressInterfaceControl>,
+    ) -> Self {
+        self.egress = egress;
         self
     }
     pub(super) fn new_scoped(
@@ -241,10 +250,20 @@ impl NativeDatagramGrant {
             .addresses
             .get()
             .ok_or_else(|| std::io::Error::other("UDP addresses are not resolved"))?;
+        #[cfg(feature = "raw-ip-runtime")]
+        let protector = if self.packet_reads.is_some() {
+            self.egress
+                .as_ref()
+                .and_then(zero_platform_tokio::EgressInterfaceControl::socket_protector)
+        } else {
+            None
+        };
+        #[cfg(not(feature = "raw-ip-runtime"))]
+        let protector: Option<Arc<dyn zero_platform_tokio::SocketProtector>> = None;
         let mut last = None;
         let mut view = None;
         for address in addresses.iter().take(self.attempts.get()) {
-            match owner.bind_listener(*address) {
+            match owner.bind_listener_with_protector(*address, protector.as_deref()) {
                 Ok(bound) => {
                     view = Some(bound);
                     break;

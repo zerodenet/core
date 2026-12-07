@@ -176,6 +176,13 @@ impl HostDatagramListenerOwner {
         &mut self,
         address: SocketAddr,
     ) -> Result<GrantedDatagramListener, ChannelError> {
+        self.bind_listener_with_protector(address, None)
+    }
+    pub fn bind_listener_with_protector(
+        &mut self,
+        address: SocketAddr,
+        protector: Option<&dyn zero_platform_tokio::SocketProtector>,
+    ) -> Result<GrantedDatagramListener, ChannelError> {
         if self.revoked {
             return Err(error(
                 self.component,
@@ -190,7 +197,10 @@ impl HostDatagramListenerOwner {
                 "datagram listener address differs from declaration",
             ));
         }
-        match self.native.bind(self.component, address) {
+        match self
+            .native
+            .bind_with_protector(self.component, address, protector)
+        {
             Ok(view) => {
                 self.address = address;
                 Ok(view)

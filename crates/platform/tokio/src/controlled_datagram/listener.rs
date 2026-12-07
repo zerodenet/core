@@ -79,6 +79,21 @@ impl ControlledDatagramOwner {
         ),
         DatagramAcquisitionError,
     > {
+        self.bind_listener_with_protector(address, max_pending_sends, None)
+    }
+    pub fn bind_listener_with_protector(
+        &mut self,
+        address: SocketAddr,
+        max_pending_sends: NonZeroUsize,
+        protector: Option<&dyn crate::SocketProtector>,
+    ) -> Result<
+        (
+            ControlledDatagramListenerRx,
+            ControlledDatagramListenerTx,
+            ControlledDatagramListenerControl,
+        ),
+        DatagramAcquisitionError,
+    > {
         if max_pending_sends.get() > Semaphore::MAX_PERMITS {
             return Err(self.acquisition_error(
                 None,
@@ -89,7 +104,7 @@ impl ControlledDatagramOwner {
                 )),
             ));
         }
-        let socket = self.bind_native_listener(address)?;
+        let socket = self.bind_native_listener_with_protector(address, protector)?;
         let shared = Arc::new(Shared {
             socket,
             retired: Mutex::new(false),

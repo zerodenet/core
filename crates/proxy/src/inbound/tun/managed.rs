@@ -14,7 +14,8 @@ pub(super) struct Start {
     pub options: TunRuntimeOptions,
     pub managed_config: Option<zero_config::TunConfig>,
     pub dns_hijacked_queries: Arc<AtomicU64>,
-    pub external_fd: Option<i32>,
+    pub external_fd: Option<zero_platform_tokio::contract::component::ExternalPacketFd>,
+    pub protector_pin: Option<Arc<zero_platform_tokio::SocketProtectorPin>>,
 }
 impl Proxy {
     pub(super) async fn prepare_live_tun_network(
@@ -85,7 +86,7 @@ impl Proxy {
         let limit = NonZeroUsize::new(config.runtime.effective_system_tun_task_limit(actual_tasks))
             .ok_or_else(|| io::Error::other("System TUN task ceiling must be positive"))?;
         let native_io = statistics::TunTraffic::prepare(self.engine(), &start.tag);
-        let binding = match start.external_fd {
+        let binding = match start.external_fd.clone() {
             Some(fd) => PacketDeviceBinding::ExternalPacketFd {
                 fd,
                 interface: start
@@ -186,6 +187,7 @@ impl Proxy {
             completion: completion.clone(),
             budget_recovery: recovery,
             route_recovery: None,
+            protector_pin: start.protector_pin.clone(),
         });
         let result=async {
             #[cfg(target_os="macos")]

@@ -140,6 +140,8 @@ pub(crate) struct TunControl {
     #[cfg(feature = "raw-ip-runtime")]
     pub budget_recovery: Option<Arc<crate::inbound::tun::budget::TunBudgetRecovery>>,
     pub route_recovery: Option<tokio::sync::mpsc::Sender<oneshot::Sender<Result<(), String>>>>,
+    #[allow(dead_code)]
+    pub protector_pin: Option<Arc<zero_platform_tokio::SocketProtectorPin>>,
 }
 
 impl Proxy {
@@ -241,7 +243,9 @@ impl Proxy {
             engine.packet_route_capacity(),
             component_tasks.clone(),
         ));
-        let inbound_owners = Arc::new(inbound_owners::InboundOwnerRegistry::default());
+        let inbound_owners = Arc::new(inbound_owners::InboundOwnerRegistry::with_egress(
+            egress_interface.clone(),
+        ));
         let current_services = Arc::new(current_services::CurrentServiceSource::new(
             engine.clone(),
             &resolver,
@@ -352,11 +356,14 @@ impl Proxy {
     ///
     /// Changing the protector advances the network generation so pooled
     /// outbound connections and DNS clients rebuild sockets under the new hook.
+    /// Clearing to `None` is refused while an external TUN session is active.
     pub fn set_socket_protector(
         &self,
         protector: Option<Arc<dyn zero_platform_tokio::SocketProtector>>,
-    ) {
-        self.egress_interface.set_socket_protector(protector);
+    ) -> Result<(), EngineError> {
+        self.egress_interface
+            .set_socket_protector(protector)
+            .map_err(EngineError::Io)
     }
 
     /// Notify the proxy runtime that the host's underlying network topology

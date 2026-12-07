@@ -64,7 +64,7 @@ impl ResolverBackend {
     ) -> io::Result<Self> {
         let _ = &egress;
         match server {
-            DnsServerConfig::System => Ok(Self::System(TokioSystemResolver::default())),
+            DnsServerConfig::System => Ok(Self::System(TokioSystemResolver::with_egress(egress))),
             #[cfg(feature = "udp")]
             DnsServerConfig::Udp { port, .. } => {
                 let addrs = server_endpoints(server, *port)?;

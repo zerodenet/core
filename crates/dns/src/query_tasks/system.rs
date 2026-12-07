@@ -17,6 +17,14 @@ impl OwnedDnsQueryTasks {
         cancel: CancellationToken,
         end: Instant,
     ) -> io::Result<NativeSystemLookup> {
+        if self.0.egress.get().is_some_and(
+            zero_platform_tokio::EgressInterfaceControl::has_effective_socket_protector,
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "system DNS resolver is disabled while SocketProtector is active; configure an explicit protected upstream DNS server",
+            ));
+        }
         self.lookup_system_with(caller, cancel, end, move || {
             (name.as_str(), 0).to_socket_addrs().map(|addresses| {
                 addresses

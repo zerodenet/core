@@ -186,6 +186,7 @@ impl DnsSystem {
             self.snapshot_reverse_mapping(),
             state_lease,
             token.0.servers.clone(),
+            &self.egress_interface,
         )?;
         if let DnsSystemInner::System(backend) = &new_inner {
             backend.register_owners(&self.transport_owners)?;

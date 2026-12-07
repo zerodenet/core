@@ -84,6 +84,7 @@ impl Proxy {
                     managed_config: Some(desired.clone()),
                     prepared_network: None,
                     external_fd: None,
+                    protector_pin: None,
                 },
                 TunStartPreparation {
                     config: Some(config.clone()),

@@ -338,6 +338,7 @@ impl DnsSystem {
             None,
             fake_ip_state_lease.clone(),
             servers,
+            &egress_interface,
         )
         .map_err(&retain_failure)?;
         if let DnsSystemInner::System(backend) = &inner {
@@ -379,10 +380,11 @@ impl DnsSystem {
         previous_reverse_mapping: Option<RealIpReverseIndex>,
         fake_ip_state_lease: Option<Arc<fake_ip::StateLease>>,
         servers: BTreeMap<String, ResolverServer>,
+        egress_interface: &zero_platform_tokio::EgressInterfaceControl,
     ) -> io::Result<DnsSystemInner> {
         let Some(cfg) = config else {
             return Ok(DnsSystemInner::System(Arc::new(ResolverBackend::System(
-                TokioSystemResolver::default(),
+                TokioSystemResolver::with_egress(egress_interface.clone()),
             ))));
         };
 
@@ -480,7 +482,7 @@ impl DnsSystem {
         let Some(index) = self.snapshot_reverse_mapping() else {
             return RealIpReverseLookup::Missing;
         };
-        index.lookup(*ip).await
+        index.lookup(*ip, self.egress_interface.generation()).await
     }
 
     /// Whether a DNS cache is configured.
@@ -1325,15 +1327,18 @@ impl DnsSystem {
                 }
                 if topology_is_current {
                     if let Some(ttl_seconds) = parsed.min_ttl_seconds {
-                        if let Some(reverse_mapping) = snapshot
-                            .as_ref()
-                            .and_then(|snapshot| snapshot.reverse_mapping.as_ref())
-                        {
-                            reverse_mapping
-                                .record_if(&question.domain, &parsed.addresses, ttl_seconds, || {
-                                    snapshot.as_ref().is_some_and(ResolveSnapshot::is_current)
-                                })
-                                .await;
+                        if let Some(snapshot) = snapshot.as_ref() {
+                            if let Some(reverse_mapping) = snapshot.reverse_mapping.as_ref() {
+                                reverse_mapping
+                                    .record_if(
+                                        &question.domain,
+                                        &parsed.addresses,
+                                        ttl_seconds,
+                                        snapshot.egress_generation,
+                                        || snapshot.is_current(),
+                                    )
+                                    .await;
+                            }
                         }
                         if let Some(cache) = snapshot
                             .as_ref()
@@ -1870,9 +1875,13 @@ async fn resolve_snapshot_type_uncached(
         if topology_is_current && role == DnsQueryRole::Default {
             if let Some(reverse_mapping) = &snapshot.reverse_mapping {
                 reverse_mapping
-                    .record_if(domain, &resolved.addresses, resolved.ttl_seconds, || {
-                        snapshot.is_current()
-                    })
+                    .record_if(
+                        domain,
+                        &resolved.addresses,
+                        resolved.ttl_seconds,
+                        snapshot.egress_generation,
+                        || snapshot.is_current(),
+                    )
                     .await;
             }
         }

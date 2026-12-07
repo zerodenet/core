@@ -145,6 +145,7 @@ impl Proxy {
                 managed_config: Some(desired.clone()),
                 prepared_network,
                 external_fd: None,
+                protector_pin: None,
             },
             TunStartPreparation {
                 #[cfg(feature = "raw-ip-runtime")]

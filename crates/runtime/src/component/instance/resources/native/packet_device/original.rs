@@ -30,17 +30,14 @@ impl Original {
     pub(super) fn new(binding: &PacketDeviceBinding) -> Result<Self, &'static str> {
         let valid = match binding {
             PacketDeviceBinding::Descriptor { fd, interface } => {
-                cfg!(any(
-                    target_os = "linux",
-                    target_os = "android",
-                    target_os = "macos"
-                )) && *fd >= 0
+                cfg!(any(target_os = "linux", target_os = "macos"))
+                    && *fd >= 0
                     && !interface.is_empty()
                     && !interface.contains('\0')
             }
             PacketDeviceBinding::ExternalPacketFd { fd, interface } => {
                 cfg!(any(target_os = "linux", target_os = "android"))
-                    && *fd >= 3
+                    && fd.peek_raw_fd().is_some_and(|raw| raw >= 3)
                     && !interface.is_empty()
                     && !interface.contains('\0')
             }
@@ -151,10 +148,30 @@ impl Original {
         {
             let acquired = match binding {
                 PacketDeviceBinding::Descriptor { fd, interface } => {
+                    #[cfg(target_os = "android")]
+                    {
+                        let _ = (fd, interface);
+                        return Err(error(
+                            component,
+                            Reason::Unsupported,
+                            "raw Descriptor binding is unsupported on Android; use start_tun_with_fd",
+                        ));
+                    }
+                    #[cfg(not(target_os = "android"))]
                     self.owner.acquire(*fd, interface)
                 }
                 PacketDeviceBinding::ExternalPacketFd { fd, interface } => {
-                    self.owner.acquire_external_fd(*fd, interface)
+                    use std::os::fd::AsRawFd;
+                    let Some(owned) = fd.take() else {
+                        return Err(error(
+                            component,
+                            Reason::Revoked,
+                            "external Packet FD was already consumed or closed",
+                        ));
+                    };
+                    let acquired = self.owner.acquire_external_fd(owned.as_raw_fd(), interface);
+                    drop(owned);
+                    acquired
                 }
                 PacketDeviceBinding::Create { name, .. } => self.owner.create(name.as_deref()),
                 PacketDeviceBinding::ExistingWindows { .. } => {

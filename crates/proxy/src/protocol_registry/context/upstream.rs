@@ -93,14 +93,6 @@ impl UpstreamConnectServices {
         self.observer.clone()
     }
 
-    #[cfg(feature = "raw-ip-runtime")]
-    pub(crate) fn egress_for_ip(
-        &self,
-        destination: std::net::IpAddr,
-    ) -> Option<zero_platform_tokio::EgressInterface> {
-        self.egress_interface.current_for(destination.is_ipv6())
-    }
-
     pub(super) fn new(
         resolver: Arc<DnsSystem>,
         connector: DirectConnector,

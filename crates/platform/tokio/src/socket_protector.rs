@@ -18,6 +18,11 @@ pub type RawSocketDescriptor = std::os::fd::RawFd;
 #[cfg(not(unix))]
 pub type RawSocketDescriptor = i32;
 
+/// Whether `SocketProtector::protect_fd` is enforced on this platform.
+/// Only Unix/Android sockets support raw FD protection before bind/connect;
+/// Windows uses interface-index/WFP egress binding instead.
+pub const SOCKET_PROTECTOR_EFFECTIVE: bool = cfg!(unix);
+
 /// Platform hook that marks an outbound socket so it bypasses the active VPN/TUN
 /// routing table (for example Android `VpnService.protect(int fd)`).
 ///

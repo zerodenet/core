@@ -39,8 +39,8 @@ impl ProxyHandle {
     pub fn set_socket_protector(
         &self,
         protector: Option<std::sync::Arc<dyn zero_platform_tokio::SocketProtector>>,
-    ) {
-        self.proxy.set_socket_protector(protector);
+    ) -> Result<(), zero_engine::EngineError> {
+        self.proxy.set_socket_protector(protector)
     }
 
     /// Notify the runtime that the underlying network changed (for example
@@ -57,7 +57,7 @@ impl ProxyHandle {
 
     /// Attach an externally configured raw-IP TUN descriptor (for example
     /// Android `VpnService.Builder.establish().detachFd()`) to this proxy.
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub async fn start_tun_with_fd(
         &self,
         fd: std::os::fd::OwnedFd,

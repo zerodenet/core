@@ -1,7 +1,84 @@
 //! Concrete native Packet-view transfer. No factory callbacks or close minting.
 use crate::contract::{scope::TaskScopeIdentity, stream::StreamIo};
-use std::{pin::Pin, sync::Arc};
+use std::{
+    fmt,
+    pin::Pin,
+    sync::{Arc, Mutex},
+};
 use zero_core::component::ComponentInstanceId;
+
+/// Single-consumption shared RAII handle for an externally configured raw-IP
+/// packet descriptor (for example Android `VpnService.Builder.establish().detachFd()`).
+///
+/// Crossing async boundaries via this handle guarantees the underlying `OwnedFd`
+/// is closed exactly once on consumption, cancellation, start failure, or owner
+/// shutdown—never leaked, double-closed, or subject to FD-number reuse races.
+#[derive(Clone)]
+pub struct ExternalPacketFd {
+    #[cfg(unix)]
+    slot: Arc<Mutex<Option<std::os::fd::OwnedFd>>>,
+    #[cfg(not(unix))]
+    slot: Arc<Mutex<Option<i32>>>,
+}
+
+impl ExternalPacketFd {
+    #[cfg(unix)]
+    pub fn new(fd: std::os::fd::OwnedFd) -> Self {
+        Self {
+            slot: Arc::new(Mutex::new(Some(fd))),
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn take(&self) -> Option<std::os::fd::OwnedFd> {
+        self.slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    pub fn peek_raw_fd(&self) -> Option<i32> {
+        let guard = self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            guard.as_ref().map(AsRawFd::as_raw_fd)
+        }
+        #[cfg(not(unix))]
+        {
+            *guard
+        }
+    }
+
+    /// Close any still-unconsumed descriptor immediately (idempotent).
+    pub fn close_unconsumed(&self) {
+        let unconsumed = self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        drop(unconsumed);
+    }
+}
+
+impl PartialEq for ExternalPacketFd {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.slot, &other.slot)
+    }
+}
+
+impl Eq for ExternalPacketFd {}
+
+impl fmt::Debug for ExternalPacketFd {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ExternalPacketFd")
+            .field(&Arc::as_ptr(&self.slot))
+            .finish()
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PacketDeviceBinding {
@@ -10,7 +87,10 @@ pub enum PacketDeviceBinding {
     /// Duplicate an externally configured raw-IP packet descriptor (for example
     /// Android `VpnService.Builder.establish().detachFd()`). Skips `/dev/net/tun`
     /// open, interface `ioctl`, and system route configuration.
-    ExternalPacketFd { fd: i32, interface: Arc<str> },
+    ExternalPacketFd {
+        fd: ExternalPacketFd,
+        interface: Arc<str>,
+    },
     /// Own the original created device before configuring its local address.
     Create {
         name: Option<Arc<str>>,

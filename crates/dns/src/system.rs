@@ -25,6 +25,9 @@ impl DnsResolver for TokioSystemResolver {
 }
 
 impl TokioSystemResolver {
+    pub(crate) fn with_egress(egress: zero_platform_tokio::EgressInterfaceControl) -> Self {
+        Self(std::sync::Arc::new(owner::LookupOwner::with_egress(egress)))
+    }
     pub(crate) async fn resolve_type(
         &self,
         domain: &str,

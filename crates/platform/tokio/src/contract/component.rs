@@ -41,7 +41,8 @@ mod controlled_stream;
 pub use controlled_stream::ControlledStreamDemandClass;
 mod packet_device;
 pub use packet_device::{
-    GrantedPacketDevice, PacketDeviceBinding, PacketDeviceIdentity, PacketDeviceIo,
+    ExternalPacketFd, GrantedPacketDevice, PacketDeviceBinding, PacketDeviceIdentity,
+    PacketDeviceIo,
 };
 mod process;
 pub use process::ProcessRequest;

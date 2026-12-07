@@ -237,6 +237,7 @@ struct EgressInterfaces {
     ipv6_unavailable_reason: Option<String>,
     tunnel_addresses: Vec<IpAddr>,
     socket_protector: Option<crate::socket_protector::SocketProtectorHandle>,
+    protector_pins: usize,
     generation: u64,
     generation_updates: Option<tokio::sync::watch::Sender<u64>>,
     ipv6_to_ipv4_fallbacks: u64,
@@ -249,6 +250,31 @@ struct EgressSelectionSnapshot {
     generation: u64,
     tun_active: bool,
     unavailable_reason: Option<String>,
+}
+
+impl EgressSelectionSnapshot {
+    pub(super) fn has_effective_protector(&self) -> bool {
+        crate::socket_protector::SOCKET_PROTECTOR_EFFECTIVE && self.socket_protector.is_some()
+    }
+}
+
+/// RAII guard pinning an installed effective `SocketProtector` while an
+/// externally managed TUN session is active. Dropping this guard automatically
+/// releases the pin on stop, start failure, or async cancellation.
+#[derive(Debug)]
+pub struct SocketProtectorPin {
+    control: EgressInterfaceControl,
+}
+
+impl Drop for SocketProtectorPin {
+    fn drop(&mut self) {
+        let mut interfaces = self
+            .control
+            .0
+            .write()
+            .expect("egress interface lock poisoned");
+        interfaces.protector_pins = interfaces.protector_pins.saturating_sub(1);
+    }
 }
 
 impl EgressSelection {
@@ -311,13 +337,62 @@ impl EgressInterfaceControl {
     ///
     /// Advances the network generation whenever the protector changes so pooled
     /// outbound connections and DNS clients rebuild sockets under the new hook.
-    pub fn set_socket_protector(&self, protector: Option<Arc<dyn crate::SocketProtector>>) {
+    /// Clearing to `None` is refused while an external TUN session pins the
+    /// active protector.
+    pub fn set_socket_protector(
+        &self,
+        protector: Option<Arc<dyn crate::SocketProtector>>,
+    ) -> io::Result<()> {
         let handle = protector.map(crate::socket_protector::SocketProtectorHandle::new);
         let mut interfaces = self.0.write().expect("egress interface lock poisoned");
+        if handle.is_none() && interfaces.protector_pins > 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "cannot clear SocketProtector while an external TUN session is active",
+            ));
+        }
         if interfaces.socket_protector != handle {
             interfaces.socket_protector = handle;
             bump_generation(&mut interfaces);
         }
+        Ok(())
+    }
+
+    /// Require an effective platform `SocketProtector` and pin it against being
+    /// cleared to `None` until the returned RAII guard is dropped.
+    pub fn pin_socket_protector(&self) -> io::Result<SocketProtectorPin> {
+        if !crate::socket_protector::SOCKET_PROTECTOR_EFFECTIVE {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "SocketProtector is not effective on this platform",
+            ));
+        }
+        let mut interfaces = self.0.write().expect("egress interface lock poisoned");
+        if interfaces.socket_protector.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "external TUN requires an installed SocketProtector before start",
+            ));
+        }
+        interfaces.protector_pins = interfaces
+            .protector_pins
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("socket protector pin count overflow"))?;
+        Ok(SocketProtectorPin {
+            control: self.clone(),
+        })
+    }
+
+    /// Whether an effective platform socket protector is currently installed
+    /// (always `false` on non-Unix platforms where `protect_fd` is a no-op).
+    pub fn has_effective_socket_protector(&self) -> bool {
+        crate::socket_protector::SOCKET_PROTECTOR_EFFECTIVE
+            && self
+                .0
+                .read()
+                .expect("egress interface lock poisoned")
+                .socket_protector
+                .is_some()
     }
 
     /// Read the currently installed outbound socket protector, if any.
@@ -448,17 +523,20 @@ impl EgressInterfaceControl {
             return selection;
         }
         let physical = snapshot.configured_interface.clone();
-        let no_physical_interface = physical.is_none();
-        if no_physical_interface && snapshot.socket_protector.is_some() {
+        // When an effective SocketProtector is installed (e.g. Android VPN),
+        // skip the unprotected raw UDP route probe so we never violate the
+        // protect-before-connect contract or misread VPN-captured routes.
+        if snapshot.has_effective_protector() {
             return EgressSelection::from_snapshot(
                 &snapshot,
-                None,
+                physical,
                 None,
                 EgressRouteLookupStatus::Skipped,
                 None,
                 EgressBindingReason::SocketProtector,
             );
         }
+        let no_physical_interface = physical.is_none();
         if no_physical_interface && tunnel_addresses.is_empty() {
             let (route_source, route_lookup_status, route_lookup_error) =
                 match route_source_for(peer) {

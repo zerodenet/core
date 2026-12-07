@@ -92,8 +92,84 @@ fn echo_request_v6() -> Vec<u8> {
 
 #[tokio::test]
 async fn owned_echo_without_native_authority_is_rejected_before_any_socket_acquisition() {
-    let error = super::probe::owned(&echo_request_v4(), 1_420, None, None, None, None, 64)
+    let error = super::probe::owned(&echo_request_v4(), 1_420, None, None, None, None, None, 64)
         .await
         .unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+}
+
+#[tokio::test]
+async fn icmp_echo_relay_fails_closed_when_tun_egress_is_unavailable_without_protector() {
+    let config =
+        zero_config::RuntimeConfig::parse(r#"{"route":{"rules":[],"final":{"type":"direct"}}}"#)
+            .unwrap();
+    let proxy = crate::Proxy::new(config).unwrap();
+    // Simulate active TUN with no physical egress and no SocketProtector.
+    proxy
+        .egress_interface
+        .replace_tunnel_addresses(["10.66.0.1".parse().unwrap()]);
+    proxy
+        .egress_interface
+        .mark_unavailable_for(false, "no physical egress");
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<zero_traits::PacketBuffer>(8);
+    let root = std::sync::Arc::new(zero_tun::packet_memory::PacketReturnTotals::default());
+    let memory = root.native_grants(&[65_536]).unwrap().pop().unwrap();
+    let memory_view = memory.memory_view().unwrap();
+    let responses = zero_stack::packet_output::PacketSender::from(tx)
+        .with_packet_memory_view(
+            memory_view.clone(),
+            zero_stack::packet_output::memory::PacketWireMemory::Native,
+        )
+        .unwrap();
+    let mut scope = zero_platform_tokio::contract::scope::TaskScope::suspended_hosted(
+        tokio::runtime::Handle::current(),
+        std::num::NonZeroUsize::new(64),
+    );
+    scope.enable_registration().unwrap();
+    let echo_tasks = crate::runtime::raw_ip::tasks::scoped::ScopedSourceTasks::new(
+        "fail-closed ICMP test",
+        64,
+        zero_platform_tokio::contract::scope::TaskClass::Critical,
+    );
+    echo_tasks.bind(scope.registrar().downgrade()).unwrap();
+    let shared = crate::runtime::route_runtime::SharedIngressRuntimeServices::new(
+        proxy
+            .tcp_runtime_services()
+            .for_inbound("tun-in".to_owned()),
+    );
+    let route =
+        crate::runtime::route_runtime::InboundRouteRuntimeFactory::new(shared, "tun-in".to_owned());
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let relay =
+        IcmpEchoRelay::new_owned(responses, route, shutdown_rx, echo_tasks.clone(), None, 64);
+
+    // Build an IPv4 ICMP echo request to a non-loopback unicast peer (8.8.8.8).
+    let mut packet = echo_request_v4();
+    packet[16..20].copy_from_slice(&[8, 8, 8, 8]);
+    packet[10..12].fill(0);
+    let ip_checksum = packet::checksum(&packet[..20]);
+    packet[10..12].copy_from_slice(&ip_checksum.to_be_bytes());
+    let buffer = memory_view.copy_received_packet(&packet).unwrap();
+
+    relay.dispatch_direct_owned(buffer, 1_420);
+
+    // Fail-closed must synchronously emit an ICMP unreachable rejection packet
+    // back into the TUN without attempting to spawn or open a native ICMP socket.
+    assert!(
+        scope.is_joined() && scope.unjoined_tasks().is_empty(),
+        "fail-closed egress must not spawn an ICMP probe task"
+    );
+    let emitted = rx
+        .try_recv()
+        .expect("fail-closed egress must emit ICMP error rejection");
+    assert_eq!(emitted[9], packet::IPPROTO_ICMP);
+    assert_eq!(
+        emitted[20], 3,
+        "expected ICMP Destination Unreachable type 3"
+    );
+    assert_eq!(
+        emitted[21], 13,
+        "expected ICMP Communication Administratively Prohibited code 13"
+    );
 }

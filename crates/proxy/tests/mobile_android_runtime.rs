@@ -159,7 +159,9 @@ async fn proxy_notify_network_changed_and_socket_protector_enforce_fail_closed_f
         .expect("proxy ready");
 
     let gen_before_protector = handle.network_generation();
-    handle.set_socket_protector(Some(protector.clone()));
+    handle
+        .set_socket_protector(Some(protector.clone()))
+        .expect("install protector");
     let gen_after_protector = handle.network_generation();
     assert!(gen_after_protector > gen_before_protector);
 
@@ -326,9 +328,46 @@ async fn proxy_start_tun_with_fd_adopts_external_fd_and_closes_cleanly_on_stop()
         .wait_ready(tokio::time::Instant::now() + Duration::from_secs(5))
         .await
         .expect("proxy ready");
-    handle.set_socket_protector(Some(protector.clone()));
 
-    // Reject auto_route=true for external FD and confirm rejected FD is closed without leak.
+    // 1. Without a SocketProtector installed, start_tun_with_fd must fail closed
+    //    and immediately close the supplied OwnedFd (zero leak).
+    let (no_prot_sock, no_prot_peer) = UnixDatagram::pair().expect("create socketpair");
+    let no_prot_err = handle
+        .start_tun_with_fd(
+            no_prot_sock.into(),
+            zero_proxy::TunInterfaceOptions {
+                name: Some("tun0"),
+                addr: "10.88.0.1/24",
+                mask: "",
+                secondary_addr: None,
+            },
+            1500,
+            "mobile-tun",
+            zero_proxy::TunRuntimeOptions {
+                auto_route: false,
+                include_cidrs: vec![],
+                exclude_cidrs: vec![],
+                dual_stack: false,
+                strict_route: false,
+                dns_hijack: false,
+            },
+        )
+        .await
+        .expect_err("start_tun_with_fd must reject when SocketProtector is absent");
+    assert!(
+        no_prot_err.to_string().contains("SocketProtector"),
+        "unexpected error without protector: {no_prot_err}"
+    );
+    assert!(
+        no_prot_peer.send(&[0x45; 20]).is_err(),
+        "rejected OwnedFd without protector must be closed immediately"
+    );
+
+    handle
+        .set_socket_protector(Some(protector.clone()))
+        .expect("install protector");
+
+    // 2. Reject auto_route=true for external FD and confirm rejected FD is closed without leak.
     let (bad_sock, bad_peer) = UnixDatagram::pair().expect("create second socketpair");
     let bad = handle
         .start_tun_with_fd(
@@ -358,7 +397,121 @@ async fn proxy_start_tun_with_fd_adopts_external_fd_and_closes_cleanly_on_stop()
         "rejected OwnedFd must be closed immediately"
     );
 
-    // Start TUN with valid external OwnedFd.
+    // 3. Failed start after passing initial guards (e.g. invalid MTU) must close OwnedFd
+    //    and release the protector pin cleanly.
+    let (bad_mtu_sock, bad_mtu_peer) = UnixDatagram::pair().expect("create third socketpair");
+    let bad_mtu = handle
+        .start_tun_with_fd(
+            bad_mtu_sock.into(),
+            zero_proxy::TunInterfaceOptions {
+                name: Some("tun0"),
+                addr: "10.88.0.1/24",
+                mask: "",
+                secondary_addr: None,
+            },
+            100,
+            "mobile-tun",
+            zero_proxy::TunRuntimeOptions {
+                auto_route: false,
+                include_cidrs: vec![],
+                exclude_cidrs: vec![],
+                dual_stack: false,
+                strict_route: false,
+                dns_hijack: false,
+            },
+        )
+        .await
+        .expect_err("invalid MTU must fail start_tun_with_fd");
+    assert!(bad_mtu.to_string().contains("MTU"));
+    assert!(
+        bad_mtu_peer.send(&[0x45; 20]).is_err(),
+        "OwnedFd from failed start_tun_with_fd must be closed immediately"
+    );
+
+    // 4a. Cancelling start_tun_with_fd before poll must drop OwnedFd and release pin.
+    let (cancel_sock, cancel_peer) = UnixDatagram::pair().expect("create cancel socketpair");
+    {
+        let start_fut = handle.start_tun_with_fd(
+            cancel_sock.into(),
+            zero_proxy::TunInterfaceOptions {
+                name: Some("tun0"),
+                addr: "10.88.0.1/24",
+                mask: "",
+                secondary_addr: None,
+            },
+            1500,
+            "mobile-tun",
+            zero_proxy::TunRuntimeOptions {
+                auto_route: false,
+                include_cidrs: vec![],
+                exclude_cidrs: vec![],
+                dual_stack: false,
+                strict_route: false,
+                dns_hijack: false,
+            },
+        );
+        drop(start_fut);
+    }
+    assert!(
+        cancel_peer.send(&[0x45; 20]).is_err(),
+        "unpolled cancelled start_tun_with_fd must close its OwnedFd immediately"
+    );
+
+    // 4b. Cancelling start_tun_with_fd mid-flight (after entering start_managed_tun and
+    //     suspending at its first I/O await) must keep the OwnedFd alive via RAII for the
+    //     in-flight PacketDeviceOwner (no UAF/early close), and stop_tun must close everything
+    //     with zero FD leak and zero double-close.
+    let (inflight_sock, inflight_peer) =
+        UnixDatagram::pair().expect("create inflight cancel socketpair");
+    {
+        use std::future::Future;
+        let start_fut = handle.start_tun_with_fd(
+            inflight_sock.into(),
+            zero_proxy::TunInterfaceOptions {
+                name: Some("tun0"),
+                addr: "10.88.0.1/24",
+                mask: "",
+                secondary_addr: None,
+            },
+            1500,
+            "mobile-tun",
+            zero_proxy::TunRuntimeOptions {
+                auto_route: false,
+                include_cidrs: vec![],
+                exclude_cidrs: vec![],
+                dual_stack: false,
+                strict_route: false,
+                dns_hijack: false,
+            },
+        );
+        tokio::pin!(start_fut);
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let polled = start_fut.as_mut().poll(&mut cx);
+        assert!(
+            polled.is_pending(),
+            "start_tun_with_fd should suspend at its async readiness boundary on first poll"
+        );
+        // Drop the suspended future mid-flight.
+    }
+    // Stop the partially-started TUN; both caller and duplicated FDs must be closed cleanly.
+    handle
+        .stop_tun()
+        .await
+        .expect("stop_tun cleanly retires mid-flight cancelled external TUN");
+    assert!(
+        inflight_peer.send(&[0x45; 20]).is_err(),
+        "after stopping a mid-flight cancelled start_tun_with_fd, all FDs must be closed"
+    );
+    // Protector pin must have been released after failed/cancelled starts.
+    handle
+        .set_socket_protector(None)
+        .expect("clearing protector succeeds when no external TUN is active");
+    handle
+        .set_socket_protector(Some(protector.clone()))
+        .expect("reinstall protector");
+
+    // 5. Start TUN with valid external OwnedFd.
     handle
         .start_tun_with_fd(
             tun_fd,
@@ -382,6 +535,20 @@ async fn proxy_start_tun_with_fd_adopts_external_fd_and_closes_cleanly_on_stop()
         .await
         .expect("start_tun_with_fd succeeds");
 
+    // 6. While external TUN is active, clearing SocketProtector to None must be refused,
+    //    while replacing with a new protector remains allowed.
+    let clear_err = handle
+        .set_socket_protector(None)
+        .expect_err("cannot clear SocketProtector while external TUN is active");
+    assert!(
+        clear_err.to_string().contains("SocketProtector"),
+        "unexpected error clearing active protector: {clear_err}"
+    );
+    let replacement_protector = MockProtector::new(false);
+    handle
+        .set_socket_protector(Some(replacement_protector))
+        .expect("replacing active protector succeeds while external TUN runs");
+
     // Peer can still deliver raw packets into Zero's duplicated TUN fd.
     peer_sock
         .send(&[0x45; 20])
@@ -394,11 +561,78 @@ async fn proxy_start_tun_with_fd_adopts_external_fd_and_closes_cleanly_on_stop()
     assert!(selection.tun_active());
     assert!(selection.ensure_connectable().is_ok());
 
-    // Clean stop closes Zero's duplicated TUN fd (and caller's original fd was already dropped).
+    // 7. Clean stop closes Zero's duplicated TUN fd and releases protector pin.
     handle.stop_tun().await.expect("stop_tun succeeds cleanly");
     assert!(
         peer_sock.send(&[0x45; 20]).is_err(),
         "after stop_tun, both caller and duplicated TUN fds must be closed"
+    );
+    handle
+        .set_socket_protector(None)
+        .expect("clearing protector succeeds after stop_tun");
+
+    tokio::time::timeout(Duration::from_secs(5), running.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn proxy_protected_mode_rejects_unprotected_system_dns_fail_closed() {
+    let config = RuntimeConfig::parse(
+        r#"{
+            "outbounds": [{ "tag": "direct", "protocol": { "type": "direct" } }],
+            "route": { "final": { "type": "direct" } }
+        }"#,
+    )
+    .expect("parse default-system-dns config");
+    let proxy = Proxy::new(config).expect("create proxy");
+    let protector = MockProtector::new(false);
+    let handle = ProxyHandle::new(
+        zero_engine::EngineHandle::new(proxy.engine().clone()),
+        proxy.clone(),
+    );
+    let running = proxy.spawn();
+    running
+        .wait_ready(tokio::time::Instant::now() + Duration::from_secs(5))
+        .await
+        .expect("proxy ready");
+
+    handle
+        .set_socket_protector(Some(protector.clone()))
+        .expect("install protector");
+
+    let err = tokio::time::timeout(
+        Duration::from_secs(5),
+        proxy.probe_outbound_single("direct", "http://system-dns-blocked.example:80/"),
+    )
+    .await
+    .unwrap()
+    .expect_err("system DNS must fail closed when SocketProtector is active");
+    let chain = error_chain_text(&err);
+    assert!(
+        chain.contains("resolve_direct_target"),
+        "expected direct target resolution failure, got: {chain}"
+    );
+    assert_eq!(
+        protector.calls(),
+        0,
+        "protected-mode system DNS rejection must fail before dialing any socket"
+    );
+    let queries = proxy
+        .engine()
+        .recent_dns_queries(&zero_api::DnsQueryFilter::default());
+    assert!(
+        queries.iter().any(|record| {
+            record.qname == "system-dns-blocked.example"
+                && record.outcome == zero_api::DnsQueryOutcome::Error
+                && record
+                    .error
+                    .as_deref()
+                    .is_some_and(|msg| msg.contains("SocketProtector"))
+        }),
+        "expected DNS query observation with SocketProtector fail-closed error, got: {queries:?}"
     );
 
     tokio::time::timeout(Duration::from_secs(5), running.shutdown())

@@ -145,7 +145,24 @@ fn proxy_exports_network_facts_and_stable_global_limitations() {
         ]);
     }
 
-    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    #[cfg(all(target_os = "android", feature = "udp-runtime"))]
+    {
+        expected_features.extend(["traffic_host_tun_io_v1", "tun_dual_stack_ingress"]);
+        expected_limitations.extend([
+            "tun_nat64_unsupported",
+            "tun_bare_ipv6_requires_trusted_domain",
+        ]);
+    }
+
+    #[cfg(any(
+        not(any(
+            target_os = "windows",
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos"
+        )),
+        all(target_os = "android", not(feature = "udp-runtime"))
+    ))]
     expected_limitations.push("tun_platform_unsupported");
 
     #[cfg(feature = "dns")]

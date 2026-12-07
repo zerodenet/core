@@ -35,6 +35,7 @@ async fn manual_recovery_waits_for_the_audit_and_returns_its_failure() {
             #[cfg(feature = "raw-ip-runtime")]
             budget_recovery: None,
             route_recovery: Some(requests),
+            protector_pin: None,
         });
         let recovery = proxy.recover_tun();
         tokio::pin!(recovery);
@@ -92,6 +93,7 @@ async fn explicit_stop_interrupts_recovery_without_waiting_for_its_timeout() {
         #[cfg(feature = "raw-ip-runtime")]
         budget_recovery: None,
         route_recovery: Some(requests),
+        protector_pin: None,
     });
     let recovering = proxy.clone();
     let recovery = tokio::spawn(async move { recovering.recover_tun().await });
@@ -139,6 +141,7 @@ async fn ipc_stop_waits_for_tun_cleanup_without_waiting_for_outbound_recovery() 
         completion,
         budget_recovery: None,
         route_recovery: None,
+        protector_pin: None,
     });
 
     let stopped = handle.execute_acknowledged(CommandRequest::TunStop(zero_api::TunStopCommand {}));
@@ -296,6 +299,7 @@ async fn stopped_tun_with_unconfirmed_cleanup_reports_consistent_status_and_reap
         #[cfg(feature = "raw-ip-runtime")]
         budget_recovery: None,
         route_recovery: None,
+        protector_pin: None,
     });
 
     let QueryResponse::TunStatus(status) = handle
@@ -363,6 +367,7 @@ async fn stopped_tun_with_unconfirmed_cleanup_reports_consistent_status_and_reap
         #[cfg(feature = "raw-ip-runtime")]
         budget_recovery: None,
         route_recovery: None,
+        protector_pin: None,
     });
 
     let collision = proxy

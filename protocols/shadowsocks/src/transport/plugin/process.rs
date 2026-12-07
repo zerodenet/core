@@ -73,9 +73,21 @@ pub(crate) fn request(
     );
     request
 }
+pub(crate) fn ensure_supported() -> io::Result<()> {
+    #[cfg(target_os = "android")]
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "shadowsocks external plugin subprocesses are unsupported on Android",
+        ));
+    }
+    #[cfg(not(target_os = "android"))]
+    Ok(())
+}
 pub(super) fn spawn_request(
     request: zero_platform_tokio::contract::component::ProcessRequest,
 ) -> io::Result<Child> {
+    ensure_supported()?;
     request.command().spawn()
 }
 pub(super) async fn ready_with_probe<Status, Probe, Pending>(

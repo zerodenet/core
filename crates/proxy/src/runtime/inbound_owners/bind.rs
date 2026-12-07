@@ -194,6 +194,7 @@ impl InboundOwnerRegistry {
                 owner.accepted_registrar(),
                 protocols.runtime_host().original_budgets(),
                 Arc::downgrade(&owner),
+                self.egress.clone(),
             )
             .map_err(std::io::Error::other)?,
         );

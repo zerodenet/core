@@ -124,6 +124,7 @@ impl DnsSystem {
                 self.snapshot_reverse_mapping(),
                 None,
                 servers.clone(),
+                &self.egress_interface,
             )?;
         }
         let mut retiring = original_servers

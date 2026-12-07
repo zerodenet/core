@@ -95,6 +95,10 @@ impl OutboundDatagramSocketFactory {
         self.egress.current_for_peer(peer)
     }
 
+    pub fn select_egress(&self, peer: SocketAddr) -> zero_platform_tokio::EgressSelection {
+        self.egress.select_for_peer(peer)
+    }
+
     pub fn egress_generation(&self) -> u64 {
         self.egress.generation()
     }
@@ -105,11 +109,12 @@ impl OutboundDatagramSocketFactory {
 
     pub fn bind_std(&self, peer: SocketAddr) -> io::Result<std::net::UdpSocket> {
         self.require_direct()?;
-        let interface = self.egress.try_current_for_peer(peer)?;
-        let protector = self.egress.socket_protector();
+        let selection = self.egress.select_for_peer(peer);
+        selection.ensure_connectable()?;
+        let protector = selection.socket_protector();
         zero_platform_tokio::bind_std_datagram_socket_for_peer_with_protector(
             peer,
-            interface.as_ref(),
+            selection.interface(),
             protector.as_deref(),
         )
     }
@@ -180,11 +185,12 @@ impl OutboundDatagramSocketFactory {
 
     pub async fn bind_tokio(&self, peer: SocketAddr) -> io::Result<TokioDatagramSocket> {
         self.require_direct()?;
-        let interface = self.egress.try_current_for_peer(peer)?;
-        let protector = self.egress.socket_protector();
+        let selection = self.egress.select_for_peer(peer);
+        selection.ensure_connectable()?;
+        let protector = selection.socket_protector();
         TokioDatagramSocket::bind_for_peer_on_with_protector(
             peer,
-            interface.as_ref(),
+            selection.interface(),
             protector.as_deref(),
         )
         .await
@@ -197,11 +203,12 @@ impl OutboundDatagramSocketFactory {
         preferred_port: Option<u16>,
     ) -> io::Result<TokioDatagramSocket> {
         self.require_direct()?;
-        let interface = self.egress.try_current_for_peer(peer)?;
-        let protector = self.egress.socket_protector();
+        let selection = self.egress.select_for_peer(peer);
+        selection.ensure_connectable()?;
+        let protector = selection.socket_protector();
         TokioDatagramSocket::bind_for_peer_on_with_port_and_protector(
             peer,
-            interface.as_ref(),
+            selection.interface(),
             preferred_port,
             protector.as_deref(),
         )
