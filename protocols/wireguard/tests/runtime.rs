@@ -182,6 +182,43 @@ fn peers_handshake_and_exchange_encrypted_ipv6_payload_both_ways() {
 }
 
 #[test]
+fn simultaneous_initiations_keep_both_transport_sessions() {
+    let mut a = tunnel(1, 2, "10.0.0.1/32");
+    let mut b = tunnel(2, 1, "10.0.0.2/32");
+    let a_ip = Ipv4Addr::new(10, 0, 0, 1);
+    let b_ip = Ipv4Addr::new(10, 0, 0, 2);
+    let a_data = ipv4_packet(a_ip, b_ip, b"from a");
+    let b_data = ipv4_packet(b_ip, a_ip, b"from b");
+
+    // Deliver both initiations before either response. Each peer now has
+    // a responder session awaiting confirmation and an initiation in flight.
+    let a_init = network_packets(a.send_ip_packet(&a_data).unwrap()).remove(0);
+    let b_init = network_packets(b.send_ip_packet(&b_data).unwrap()).remove(0);
+    let a_response = network_packets(a.receive_datagram(None, &b_init).unwrap()).remove(0);
+    let b_response = network_packets(b.receive_datagram(None, &a_init).unwrap()).remove(0);
+    let a_encrypted = network_packets(a.receive_datagram(None, &b_response).unwrap());
+    let b_encrypted = network_packets(b.receive_datagram(None, &a_response).unwrap());
+
+    for (sender_packets, recipient, expected) in
+        [(a_encrypted, &mut b, a_data), (b_encrypted, &mut a, b_data)]
+    {
+        let mut packets = sender_packets.iter();
+        let keepalive = packets.next().expect("confirmation keepalive");
+        assert!(recipient
+            .receive_datagram(None, keepalive)
+            .unwrap()
+            .is_empty());
+        let encrypted = packets.next().expect("queued IP packet");
+        let delivered = recipient.receive_datagram(None, encrypted).unwrap();
+        assert!(matches!(
+            delivered.as_slice(),
+            [TunnelAction::ReceiveIp { packet, .. }] if packet.as_ref() == expected
+        ));
+        assert!(packets.next().is_none());
+    }
+}
+
+#[test]
 fn transport_data_is_padded_and_replay_is_rejected() {
     let mut a = tunnel(3, 4, "10.0.0.3/32");
     let mut b = tunnel(4, 3, "10.0.0.4/32");

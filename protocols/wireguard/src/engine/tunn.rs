@@ -261,10 +261,14 @@ impl Tunn {
                     Ok(session) => session,
                     Err(err) => return TunnResult::Err(err),
                 };
-                let new_slot = (self.current + 1) % N_SESSIONS;
+                let mut new_slot = (self.current + 1) % N_SESSIONS;
+                if self.next == Some(new_slot) {
+                    // A crossed initiation already installed the responder key
+                    // there. Keep it until the peer's first Data confirms it.
+                    new_slot = (new_slot + 1) % N_SESSIONS;
+                }
                 self.sessions[new_slot] = Some(Arc::new(session));
                 self.current = new_slot;
-                self.next = None;
                 self.timers.session_established(new_slot, now, true);
 
                 let control = self.owned_control.take();
