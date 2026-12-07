@@ -97,11 +97,11 @@ impl UdpDnsResolver {
     async fn exchange_with(&self, addr: SocketAddr, query: &[u8]) -> io::Result<Vec<u8>> {
         let selection = self.egress_interface.select_for_peer(addr);
         selection.ensure_connectable()?;
-        let protector = selection.socket_protector();
-        let socket = TokioDatagramSocket::bind_for_peer_on_with_protector(
+        let socket = TokioDatagramSocket::bind_for_peer_on_selection(
             addr,
-            selection.interface(),
-            protector.as_deref(),
+            &selection,
+            Some(&self.egress_interface),
+            None,
         )
         .await?;
         let selected = socket.egress_interface();

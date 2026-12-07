@@ -66,8 +66,6 @@ impl NativeBindGrant {
         owner: Weak<InboundOwner>,
         egress: Option<zero_platform_tokio::EgressInterfaceControl>,
     ) -> Result<Self, ChannelError> {
-        #[cfg(not(feature = "datagram-route-runtime"))]
-        let _ = &egress;
         let declaration = declarations.first().ok_or_else(|| {
             ChannelError::new(
                 zero_platform_tokio::contract::Stage::Prepare,
@@ -94,6 +92,7 @@ impl NativeBindGrant {
                 cancel,
                 registrar.clone(),
                 owner,
+                egress,
             )
             .and_then(|grant| {
                 grant.bind_original_budgets(&originals)?;

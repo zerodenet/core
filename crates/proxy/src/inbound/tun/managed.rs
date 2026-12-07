@@ -191,6 +191,7 @@ impl Proxy {
         });
         let mut cancel_guard = StartCancelGuard {
             proxy: self.clone(),
+            runtime: tokio::runtime::Handle::current(),
             id,
             shutdown: shutdown.clone(),
             completion: completion.clone(),
@@ -293,9 +294,12 @@ impl Proxy {
                             None
                         }
                     };
+                    let matched_control = retired.is_some();
                     drop(retired);
-                    clear_egress_after_route_cleanup(&self.egress_interface, true);
-                    clear_matching_tun_info(self, id);
+                    if matched_control {
+                        clear_egress_after_route_cleanup(&self.egress_interface, true);
+                        clear_matching_tun_info(self, id);
+                    }
                 }
                 cancel_guard.disarm();
                 *self.tun_last_error.lock().unwrap() = Some(source.to_string());
@@ -310,6 +314,7 @@ impl Proxy {
 }
 struct StartCancelGuard {
     proxy: Proxy,
+    runtime: tokio::runtime::Handle,
     id: u64,
     shutdown: tokio::sync::watch::Sender<bool>,
     completion: Arc<completion::TunCompletion>,
@@ -329,35 +334,45 @@ impl Drop for StartCancelGuard {
         // startup future never leaves a live TUN worker, FD, or protector pin.
         self.shutdown.send_replace(true);
         self.completion.request_source_stop();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let proxy = self.proxy.clone();
-            let id = self.id;
-            let shutdown = self.shutdown.clone();
-            let completion = self.completion.clone();
-            handle.spawn(async move {
-                shutdown.send_replace(true);
-                completion.request_source_stop();
-                let _ = completion.wait_main(deadline()).await;
-                if completion.resources_complete().await {
-                    let retired = {
-                        let mut control = proxy.tun_control.lock().unwrap();
-                        if control.as_ref().is_some_and(|control| {
-                            control.id == id && control.budget_recovery.is_none()
-                        }) {
-                            control.take()
-                        } else {
-                            None
-                        }
-                    };
-                    let matched_control = retired.is_some();
-                    drop(retired);
-                    if matched_control {
-                        clear_egress_after_route_cleanup(&proxy.egress_interface, true);
-                        clear_matching_tun_info(&proxy, id);
+        // Always spawn onto the captured Tokio runtime handle so dropping the
+        // suspended startup future on a non-Tokio thread still drains cleanup.
+        let proxy = self.proxy.clone();
+        let id = self.id;
+        let shutdown = self.shutdown.clone();
+        let completion = self.completion.clone();
+        let operation_lock = Arc::clone(&proxy.tun_operation_lock);
+        self.runtime.spawn(async move {
+            let _operation = operation_lock.lock().await;
+            shutdown.send_replace(true);
+            completion.request_source_stop();
+            let _ = completion.wait_main(deadline()).await;
+            let _ = completion.wait_routes(deadline()).await;
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "macos",
+                target_os = "windows"
+            ))]
+            let _ = completion.wait_native(deadline()).await;
+            if completion.resources_complete().await {
+                let retired = {
+                    let mut control = proxy.tun_control.lock().unwrap();
+                    if control.as_ref().is_some_and(|control| {
+                        control.id == id && control.budget_recovery.is_none()
+                    }) {
+                        control.take()
+                    } else {
+                        None
                     }
+                };
+                let matched_control = retired.is_some();
+                drop(retired);
+                if matched_control {
+                    clear_egress_after_route_cleanup(&proxy.egress_interface, true);
+                    clear_matching_tun_info(&proxy, id);
                 }
-            });
-        }
+            }
+        });
     }
 }
 fn deadline() -> Instant {

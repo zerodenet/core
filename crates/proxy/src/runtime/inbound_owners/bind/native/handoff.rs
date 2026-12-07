@@ -44,6 +44,7 @@ impl Grant {
     pub(crate) fn pause_probe(&self) -> Arc<probe::Gate> {
         self.probe.try_lock().unwrap().pause()
     }
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         identity: ComponentInstanceId,
         declarations: &[ResourceDeclaration],
@@ -52,6 +53,7 @@ impl Grant {
         cancel: CancellationToken,
         tasks: TaskRegistrar,
         host: Weak<InboundOwner>,
+        egress: Option<zero_platform_tokio::EgressInterfaceControl>,
     ) -> Result<Self, ChannelError> {
         let [tcp @ ResourceDeclaration::TcpListener { .. }, ResourceDeclaration::DatagramListener { .. }, ResourceDeclaration::ListenerHandoff {
             stream,
@@ -67,14 +69,17 @@ impl Grant {
             return Err(denied("invalid handoff native budget"));
         }
         Ok(Self {
-            outer: Arc::new(grant::NativeTcpGrant::new(
-                identity,
-                tcp,
-                address,
-                attempts,
-                cancel.clone(),
-                &tasks,
-            )?),
+            outer: Arc::new(
+                grant::NativeTcpGrant::new(
+                    identity,
+                    tcp,
+                    address,
+                    attempts,
+                    cancel.clone(),
+                    &tasks,
+                )?
+                .with_egress(egress),
+            ),
             inner: Mutex::new(None),
             parked: Mutex::new(None),
             endpoints: OnceLock::new(),

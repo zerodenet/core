@@ -137,22 +137,21 @@ impl LookupOwner {
         let expected_generation = egress.as_ref().map(|control| control.generation());
         self.reap_finished().await;
         let job = self.start(move || {
-            // Re-verify right before getaddrinfo so a queued blocking task
-            // cannot bypass a newly installed SocketProtector or network change.
-            if let Some(egress) = &egress {
-                egress.ensure_os_dns_allowed()?;
-                if expected_generation.is_some_and(|gen| egress.generation() != gen) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Interrupted,
-                        "system DNS lookup rejected after network generation or protector change",
-                    ));
+            // Hold the OS DNS admission guard across getaddrinfo so installing
+            // a SocketProtector drains all in-flight OS lookups before returning.
+            let _os_dns_guard = if let Some(egress) = &egress {
+                match expected_generation {
+                    Some(gen) => Some(egress.try_acquire_os_dns_guard_for_generation(gen)?),
+                    None => Some(egress.try_acquire_os_dns_guard()?),
                 }
             } else if cfg!(target_os = "android") {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "system DNS resolver is disabled on Android; configure an explicit protected upstream DNS server",
                 ));
-            }
+            } else {
+                None
+            };
             (domain.as_str(), 0).to_socket_addrs().map(|addresses| {
                 addresses
                     .map(|address| ip_addr_to_ip(address.ip()))

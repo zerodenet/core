@@ -23,25 +23,6 @@ impl MetadataDatagramTx {
                 "metadata destination is outside its original grant",
             )));
         }
-        if self.shared.outbound_peer.is_none() {
-            if let Some(control) = &self.shared.egress {
-                let selection = control.select_for_packet_send(transmit.destination);
-                selection
-                    .verify_bound_fd_protection(
-                        transmit.destination,
-                        self.shared.socket.bound_protector(),
-                    )
-                    .map_err(MetadataSendFailure::local)?;
-            } else if cfg!(target_os = "android")
-                && !transmit.destination.ip().is_loopback()
-                && self.shared.socket.bound_protector().is_none()
-            {
-                return Err(MetadataSendFailure::local(std_io::Error::new(
-                    std_io::ErrorKind::PermissionDenied,
-                    "Android metadata UDP listener FD requires SocketProtector for non-loopback send",
-                )));
-            }
-        }
         // This bounds callers inside or waiting for the native gate, not the
         // number of long-lived TX views. There is no outside waiting queue.
         let _admission = self.shared.sends.try_acquire().map_err(|_| {
@@ -68,6 +49,25 @@ fn send_native(
     if let Err(error) = shared.check() {
         return (Err(MetadataSendFailure::local(error)), None);
     }
+    let _send_guard = if let Some(control) = &shared.egress {
+        match control.guard_bound_fd_send(transmit.destination, shared.socket.bound_protector()) {
+            Ok(guard) => Some(guard),
+            Err(error) => return (Err(MetadataSendFailure::local(error)), None),
+        }
+    } else if cfg!(target_os = "android")
+        && !transmit.destination.ip().is_loopback()
+        && !shared.socket.is_protected_at_bind()
+    {
+        return (
+            Err(MetadataSendFailure::local(std_io::Error::new(
+                std_io::ErrorKind::PermissionDenied,
+                "Android metadata UDP listener FD requires SocketProtector for non-loopback send",
+            ))),
+            None,
+        );
+    } else {
+        None
+    };
     let NativeHandleState::Live(socket) = &*native else {
         return (
             Err(MetadataSendFailure::local(super::super::io::unavailable(

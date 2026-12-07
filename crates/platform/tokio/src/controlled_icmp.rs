@@ -137,7 +137,9 @@ struct Metadata {
     raw_permission_source: Option<Arc<std_io::Error>>,
     close_source: Option<Arc<std_io::Error>>,
     bound_protector: Option<crate::socket_protector::SocketProtectorHandle>,
+    protected_at_bind: bool,
     egress: Option<crate::EgressInterfaceControl>,
+    connected_peer: Option<std::net::IpAddr>,
 }
 enum Native {
     Reserved,

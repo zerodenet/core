@@ -94,10 +94,9 @@ impl IcmpEchoRelay {
             reject(&self.responses, &packet, mtu);
             return;
         };
-        let selection = self
-            .route
-            .datagram_egress()
-            .select_for_peer(std::net::SocketAddr::new(request.destination, 0));
+        let egress_control = self.route.datagram_egress().clone();
+        let selection =
+            egress_control.select_for_peer(std::net::SocketAddr::new(request.destination, 0));
         if let Err(source) = selection.ensure_connectable() {
             tracing::debug!(
                 ?source,
@@ -141,7 +140,7 @@ impl IcmpEchoRelay {
         let _=tasks.spawn_with_witness(move |caller|async move {
             let _permit=permit;
             let result=tokio::select! {
-                result=probe::owned(&packet,mtu,egress.as_ref(),protector.as_deref(),native,Some(caller),Some(prepared),max_probes)=>result,
+                result=probe::owned(&packet,mtu,egress.as_ref(),Some(&egress_control),protector,native,Some(caller),Some(prepared),max_probes)=>result,
                 _=shutdown.changed()=>return,
             };
             match result {

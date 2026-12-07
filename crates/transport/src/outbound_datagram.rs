@@ -195,14 +195,9 @@ impl OutboundDatagramSocketFactory {
         self.require_direct()?;
         let selection = self.egress.select_for_peer(peer);
         selection.ensure_connectable()?;
-        let protector = selection.socket_protector();
-        TokioDatagramSocket::bind_for_peer_on_with_protector(
-            peer,
-            selection.interface(),
-            protector.as_deref(),
-        )
-        .await
-        .map(|socket| socket.with_observer(self.observer.clone()))
+        TokioDatagramSocket::bind_for_peer_on_selection(peer, &selection, Some(&self.egress), None)
+            .await
+            .map(|socket| socket.with_observer(self.observer.clone()))
     }
 
     pub async fn bind_tokio_preserving_port(
@@ -213,12 +208,11 @@ impl OutboundDatagramSocketFactory {
         self.require_direct()?;
         let selection = self.egress.select_for_peer(peer);
         selection.ensure_connectable()?;
-        let protector = selection.socket_protector();
-        TokioDatagramSocket::bind_for_peer_on_with_port_and_protector(
+        TokioDatagramSocket::bind_for_peer_on_selection(
             peer,
-            selection.interface(),
+            &selection,
+            Some(&self.egress),
             preferred_port,
-            protector.as_deref(),
         )
         .await
         .map(|socket| socket.with_observer(self.observer.clone()))

@@ -87,9 +87,16 @@ impl HttpServerHandle {
         let sockets = NonZeroUsize::new(4096).unwrap();
         let per_entry = NonZeroUsize::new(3).unwrap();
         let mut scope = self.scope.lock().await;
-        let listener =
-            bind_control_listener(&self.listen, &mut scope, sockets, per_entry, &self.original)
-                .await?;
+        let egress = proxy_handle.egress_interface_control();
+        let listener = bind_control_listener(
+            &self.listen,
+            &mut scope,
+            sockets,
+            per_entry,
+            &self.original,
+            Some(&egress),
+        )
+        .await?;
         drop(scope);
         let local_addr = listener.local_addr().map_err(io::Error::other)?;
         #[cfg(test)]

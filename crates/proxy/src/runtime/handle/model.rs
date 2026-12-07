@@ -55,6 +55,11 @@ impl ProxyHandle {
         self.proxy.network_generation()
     }
 
+    /// Access the shared egress interface and socket-protector control handle.
+    pub fn egress_interface_control(&self) -> zero_platform_tokio::EgressInterfaceControl {
+        self.proxy.egress_interface_control()
+    }
+
     /// Attach an externally configured raw-IP TUN descriptor (for example
     /// Android `VpnService.Builder.establish().detachFd()`) to this proxy.
     #[cfg(any(target_os = "linux", target_os = "android"))]

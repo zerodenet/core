@@ -738,3 +738,197 @@ async fn proxy_protected_mode_rejects_hostname_listener_os_dns_but_allows_localh
         .unwrap()
         .unwrap();
 }
+
+#[cfg(all(unix, feature = "udp-runtime"))]
+#[tokio::test]
+async fn external_tun_fd_drop_on_non_tokio_thread_self_cleans_and_preserves_next_tun_egress() {
+    use std::future::Future;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixDatagram;
+
+    let config = RuntimeConfig::parse(
+        r#"{
+            "outbounds": [{ "tag": "direct", "protocol": { "type": "direct" } }],
+            "route": { "final": { "type": "direct" } }
+        }"#,
+    )
+    .expect("parse config");
+    let proxy = Proxy::new(config).expect("create proxy");
+    let protector = MockProtector::new(false);
+    let handle = ProxyHandle::new(
+        zero_engine::EngineHandle::new(proxy.engine().clone()),
+        proxy.clone(),
+    );
+    let running = proxy.spawn();
+    running
+        .wait_ready(tokio::time::Instant::now() + Duration::from_secs(5))
+        .await
+        .expect("proxy ready");
+
+    handle
+        .set_socket_protector(Some(protector.clone()))
+        .expect("install protector");
+
+    let (cancel_tun_sock, cancel_peer_sock) = UnixDatagram::pair().expect("create cancel sockpair");
+    cancel_peer_sock
+        .set_nonblocking(true)
+        .expect("nonblocking peer");
+    let cancel_fd: OwnedFd = cancel_tun_sock.into();
+
+    // Poll start_tun_with_fd once on the Tokio thread so it suspends mid-flight,
+    // then move the suspended future onto a plain non-Tokio OS thread and Drop it there.
+    let handle_for_cancel = handle.clone();
+    let mut suspended = Box::pin(async move {
+        handle_for_cancel
+            .start_tun_with_fd(
+                cancel_fd,
+                zero_proxy::TunInterfaceOptions {
+                    name: Some("tun-xthread"),
+                    addr: "10.89.0.1/24",
+                    mask: "",
+                    secondary_addr: None,
+                },
+                1500,
+                "mobile-tun-xthread",
+                zero_proxy::TunRuntimeOptions {
+                    auto_route: false,
+                    include_cidrs: vec![],
+                    exclude_cidrs: vec![],
+                    dual_stack: false,
+                    strict_route: false,
+                    dns_hijack: false,
+                },
+            )
+            .await
+    });
+    let waker = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(waker);
+    assert!(
+        suspended.as_mut().poll(&mut cx).is_pending(),
+        "start_tun_with_fd must suspend at its async readiness boundary on first poll"
+    );
+
+    // Drop on a plain non-Tokio thread where Handle::try_current() returns Err!
+    std::thread::spawn(move || {
+        assert!(
+            tokio::runtime::Handle::try_current().is_err(),
+            "drop must occur outside any Tokio runtime context"
+        );
+        drop(suspended);
+    })
+    .join()
+    .expect("non-Tokio drop thread finished cleanly");
+
+    // Verify self-cleanup closes the FD and releases the protector pin automatically.
+    let cleanup_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let fd_closed = cancel_peer_sock.send(&[0x45; 20]).is_err();
+        let pin_released = handle.set_socket_protector(None).is_ok();
+        if fd_closed && pin_released {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < cleanup_deadline,
+            "cross-thread dropped start_tun_with_fd failed to self-clean (fd_closed={fd_closed}, pin_released={pin_released})"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Reinstall protector and immediately race a second cross-thread cancel followed
+    // directly by a fresh start_tun_with_fd to verify old cancel cleanup never wipes
+    // the new TUN's published egress addresses.
+    handle
+        .set_socket_protector(Some(protector.clone()))
+        .expect("reinstall protector");
+
+    let (race_tun_sock, race_peer_sock) = UnixDatagram::pair().expect("create race sockpair");
+    race_peer_sock
+        .set_nonblocking(true)
+        .expect("nonblocking race peer");
+    let race_fd: OwnedFd = race_tun_sock.into();
+    let handle_for_race = handle.clone();
+    let mut race_fut = Box::pin(async move {
+        handle_for_race
+            .start_tun_with_fd(
+                race_fd,
+                zero_proxy::TunInterfaceOptions {
+                    name: Some("tun-race-old"),
+                    addr: "10.90.0.1/24",
+                    mask: "",
+                    secondary_addr: None,
+                },
+                1500,
+                "mobile-tun-race-old",
+                zero_proxy::TunRuntimeOptions {
+                    auto_route: false,
+                    include_cidrs: vec![],
+                    exclude_cidrs: vec![],
+                    dual_stack: false,
+                    strict_route: false,
+                    dns_hijack: false,
+                },
+            )
+            .await
+    });
+    assert!(race_fut.as_mut().poll(&mut cx).is_pending());
+    std::thread::spawn(move || drop(race_fut))
+        .join()
+        .expect("race drop thread finished");
+
+    let (fresh_tun_sock, fresh_peer_sock) = UnixDatagram::pair().expect("create fresh sockpair");
+    fresh_peer_sock
+        .set_nonblocking(true)
+        .expect("nonblocking fresh peer");
+    let fresh_fd: OwnedFd = fresh_tun_sock.into();
+    handle
+        .start_tun_with_fd(
+            fresh_fd,
+            zero_proxy::TunInterfaceOptions {
+                name: Some("tun-fresh"),
+                addr: "10.91.0.1/24",
+                mask: "",
+                secondary_addr: None,
+            },
+            1500,
+            "mobile-tun-fresh",
+            zero_proxy::TunRuntimeOptions {
+                auto_route: false,
+                include_cidrs: vec![],
+                exclude_cidrs: vec![],
+                dual_stack: false,
+                strict_route: false,
+                dns_hijack: false,
+            },
+        )
+        .await
+        .expect("fresh start_tun_with_fd succeeds after cross-thread cancel");
+
+    // Allow any lingering background cancel task to settle, then confirm the new TUN's
+    // egress state and FD remain completely intact.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        race_peer_sock.send(&[0x45; 20]).is_err(),
+        "cancelled old TUN FD must be closed"
+    );
+    fresh_peer_sock
+        .send(&[0x45; 20])
+        .expect("fresh TUN FD must remain live");
+    let selection = proxy
+        .egress_interface_control()
+        .select_for_peer(SocketAddr::from(([1, 1, 1, 1], 443)));
+    assert!(
+        selection.tun_active(),
+        "old cancel cleanup must never clear the newly started TUN's egress addresses"
+    );
+    assert!(selection.ensure_connectable().is_ok());
+
+    handle.stop_tun().await.expect("stop fresh TUN cleanly");
+    handle
+        .set_socket_protector(None)
+        .expect("protector pin released after fresh TUN stop");
+
+    tokio::time::timeout(Duration::from_secs(5), running.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+}

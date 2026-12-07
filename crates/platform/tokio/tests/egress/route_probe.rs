@@ -82,6 +82,7 @@ fn reset_failure_keeps_current_query_but_discards_descriptor_for_next_call() {
     assert!(probes.ipv4.is_some());
 }
 
+#[cfg(not(target_os = "android"))]
 #[test]
 fn route_probe_never_emits_datagrams() {
     let target = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -98,6 +99,7 @@ fn route_probe_never_emits_datagrams() {
     );
 }
 
+#[cfg(not(target_os = "android"))]
 #[test]
 fn mapped_ipv4_probe_keeps_fresh_socket_semantics() {
     let peer = "[::ffff:127.0.0.1]:9".parse().unwrap();
@@ -112,6 +114,21 @@ fn mapped_ipv4_probe_keeps_fresh_socket_semantics() {
         route_source_for("[::1]:9".parse().unwrap()).unwrap(),
         "::1".parse::<IpAddr>().unwrap()
     );
+}
+
+#[cfg(target_os = "android")]
+#[test]
+fn android_route_probe_returns_unsupported() {
+    for peer in [
+        "127.0.0.1:9",
+        "1.1.1.1:443",
+        "[::1]:9",
+        "[2606:4700:4700::1111]:443",
+    ] {
+        let error = route_source_for(peer.parse().unwrap())
+            .expect_err("unprotected UDP route probe must return Unsupported on Android");
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

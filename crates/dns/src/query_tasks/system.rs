@@ -153,24 +153,21 @@ impl OwnedDnsQueryTasks {
                 if begin.recv().is_err() {
                     return Ok(());
                 }
-                // Re-verify egress/protector state at the exact execution boundary
-                // on the blocking worker so queued OS lookups fail closed when a
-                // protector is installed or network generation advances.
+                // Hold the OS DNS admission guard across the blocking lookup so
+                // installing a SocketProtector drains all in-flight OS lookups.
                 let addresses = if cancel_bg.is_cancelled() || Instant::now() >= end {
                     Err(io::Error::new(
                         io::ErrorKind::Interrupted,
                         "system DNS lookup cancelled or expired before execution",
                     ))
                 } else if let Some(egress) = &egress_bg {
-                    if let Err(error) = egress.ensure_os_dns_allowed() {
-                        Err(error)
-                    } else if expected_generation.is_some_and(|gen| egress.generation() != gen) {
-                        Err(io::Error::new(
-                            io::ErrorKind::Interrupted,
-                            "system DNS lookup rejected after network generation or protector change",
-                        ))
-                    } else {
-                        work()
+                    let guard = match expected_generation {
+                        Some(gen) => egress.try_acquire_os_dns_guard_for_generation(gen),
+                        None => egress.try_acquire_os_dns_guard(),
+                    };
+                    match guard {
+                        Ok(_os_dns_guard) => work(),
+                        Err(error) => Err(error),
                     }
                 } else if cfg!(target_os = "android") {
                     Err(io::Error::new(

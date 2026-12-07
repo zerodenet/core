@@ -152,7 +152,8 @@ impl MetadataIcmpAuthorization {
             .bind_for_metadata(
                 self.0 .0.source,
                 self.0 .0.selection.interface(),
-                self.0 .0.selection.socket_protector_ref(),
+                Some(self.0 .0.egress.clone()),
+                self.0 .0.selection.socket_protector_handle(),
                 &self.0 .0.caller,
                 self.0
                      .0

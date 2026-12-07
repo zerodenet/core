@@ -25,7 +25,27 @@ impl crate::TokioDatagramSocket {
         bytes: &[u8],
         peer: SocketAddr,
     ) -> Poll<io::Result<usize>> {
-        let result = self.inner.poll_send_to(cx, bytes, peer);
+        let result = {
+            let guarded = if let Some(control) = &self.egress_control {
+                control
+                    .guard_bound_fd_send(peer, self.bound_protector.as_ref())
+                    .map(Some)
+            } else if cfg!(target_os = "android")
+                && !peer.ip().is_loopback()
+                && !self.is_protected_at_bind()
+            {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Android UDP socket FD requires SocketProtector for non-loopback send",
+                ))
+            } else {
+                Ok(None)
+            };
+            match guarded {
+                Ok(_send_guard) => self.inner.poll_send_to(cx, bytes, peer),
+                Err(error) => Poll::Ready(Err(error)),
+            }
+        };
         if let Poll::Ready(result) = &result {
             if let Some(observer) = &self.observer {
                 match result {

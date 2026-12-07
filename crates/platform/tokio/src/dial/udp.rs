@@ -67,11 +67,15 @@ impl TokioDatagramSocket {
         let bound_protector = selection
             .socket_protector_handle()
             .filter(|_| crate::socket_protector::SOCKET_PROTECTOR_EFFECTIVE);
+        let protected_at_bind = crate::socket_protector::SOCKET_PROTECTOR_EFFECTIVE
+            && selection.socket_protector_ref().is_some();
         UdpSocket::from_std(socket)
             .map(|inner| Self {
                 inner,
                 egress_interface: dial.interface,
+                egress_control: None,
                 bound_protector,
+                protected_at_bind,
                 observer: None,
             })
             .map_err(|error| phase("configure_socket", error))

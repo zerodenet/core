@@ -32,14 +32,14 @@ impl HostIcmpProbeGrant {
         bind: IpAddr,
         egress: Option<&EgressInterface>,
     ) -> Result<ControlledIcmpSocket, ChannelError> {
-        self.bind_inner(bind, egress, None, None, None)
+        self.bind_inner(bind, egress, None, None, None, None)
     }
     pub fn bind_with_egress(
         &self,
         bind: IpAddr,
         egress_control: Option<&zero_platform_tokio::EgressInterfaceControl>,
     ) -> Result<ControlledIcmpSocket, ChannelError> {
-        self.bind_inner(bind, None, None, egress_control, None)
+        self.bind_inner(bind, None, None, None, egress_control, None)
     }
     /// Each live echo uses its own actual registered caller; refund does not
     /// wait for the containing long-lived Source's whole Scope to shut down.
@@ -49,7 +49,7 @@ impl HostIcmpProbeGrant {
         egress: Option<&EgressInterface>,
         caller: &zero_platform_tokio::contract::scope::TaskJoinWitness,
     ) -> Result<ControlledIcmpSocket, ChannelError> {
-        self.bind_inner(bind, egress, None, None, Some(caller))
+        self.bind_inner(bind, egress, None, None, None, Some(caller))
     }
     pub fn bind_for_task_with_protector(
         &self,
@@ -58,7 +58,17 @@ impl HostIcmpProbeGrant {
         protector: Option<&dyn zero_platform_tokio::SocketProtector>,
         caller: &zero_platform_tokio::contract::scope::TaskJoinWitness,
     ) -> Result<ControlledIcmpSocket, ChannelError> {
-        self.bind_inner(bind, egress, protector, None, Some(caller))
+        self.bind_inner(bind, egress, protector, None, None, Some(caller))
+    }
+    pub fn bind_for_task_with_egress_and_protector(
+        &self,
+        bind: IpAddr,
+        egress: Option<&EgressInterface>,
+        egress_control: Option<&zero_platform_tokio::EgressInterfaceControl>,
+        protector: Option<Arc<dyn zero_platform_tokio::SocketProtector>>,
+        caller: &zero_platform_tokio::contract::scope::TaskJoinWitness,
+    ) -> Result<ControlledIcmpSocket, ChannelError> {
+        self.bind_inner(bind, egress, None, protector, egress_control, Some(caller))
     }
     pub fn bind_authorized(
         &self,
@@ -87,6 +97,7 @@ impl HostIcmpProbeGrant {
         bind: IpAddr,
         egress: Option<&EgressInterface>,
         protector: Option<&dyn zero_platform_tokio::SocketProtector>,
+        protector_arc: Option<Arc<dyn zero_platform_tokio::SocketProtector>>,
         egress_control: Option<&zero_platform_tokio::EgressInterfaceControl>,
         caller: Option<&zero_platform_tokio::contract::scope::TaskJoinWitness>,
     ) -> Result<ControlledIcmpSocket, ChannelError> {
@@ -118,12 +129,29 @@ impl HostIcmpProbeGrant {
                 "ICMP grant requires the installed live host owner",
             ));
         }
-        let result = match (caller, egress_control) {
-            (Some(caller), _) => state
+        let result = match (caller, egress_control, protector_arc) {
+            (Some(caller), control, Some(protector_arc)) => {
+                state.native.bind_for_task_with_egress_and_protector(
+                    bind,
+                    egress,
+                    control,
+                    Some(protector_arc),
+                    caller,
+                )
+            }
+            (Some(caller), Some(control), None) => state
+                .native
+                .bind_for_task_with_egress_and_protector(bind, egress, Some(control), None, caller),
+            (Some(caller), None, None) => state
                 .native
                 .bind_for_task_with_protector(bind, egress, protector, caller),
-            (None, Some(control)) => state.native.bind_with_egress(bind, Some(control)),
-            (None, None) => state.native.bind_with_protector(bind, egress, protector),
+            (None, Some(control), _) => state.native.bind_with_egress(bind, Some(control)),
+            (None, None, Some(protector_arc)) => {
+                state
+                    .native
+                    .bind_with_protector(bind, egress, Some(protector_arc.as_ref()))
+            }
+            (None, None, None) => state.native.bind_with_protector(bind, egress, protector),
         };
         state.harvest();
         match result {

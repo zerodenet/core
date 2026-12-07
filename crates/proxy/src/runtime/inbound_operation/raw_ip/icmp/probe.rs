@@ -21,7 +21,8 @@ pub(super) async fn owned(
     packet: &[u8],
     mtu: u16,
     egress: Option<&EgressInterface>,
-    protector: Option<&dyn zero_platform_tokio::SocketProtector>,
+    egress_control: Option<&zero_platform_tokio::EgressInterfaceControl>,
+    protector: Option<Arc<dyn zero_platform_tokio::SocketProtector>>,
     grant: Option<HostIcmpProbeGrant>,
     caller: Option<zero_platform_tokio::contract::scope::TaskJoinWitness>,
     prepared: Option<prepaid::Prepared>,
@@ -50,7 +51,13 @@ pub(super) async fn owned(
     let read = prepared.read.try_buffer().map_err(std::io::Error::other)?;
     let mut socket = ProbeSocket::Controlled(
         grant
-            .bind_for_task_with_protector(bind, egress, protector, &caller)
+            .bind_for_task_with_egress_and_protector(
+                bind,
+                egress,
+                egress_control,
+                protector,
+                &caller,
+            )
             .map_err(std::io::Error::other)?,
     );
     let operation = prepaid::exchange(&mut socket, packet, mtu, prepared, read).await;

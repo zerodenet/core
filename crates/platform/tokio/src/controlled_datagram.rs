@@ -154,6 +154,7 @@ pub struct ControlledDatagramSocket {
     entry: Arc<Entry>,
     interface: Option<EgressInterface>,
     bound_protector: Option<crate::socket_protector::SocketProtectorHandle>,
+    protected_at_bind: bool,
     acquiring: Option<AcquisitionGuard>,
 }
 impl ControlledDatagramSocket {
@@ -161,6 +162,9 @@ impl ControlledDatagramSocket {
         &self,
     ) -> Option<&crate::socket_protector::SocketProtectorHandle> {
         self.bound_protector.as_ref()
+    }
+    pub(crate) fn is_protected_at_bind(&self) -> bool {
+        self.protected_at_bind || self.bound_protector.is_some()
     }
 }
 impl fmt::Debug for ControlledDatagramOwner {

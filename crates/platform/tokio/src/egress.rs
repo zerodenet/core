@@ -235,7 +235,34 @@ impl EgressInterface {
 /// Shared selector read by every TCP and UDP socket factory. Updating the
 /// selector does not mutate existing sockets; it only affects new flows.
 #[derive(Debug, Clone, Default)]
-pub struct EgressInterfaceControl(Arc<RwLock<EgressInterfaces>>);
+pub struct EgressInterfaceControl(Arc<RwLock<EgressInterfaces>>, Arc<EgressTransitionGates>);
+
+#[derive(Debug, Default)]
+struct EgressTransitionGates {
+    /// Short-lived synchronous gate serializing non-blocking bound-FD send
+    /// syscalls (read lock) against `set_socket_protector` transitions (write
+    /// lock). NEVER held across `.await` or blocking operations.
+    send: RwLock<()>,
+    /// Admission gate for blocking OS DNS (`getaddrinfo` / `to_socket_addrs`).
+    /// Blocking lookups hold a read lock; `set_socket_protector(Some(_))`
+    /// publishes the new protector first and then acquires a write lock to
+    /// drain in-flight OS lookups before returning.
+    os_dns: RwLock<()>,
+}
+
+/// Synchronous guard held strictly across a single non-blocking bound-FD send
+/// syscall after verifying the FD's bound `SocketProtector` matches the active
+/// protector. Must never be held across `.await`.
+pub(crate) struct BoundFdSendGuard<'a> {
+    _guard: std::sync::RwLockReadGuard<'a, ()>,
+}
+
+/// Guard held by a blocking OS DNS (`getaddrinfo` / `to_socket_addrs`) thread
+/// so `set_socket_protector(Some(_))` drains in-flight OS lookups before
+/// returning.
+pub struct OsDnsGuard<'a> {
+    _guard: std::sync::RwLockReadGuard<'a, ()>,
+}
 
 /// Complete address-family state captured for transactional route changes.
 /// Keeping the unavailable reason alongside the interface prevents a failed
@@ -372,18 +399,54 @@ impl EgressInterfaceControl {
         protector: Option<Arc<dyn crate::SocketProtector>>,
     ) -> io::Result<()> {
         let handle = protector.map(crate::socket_protector::SocketProtectorHandle::new);
-        let mut interfaces = self.0.write().expect("egress interface lock poisoned");
-        if handle.is_none() && interfaces.protector_pins > 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "cannot clear SocketProtector while an external TUN session is active",
-            ));
+        let installed = handle.is_some();
+        {
+            let _send_write = self
+                .1
+                .send
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut interfaces = self.0.write().expect("egress interface lock poisoned");
+            if handle.is_none() && interfaces.protector_pins > 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "cannot clear SocketProtector while an external TUN session is active",
+                ));
+            }
+            if interfaces.socket_protector != handle {
+                interfaces.socket_protector = handle;
+                bump_generation(&mut interfaces);
+            }
         }
-        if interfaces.socket_protector != handle {
-            interfaces.socket_protector = handle;
-            bump_generation(&mut interfaces);
+        // Strictly after releasing `interfaces` and `send`, drain any in-flight
+        // blocking OS DNS lookups so none can overlap with protected mode.
+        if crate::socket_protector::SOCKET_PROTECTOR_EFFECTIVE && installed {
+            let _os_dns_drain = self
+                .1
+                .os_dns
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         Ok(())
+    }
+
+    /// Acquire a short synchronous read lock over the protector-transition gate
+    /// and verify that `bound_protector` still matches the active
+    /// `SocketProtector` for `peer`. Callers MUST run only a single non-blocking
+    /// send syscall while holding this guard and NEVER hold it across `.await`.
+    pub(crate) fn guard_bound_fd_send(
+        &self,
+        peer: SocketAddr,
+        bound_protector: Option<&crate::socket_protector::SocketProtectorHandle>,
+    ) -> io::Result<BoundFdSendGuard<'_>> {
+        let guard = self
+            .1
+            .send
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.select_for_packet_send(peer)
+            .verify_bound_fd_protection(peer, bound_protector)?;
+        Ok(BoundFdSendGuard { _guard: guard })
     }
 
     /// Require an effective platform `SocketProtector` and pin it against being
@@ -456,6 +519,57 @@ impl EgressInterfaceControl {
             ));
         }
         Ok(())
+    }
+
+    /// Acquire an OS DNS admission guard for a blocking `getaddrinfo` /
+    /// `to_socket_addrs` call. Fails closed on Android or while an effective
+    /// `SocketProtector` is installed. While held, `set_socket_protector(Some(_))`
+    /// waits for this lookup to drain before returning.
+    pub fn try_acquire_os_dns_guard(&self) -> io::Result<OsDnsGuard<'_>> {
+        // Fast-path fail closed before waiting behind a draining
+        // `set_socket_protector(Some(_))` writer on `os_dns`.
+        self.ensure_os_dns_allowed()?;
+        let guard = self
+            .1
+            .os_dns
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.ensure_os_dns_allowed()?;
+        Ok(OsDnsGuard { _guard: guard })
+    }
+
+    /// Acquire an OS DNS admission guard while also verifying that the network
+    /// topology generation has not advanced since `expected_generation`.
+    pub fn try_acquire_os_dns_guard_for_generation(
+        &self,
+        expected_generation: u64,
+    ) -> io::Result<OsDnsGuard<'_>> {
+        // Fast-path fail closed before waiting behind a draining
+        // `set_socket_protector(Some(_))` writer on `os_dns`.
+        self.ensure_os_dns_allowed()?;
+        let guard = self
+            .1
+            .os_dns
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let interfaces = self.0.read().expect("egress interface lock poisoned");
+        if cfg!(target_os = "android")
+            || (crate::socket_protector::SOCKET_PROTECTOR_EFFECTIVE
+                && interfaces.socket_protector.is_some())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "system DNS resolver is disabled on Android or while SocketProtector is active; configure an explicit protected upstream DNS server",
+            ));
+        }
+        if interfaces.generation != expected_generation {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "system DNS lookup rejected after network generation or protector change",
+            ));
+        }
+        drop(interfaces);
+        Ok(OsDnsGuard { _guard: guard })
     }
 
     /// Advance the topology generation at most once for `expected_generation`

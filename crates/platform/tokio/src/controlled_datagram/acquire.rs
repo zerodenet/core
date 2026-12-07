@@ -210,6 +210,8 @@ impl ControlledDatagramOwner {
             entry.source_failed_return();
             return Err(self.acquisition_error(Some(entry.id), outcome, source));
         }
+        let protected_at_bind = crate::socket_protector::SOCKET_PROTECTOR_EFFECTIVE
+            && (protector.is_some() || bound_protector.is_some());
         entry
             .view_live
             .store(true, std::sync::atomic::Ordering::Release);
@@ -217,6 +219,7 @@ impl ControlledDatagramOwner {
             entry,
             interface,
             bound_protector,
+            protected_at_bind,
             acquiring: Some(acquiring),
         })
     }
@@ -233,6 +236,7 @@ impl ControlledDatagramOwner {
         }
         let interface = &socket.interface;
         let bound_protector = socket.bound_protector.clone();
+        let protected_at_bind = socket.protected_at_bind;
         {
             let mut native = entry.lock();
             // from_std consumes the original. Install Unknown before crossing
@@ -248,7 +252,9 @@ impl ControlledDatagramOwner {
                     *native = NativeHandleState::Live(TokioDatagramSocket {
                         inner,
                         egress_interface: interface.clone(),
+                        egress_control: None,
                         bound_protector,
+                        protected_at_bind,
                         observer: None,
                     })
                 }

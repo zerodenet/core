@@ -352,11 +352,16 @@ fn tun_active_without_physical_interface_is_connectable_when_socket_protector_is
     egress.replace_tunnel_addresses([IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))]);
     let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53);
 
-    // Desktop fail-closed behavior preserved when no physical interface and no protector.
+    // Fail-closed behavior preserved when no physical interface and no protector:
+    // Android enforces SocketProtectorRequired; desktop reports TunEgressUnavailable.
     let without = egress.select_for_peer(peer);
     assert_eq!(
         without.binding_reason(),
-        EgressBindingReason::TunEgressUnavailable
+        if cfg!(target_os = "android") {
+            EgressBindingReason::SocketProtectorRequired
+        } else {
+            EgressBindingReason::TunEgressUnavailable
+        }
     );
     assert!(without.ensure_connectable().is_err());
 
@@ -625,8 +630,16 @@ async fn metadata_datagram_listener_tracks_bound_fd_protection_and_rejects_unpro
 #[test]
 fn os_dns_guard_and_local_literal_resolution_work_as_expected() {
     let egress = EgressInterfaceControl::default();
-    assert!(!egress.os_dns_disabled());
-    assert!(egress.ensure_os_dns_allowed().is_ok());
+    if cfg!(target_os = "android") {
+        assert!(egress.os_dns_disabled());
+        assert_eq!(
+            egress.ensure_os_dns_allowed().unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    } else {
+        assert!(!egress.os_dns_disabled());
+        assert!(egress.ensure_os_dns_allowed().is_ok());
+    }
 
     let protector = RecordingProtector::new(false);
     egress.set_socket_protector(Some(protector)).unwrap();
@@ -651,4 +664,141 @@ fn os_dns_guard_and_local_literal_resolution_work_as_expected() {
         zero_platform_tokio::resolve_local_literal_or_localhost("example.com", 443),
         None
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tokio_datagram_socket_rechecks_bound_protector_on_every_send() {
+    let egress = EgressInterfaceControl::default();
+    let remote_peer: SocketAddr = "192.0.2.1:53".parse().unwrap();
+
+    // 1. Socket bound BEFORE installing a protector (desktop mode) must refuse
+    //    retries to non-loopback peers once a SocketProtector is installed.
+    if !cfg!(target_os = "android") {
+        let pre_selection = egress.select_for_peer(remote_peer);
+        let pre_socket = TokioDatagramSocket::bind_for_peer_on_selection(
+            remote_peer,
+            &pre_selection,
+            Some(&egress),
+            None,
+        )
+        .await
+        .expect("bind pre-protector UDP socket on non-Android host");
+
+        let p1 = RecordingProtector::new(false);
+        egress.set_socket_protector(Some(p1)).unwrap();
+
+        let err = pre_socket
+            .send_to_addr(b"stale-retry", remote_peer)
+            .await
+            .expect_err(
+            "unprotected pre-existing TokioDatagramSocket must reject send after protector install",
+        );
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    // 2. Socket bound WITH p1 active must refuse sends after rotating to p2.
+    let p1 = RecordingProtector::new(false);
+    let p2 = RecordingProtector::new(false);
+    egress.set_socket_protector(Some(p1.clone())).unwrap();
+    let sel_p1 = egress.select_for_peer(remote_peer);
+    let sock_p1 =
+        TokioDatagramSocket::bind_for_peer_on_selection(remote_peer, &sel_p1, Some(&egress), None)
+            .await
+            .expect("bind UDP socket with p1");
+    assert_eq!(p1.calls(), 1);
+
+    egress.set_socket_protector(Some(p2)).unwrap();
+    let err = sock_p1
+        .send_to_addr(b"rotated-stale", remote_peer)
+        .await
+        .expect_err("TokioDatagramSocket bound to old protector must refuse send after rotation");
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+}
+
+#[cfg(all(unix, not(target_os = "android")))]
+#[test]
+fn os_dns_guard_drains_inflight_lookup_before_set_socket_protector_returns() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let egress = EgressInterfaceControl::default();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+
+    let egress_lookup = egress.clone();
+    let lookup_thread = std::thread::spawn(move || {
+        let _guard = egress_lookup
+            .try_acquire_os_dns_guard()
+            .expect("OS DNS allowed before protector install");
+        entered_tx.send(()).unwrap();
+        // Simulate blocking getaddrinfo in flight.
+        release_rx.recv().unwrap();
+    });
+
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("lookup acquired OS DNS guard");
+
+    let (installed_tx, installed_rx) = mpsc::channel();
+    let egress_switch = egress.clone();
+    let protector = RecordingProtector::new(false);
+    let switch_thread = std::thread::spawn(move || {
+        egress_switch.set_socket_protector(Some(protector)).unwrap();
+        installed_tx.send(()).unwrap();
+    });
+
+    // Wait briefly until set_socket_protector has published the protector and
+    // is draining the in-flight lookup on os_dns_gate.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !egress.os_dns_disabled() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // While the in-flight lookup is still holding its guard:
+    // 1) new OS DNS admission is already rejected fail-closed;
+    assert_eq!(
+        egress.try_acquire_os_dns_guard().err().unwrap().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    // 2) set_socket_protector has NOT returned yet because the in-flight lookup hasn't finished.
+    assert!(
+        installed_rx
+            .recv_timeout(Duration::from_millis(60))
+            .is_err(),
+        "set_socket_protector must wait for in-flight OS DNS guard to drain"
+    );
+
+    // Release the in-flight lookup -> set_socket_protector completes immediately.
+    release_tx.send(()).unwrap();
+    lookup_thread.join().unwrap();
+    installed_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("set_socket_protector completes once in-flight OS DNS drains");
+    switch_thread.join().unwrap();
+}
+
+#[cfg(target_os = "android")]
+#[tokio::test]
+async fn android_public_socket_connect_and_resolver_fail_closed() {
+    use zero_traits::DnsResolver;
+
+    let err = TokioSocket::connect("example.com:80")
+        .await
+        .expect_err("Android TokioSocket::connect must reject arbitrary hostnames");
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+    let err = TokioSocket::connect("1.1.1.1:443")
+        .await
+        .expect_err("Android TokioSocket::connect must reject unprotected non-loopback IP");
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+    let resolver = zero_platform_tokio::TokioResolver;
+    let err = resolver
+        .resolve("example.com")
+        .await
+        .expect_err("Android TokioResolver must reject non-literal hostnames");
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    assert!(!resolver.resolve("localhost").await.unwrap().is_empty());
 }

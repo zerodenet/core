@@ -6,6 +6,7 @@ pub(super) async fn bind_control_listener(
     sockets: NonZeroUsize,
     per_entry: NonZeroUsize,
     slot: &tokio::sync::Mutex<Option<ControlledTcpListenerOwner>>,
+    egress: Option<&zero_platform_tokio::EgressInterfaceControl>,
 ) -> io::Result<ControlledTcpListener> {
     let attempts = NonZeroUsize::new(16).unwrap();
     let limits = AcceptedTcpLimits {
@@ -32,25 +33,54 @@ pub(super) async fn bind_control_listener(
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         let requested = listen.to_owned();
         let host_owned = host.to_owned();
+        let egress_bg = egress.cloned();
+        let expected_generation = egress_bg.as_ref().map(|control| control.generation());
         let material = Arc::new(std::sync::Mutex::new(None));
         let result = material.clone();
         scope
             .registrar()
             .spawn_blocking_tracked(TaskClass::Auxiliary, move || {
                 use std::net::ToSocketAddrs;
-                let addresses = if cfg!(target_os = "android") {
-                    zero_platform_tokio::resolve_local_literal_or_localhost(&host_owned, port)
+                let addresses = (|| {
+                    let _os_dns_guard = if let Some(egress) = &egress_bg {
+                        let guard = match expected_generation {
+                            Some(gen) => egress.try_acquire_os_dns_guard_for_generation(gen),
+                            None => egress.try_acquire_os_dns_guard(),
+                        };
+                        match guard {
+                            Ok(guard) => Some(guard),
+                            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                                return zero_platform_tokio::resolve_local_literal_or_localhost(
+                                    &host_owned,
+                                    port,
+                                )
+                                .ok_or_else(|| {
+                                    io::Error::new(
+                                        io::ErrorKind::PermissionDenied,
+                                        "HTTP listener hostname OS DNS resolution is disabled on Android or while SocketProtector is active; bind an IP literal or localhost",
+                                    )
+                                });
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    } else if cfg!(target_os = "android") {
+                        return zero_platform_tokio::resolve_local_literal_or_localhost(
+                            &host_owned,
+                            port,
+                        )
                         .ok_or_else(|| {
                             io::Error::new(
                                 io::ErrorKind::PermissionDenied,
                                 "HTTP listener hostname OS DNS resolution is disabled on Android; bind an IP literal or localhost",
                             )
-                        })
-                } else {
+                        });
+                    } else {
+                        None
+                    };
                     requested
                         .to_socket_addrs()
                         .map(|addresses| addresses.take(17).collect::<Vec<_>>())
-                };
+                })();
                 *result.lock().unwrap() = Some(addresses);
                 Ok(())
             })

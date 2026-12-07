@@ -377,9 +377,12 @@ impl Proxy {
                                 None
                             }
                         };
+                        let matched_control = retired.is_some();
                         drop(retired);
-                        clear_egress_after_route_cleanup(&self.egress_interface, true);
-                        clear_matching_tun_info(self, id);
+                        if matched_control {
+                            clear_egress_after_route_cleanup(&self.egress_interface, true);
+                            clear_matching_tun_info(self, id);
+                        }
                         self.tun_last_error.lock().unwrap().take();
                     } else {
                         let message = match self.tun_last_error.lock().unwrap().as_deref() {

@@ -62,11 +62,27 @@ impl Epoch {
         let egress = egress.cloned();
         let expected_generation = egress.as_ref().map(|control| control.generation());
         self.lookup(move || {
-            let os_dns_disabled = egress
-                .as_ref()
-                .is_some_and(zero_platform_tokio::EgressInterfaceControl::os_dns_disabled)
-                || cfg!(target_os = "android");
-            if os_dns_disabled {
+            let _os_dns_guard = if let Some(egress) = &egress {
+                let guard = match expected_generation {
+                    Some(gen) => egress.try_acquire_os_dns_guard_for_generation(gen),
+                    None => egress.try_acquire_os_dns_guard(),
+                };
+                match guard {
+                    Ok(guard) => Some(guard),
+                    Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                        if let Some(addresses) =
+                            zero_platform_tokio::resolve_local_literal_or_localhost(&host, port)
+                        {
+                            return Ok(addresses);
+                        }
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "application OS DNS resolution is disabled on Android or while SocketProtector is active; use an IP literal or localhost",
+                        ));
+                    }
+                    Err(error) => return Err(error),
+                }
+            } else if cfg!(target_os = "android") {
                 if let Some(addresses) =
                     zero_platform_tokio::resolve_local_literal_or_localhost(&host, port)
                 {
@@ -76,15 +92,9 @@ impl Epoch {
                     io::ErrorKind::PermissionDenied,
                     "application OS DNS resolution is disabled on Android or while SocketProtector is active; use an IP literal or localhost",
                 ));
-            }
-            if let (Some(egress), Some(expected)) = (&egress, expected_generation) {
-                if egress.generation() != expected {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Interrupted,
-                        "application lookup rejected after network generation or protector change",
-                    ));
-                }
-            }
+            } else {
+                None
+            };
             (host.as_str(), port)
                 .to_socket_addrs()
                 .map(unique_candidates)
