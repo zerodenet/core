@@ -26,7 +26,11 @@ fn stop_does_not_kill_or_reap_the_original_live_authorization_child() {
         .unwrap();
     let original_pid = child.id();
     let release = child.stdin.take().unwrap();
-    owner.0.epochs[0].lock().unwrap().native.child = Some(child);
+    {
+        let mut epoch = owner.0.epochs[0].lock().unwrap();
+        epoch.native.attempted = true;
+        epoch.native.child = Some(child);
+    }
     owner.stop();
     {
         let mut epoch = owner.0.epochs[0].lock().unwrap();
