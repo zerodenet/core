@@ -96,8 +96,9 @@ impl EngineRuntimeSnapshot {
         &self.config
     }
 
-    /// Mode changes publish a new control-plane configuration while keeping
-    /// the exact configuration used to prepare the retained runtime resources.
+    /// Exact configuration used by resource preparation, with canonical
+    /// endpoint overrides applied. Mode-only changes retain this identity.
+    /// Use `config()` for source defaults and persistence.
     pub fn resource_config(&self) -> &Arc<RuntimeConfig> {
         self.resource_config.as_ref().unwrap_or(&self.config)
     }

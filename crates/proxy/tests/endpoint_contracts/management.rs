@@ -105,6 +105,57 @@ async fn stop_releases_one_listener_reload_retains_override_and_clear_restarts_i
 }
 
 #[tokio::test]
+async fn runtime_enable_builds_from_initially_disabled_source_and_survives_reload() {
+    let reserved = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+    let a = reserved.local_addr().unwrap().port();
+    let b = free_udp_port();
+    let mut initial = config(a, b);
+    initial.endpoints[0].enabled = false;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.json");
+    let source = serde_json::to_vec(&initial).unwrap();
+    std::fs::write(&path, &source).unwrap();
+    let proxy =
+        Proxy::from_engine(Engine::new_with_config_path(initial.clone(), &path).unwrap()).unwrap();
+    let handle = handle(&proxy);
+    let running = spawn_engine(proxy.clone());
+    support::wait_for("other endpoint running", || {
+        endpoint(&handle, "b").state == EndpointRuntimeState::Running
+    })
+    .await;
+    assert_eq!(endpoint(&handle, "a").state, EndpointRuntimeState::Stopped);
+    drop(reserved);
+    handle
+        .execute_acknowledged(set_state("a", true))
+        .await
+        .expect("the cold device and listener use the enabled runtime intent");
+    let enabled = endpoint(&handle, "a");
+    assert_eq!(enabled.state, EndpointRuntimeState::Running);
+    assert_eq!(enabled.state_source, EndpointStateSource::RuntimeOverride);
+    assert!(!proxy.engine().config().endpoints[0].enabled);
+    assert_eq!(std::fs::read(&path).unwrap(), source);
+    assert!(UdpSocket::bind(("127.0.0.1", a)).await.is_err());
+
+    handle
+        .apply_config_and_wait(initial, Duration::from_secs(5))
+        .await
+        .expect("reload keeps the enabled override and its original device");
+    assert_eq!(endpoint(&handle, "a").generation, enabled.generation);
+    let saved = zero_runtime::configuration::ConfigurationSource::load_document(&path).unwrap();
+    assert!(!saved.endpoints[0].enabled);
+
+    handle
+        .execute_acknowledged(CommandRequest::EndpointClearOverrides(operation("a")))
+        .await
+        .unwrap();
+    let restored = endpoint(&handle, "a");
+    assert_eq!(restored.state, EndpointRuntimeState::Stopped);
+    assert_eq!(restored.state_source, EndpointStateSource::Config);
+    let _released = UdpSocket::bind(("127.0.0.1", a)).await.unwrap();
+    running.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn failed_start_restores_disabled_intent_and_other_endpoint_keeps_running() {
     let (a, b) = (free_udp_port(), free_udp_port());
     let proxy = Proxy::new(config(a, b)).unwrap();
