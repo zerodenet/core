@@ -99,9 +99,10 @@ fn poll_packet(
             Poll::Ready(Ok(())) => {}
         }
         // Select at the actual syscall boundary, including after readiness
-        // suspension. There is no retained stale route hint or unmarked retry.
+        // suspension. Verify this specific bound FD was protected by the active
+        // SocketProtector before sending to any non-loopback peer.
         let selection = control.select_for_packet_send(peer);
-        if let Err(error) = selection.ensure_connectable() {
+        if let Err(error) = selection.verify_bound_fd_protection(peer, socket.bound_protector()) {
             break Err(error);
         }
         // macOS PF authorizes Zero's effective UID. The strict-route mark

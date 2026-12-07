@@ -189,6 +189,13 @@ impl Proxy {
             route_recovery: None,
             protector_pin: start.protector_pin.clone(),
         });
+        let mut cancel_guard = StartCancelGuard {
+            proxy: self.clone(),
+            id,
+            shutdown: shutdown.clone(),
+            completion: completion.clone(),
+            armed: true,
+        };
         let result=async {
             #[cfg(target_os="macos")]
             if start.external_fd.is_none() {
@@ -267,7 +274,10 @@ impl Proxy {
             Ok(())
         }.await;
         match result {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                cancel_guard.disarm();
+                Ok(())
+            }
             Err(source) => {
                 shutdown.send_replace(true);
                 completion.request_source_stop();
@@ -287,6 +297,7 @@ impl Proxy {
                     clear_egress_after_route_cleanup(&self.egress_interface, true);
                     clear_matching_tun_info(self, id);
                 }
+                cancel_guard.disarm();
                 *self.tun_last_error.lock().unwrap() = Some(source.to_string());
                 let failure = match closed {
                     Ok(()) => source,
@@ -294,6 +305,58 @@ impl Proxy {
                 };
                 Err(completion.observe_start_failure(failure))
             }
+        }
+    }
+}
+struct StartCancelGuard {
+    proxy: Proxy,
+    id: u64,
+    shutdown: tokio::sync::watch::Sender<bool>,
+    completion: Arc<completion::TunCompletion>,
+    armed: bool,
+}
+impl StartCancelGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+impl Drop for StartCancelGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        // Synchronously request stop on the exact original owner so a dropped
+        // startup future never leaves a live TUN worker, FD, or protector pin.
+        self.shutdown.send_replace(true);
+        self.completion.request_source_stop();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let proxy = self.proxy.clone();
+            let id = self.id;
+            let shutdown = self.shutdown.clone();
+            let completion = self.completion.clone();
+            handle.spawn(async move {
+                shutdown.send_replace(true);
+                completion.request_source_stop();
+                let _ = completion.wait_main(deadline()).await;
+                if completion.resources_complete().await {
+                    let retired = {
+                        let mut control = proxy.tun_control.lock().unwrap();
+                        if control.as_ref().is_some_and(|control| {
+                            control.id == id && control.budget_recovery.is_none()
+                        }) {
+                            control.take()
+                        } else {
+                            None
+                        }
+                    };
+                    let matched_control = retired.is_some();
+                    drop(retired);
+                    if matched_control {
+                        clear_egress_after_route_cleanup(&proxy.egress_interface, true);
+                        clear_matching_tun_info(&proxy, id);
+                    }
+                }
+            });
         }
     }
 }

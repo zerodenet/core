@@ -153,7 +153,15 @@ impl Entry {
 pub struct ControlledDatagramSocket {
     entry: Arc<Entry>,
     interface: Option<EgressInterface>,
+    bound_protector: Option<crate::socket_protector::SocketProtectorHandle>,
     acquiring: Option<AcquisitionGuard>,
+}
+impl ControlledDatagramSocket {
+    pub(crate) fn bound_protector(
+        &self,
+    ) -> Option<&crate::socket_protector::SocketProtectorHandle> {
+        self.bound_protector.as_ref()
+    }
 }
 impl fmt::Debug for ControlledDatagramOwner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

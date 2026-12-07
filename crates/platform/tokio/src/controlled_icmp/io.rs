@@ -45,12 +45,31 @@ impl ControlledIcmpSocket {
     }
     pub async fn connect(&mut self, peer: IpAddr) -> std_io::Result<IpAddr> {
         self.check_family(peer)?;
+        self.check_egress_protection(peer)?;
         // Tokio's literal UDP connect uses this synchronous native operation;
         // do not hold the native mutex over an await or borrowed Tokio future.
         self.with_live(|socket| {
             socket2::SockRef::from(socket).connect(&SocketAddr::new(peer, 0).into())?;
             socket.local_addr().map(|address| address.ip())
         })
+    }
+    fn check_egress_protection(&self, peer: IpAddr) -> std_io::Result<()> {
+        let (egress, bound_protector) = {
+            let metadata = self.entry.metadata();
+            (metadata.egress.clone(), metadata.bound_protector.clone())
+        };
+        if let Some(control) = egress {
+            let target = SocketAddr::new(peer, 0);
+            control
+                .select_for_packet_send(target)
+                .verify_bound_fd_protection(target, bound_protector.as_ref())?;
+        } else if cfg!(target_os = "android") && !peer.is_loopback() && bound_protector.is_none() {
+            return Err(std_io::Error::new(
+                std_io::ErrorKind::PermissionDenied,
+                "Android ICMP socket FD requires SocketProtector for non-loopback peer",
+            ));
+        }
+        Ok(())
     }
     fn check_family(&self, peer: IpAddr) -> std_io::Result<()> {
         if peer.is_ipv6() == self.entry.ipv6 {
@@ -86,6 +105,7 @@ impl ControlledIcmpSocket {
     }
     pub async fn send_to(&mut self, bytes: &[u8], peer: IpAddr) -> std_io::Result<usize> {
         self.check_family(peer)?;
+        self.check_egress_protection(peer)?;
         let waiter = self.entry.wakes.write.waiter();
         let cancelled = self.entry.cancel.clone().cancelled_owned();
         tokio::pin!(cancelled);

@@ -125,16 +125,34 @@ impl LookupOwner {
     }
     pub(super) async fn resolve(&self, domain: String) -> io::Result<Vec<IpAddress>> {
         use std::net::ToSocketAddrs;
-        if self.egress.as_ref().is_some_and(
-            zero_platform_tokio::EgressInterfaceControl::has_effective_socket_protector,
-        ) {
+        if let Some(egress) = &self.egress {
+            egress.ensure_os_dns_allowed()?;
+        } else if cfg!(target_os = "android") {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "system DNS resolver is disabled while SocketProtector is active; configure an explicit protected upstream DNS server",
+                "system DNS resolver is disabled on Android; configure an explicit protected upstream DNS server",
             ));
         }
+        let egress = self.egress.clone();
+        let expected_generation = egress.as_ref().map(|control| control.generation());
         self.reap_finished().await;
         let job = self.start(move || {
+            // Re-verify right before getaddrinfo so a queued blocking task
+            // cannot bypass a newly installed SocketProtector or network change.
+            if let Some(egress) = &egress {
+                egress.ensure_os_dns_allowed()?;
+                if expected_generation.is_some_and(|gen| egress.generation() != gen) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "system DNS lookup rejected after network generation or protector change",
+                    ));
+                }
+            } else if cfg!(target_os = "android") {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "system DNS resolver is disabled on Android; configure an explicit protected upstream DNS server",
+                ));
+            }
             (domain.as_str(), 0).to_socket_addrs().map(|addresses| {
                 addresses
                     .map(|address| ip_addr_to_ip(address.ip()))

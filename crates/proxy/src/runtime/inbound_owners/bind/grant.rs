@@ -31,6 +31,7 @@ pub(super) struct NativeTcpGrant {
     source_stop: OnceLock<watch::Receiver<bool>>,
     bound: AtomicBool,
     accepted: Option<zero_platform_tokio::AcceptedTcpTaskReceiver>,
+    egress: Option<zero_platform_tokio::EgressInterfaceControl>,
 }
 mod resolution;
 impl NativeTcpGrant {
@@ -110,7 +111,15 @@ impl NativeTcpGrant {
             cancel,
             bound: AtomicBool::new(false),
             source_stop: OnceLock::new(),
+            egress: None,
         })
+    }
+    pub(super) fn with_egress(
+        mut self,
+        egress: Option<zero_platform_tokio::EgressInterfaceControl>,
+    ) -> Self {
+        self.egress = egress;
+        self
     }
     pub(super) fn bind_original_budgets(
         &self,

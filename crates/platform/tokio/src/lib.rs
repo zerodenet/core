@@ -91,6 +91,23 @@ pub use process::{
 pub use socket_protector::{RawSocketDescriptor, SocketProtector, SOCKET_PROTECTOR_EFFECTIVE};
 pub use system_dns::system_dns_servers;
 
+/// Resolve IP literals and `localhost` statically without invoking OS DNS
+/// (`getaddrinfo`). Returns `None` for any general hostname that would require
+/// an OS resolver lookup.
+pub fn resolve_local_literal_or_localhost(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
+    let trimmed = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Some(vec![SocketAddr::new(ip, port)]);
+    }
+    if trimmed.eq_ignore_ascii_case("localhost") || trimmed.eq_ignore_ascii_case("localhost.") {
+        return Some(vec![
+            SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port),
+            SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), port),
+        ]);
+    }
+    None
+}
+
 #[derive(Debug)]
 pub struct TokioSocket {
     inner: TcpStorage,
@@ -219,6 +236,19 @@ impl TokioSocket {
         interface: Option<&EgressInterface>,
         protector: Option<std::sync::Arc<dyn SocketProtector>>,
     ) -> Result<Self, TcpConnectError> {
+        #[cfg(target_os = "android")]
+        if !addr.ip().is_loopback() && protector.is_none() {
+            return Err(TcpConnectError {
+                stage: "protect_socket",
+                interface_bound: false,
+                local_addr: None,
+                native_closed: false,
+                error: io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Android outbound TCP socket requires an installed SocketProtector",
+                ),
+            });
+        }
         let socket = if addr.is_ipv4() {
             TcpSocket::new_v4()
         } else {
@@ -539,10 +569,14 @@ pub async fn relay_bidirectional(
 pub struct TokioDatagramSocket {
     inner: UdpSocket,
     egress_interface: Option<EgressInterface>,
+    bound_protector: Option<socket_protector::SocketProtectorHandle>,
     observer: Option<std::sync::Arc<dyn zero_traits::IoObserver>>,
 }
 
 impl TokioDatagramSocket {
+    pub(crate) fn bound_protector(&self) -> Option<&socket_protector::SocketProtectorHandle> {
+        self.bound_protector.as_ref()
+    }
     pub fn with_observer(
         mut self,
         observer: Option<std::sync::Arc<dyn zero_traits::IoObserver>>,
@@ -564,6 +598,7 @@ impl TokioDatagramSocket {
         UdpSocket::bind(addr).await.map(|inner| Self {
             inner,
             egress_interface: None,
+            bound_protector: None,
             observer: None,
         })
     }
@@ -572,6 +607,7 @@ impl TokioDatagramSocket {
         UdpSocket::bind(addr).await.map(|inner| Self {
             inner,
             egress_interface: None,
+            bound_protector: None,
             observer: None,
         })
     }
@@ -602,6 +638,7 @@ impl TokioDatagramSocket {
         UdpSocket::from_std(socket).map(|inner| Self {
             inner,
             egress_interface: interface.cloned(),
+            bound_protector: None,
             observer: None,
         })
     }
@@ -650,6 +687,7 @@ impl TokioDatagramSocket {
         UdpSocket::from_std(socket).map(|inner| Self {
             inner,
             egress_interface,
+            bound_protector: None,
             observer: None,
         })
     }
@@ -716,6 +754,13 @@ pub fn bind_std_datagram_socket_for_peer_with_port_and_protector(
     preferred_port: Option<u16>,
     protector: Option<&dyn SocketProtector>,
 ) -> io::Result<std::net::UdpSocket> {
+    #[cfg(target_os = "android")]
+    if !peer.ip().is_loopback() && protector.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Android outbound UDP socket requires an installed SocketProtector",
+        ));
+    }
     let mut local = datagram_bind_address(peer, interface)?;
     local.set_port(preferred_port.unwrap_or(0));
     let (socket, bound) =

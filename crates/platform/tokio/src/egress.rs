@@ -45,6 +45,7 @@ pub enum EgressBindingReason {
     Loopback,
     NoConfiguredInterface,
     SocketProtector,
+    SocketProtectorRequired,
     TunEgressUnavailable,
     SystemRoute,
     TunRoute,
@@ -59,6 +60,7 @@ impl EgressBindingReason {
             Self::Loopback => "loopback",
             Self::NoConfiguredInterface => "no_configured_interface",
             Self::SocketProtector => "socket_protector",
+            Self::SocketProtectorRequired => "socket_protector_required",
             Self::TunEgressUnavailable => "tun_egress_unavailable",
             Self::SystemRoute => "system_route",
             Self::TunRoute => "tun_route",
@@ -149,11 +151,37 @@ impl EgressSelection {
     }
 
     pub fn ensure_connectable(&self) -> io::Result<()> {
-        if self.binding_reason == EgressBindingReason::TunEgressUnavailable {
-            return Err(io::Error::new(
+        match self.binding_reason {
+            EgressBindingReason::TunEgressUnavailable => Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "TUN capture route is active but no physical egress interface is available",
-            ));
+            )),
+            EgressBindingReason::SocketProtectorRequired => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Android outbound sockets require an installed SocketProtector before connecting",
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn verify_bound_fd_protection(
+        &self,
+        peer: SocketAddr,
+        bound_protector: Option<&crate::socket_protector::SocketProtectorHandle>,
+    ) -> io::Result<()> {
+        self.ensure_connectable()?;
+        if peer.ip().is_loopback() {
+            return Ok(());
+        }
+        if crate::socket_protector::SOCKET_PROTECTOR_EFFECTIVE {
+            if let Some(required) = self.socket_protector.as_ref() {
+                if bound_protector != Some(required) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "UDP listener FD was not protected by the active SocketProtector; refusing send to non-loopback peer",
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -397,12 +425,37 @@ impl EgressInterfaceControl {
 
     /// Read the currently installed outbound socket protector, if any.
     pub fn socket_protector(&self) -> Option<Arc<dyn crate::SocketProtector>> {
+        self.socket_protector_handle()
+            .map(crate::socket_protector::SocketProtectorHandle::into_arc)
+    }
+
+    pub(crate) fn socket_protector_handle(
+        &self,
+    ) -> Option<crate::socket_protector::SocketProtectorHandle> {
         self.0
             .read()
             .expect("egress interface lock poisoned")
             .socket_protector
             .clone()
-            .map(crate::socket_protector::SocketProtectorHandle::into_arc)
+    }
+
+    /// Whether unprotected OS DNS (`getaddrinfo` / `to_socket_addrs`) must be
+    /// refused. On Android OS DNS bypasses `VpnService.protect`, so it is
+    /// always disabled; on other Unix hosts it is disabled whenever an
+    /// effective `SocketProtector` is installed.
+    pub fn os_dns_disabled(&self) -> bool {
+        cfg!(target_os = "android") || self.has_effective_socket_protector()
+    }
+
+    /// Fail closed if unprotected OS DNS resolution is disallowed.
+    pub fn ensure_os_dns_allowed(&self) -> io::Result<()> {
+        if self.os_dns_disabled() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "system DNS resolver is disabled on Android or while SocketProtector is active; configure an explicit protected upstream DNS server",
+            ));
+        }
+        Ok(())
     }
 
     /// Advance the topology generation at most once for `expected_generation`

@@ -1,22 +1,33 @@
+#[cfg(unix)]
 use std::io;
+#[cfg(unix)]
 use std::net::SocketAddr;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(unix)]
 use std::sync::Arc;
+#[cfg(unix)]
 use std::time::Duration;
 
+#[cfg(unix)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(unix)]
 use tokio::net::TcpListener;
-#[cfg(feature = "dns")]
+#[cfg(all(unix, feature = "dns"))]
 use tokio::net::UdpSocket;
+#[cfg(unix)]
 use zero_config::RuntimeConfig;
+#[cfg(unix)]
 use zero_proxy::{Proxy, ProxyHandle, RawSocketDescriptor, SocketProtector};
 
+#[cfg(unix)]
 #[derive(Default)]
 struct MockProtector {
     fail: AtomicBool,
     calls: AtomicUsize,
 }
 
+#[cfg(unix)]
 impl MockProtector {
     fn new(fail: bool) -> Arc<Self> {
         Arc::new(Self {
@@ -34,6 +45,7 @@ impl MockProtector {
     }
 }
 
+#[cfg(unix)]
 impl SocketProtector for MockProtector {
     fn protect_fd(&self, _fd: RawSocketDescriptor) -> io::Result<()> {
         self.calls.fetch_add(1, Ordering::SeqCst);
@@ -47,7 +59,7 @@ impl SocketProtector for MockProtector {
     }
 }
 
-#[cfg(feature = "dns")]
+#[cfg(all(unix, feature = "dns"))]
 fn build_a_response(query: &[u8], ip: [u8; 4]) -> Vec<u8> {
     let mut resp = Vec::with_capacity(query.len() + 16);
     resp.extend_from_slice(&query[..2]);
@@ -66,6 +78,7 @@ fn build_a_response(query: &[u8], ip: [u8; 4]) -> Vec<u8> {
     resp
 }
 
+#[cfg(unix)]
 fn error_chain_text(error: &(dyn std::error::Error + 'static)) -> String {
     let mut out = error.to_string();
     let mut current = error.source();
@@ -77,6 +90,7 @@ fn error_chain_text(error: &(dyn std::error::Error + 'static)) -> String {
     out
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn proxy_notify_network_changed_and_socket_protector_enforce_fail_closed_for_probe_and_dns() {
     let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -458,9 +472,9 @@ async fn proxy_start_tun_with_fd_adopts_external_fd_and_closes_cleanly_on_stop()
     );
 
     // 4b. Cancelling start_tun_with_fd mid-flight (after entering start_managed_tun and
-    //     suspending at its first I/O await) must keep the OwnedFd alive via RAII for the
-    //     in-flight PacketDeviceOwner (no UAF/early close), and stop_tun must close everything
-    //     with zero FD leak and zero double-close.
+    //     suspending at its first I/O await) MUST self-clean via StartCancelGuard without
+    //     any extra stop_tun() call: the worker stops, both caller and duplicated FDs close,
+    //     and the SocketProtector pin is released automatically.
     let (inflight_sock, inflight_peer) =
         UnixDatagram::pair().expect("create inflight cancel socketpair");
     {
@@ -492,21 +506,29 @@ async fn proxy_start_tun_with_fd_adopts_external_fd_and_closes_cleanly_on_stop()
             polled.is_pending(),
             "start_tun_with_fd should suspend at its async readiness boundary on first poll"
         );
-        // Drop the suspended future mid-flight.
+        // Drop the suspended future mid-flight WITHOUT calling stop_tun().
     }
-    // Stop the partially-started TUN; both caller and duplicated FDs must be closed cleanly.
-    handle
+    let cleanup_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let fd_closed = inflight_peer.send(&[0x45; 20]).is_err();
+        let pin_released = handle.set_socket_protector(None).is_ok();
+        if fd_closed && pin_released {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < cleanup_deadline,
+            "dropped mid-flight start_tun_with_fd failed to self-clean without stop_tun() (fd_closed={fd_closed}, pin_released={pin_released})"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let stop_after_cancel = handle
         .stop_tun()
         .await
-        .expect("stop_tun cleanly retires mid-flight cancelled external TUN");
+        .expect_err("self-cleaned cancelled TUN should no longer be running");
     assert!(
-        inflight_peer.send(&[0x45; 20]).is_err(),
-        "after stopping a mid-flight cancelled start_tun_with_fd, all FDs must be closed"
+        stop_after_cancel.to_string().contains("not running"),
+        "expected TUN not running after self-cleanup, got: {stop_after_cancel}"
     );
-    // Protector pin must have been released after failed/cancelled starts.
-    handle
-        .set_socket_protector(None)
-        .expect("clearing protector succeeds when no external TUN is active");
     handle
         .set_socket_protector(Some(protector.clone()))
         .expect("reinstall protector");
@@ -634,6 +656,82 @@ async fn proxy_protected_mode_rejects_unprotected_system_dns_fail_closed() {
         }),
         "expected DNS query observation with SocketProtector fail-closed error, got: {queries:?}"
     );
+
+    tokio::time::timeout(Duration::from_secs(5), running.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[cfg(all(unix, feature = "socks5"))]
+#[tokio::test]
+async fn proxy_protected_mode_rejects_hostname_listener_os_dns_but_allows_localhost() {
+    let base_config = RuntimeConfig::parse(
+        r#"{
+            "outbounds": [{ "tag": "direct", "protocol": { "type": "direct" } }],
+            "route": { "final": { "type": "direct" } }
+        }"#,
+    )
+    .expect("parse base config");
+    let proxy = Proxy::new(base_config).expect("create proxy");
+    let protector = MockProtector::new(false);
+    let handle = ProxyHandle::new(
+        zero_engine::EngineHandle::new(proxy.engine().clone()),
+        proxy.clone(),
+    );
+    let running = proxy.spawn();
+    running
+        .wait_ready(tokio::time::Instant::now() + Duration::from_secs(5))
+        .await
+        .expect("proxy ready");
+
+    handle
+        .set_socket_protector(Some(protector))
+        .expect("install protector");
+
+    // Non-localhost hostname listener must fail closed instead of invoking OS DNS.
+    let hostname_config = RuntimeConfig::parse(
+        r#"{
+            "inbounds": [
+                {
+                    "tag": "bad-host",
+                    "listen": { "address": "unprotected-listener.example", "port": 0 },
+                    "protocol": { "type": "socks5" }
+                }
+            ],
+            "outbounds": [{ "tag": "direct", "protocol": { "type": "direct" } }],
+            "route": { "final": { "type": "direct" } }
+        }"#,
+    )
+    .expect("parse hostname listener config");
+    let err = handle
+        .apply_config_and_wait(hostname_config, Duration::from_secs(5))
+        .await
+        .expect_err("non-localhost hostname listener must fail closed under SocketProtector");
+    assert!(
+        err.contains("Prepare") || err.contains("SocketProtector") || err.contains("OS DNS"),
+        "expected listener prepare fail-closed error, got: {err}"
+    );
+
+    // `localhost` listener resolves via static local mapping without OS DNS.
+    let localhost_config = RuntimeConfig::parse(
+        r#"{
+            "inbounds": [
+                {
+                    "tag": "ok-localhost",
+                    "listen": { "address": "localhost", "port": 0 },
+                    "protocol": { "type": "socks5" }
+                }
+            ],
+            "outbounds": [{ "tag": "direct", "protocol": { "type": "direct" } }],
+            "route": { "final": { "type": "direct" } }
+        }"#,
+    )
+    .expect("parse localhost listener config");
+    handle
+        .apply_config_and_wait(localhost_config, Duration::from_secs(5))
+        .await
+        .expect("localhost listener resolves statically without OS DNS");
 
     tokio::time::timeout(Duration::from_secs(5), running.shutdown())
         .await

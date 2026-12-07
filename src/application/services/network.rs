@@ -202,7 +202,7 @@ impl EventSinkTcpDialer for ApplicationEventSinkTcpDialer {
         let egress = self.egress.clone();
         Box::pin(async move {
             let epoch = epoch?;
-            let candidates = epoch.resolve(host, port).await?;
+            let candidates = epoch.resolve_with_egress(host, port, Some(&egress)).await?;
             let mut last = None;
             for candidate in candidates {
                 // Ordered attempts intentionally settle the previous original

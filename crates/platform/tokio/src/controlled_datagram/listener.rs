@@ -11,6 +11,7 @@ mod tests;
 
 struct Shared {
     socket: ControlledDatagramSocket,
+    egress: Option<crate::EgressInterfaceControl>,
     retired: Mutex<bool>,
     writer: AsyncMutex<()>,
     sends: Semaphore,
@@ -94,6 +95,45 @@ impl ControlledDatagramOwner {
         ),
         DatagramAcquisitionError,
     > {
+        self.bind_listener_inner(address, max_pending_sends, protector, None, None)
+    }
+
+    pub fn bind_listener_with_egress(
+        &mut self,
+        address: SocketAddr,
+        max_pending_sends: NonZeroUsize,
+        egress: Option<&crate::EgressInterfaceControl>,
+    ) -> Result<
+        (
+            ControlledDatagramListenerRx,
+            ControlledDatagramListenerTx,
+            ControlledDatagramListenerControl,
+        ),
+        DatagramAcquisitionError,
+    > {
+        let protector = if address.ip().is_loopback() {
+            None
+        } else {
+            egress.and_then(crate::EgressInterfaceControl::socket_protector_handle)
+        };
+        self.bind_listener_inner(address, max_pending_sends, None, protector, egress.cloned())
+    }
+
+    fn bind_listener_inner(
+        &mut self,
+        address: SocketAddr,
+        max_pending_sends: NonZeroUsize,
+        protector: Option<&dyn crate::SocketProtector>,
+        protector_handle: Option<crate::socket_protector::SocketProtectorHandle>,
+        egress: Option<crate::EgressInterfaceControl>,
+    ) -> Result<
+        (
+            ControlledDatagramListenerRx,
+            ControlledDatagramListenerTx,
+            ControlledDatagramListenerControl,
+        ),
+        DatagramAcquisitionError,
+    > {
         if max_pending_sends.get() > Semaphore::MAX_PERMITS {
             return Err(self.acquisition_error(
                 None,
@@ -104,9 +144,15 @@ impl ControlledDatagramOwner {
                 )),
             ));
         }
-        let socket = self.bind_native_listener_with_protector(address, protector)?;
+        let socket = match protector_handle {
+            Some(handle) => {
+                self.bind_native_listener_with_protector_handle(address, Some(handle))?
+            }
+            None => self.bind_native_listener_with_protector(address, protector)?,
+        };
         let shared = Arc::new(Shared {
             socket,
+            egress,
             retired: Mutex::new(false),
             writer: AsyncMutex::new(()),
             sends: Semaphore::new(max_pending_sends.get()),
@@ -206,6 +252,22 @@ impl ControlledDatagramListenerTx {
                     let retired = shared.lock();
                     if let Err(error) = shared.check(*retired) {
                         return std::task::Poll::Ready(Err(error));
+                    }
+                    if let Some(control) = &shared.egress {
+                        let selection = control.select_for_packet_send(peer);
+                        if let Err(error) = selection
+                            .verify_bound_fd_protection(peer, shared.socket.bound_protector())
+                        {
+                            return std::task::Poll::Ready(Err(error));
+                        }
+                    } else if cfg!(target_os = "android")
+                        && !peer.ip().is_loopback()
+                        && shared.socket.bound_protector().is_none()
+                    {
+                        return std::task::Poll::Ready(Err(std_io::Error::new(
+                            std_io::ErrorKind::PermissionDenied,
+                            "Android UDP listener FD requires SocketProtector for non-loopback send",
+                        )));
                     }
                     let (result, observer) = shared.socket.poll_send_unobserved(&prepared, bytes, peer);
                     drop(retired);

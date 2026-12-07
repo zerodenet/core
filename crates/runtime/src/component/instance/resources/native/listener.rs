@@ -208,6 +208,36 @@ impl HostDatagramListenerOwner {
             Err(failure) => Err(self.remember(failure)),
         }
     }
+    pub fn bind_listener_with_egress(
+        &mut self,
+        address: SocketAddr,
+        egress: Option<&zero_platform_tokio::EgressInterfaceControl>,
+    ) -> Result<GrantedDatagramListener, ChannelError> {
+        if self.revoked {
+            return Err(error(
+                self.component,
+                Reason::Revoked,
+                "datagram listener owner was revoked",
+            ));
+        }
+        if !self.addresses.contains(&address) {
+            return Err(error(
+                self.component,
+                Reason::InvalidConfig,
+                "datagram listener address differs from declaration",
+            ));
+        }
+        match self
+            .native
+            .bind_with_egress(self.component, address, egress)
+        {
+            Ok(view) => {
+                self.address = address;
+                Ok(view)
+            }
+            Err(failure) => Err(self.remember(failure)),
+        }
+    }
     /// Bind the same retained controller before its unique listener view escapes.
     pub fn register_provider(
         &self,

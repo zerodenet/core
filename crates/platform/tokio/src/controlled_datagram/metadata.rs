@@ -79,6 +79,7 @@ pub struct MetadataDatagramObservation {
 }
 struct Shared {
     socket: ControlledDatagramSocket,
+    egress: Option<crate::EgressInterfaceControl>,
     state: sys::UdpSocketState,
     pollers: Arc<poller::Broker>,
     sends: tokio::sync::Semaphore,

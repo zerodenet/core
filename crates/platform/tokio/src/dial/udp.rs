@@ -64,10 +64,14 @@ impl TokioDatagramSocket {
         socket
             .set_nonblocking(true)
             .map_err(|error| phase("configure_socket", error))?;
+        let bound_protector = selection
+            .socket_protector_handle()
+            .filter(|_| crate::socket_protector::SOCKET_PROTECTOR_EFFECTIVE);
         UdpSocket::from_std(socket)
             .map(|inner| Self {
                 inner,
                 egress_interface: dial.interface,
+                bound_protector,
                 observer: None,
             })
             .map_err(|error| phase("configure_socket", error))

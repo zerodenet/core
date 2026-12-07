@@ -23,7 +23,33 @@ impl NativeTcpGrant {
         let host = host.clone();
         let port = self.destination.port;
         let limit = self.resolution_limit;
+        let egress = self.egress.clone();
+        let expected_generation = egress.as_ref().map(|control| control.generation());
         self.start_lookup(registrar, move || {
+            let os_dns_disabled = egress
+                .as_ref()
+                .is_some_and(zero_platform_tokio::EgressInterfaceControl::os_dns_disabled)
+                || cfg!(target_os = "android");
+            if os_dns_disabled {
+                if let Some(mut addresses) =
+                    zero_platform_tokio::resolve_local_literal_or_localhost(&host, port)
+                {
+                    addresses.truncate(limit);
+                    return Ok(addresses.into());
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "listener hostname OS DNS resolution is disabled on Android or while SocketProtector is active; bind an IP literal or localhost",
+                ));
+            }
+            if let (Some(egress), Some(expected)) = (&egress, expected_generation) {
+                if egress.generation() != expected {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "listener hostname lookup rejected after network generation or protector change",
+                    ));
+                }
+            }
             let mut addresses = Vec::new();
             for address in (host.as_str(), port).to_socket_addrs()? {
                 if !addresses.contains(&address) {

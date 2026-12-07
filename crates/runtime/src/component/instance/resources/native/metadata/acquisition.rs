@@ -95,7 +95,7 @@ impl HostResources {
             .owner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .bind(entry.source);
+            .bind_with_egress(entry.source, self.egress.get());
         let GrantedMetadataDatagram { rx, tx, control } = match granted {
             Ok(grant) => grant,
             Err(source) => {

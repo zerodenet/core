@@ -147,6 +147,7 @@ impl InboundInstallContext {
                         .ok_or_else(|| std::io::Error::other(denied()))?
                         .local_addr()?,
                 },
+                self.egress.clone(),
             )?),
             None => None,
         };
@@ -306,16 +307,18 @@ impl InboundInstallContext {
         let process = if process_declarations.is_empty() {
             None
         } else {
-            Some(
-                crate::component::instance::HostResources::new_hosted(
-                    identity,
-                    &process_declarations,
-                    self.entry.task_access().cancellation(),
-                    self.entry.accepted_registrar().downgrade(),
-                    self.protocols.runtime_host().original_budgets(),
-                )
-                .map_err(std::io::Error::other)?,
+            let resources = crate::component::instance::HostResources::new_hosted(
+                identity,
+                &process_declarations,
+                self.entry.task_access().cancellation(),
+                self.entry.accepted_registrar().downgrade(),
+                self.protocols.runtime_host().original_budgets(),
             )
+            .map_err(std::io::Error::other)?;
+            if let Some(egress) = self.egress.clone() {
+                resources.install_egress(egress);
+            }
+            Some(resources)
         };
         let resources = Arc::new(BoundResources {
             carrier_buffers: self

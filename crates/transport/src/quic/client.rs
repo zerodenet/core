@@ -167,15 +167,25 @@ pub async fn connect_quic_endpoint_masked(
 
     for server_addr in server_addrs {
         let bind_addr = wildcard_bind_addr(server_addr);
-        let socket = match sockets.open_socket(server_addr).await {
+        // Capture one atomic egress/protector snapshot and reuse it for both
+        // the underlying UDP socket and any FinalMask wrapper (no TOCTOU drift).
+        let selection = sockets.select_egress(server_addr);
+        if !sockets.is_relay() {
+            if let Err(error) = selection.ensure_connectable() {
+                last_error = Some(format!("egress {server_addr}: {error}"));
+                continue;
+            }
+        }
+        let socket = match sockets
+            .open_socket_with_selection(server_addr, &selection)
+            .await
+        {
             Ok(socket) => socket,
             Err(error) => {
                 last_error = Some(format!("bind {bind_addr} for {server_addr}: {error}"));
                 continue;
             }
         };
-        let selection = sockets.select_egress(server_addr);
-        selection.ensure_connectable()?;
         let protector = selection.socket_protector();
         let socket = crate::finalmask::Socket::wrap_with_egress_and_protector(
             socket,

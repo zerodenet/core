@@ -136,6 +136,8 @@ struct Metadata {
     acquisition_source: Option<Arc<std_io::Error>>,
     raw_permission_source: Option<Arc<std_io::Error>>,
     close_source: Option<Arc<std_io::Error>>,
+    bound_protector: Option<crate::socket_protector::SocketProtectorHandle>,
+    egress: Option<crate::EgressInterfaceControl>,
 }
 enum Native {
     Reserved,

@@ -11,6 +11,7 @@ pub(in crate::runtime) struct DatagramResource {
     address: std::net::SocketAddr,
     declared: Destination,
     native: Mutex<crate::component::instance::HostDatagramListenerOwner>,
+    egress: Option<zero_platform_tokio::EgressInterfaceControl>,
     pub identity: Arc<OnceLock<DatagramListenerIdentity>>,
     pub actual: OnceLock<std::net::SocketAddr>,
 }
@@ -19,6 +20,7 @@ impl DatagramResource {
         component: zero_core::component::ComponentId,
         declaration: &ResourceDeclaration,
         actual: std::net::SocketAddr,
+        egress: Option<zero_platform_tokio::EgressInterfaceControl>,
     ) -> Result<Self, EngineError> {
         let ResourceDeclaration::DatagramListener {
             destination,
@@ -49,6 +51,7 @@ impl DatagramResource {
                 )
                 .map_err(std::io::Error::other)?,
             ),
+            egress,
             identity: Arc::default(),
             actual: OnceLock::new(),
         })
@@ -77,7 +80,7 @@ impl DatagramResource {
             .native
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .bind_listener(self.address)?;
+            .bind_listener_with_egress(self.address, self.egress.as_ref())?;
         self.actual
             .set(
                 io.rx

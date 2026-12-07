@@ -32,7 +32,14 @@ impl HostIcmpProbeGrant {
         bind: IpAddr,
         egress: Option<&EgressInterface>,
     ) -> Result<ControlledIcmpSocket, ChannelError> {
-        self.bind_inner(bind, egress, None, None)
+        self.bind_inner(bind, egress, None, None, None)
+    }
+    pub fn bind_with_egress(
+        &self,
+        bind: IpAddr,
+        egress_control: Option<&zero_platform_tokio::EgressInterfaceControl>,
+    ) -> Result<ControlledIcmpSocket, ChannelError> {
+        self.bind_inner(bind, None, None, egress_control, None)
     }
     /// Each live echo uses its own actual registered caller; refund does not
     /// wait for the containing long-lived Source's whole Scope to shut down.
@@ -42,7 +49,7 @@ impl HostIcmpProbeGrant {
         egress: Option<&EgressInterface>,
         caller: &zero_platform_tokio::contract::scope::TaskJoinWitness,
     ) -> Result<ControlledIcmpSocket, ChannelError> {
-        self.bind_inner(bind, egress, None, Some(caller))
+        self.bind_inner(bind, egress, None, None, Some(caller))
     }
     pub fn bind_for_task_with_protector(
         &self,
@@ -51,7 +58,7 @@ impl HostIcmpProbeGrant {
         protector: Option<&dyn zero_platform_tokio::SocketProtector>,
         caller: &zero_platform_tokio::contract::scope::TaskJoinWitness,
     ) -> Result<ControlledIcmpSocket, ChannelError> {
-        self.bind_inner(bind, egress, protector, Some(caller))
+        self.bind_inner(bind, egress, protector, None, Some(caller))
     }
     pub fn bind_authorized(
         &self,
@@ -80,6 +87,7 @@ impl HostIcmpProbeGrant {
         bind: IpAddr,
         egress: Option<&EgressInterface>,
         protector: Option<&dyn zero_platform_tokio::SocketProtector>,
+        egress_control: Option<&zero_platform_tokio::EgressInterfaceControl>,
         caller: Option<&zero_platform_tokio::contract::scope::TaskJoinWitness>,
     ) -> Result<ControlledIcmpSocket, ChannelError> {
         let shared = self.shared()?;
@@ -110,11 +118,12 @@ impl HostIcmpProbeGrant {
                 "ICMP grant requires the installed live host owner",
             ));
         }
-        let result = match caller {
-            Some(caller) => state
+        let result = match (caller, egress_control) {
+            (Some(caller), _) => state
                 .native
                 .bind_for_task_with_protector(bind, egress, protector, caller),
-            None => state.native.bind_with_protector(bind, egress, protector),
+            (None, Some(control)) => state.native.bind_with_egress(bind, Some(control)),
+            (None, None) => state.native.bind_with_protector(bind, egress, protector),
         };
         state.harvest();
         match result {

@@ -120,7 +120,17 @@ impl NativeBindGrant {
                     registrar.downgrade(),
                     originals.clone(),
                 )?;
-                let tcp = tcp_group::prepare(identity, declarations, attempts, cancel, registrar)?;
+                if let Some(egress) = egress.clone() {
+                    resources.install_egress(egress);
+                }
+                let tcp = tcp_group::prepare(
+                    identity,
+                    declarations,
+                    attempts,
+                    cancel,
+                    registrar,
+                    egress,
+                )?;
                 for (_, grant) in &tcp {
                     grant.bind_original_budgets(&originals, registrar, &source)?;
                 }
@@ -135,6 +145,7 @@ impl NativeBindGrant {
                 registrar,
             )
             .and_then(|grant| {
+                let grant = grant.with_egress(egress);
                 grant.bind_original_budgets(&originals, registrar, &source)?;
                 Ok(Arc::new(grant))
             })

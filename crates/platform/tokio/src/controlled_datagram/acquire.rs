@@ -64,6 +64,9 @@ impl ControlledDatagramOwner {
             Ok(prepared) => prepared,
             Err(source) => return Err(self.no_native(&entry, phase("prepare", source))),
         };
+        let bound_protector = selection
+            .socket_protector_handle()
+            .filter(|_| crate::socket_protector::SOCKET_PROTECTOR_EFFECTIVE);
         self.acquire_native(
             entry,
             acquiring,
@@ -72,6 +75,7 @@ impl ControlledDatagramOwner {
             v6_only,
             interface,
             selection.socket_protector_ref(),
+            bound_protector,
         )
     }
     /// Bind an exact server address without outbound policy or port fallback.
@@ -95,6 +99,14 @@ impl ControlledDatagramOwner {
         let socket = self.bind_raw_listener_with_protector(source, protector)?;
         self.register_native(socket)
     }
+    pub(super) fn bind_native_listener_with_protector_handle(
+        &mut self,
+        source: SocketAddr,
+        protector: Option<crate::socket_protector::SocketProtectorHandle>,
+    ) -> Result<ControlledDatagramSocket, DatagramAcquisitionError> {
+        let socket = self.bind_raw_listener_with_protector_handle(source, protector)?;
+        self.register_native(socket)
+    }
     pub(super) fn bind_raw_listener(
         &mut self,
         source: SocketAddr,
@@ -107,7 +119,30 @@ impl ControlledDatagramOwner {
         protector: Option<&dyn crate::SocketProtector>,
     ) -> Result<ControlledDatagramSocket, DatagramAcquisitionError> {
         let (entry, acquiring) = self.reserve()?;
-        self.acquire_native(entry, acquiring, source, None, false, None, protector)
+        self.acquire_native(entry, acquiring, source, None, false, None, protector, None)
+    }
+    pub(super) fn bind_raw_listener_with_protector_handle(
+        &mut self,
+        source: SocketAddr,
+        protector: Option<crate::socket_protector::SocketProtectorHandle>,
+    ) -> Result<ControlledDatagramSocket, DatagramAcquisitionError> {
+        let (entry, acquiring) = self.reserve()?;
+        let bound_protector = protector
+            .clone()
+            .filter(|_| crate::socket_protector::SOCKET_PROTECTOR_EFFECTIVE);
+        let protector_ref = protector
+            .as_ref()
+            .map(crate::socket_protector::SocketProtectorHandle::as_dyn);
+        self.acquire_native(
+            entry,
+            acquiring,
+            source,
+            None,
+            false,
+            None,
+            protector_ref,
+            bound_protector,
+        )
     }
     #[allow(clippy::too_many_arguments)]
     fn acquire_native(
@@ -119,6 +154,7 @@ impl ControlledDatagramOwner {
         v6_only: bool,
         interface: Option<EgressInterface>,
         protector: Option<&dyn crate::SocketProtector>,
+        bound_protector: Option<crate::socket_protector::SocketProtectorHandle>,
     ) -> Result<ControlledDatagramSocket, DatagramAcquisitionError> {
         // A create panic/unknown return cannot leave a Reserved sentinel that
         // retirement could misread as known-no-native after the guard drops.
@@ -180,6 +216,7 @@ impl ControlledDatagramOwner {
         Ok(ControlledDatagramSocket {
             entry,
             interface,
+            bound_protector,
             acquiring: Some(acquiring),
         })
     }
@@ -195,6 +232,7 @@ impl ControlledDatagramOwner {
             gate.arrive(entry);
         }
         let interface = &socket.interface;
+        let bound_protector = socket.bound_protector.clone();
         {
             let mut native = entry.lock();
             // from_std consumes the original. Install Unknown before crossing
@@ -210,6 +248,7 @@ impl ControlledDatagramOwner {
                     *native = NativeHandleState::Live(TokioDatagramSocket {
                         inner,
                         egress_interface: interface.clone(),
+                        bound_protector,
                         observer: None,
                     })
                 }

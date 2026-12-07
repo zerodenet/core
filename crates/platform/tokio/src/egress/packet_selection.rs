@@ -55,8 +55,21 @@ pub(super) fn without_probe(
     snapshot: &EgressSelectionSnapshot,
     peer: SocketAddr,
 ) -> Option<EgressSelection> {
+    without_probe_with_policy(snapshot, peer, cfg!(target_os = "android"))
+}
+
+pub(super) fn without_probe_with_policy(
+    snapshot: &EgressSelectionSnapshot,
+    peer: SocketAddr,
+    require_protector_for_non_loopback: bool,
+) -> Option<EgressSelection> {
     let (interface, reason) = if peer.ip().is_loopback() {
         (None, EgressBindingReason::Loopback)
+    } else if require_protector_for_non_loopback && !snapshot.has_effective_protector() {
+        // On Android without an installed SocketProtector, never run an
+        // unprotected UDP route probe or return NoConfiguredInterface for
+        // non-loopback peers: fail closed before any socket creation.
+        (None, EgressBindingReason::SocketProtectorRequired)
     } else if peer.ip().is_unspecified() {
         // Preserve the existing family-marker semantics, including fail closed
         // when TUN is known active but physical egress is absent.

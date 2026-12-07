@@ -27,6 +27,7 @@ async fn paired_udp_provider_uses_actual_tcp_endpoint_and_consumes_original_clos
             }),
         },
         endpoint,
+        None,
     )
     .unwrap();
     assert!(provider

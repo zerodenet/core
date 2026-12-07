@@ -250,20 +250,10 @@ impl NativeDatagramGrant {
             .addresses
             .get()
             .ok_or_else(|| std::io::Error::other("UDP addresses are not resolved"))?;
-        #[cfg(feature = "raw-ip-runtime")]
-        let protector = if self.packet_reads.is_some() {
-            self.egress
-                .as_ref()
-                .and_then(zero_platform_tokio::EgressInterfaceControl::socket_protector)
-        } else {
-            None
-        };
-        #[cfg(not(feature = "raw-ip-runtime"))]
-        let protector: Option<Arc<dyn zero_platform_tokio::SocketProtector>> = None;
         let mut last = None;
         let mut view = None;
         for address in addresses.iter().take(self.attempts.get()) {
-            match owner.bind_listener_with_protector(*address, protector.as_deref()) {
+            match owner.bind_listener_with_egress(*address, self.egress.as_ref()) {
                 Ok(bound) => {
                     view = Some(bound);
                     break;

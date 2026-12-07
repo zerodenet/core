@@ -108,8 +108,16 @@ impl OutboundDatagramSocketFactory {
     }
 
     pub fn bind_std(&self, peer: SocketAddr) -> io::Result<std::net::UdpSocket> {
-        self.require_direct()?;
         let selection = self.egress.select_for_peer(peer);
+        self.bind_std_with_selection(peer, &selection)
+    }
+
+    pub fn bind_std_with_selection(
+        &self,
+        peer: SocketAddr,
+        selection: &zero_platform_tokio::EgressSelection,
+    ) -> io::Result<std::net::UdpSocket> {
+        self.require_direct()?;
         selection.ensure_connectable()?;
         let protector = selection.socket_protector();
         zero_platform_tokio::bind_std_datagram_socket_for_peer_with_protector(
@@ -240,8 +248,16 @@ impl OutboundDatagramSocketFactory {
         &self,
         peer: SocketAddr,
     ) -> io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
+        let selection = self.egress.select_for_peer(peer);
+        self.open_socket_with_selection(peer, &selection).await
+    }
+    pub async fn open_socket_with_selection(
+        &self,
+        peer: SocketAddr,
+        selection: &zero_platform_tokio::EgressSelection,
+    ) -> io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
         if let Some(hopping) = &self.hopping {
-            return hopping.open(self.clone(), peer);
+            return hopping.open_with_selection(self.clone(), peer, Some(selection));
         }
         if let Some(relay) = &self.relay {
             return crate::datagram_relay::socket_observed(
@@ -250,14 +266,25 @@ impl OutboundDatagramSocketFactory {
                 self.observer.clone(),
             );
         }
-        self.open_native_socket(peer)
+        self.open_native_socket_with_selection(peer, selection)
     }
     pub(crate) fn open_native_socket(
         &self,
         peer: SocketAddr,
     ) -> io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
-        quinn::Runtime::wrap_udp_socket(&quinn::TokioRuntime, self.bind_std(peer)?)
-            .map(|socket| crate::observed_datagram::wrap(socket, self.observer.clone()))
+        let selection = self.egress.select_for_peer(peer);
+        self.open_native_socket_with_selection(peer, &selection)
+    }
+    pub(crate) fn open_native_socket_with_selection(
+        &self,
+        peer: SocketAddr,
+        selection: &zero_platform_tokio::EgressSelection,
+    ) -> io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
+        quinn::Runtime::wrap_udp_socket(
+            &quinn::TokioRuntime,
+            self.bind_std_with_selection(peer, selection)?,
+        )
+        .map(|socket| crate::observed_datagram::wrap(socket, self.observer.clone()))
     }
     fn require_direct(&self) -> io::Result<()> {
         if self.is_relay() {

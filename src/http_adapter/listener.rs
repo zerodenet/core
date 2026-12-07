@@ -31,15 +31,26 @@ pub(super) async fn bind_control_listener(
             .parse::<u16>()
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         let requested = listen.to_owned();
+        let host_owned = host.to_owned();
         let material = Arc::new(std::sync::Mutex::new(None));
         let result = material.clone();
         scope
             .registrar()
             .spawn_blocking_tracked(TaskClass::Auxiliary, move || {
                 use std::net::ToSocketAddrs;
-                let addresses = requested
-                    .to_socket_addrs()
-                    .map(|addresses| addresses.take(17).collect::<Vec<_>>());
+                let addresses = if cfg!(target_os = "android") {
+                    zero_platform_tokio::resolve_local_literal_or_localhost(&host_owned, port)
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                "HTTP listener hostname OS DNS resolution is disabled on Android; bind an IP literal or localhost",
+                            )
+                        })
+                } else {
+                    requested
+                        .to_socket_addrs()
+                        .map(|addresses| addresses.take(17).collect::<Vec<_>>())
+                };
                 *result.lock().unwrap() = Some(addresses);
                 Ok(())
             })

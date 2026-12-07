@@ -50,11 +50,26 @@ impl MetadataOwner {
         &mut self,
         source: SocketAddr,
     ) -> Result<GrantedMetadataDatagram, DatagramAcquisitionError> {
+        self.bind_with_egress(source, None)
+    }
+    pub fn bind_with_egress(
+        &mut self,
+        source: SocketAddr,
+        egress: Option<&crate::EgressInterfaceControl>,
+    ) -> Result<GrantedMetadataDatagram, DatagramAcquisitionError> {
         self.prepare_acquisition()?;
-        let socket = self.main.bind_raw_listener(source).inspect_err(|source| {
-            self.capture_acquisition(source);
-        })?;
-        self.initialize(socket, None)
+        let protector = if source.ip().is_loopback() {
+            None
+        } else {
+            egress.and_then(crate::EgressInterfaceControl::socket_protector_handle)
+        };
+        let socket = self
+            .main
+            .bind_raw_listener_with_protector_handle(source, protector)
+            .inspect_err(|source| {
+                self.capture_acquisition(source);
+            })?;
+        self.initialize(socket, None, egress.cloned())
     }
     /// The same original/probe custody as listeners, with actual host egress.
     pub fn acquire(
@@ -70,7 +85,7 @@ impl MetadataOwner {
             .inspect_err(|source| {
                 self.capture_acquisition(source);
             })?;
-        self.initialize(socket, Some(peer))
+        self.initialize(socket, Some(peer), None)
     }
     fn prepare_acquisition(&mut self) -> Result<(), DatagramAcquisitionError> {
         if self.pending_main.is_some() || self.pending_probes.is_some() {
@@ -96,6 +111,7 @@ impl MetadataOwner {
         &mut self,
         socket: ControlledDatagramSocket,
         outbound_peer: Option<SocketAddr>,
+        egress: Option<crate::EgressInterfaceControl>,
     ) -> Result<GrantedMetadataDatagram, DatagramAcquisitionError> {
         let setup = {
             let native = socket.entry.lock();
@@ -146,6 +162,7 @@ impl MetadataOwner {
         let registration = pollers.receiver().expect("fresh checked poller identity");
         let shared = Arc::new(Shared {
             socket,
+            egress,
             state,
             pollers,
             sends: tokio::sync::Semaphore::new(self.limits.concurrent_send_calls.get()),

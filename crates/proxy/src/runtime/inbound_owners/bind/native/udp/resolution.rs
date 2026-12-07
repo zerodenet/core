@@ -31,10 +31,36 @@ impl NativeDatagramGrant {
         let host = host.clone();
         let port = destination.port;
         let limit = max_bind_attempts.get();
+        let egress = self.egress.clone();
+        let expected_generation = egress.as_ref().map(|control| control.generation());
         let grant = self.clone();
         let task = registrar
             .spawn_tracked(TaskClass::Critical, async move {
                 let lookup = tokio::task::spawn_blocking(move || {
+                    let os_dns_disabled = egress
+                        .as_ref()
+                        .is_some_and(zero_platform_tokio::EgressInterfaceControl::os_dns_disabled)
+                        || cfg!(target_os = "android");
+                    if os_dns_disabled {
+                        if let Some(mut addresses) =
+                            zero_platform_tokio::resolve_local_literal_or_localhost(&host, port)
+                        {
+                            addresses.truncate(limit);
+                            return Ok(Arc::<[std::net::SocketAddr]>::from(addresses));
+                        }
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "UDP listener hostname OS DNS resolution is disabled on Android or while SocketProtector is active; bind an IP literal or localhost",
+                        ));
+                    }
+                    if let (Some(egress), Some(expected)) = (&egress, expected_generation) {
+                        if egress.generation() != expected {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::Interrupted,
+                                "UDP listener hostname lookup rejected after network generation or protector change",
+                            ));
+                        }
+                    }
                     let mut addresses = Vec::new();
                     for address in (host.as_str(), port).to_socket_addrs()? {
                         if !addresses.contains(&address) {

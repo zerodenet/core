@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -463,5 +465,190 @@ async fn controlled_datagram_listener_protects_shared_outer_fd_before_bind() {
     assert!(
         matches!(err.outcome, AcquisitionOutcome::Closed(_)),
         "failed protect_fd on shared listener must close raw socket with receipt"
+    );
+}
+
+#[tokio::test]
+async fn controlled_datagram_listener_tracks_bound_fd_protection_and_rejects_unprotected_or_stale_non_loopback_sends(
+) {
+    let egress = EgressInterfaceControl::default();
+    let mut owner = ControlledDatagramOwner::new(std::num::NonZeroUsize::new(4).unwrap());
+
+    // 1. Bind a non-loopback UDP listener BEFORE any SocketProtector is installed.
+    let (_rx_unprot, tx_unprot, mut ctrl_unprot) = owner
+        .bind_listener_with_egress(
+            "0.0.0.0:0".parse().unwrap(),
+            std::num::NonZeroUsize::new(4).unwrap(),
+            Some(&egress),
+        )
+        .expect("bind unprotected listener before protector install");
+
+    // 2. Install SocketProtector and publish TUN address; sending on the old
+    //    unprotected FD to a non-loopback peer MUST fail closed (never trust
+    //    that a global protector is now installed).
+    let p1 = RecordingProtector::new(false);
+    egress.set_socket_protector(Some(p1.clone())).unwrap();
+    egress.replace_tunnel_addresses([IpAddr::V4(Ipv4Addr::new(10, 88, 0, 1))]);
+
+    let remote_peer: SocketAddr = "8.8.8.8:53".parse().unwrap();
+    let err = tx_unprot
+        .send_to_addr(b"blocked", remote_peer)
+        .await
+        .expect_err("unprotected FD must refuse non-loopback send after protector install");
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+    // Loopback peers remain allowed on the same listener.
+    let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let loopback_peer = echo.local_addr().unwrap();
+    tx_unprot
+        .send_to_addr(b"local", loopback_peer)
+        .await
+        .expect("loopback send remains allowed");
+    let mut buf = [0_u8; 16];
+    let (n, _) = echo.recv_from(&mut buf).await.unwrap();
+    assert_eq!(&buf[..n], b"local");
+    ctrl_unprot.close().expect("close unprotected listener");
+
+    // 3. Bind a new non-loopback listener WITH p1 active: protect_fd runs before bind.
+    let (_rx_p1, tx_p1, mut ctrl_p1) = owner
+        .bind_listener_with_egress(
+            "0.0.0.0:0".parse().unwrap(),
+            std::num::NonZeroUsize::new(4).unwrap(),
+            Some(&egress),
+        )
+        .expect("bind protected listener with p1");
+    assert_eq!(p1.calls(), 1);
+    assert!(p1.saw_unbound_before_io.load(Ordering::SeqCst));
+
+    // 4. Rotate protector to p2: the p1-bound FD is now stale and must refuse
+    //    non-loopback sends fail-closed.
+    let p2 = RecordingProtector::new(false);
+    egress.set_socket_protector(Some(p2.clone())).unwrap();
+    let err = tx_p1
+        .send_to_addr(b"stale", remote_peer)
+        .await
+        .expect_err("FD protected by old protector must refuse non-loopback send after rotation");
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    ctrl_p1.close().expect("close p1 listener");
+
+    // 5. Pure loopback listener bind is exempt from protect_fd even if protector fails.
+    let failing = RecordingProtector::new(true);
+    egress.set_socket_protector(Some(failing.clone())).unwrap();
+    let (_rx_lo, tx_lo, mut ctrl_lo) = owner
+        .bind_listener_with_egress(
+            "127.0.0.1:0".parse().unwrap(),
+            std::num::NonZeroUsize::new(4).unwrap(),
+            Some(&egress),
+        )
+        .expect("pure loopback listener exempt from protect_fd");
+    assert_eq!(failing.calls(), 0);
+    tx_lo
+        .send_to_addr(b"lo", loopback_peer)
+        .await
+        .expect("loopback send succeeds");
+    assert_eq!(
+        tx_lo
+            .send_to_addr(b"remote", remote_peer)
+            .await
+            .expect_err("loopback listener refuses non-loopback send")
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    ctrl_lo.close().expect("close loopback listener");
+}
+
+#[tokio::test]
+async fn metadata_datagram_listener_tracks_bound_fd_protection_and_rejects_unprotected_or_stale_non_loopback_sends(
+) {
+    use zero_platform_tokio::controlled_datagram::metadata::{
+        MetadataLimits, MetadataOwner, MetadataTransmit,
+    };
+
+    let limits = MetadataLimits {
+        main_sockets: std::num::NonZeroUsize::new(4).unwrap(),
+        probe_sockets: std::num::NonZeroUsize::new(2).unwrap(),
+        probe_attempts_per_initialization: std::num::NonZeroUsize::new(2).unwrap(),
+        concurrent_send_calls: std::num::NonZeroUsize::new(4).unwrap(),
+        write_pollers: std::num::NonZeroUsize::new(2).unwrap(),
+    };
+    let egress = EgressInterfaceControl::default();
+    let mut owner = MetadataOwner::new(limits).expect("metadata owner");
+
+    // 1. Bind before protector install -> unprotected FD must reject non-loopback send once protector is set.
+    let grant_unprot = owner
+        .bind_with_egress("0.0.0.0:0".parse().unwrap(), Some(&egress))
+        .expect("bind metadata listener before protector");
+    let p1 = RecordingProtector::new(false);
+    egress.set_socket_protector(Some(p1.clone())).unwrap();
+    let remote_peer: SocketAddr = "8.8.8.8:53".parse().unwrap();
+    let err = grant_unprot
+        .tx
+        .try_send(&MetadataTransmit {
+            destination: remote_peer,
+            ecn: None,
+            contents: b"blocked",
+            segment_size: None,
+            source_ip: None,
+        })
+        .expect_err("unprotected metadata FD must refuse non-loopback send");
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    drop(grant_unprot.rx);
+    drop(grant_unprot.tx);
+    let mut ctrl_unprot = grant_unprot.control;
+    ctrl_unprot.close().expect("close unprotected metadata");
+
+    // 2. Bind with p1 active -> protect_fd runs before bind; rotating to p2 blocks non-loopback sends.
+    let grant_p1 = owner
+        .bind_with_egress("0.0.0.0:0".parse().unwrap(), Some(&egress))
+        .expect("bind metadata listener with p1");
+    assert_eq!(p1.calls(), 1);
+    assert!(p1.saw_unbound_before_io.load(Ordering::SeqCst));
+    let p2 = RecordingProtector::new(false);
+    egress.set_socket_protector(Some(p2)).unwrap();
+    let err = grant_p1
+        .tx
+        .try_send(&MetadataTransmit {
+            destination: remote_peer,
+            ecn: None,
+            contents: b"stale",
+            segment_size: None,
+            source_ip: None,
+        })
+        .expect_err("metadata FD bound to old protector must refuse non-loopback send");
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    drop(grant_p1.rx);
+    drop(grant_p1.tx);
+    let mut ctrl_p1 = grant_p1.control;
+    ctrl_p1.close().expect("close p1 metadata");
+}
+
+#[test]
+fn os_dns_guard_and_local_literal_resolution_work_as_expected() {
+    let egress = EgressInterfaceControl::default();
+    assert!(!egress.os_dns_disabled());
+    assert!(egress.ensure_os_dns_allowed().is_ok());
+
+    let protector = RecordingProtector::new(false);
+    egress.set_socket_protector(Some(protector)).unwrap();
+    assert!(egress.os_dns_disabled());
+    assert_eq!(
+        egress.ensure_os_dns_allowed().unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+
+    assert_eq!(
+        zero_platform_tokio::resolve_local_literal_or_localhost("127.0.0.1", 8080),
+        Some(vec!["127.0.0.1:8080".parse().unwrap()])
+    );
+    assert_eq!(
+        zero_platform_tokio::resolve_local_literal_or_localhost("localhost", 53),
+        Some(vec![
+            "127.0.0.1:53".parse().unwrap(),
+            "[::1]:53".parse().unwrap(),
+        ])
+    );
+    assert_eq!(
+        zero_platform_tokio::resolve_local_literal_or_localhost("example.com", 443),
+        None
     );
 }

@@ -388,6 +388,7 @@ impl HostResources {
             declared_failures: Arc::default(),
             protocol_failures,
             protocol_supervision: std::sync::OnceLock::new(),
+            egress: std::sync::OnceLock::new(),
             #[cfg(any(unix, windows))]
             processes,
             cancel,

@@ -47,6 +47,7 @@ pub struct HostResources {
     protocol_failures: Arc<failures::DeclaredReceiver>,
     protocol_supervision:
         std::sync::OnceLock<std::sync::Weak<crate::component::admission::HostAdmission>>,
+    egress: std::sync::OnceLock<zero_platform_tokio::EgressInterfaceControl>,
     #[cfg(any(unix, windows))]
     processes: process::ProcessDeclarations,
     cancel: CancellationToken,
@@ -55,6 +56,10 @@ pub struct HostResources {
     cleanup: AsyncMutex<()>,
 }
 impl HostResources {
+    pub fn install_egress(&self, egress: zero_platform_tokio::EgressInterfaceControl) {
+        let _ = self.egress.set(egress);
+    }
+
     /// Install the same actual System TUN source metadata before factory build.
     pub fn install_packet_source_pause(
         &self,
@@ -602,7 +607,7 @@ impl ResourceAccess for HostResources {
             .as_ref()
             .ok_or_else(|| self.denied())?
             .grant()
-            .bind(source, None)
+            .bind_with_egress(source, self.egress.get())
     }
 
     fn register_metadata_pool(

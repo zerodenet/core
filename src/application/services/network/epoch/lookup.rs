@@ -31,12 +31,60 @@ impl Lookup {
     }
 }
 impl Epoch {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(in super::super) async fn resolve(
         self: &Arc<Self>,
         host: String,
         port: u16,
     ) -> io::Result<Vec<SocketAddr>> {
+        self.resolve_with_egress(host, port, None).await
+    }
+    pub(in super::super) async fn resolve_with_egress(
+        self: &Arc<Self>,
+        host: String,
+        port: u16,
+        egress: Option<&zero_platform_tokio::EgressInterfaceControl>,
+    ) -> io::Result<Vec<SocketAddr>> {
+        let os_dns_disabled = egress
+            .is_some_and(zero_platform_tokio::EgressInterfaceControl::os_dns_disabled)
+            || cfg!(target_os = "android");
+        if os_dns_disabled {
+            if let Some(addresses) =
+                zero_platform_tokio::resolve_local_literal_or_localhost(&host, port)
+            {
+                return Ok(addresses);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "application OS DNS resolution is disabled on Android or while SocketProtector is active; use an IP literal or localhost",
+            ));
+        }
+        let egress = egress.cloned();
+        let expected_generation = egress.as_ref().map(|control| control.generation());
         self.lookup(move || {
+            let os_dns_disabled = egress
+                .as_ref()
+                .is_some_and(zero_platform_tokio::EgressInterfaceControl::os_dns_disabled)
+                || cfg!(target_os = "android");
+            if os_dns_disabled {
+                if let Some(addresses) =
+                    zero_platform_tokio::resolve_local_literal_or_localhost(&host, port)
+                {
+                    return Ok(addresses);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "application OS DNS resolution is disabled on Android or while SocketProtector is active; use an IP literal or localhost",
+                ));
+            }
+            if let (Some(egress), Some(expected)) = (&egress, expected_generation) {
+                if egress.generation() != expected {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "application lookup rejected after network generation or protector change",
+                    ));
+                }
+            }
             (host.as_str(), port)
                 .to_socket_addrs()
                 .map(unique_candidates)

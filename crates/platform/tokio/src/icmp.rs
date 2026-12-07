@@ -20,6 +20,13 @@ impl IcmpSocket {
         egress: Option<&EgressInterface>,
         protector: Option<&dyn crate::SocketProtector>,
     ) -> io::Result<Self> {
+        #[cfg(target_os = "android")]
+        if !address.is_loopback() && protector.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Android non-loopback ICMP socket requires an installed SocketProtector",
+            ));
+        }
         let ipv6 = address.is_ipv6();
         let domain = if ipv6 { Domain::IPV6 } else { Domain::IPV4 };
         let protocol = if ipv6 {

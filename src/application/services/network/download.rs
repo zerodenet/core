@@ -109,7 +109,10 @@ async fn exchange(
     url.set_fragment(None);
     let mut stream = None;
     let mut failure = None;
-    for candidate in epoch.resolve(host.clone(), port).await? {
+    for candidate in epoch
+        .resolve_with_egress(host.clone(), port, Some(egress))
+        .await?
+    {
         match epoch
             .connect(candidate, egress, Instant::now() + Duration::from_secs(30))
             .await

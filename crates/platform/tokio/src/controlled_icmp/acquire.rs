@@ -19,6 +19,30 @@ impl ControlledIcmpOwner {
         let entry = self.reserve(address.is_ipv6())?;
         self.bind_entry_protected(entry, address, egress, protector, || {})
     }
+    pub fn bind_with_egress(
+        &mut self,
+        address: IpAddr,
+        egress: Option<&crate::EgressInterfaceControl>,
+    ) -> Result<ControlledIcmpSocket, IcmpAcquisitionError> {
+        let entry = self.reserve(address.is_ipv6())?;
+        let protector = if address.is_loopback() {
+            None
+        } else {
+            egress.and_then(crate::EgressInterfaceControl::socket_protector_handle)
+        };
+        let bound_protector = protector
+            .clone()
+            .filter(|_| crate::socket_protector::SOCKET_PROTECTOR_EFFECTIVE);
+        {
+            let mut metadata = entry.metadata();
+            metadata.egress = egress.cloned();
+            metadata.bound_protector = bound_protector;
+        }
+        let protector_ref = protector
+            .as_ref()
+            .map(crate::socket_protector::SocketProtectorHandle::as_dyn);
+        self.bind_entry_protected(entry, address, None, protector_ref, || {})
+    }
     pub fn bind_for_task(
         &mut self,
         address: IpAddr,
