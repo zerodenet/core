@@ -129,8 +129,12 @@ impl EndpointOwner {
         let _setup = self.setup.lock().expect("DoQ setup gate poisoned");
         self.ensure_open()?;
         let interface = egress.try_current_for_peer(peer)?;
-        let socket =
-            zero_platform_tokio::bind_std_datagram_socket_for_peer(peer, interface.as_ref())?;
+        let protector = egress.socket_protector();
+        let socket = zero_platform_tokio::bind_std_datagram_socket_for_peer_with_protector(
+            peer,
+            interface.as_ref(),
+            protector.as_deref(),
+        )?;
         let runtime = Arc::new(runtime::OwnedRuntime {
             owner: Arc::downgrade(self),
             status: self.status.clone(),

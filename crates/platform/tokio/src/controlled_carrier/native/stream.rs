@@ -175,7 +175,7 @@ impl NativeCarrierOpener {
         ) {
             Ok(value) => value,
             Err(source) => {
-                let no_handle = source.stage() == "validate_dial_policy";
+                let no_handle = source.stage() == "validate_dial_policy" || source.native_closed();
                 let source = Arc::new(source);
                 let failure = connect_error(grant.instance(), self.peer, source.clone());
                 grant.slot.state().unknown = if no_handle {

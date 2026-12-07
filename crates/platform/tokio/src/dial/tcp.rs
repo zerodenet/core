@@ -22,6 +22,7 @@ impl TokioSocket {
             stage: "validate_dial_policy",
             interface_bound: false,
             local_addr: None,
+            native_closed: false,
             error,
         })?;
         let socket = if dial.peer.is_ipv4() {
@@ -33,13 +34,23 @@ impl TokioSocket {
             stage: "create_socket",
             interface_bound: false,
             local_addr: None,
+            native_closed: false,
             error,
         })?;
+        crate::socket_protector::protect_socket(&socket, selection.socket_protector_ref())
+            .map_err(|error| TcpConnectError {
+                stage: "protect_socket",
+                interface_bound: false,
+                local_addr: None,
+                native_closed: false,
+                error,
+            })?;
         if let Some(source) = dial.source {
             socket.bind(source).map_err(|error| TcpConnectError {
                 stage: "bind_source",
                 interface_bound: false,
                 local_addr: socket.local_addr().ok(),
+                native_closed: false,
                 error,
             })?;
         }
@@ -49,6 +60,7 @@ impl TokioSocket {
                     stage: "bind_interface",
                     interface_bound: false,
                     local_addr: socket.local_addr().ok(),
+                    native_closed: false,
                     error,
                 }
             })?;
@@ -62,6 +74,7 @@ impl TokioSocket {
                 stage: "connect_socket",
                 interface_bound,
                 local_addr,
+                native_closed: false,
                 error,
             })?;
         let local_addr = stream.local_addr().ok();
@@ -69,12 +82,14 @@ impl TokioSocket {
             stage: "configure_socket",
             interface_bound,
             local_addr,
+            native_closed: false,
             error,
         })?;
         Ok(Self {
             inner: crate::TcpStorage::Native(stream),
             effective_addresses: None,
             egress_interface: dial.interface,
+            socket_protector: selection.socket_protector_handle(),
             observer: None,
         })
     }

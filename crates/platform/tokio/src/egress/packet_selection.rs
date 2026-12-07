@@ -9,10 +9,18 @@ impl EgressInterfaceControl {
             // With TUN active, the route owner has already published the
             // physical egress for this family. Scope the actual datagram to
             // that interface so the kernel resolves the route outside TUN.
-            let (interface, reason) = match (snapshot.tun_active, &snapshot.configured_interface) {
-                (true, Some(physical)) => (Some(physical.clone()), EgressBindingReason::TunRoute),
-                (true, None) => (None, EgressBindingReason::TunEgressUnavailable),
-                (false, _) => (None, EgressBindingReason::NoConfiguredInterface),
+            let (interface, reason) = match (
+                snapshot.tun_active,
+                &snapshot.configured_interface,
+                snapshot.socket_protector.is_some(),
+            ) {
+                (true, Some(physical), _) => {
+                    (Some(physical.clone()), EgressBindingReason::TunRoute)
+                }
+                (true, None, true) => (None, EgressBindingReason::SocketProtector),
+                (true, None, false) => (None, EgressBindingReason::TunEgressUnavailable),
+                (false, _, true) => (None, EgressBindingReason::SocketProtector),
+                (false, _, false) => (None, EgressBindingReason::NoConfiguredInterface),
             };
             EgressSelection::from_snapshot(
                 &snapshot,
@@ -34,6 +42,7 @@ impl EgressSelectionSnapshot {
         };
         Self {
             configured_interface: configured_interface.clone(),
+            socket_protector: interfaces.socket_protector.clone(),
             generation: interfaces.generation,
             tun_active: !interfaces.tunnel_addresses.is_empty(),
             unavailable_reason: unavailable_reason.clone(),
@@ -51,13 +60,18 @@ pub(super) fn without_probe(
     } else if peer.ip().is_unspecified() {
         // Preserve the existing family-marker semantics, including fail closed
         // when TUN is known active but physical egress is absent.
-        match (snapshot.configured_interface.clone(), snapshot.tun_active) {
-            (None, false) => (None, EgressBindingReason::NoConfiguredInterface),
-            (None, true) => (None, EgressBindingReason::TunEgressUnavailable),
-            (Some(physical), false) => {
+        match (
+            snapshot.configured_interface.clone(),
+            snapshot.tun_active,
+            snapshot.socket_protector.is_some(),
+        ) {
+            (None, false, false) => (None, EgressBindingReason::NoConfiguredInterface),
+            (None, _, true) => (None, EgressBindingReason::SocketProtector),
+            (None, true, false) => (None, EgressBindingReason::TunEgressUnavailable),
+            (Some(physical), false, _) => {
                 (Some(physical), EgressBindingReason::TunAddressesUnavailable)
             }
-            (Some(physical), true) => (Some(physical), EgressBindingReason::TunRoute),
+            (Some(physical), true, _) => (Some(physical), EgressBindingReason::TunRoute),
         }
     } else if !snapshot.tun_active {
         (

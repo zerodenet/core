@@ -1,11 +1,15 @@
 //! Linux TUN device via `/dev/net/tun`.
 
+#[cfg(target_os = "linux")]
 use std::ffi::CString;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
+#[cfg(target_os = "linux")]
+use std::fs::OpenOptions;
 use std::io;
 use std::net::IpAddr;
 use std::os::unix::io::AsRawFd;
 use std::pin::Pin;
+#[cfg(target_os = "linux")]
 use std::process::Command;
 use std::task::{Context, Poll};
 
@@ -14,25 +18,89 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::TunDevice;
 
+#[cfg(target_os = "linux")]
 mod creation;
 
+#[cfg(target_os = "linux")]
 const IFF_TUN: libc::c_int = 0x0001;
+#[cfg(target_os = "linux")]
 const IFF_NO_PI: libc::c_int = 0x1000;
 
-/// A Linux TUN device backed by an `AsyncFd`.
+/// A Linux/Android raw-IP TUN device backed by an `AsyncFd`.
 pub struct LinuxTun {
     name: String,
     fd: AsyncFd<File>,
     owned: crate::OwnedTunIdentity,
+    external: bool,
+}
+
+/// Take direct ownership of an externally configured raw-IP TUN `OwnedFd`
+/// (for example Android `VpnService.Builder.establish().detachFd()`).
+pub fn adopt_owned_fd(fd: std::os::fd::OwnedFd, interface_name: &str) -> io::Result<LinuxTun> {
+    LinuxTun::adopt_owned_fd(fd, interface_name)
 }
 
 impl LinuxTun {
+    /// Take direct ownership of an externally configured raw-IP packet `OwnedFd`
+    /// without invoking `/dev/net/tun`, `ioctl(TUNGETIFF)`, or route commands.
+    ///
+    /// Sets `FD_CLOEXEC` and `O_NONBLOCK` (required for Android `VpnService`
+    /// detached descriptors). On error, `fd` is closed once on drop; on success,
+    /// `close_owned()` closes it exactly once with a `TunCloseReceipt`.
+    pub fn adopt_owned_fd(fd: std::os::fd::OwnedFd, expected: &str) -> io::Result<Self> {
+        let name = Self::validate_external_fd(fd.as_raw_fd(), expected)?;
+        let identity = crate::OwnedTunIdentity::from_fd(fd.as_raw_fd());
+        Self::register_external_retained(fd, name, identity).map_err(|(_, source)| source)
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn adopt(fd: std::os::fd::OwnedFd, expected: &str) -> io::Result<Self> {
         let name = Self::validate_adopt(fd.as_raw_fd(), expected)?;
         let identity = crate::OwnedTunIdentity::from_fd(fd.as_raw_fd());
         Self::register_adopted(fd, name, identity)
     }
 
+    pub(crate) fn validate_external_fd(
+        fd: std::os::fd::RawFd,
+        expected: &str,
+    ) -> io::Result<String> {
+        if fd < 3 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "external packet descriptor must be >= 3",
+            ));
+        }
+        if expected.is_empty() || expected.contains('\0') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "external TUN interface name must be non-empty and contain no NUL bytes",
+            ));
+        }
+        // SAFETY: fcntl validates descriptor openness and reads its flags.
+        let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if fd_flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if fd_flags & libc::FD_CLOEXEC == 0
+            && unsafe { libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: Android VpnService.establish().detachFd() returns a blocking fd
+        // by default; ensure O_NONBLOCK before AsyncFd epoll registration.
+        let status_flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if status_flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if status_flags & libc::O_NONBLOCK == 0
+            && unsafe { libc::fcntl(fd, libc::F_SETFL, status_flags | libc::O_NONBLOCK) } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(expected.to_owned())
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn validate_adopt(fd: std::os::fd::RawFd, expected: &str) -> io::Result<String> {
         let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
         // SAFETY: TUNGETIFF writes into the initialized ifreq and validates the descriptor.
@@ -65,6 +133,7 @@ impl LinuxTun {
         Ok(name)
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn register_adopted(
         fd: std::os::fd::OwnedFd,
         name: String,
@@ -75,10 +144,28 @@ impl LinuxTun {
 
     /// The actual host owner must retain the exact descriptor on failure;
     /// converting AsyncFdRegisterError into io::Error discards that original.
+    #[cfg(target_os = "linux")]
     pub(crate) fn register_adopted_retained(
         fd: std::os::fd::OwnedFd,
         name: String,
         owned: crate::OwnedTunIdentity,
+    ) -> Result<Self, (std::os::fd::OwnedFd, io::Error)> {
+        Self::register_fd_retained(fd, name, owned, false)
+    }
+
+    pub(crate) fn register_external_retained(
+        fd: std::os::fd::OwnedFd,
+        name: String,
+        owned: crate::OwnedTunIdentity,
+    ) -> Result<Self, (std::os::fd::OwnedFd, io::Error)> {
+        Self::register_fd_retained(fd, name, owned, true)
+    }
+
+    fn register_fd_retained(
+        fd: std::os::fd::OwnedFd,
+        name: String,
+        owned: crate::OwnedTunIdentity,
+        external: bool,
     ) -> Result<Self, (std::os::fd::OwnedFd, io::Error)> {
         let fd = match unsafe { AsyncFd::register(File::from(fd)) } {
             Ok(fd) => fd,
@@ -87,11 +174,27 @@ impl LinuxTun {
                 return Err((file.into(), source));
             }
         };
-        Ok(Self { name, owned, fd })
+        Ok(Self {
+            name,
+            owned,
+            fd,
+            external,
+        })
     }
 
     /// Create a new TUN device.  `name` is the desired interface name
     /// (e.g. `"tun%d"`); the kernel may assign a different index.
+    #[cfg(target_os = "android")]
+    pub fn create(_name: Option<&str>) -> io::Result<Self> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Android TUN requires an external VpnService file descriptor; use adopt_owned_fd",
+        ))
+    }
+
+    /// Create a new TUN device.  `name` is the desired interface name
+    /// (e.g. `"tun%d"`); the kernel may assign a different index.
+    #[cfg(target_os = "linux")]
     pub fn create(name: Option<&str>) -> io::Result<Self> {
         let file = OpenOptions::new()
             .read(true)
@@ -149,6 +252,7 @@ impl LinuxTun {
             name: actual_name,
             owned: crate::OwnedTunIdentity::from_fd(async_fd.get_ref().as_raw_fd()),
             fd: async_fd,
+            external: false,
         })
     }
 }
@@ -176,31 +280,45 @@ impl TunDevice for LinuxTun {
                 "TUN address and mask families differ",
             ));
         }
-        let prefix = crate::mask_to_prefix(mask)?;
-        run_ip(&[
-            "address",
-            "replace",
-            &format!("{addr}/{prefix}"),
-            "dev",
-            &self.name,
-        ])?;
-        if let Err(error) = run_ip(&[
-            "link",
-            "set",
-            "dev",
-            &self.name,
-            "mtu",
-            &mtu.to_string(),
-            "up",
-        ]) {
-            let _ = run_ip(&[
+        if mtu == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "TUN MTU must be positive",
+            ));
+        }
+        if self.external {
+            // Externally configured descriptors (e.g. Android VpnService) own
+            // interface addresses, MTU, and routing outside Zero.
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let prefix = crate::mask_to_prefix(mask)?;
+            run_ip(&[
                 "address",
-                "del",
+                "replace",
                 &format!("{addr}/{prefix}"),
                 "dev",
                 &self.name,
-            ]);
-            return Err(error);
+            ])?;
+            if let Err(error) = run_ip(&[
+                "link",
+                "set",
+                "dev",
+                &self.name,
+                "mtu",
+                &mtu.to_string(),
+                "up",
+            ]) {
+                let _ = run_ip(&[
+                    "address",
+                    "del",
+                    &format!("{addr}/{prefix}"),
+                    "dev",
+                    &self.name,
+                ]);
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -210,6 +328,7 @@ impl TunDevice for LinuxTun {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn run_ip(arguments: &[&str]) -> io::Result<()> {
     let output = Command::new("ip")
         .args(arguments)
@@ -254,11 +373,10 @@ impl AsyncRead for LinuxTun {
                 Ok(ret as usize)
             }) {
                 Ok(Ok(n)) => {
-                    // SAFETY: kernel wrote `n` bytes into the buffer.
-                    unsafe { buf.assume_init(n) };
                     buf.advance(n);
                     return Poll::Ready(Ok(()));
                 }
+                Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Ok(Err(e)) => return Poll::Ready(Err(e)),
                 Err(_would_block) => continue,
             }
@@ -290,6 +408,7 @@ impl AsyncWrite for LinuxTun {
                 Ok(ret as usize)
             }) {
                 Ok(Ok(n)) => return Poll::Ready(Ok(n)),
+                Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Ok(Err(e)) => return Poll::Ready(Err(e)),
                 Err(_would_block) => continue,
             }
@@ -305,7 +424,7 @@ impl AsyncWrite for LinuxTun {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 

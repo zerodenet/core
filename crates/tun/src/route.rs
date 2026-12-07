@@ -19,6 +19,7 @@ mod reconcile;
 #[cfg(target_os = "windows")]
 mod windows;
 
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use journal::{RouteJournal, RouteLease};
 pub use leak::{strict_route_socket_mark, SystemLeakGuard};
 pub use monitor::RouteChangeMonitor;
@@ -158,6 +159,18 @@ impl SystemRouteGuard {
 
     pub fn install_retained_with_egress(
         _original: &mut Option<Self>,
+        _request: RouteInstallRequest<'_>,
+        _publish_egress: impl FnOnce(&FamilyEgressState) -> io::Result<()>,
+    ) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "automatic TUN routes are unsupported on this platform",
+        ))
+    }
+
+    pub fn install_retained_with_files(
+        _original: &mut Option<Self>,
+        _files: &mut RouteFileOriginals,
         _request: RouteInstallRequest<'_>,
         _publish_egress: impl FnOnce(&FamilyEgressState) -> io::Result<()>,
     ) -> io::Result<()> {

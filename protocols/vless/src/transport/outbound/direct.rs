@@ -114,6 +114,7 @@ pub(super) async fn build_vless_outbound_transport(
         source_dir,
     } = options;
     let companion_egress = socket.egress_interface().cloned();
+    let companion_protector = socket.socket_protector();
 
     if let Some(cfg) = split_http_config {
         let mode = super::xhttp::mode(options);
@@ -127,7 +128,12 @@ pub(super) async fn build_vless_outbound_transport(
                 split_http::connect_xhttp_stream_one_carrier(post, cfg).await?,
             ));
         }
-        let get = TokioSocket::connect_addr_on(peer, companion_egress.as_ref()).await?;
+        let get = TokioSocket::connect_addr_on_with_protector(
+            peer,
+            companion_egress.as_ref(),
+            companion_protector,
+        )
+        .await?;
         let get = super::xhttp::carrier(TcpRelayStream::new(get), options, server, http2).await?;
         return Ok(TcpRelayStream::new(
             split_http::connect_split_http_carriers(post, get, cfg).await?,

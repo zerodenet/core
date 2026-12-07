@@ -23,6 +23,7 @@ pub use runtime::{
     ProxyHandle, ProxyHealthQuery, ProxyPreparation, RunningProxy,
 };
 pub use validation::{validate_config, validate_prepared_configuration};
+pub use zero_platform_tokio::{RawSocketDescriptor, SocketProtector};
 
 pub fn compiled_protocol_features() -> Vec<String> {
     register::compiled_protocol_features()

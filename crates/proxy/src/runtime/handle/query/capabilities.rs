@@ -65,12 +65,12 @@ pub(in crate::runtime::handle) fn visit_codes(
     feature("direct_packet_host_wintun_v1");
     #[cfg(all(
         feature = "raw-ip-runtime",
-        any(target_os = "linux", target_os = "macos")
+        any(target_os = "linux", target_os = "android", target_os = "macos")
     ))]
     feature("direct_packet_host_descriptor_v1");
     #[cfg(not(all(
         feature = "raw-ip-runtime",
-        any(target_os = "linux", target_os = "macos")
+        any(target_os = "linux", target_os = "android", target_os = "macos")
     )))]
     limitation("direct_packet_host_descriptor_unavailable");
     for code in [
@@ -128,7 +128,24 @@ pub(in crate::runtime::handle) fn visit_codes(
             limitation(code);
         }
     }
-    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    #[cfg(target_os = "android")]
+    {
+        for code in ["traffic_host_tun_io_v1", "tun_dual_stack_ingress"] {
+            feature(code);
+        }
+        for code in [
+            "tun_nat64_unsupported",
+            "tun_bare_ipv6_requires_trusted_domain",
+        ] {
+            limitation(code);
+        }
+    }
+    #[cfg(not(any(
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos"
+    )))]
     limitation("tun_platform_unsupported");
     #[cfg(feature = "dns")]
     {

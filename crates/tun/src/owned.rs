@@ -15,7 +15,7 @@ pub struct OwnedTunIdentity {
 #[derive(Debug)]
 struct HandleIdentity {
     closed: OnceLock<Arc<NativeClosed>>,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     descriptor: std::os::fd::RawFd,
     #[cfg(target_os = "windows")]
     session: wintun::SessionIdentity,
@@ -40,7 +40,7 @@ impl OwnedTunIdentity {
     pub(crate) fn matches_wintun_session_end(&self, receipt: &wintun::EndSessionReceipt) -> bool {
         self.inner.session.same_owner(receipt.identity())
     }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     pub(crate) fn from_fd(descriptor: std::os::fd::RawFd) -> Self {
         Self {
             inner: Arc::new(HandleIdentity {
@@ -165,7 +165,7 @@ pub trait OwnedTunDevice: crate::TunDevice + Sized {
     fn close_owned(self) -> io::Result<TunCloseReceipt>;
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 pub(crate) fn close_fd(
     fd: impl std::os::fd::IntoRawFd + std::os::fd::AsRawFd,
     interface: String,

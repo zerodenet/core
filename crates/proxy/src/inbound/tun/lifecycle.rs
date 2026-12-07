@@ -144,6 +144,7 @@ impl Proxy {
                 },
                 managed_config: Some(desired.clone()),
                 prepared_network,
+                external_fd: None,
             },
             TunStartPreparation {
                 #[cfg(feature = "raw-ip-runtime")]
@@ -287,7 +288,12 @@ impl Proxy {
             .wait_routes(tokio::time::Instant::now() + Duration::from_secs(15))
             .await;
         let result = completion::join_results(stopped, route_cleanup);
-        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "windows"
+        ))]
         let result = completion::join_results(
             result,
             completion

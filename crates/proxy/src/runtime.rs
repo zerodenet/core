@@ -347,6 +347,43 @@ impl Proxy {
         self.egress_interface.clone()
     }
 
+    /// Install, replace, or clear the platform outbound socket protector hook
+    /// (for example Android `VpnService.protect(fd)`).
+    ///
+    /// Changing the protector advances the network generation so pooled
+    /// outbound connections and DNS clients rebuild sockets under the new hook.
+    pub fn set_socket_protector(
+        &self,
+        protector: Option<Arc<dyn zero_platform_tokio::SocketProtector>>,
+    ) {
+        self.egress_interface.set_socket_protector(protector);
+    }
+
+    /// Notify the proxy runtime that the host's underlying network topology
+    /// changed (for example Wi-Fi <-> cellular handoff on mobile).
+    ///
+    /// Advances the shared network generation, causing idle connection pools,
+    /// QUIC/MUX/gRPC/WireGuard carriers, direct UDP caches, and DNS caches/clients
+    /// to evict stale sockets and dial fresh ones. Returns the new generation.
+    pub fn notify_network_changed(&self) -> u64 {
+        let previous = self.egress_interface.generation();
+        self.egress_interface.invalidate_network();
+        let current = self.egress_interface.generation();
+        info!(
+            event_type = "network_generation_changed",
+            previous_generation = previous,
+            generation = current,
+            cause = "host_network_changed",
+            "host notified network topology change"
+        );
+        current
+    }
+
+    /// Current monotonic network topology generation.
+    pub fn network_generation(&self) -> u64 {
+        self.egress_interface.generation()
+    }
+
     /// Transfer the existing Host's concrete custody root to application-owned
     /// event network resources, together with one identity issued by its catalog.
     /// This does not create a host, pool, task authority or native resource.

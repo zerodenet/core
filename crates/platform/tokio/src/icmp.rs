@@ -12,6 +12,14 @@ pub struct IcmpSocket {
 }
 impl IcmpSocket {
     pub fn bind(address: IpAddr, egress: Option<&EgressInterface>) -> io::Result<Self> {
+        Self::bind_with_protector(address, egress, None)
+    }
+
+    pub fn bind_with_protector(
+        address: IpAddr,
+        egress: Option<&EgressInterface>,
+        protector: Option<&dyn crate::SocketProtector>,
+    ) -> io::Result<Self> {
         let ipv6 = address.is_ipv6();
         let domain = if ipv6 { Domain::IPV6 } else { Domain::IPV4 };
         let protocol = if ipv6 {
@@ -28,6 +36,8 @@ impl IcmpSocket {
             }
             Err(error) => return Err(error),
         };
+        // Fail-closed: protect strictly before bind or any network I/O.
+        crate::socket_protector::protect_socket(&socket, protector)?;
         socket.bind(&SocketAddr::new(address, 0).into())?;
         socket.set_nonblocking(true)?;
         let socket: std::net::UdpSocket = socket.into();

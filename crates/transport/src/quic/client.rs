@@ -174,11 +174,13 @@ pub async fn connect_quic_endpoint_masked(
                 continue;
             }
         };
-        let socket = crate::finalmask::Socket::wrap_with_egress(
+        let protector = sockets.socket_protector();
+        let socket = crate::finalmask::Socket::wrap_with_egress_and_protector(
             socket,
             masks,
             false,
             sockets.egress_for(server_addr).as_ref(),
+            protector.as_deref(),
         )?;
         let mut endpoint = match quinn::Endpoint::new_with_abstract_socket(
             quinn::EndpointConfig::default(),

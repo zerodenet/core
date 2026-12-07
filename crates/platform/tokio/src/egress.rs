@@ -44,6 +44,7 @@ pub enum EgressBindingReason {
     ExplicitDialPolicy,
     Loopback,
     NoConfiguredInterface,
+    SocketProtector,
     TunEgressUnavailable,
     SystemRoute,
     TunRoute,
@@ -57,6 +58,7 @@ impl EgressBindingReason {
             Self::ExplicitDialPolicy => "explicit_dial_policy",
             Self::Loopback => "loopback",
             Self::NoConfiguredInterface => "no_configured_interface",
+            Self::SocketProtector => "socket_protector",
             Self::TunEgressUnavailable => "tun_egress_unavailable",
             Self::SystemRoute => "system_route",
             Self::TunRoute => "tun_route",
@@ -73,6 +75,7 @@ impl EgressBindingReason {
 pub struct EgressSelection {
     pub(crate) dial_policy: Option<zero_traits::DialPolicy>,
     pub(crate) dial_source_address: Option<SocketAddr>,
+    pub(crate) socket_protector: Option<crate::socket_protector::SocketProtectorHandle>,
     interface: Option<EgressInterface>,
     configured_interface: Option<EgressInterface>,
     generation: u64,
@@ -125,6 +128,24 @@ impl EgressSelection {
 
     pub fn binding_reason(&self) -> EgressBindingReason {
         self.binding_reason
+    }
+
+    pub fn socket_protector(&self) -> Option<Arc<dyn crate::SocketProtector>> {
+        self.socket_protector
+            .clone()
+            .map(crate::socket_protector::SocketProtectorHandle::into_arc)
+    }
+
+    pub(crate) fn socket_protector_handle(
+        &self,
+    ) -> Option<crate::socket_protector::SocketProtectorHandle> {
+        self.socket_protector.clone()
+    }
+
+    pub(crate) fn socket_protector_ref(&self) -> Option<&dyn crate::SocketProtector> {
+        self.socket_protector
+            .as_ref()
+            .map(crate::socket_protector::SocketProtectorHandle::as_dyn)
     }
 
     pub fn ensure_connectable(&self) -> io::Result<()> {
@@ -215,6 +236,7 @@ struct EgressInterfaces {
     ipv4_unavailable_reason: Option<String>,
     ipv6_unavailable_reason: Option<String>,
     tunnel_addresses: Vec<IpAddr>,
+    socket_protector: Option<crate::socket_protector::SocketProtectorHandle>,
     generation: u64,
     generation_updates: Option<tokio::sync::watch::Sender<u64>>,
     ipv6_to_ipv4_fallbacks: u64,
@@ -223,6 +245,7 @@ struct EgressInterfaces {
 #[derive(Debug, Clone)]
 struct EgressSelectionSnapshot {
     configured_interface: Option<EgressInterface>,
+    socket_protector: Option<crate::socket_protector::SocketProtectorHandle>,
     generation: u64,
     tun_active: bool,
     unavailable_reason: Option<String>,
@@ -240,6 +263,7 @@ impl EgressSelection {
         Self {
             dial_policy: None,
             dial_source_address: None,
+            socket_protector: snapshot.socket_protector.clone(),
             interface,
             configured_interface: snapshot.configured_interface.clone(),
             generation: snapshot.generation,
@@ -280,6 +304,30 @@ impl EgressInterfaceControl {
     pub fn invalidate_network(&self) {
         let mut interfaces = self.0.write().expect("egress interface lock poisoned");
         bump_generation(&mut interfaces);
+    }
+
+    /// Install, replace, or clear the platform outbound socket protector hook
+    /// (for example Android `VpnService.protect(fd)`).
+    ///
+    /// Advances the network generation whenever the protector changes so pooled
+    /// outbound connections and DNS clients rebuild sockets under the new hook.
+    pub fn set_socket_protector(&self, protector: Option<Arc<dyn crate::SocketProtector>>) {
+        let handle = protector.map(crate::socket_protector::SocketProtectorHandle::new);
+        let mut interfaces = self.0.write().expect("egress interface lock poisoned");
+        if interfaces.socket_protector != handle {
+            interfaces.socket_protector = handle;
+            bump_generation(&mut interfaces);
+        }
+    }
+
+    /// Read the currently installed outbound socket protector, if any.
+    pub fn socket_protector(&self) -> Option<Arc<dyn crate::SocketProtector>> {
+        self.0
+            .read()
+            .expect("egress interface lock poisoned")
+            .socket_protector
+            .clone()
+            .map(crate::socket_protector::SocketProtectorHandle::into_arc)
     }
 
     /// Advance the topology generation at most once for `expected_generation`
@@ -401,6 +449,16 @@ impl EgressInterfaceControl {
         }
         let physical = snapshot.configured_interface.clone();
         let no_physical_interface = physical.is_none();
+        if no_physical_interface && snapshot.socket_protector.is_some() {
+            return EgressSelection::from_snapshot(
+                &snapshot,
+                None,
+                None,
+                EgressRouteLookupStatus::Skipped,
+                None,
+                EgressBindingReason::SocketProtector,
+            );
+        }
         if no_physical_interface && tunnel_addresses.is_empty() {
             let (route_source, route_lookup_status, route_lookup_error) =
                 match route_source_for(peer) {

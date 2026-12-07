@@ -95,6 +95,7 @@ impl IcmpEchoRelay {
             return;
         };
         let egress = self.route.icmp_egress(request.destination);
+        let protector = self.route.datagram_egress().socket_protector();
         let prepared = match probe::prepaid::prepare(&mut packet, mtu, &self.responses) {
             Ok(prepared) => prepared,
             Err(source) => {
@@ -127,7 +128,7 @@ impl IcmpEchoRelay {
         let _=tasks.spawn_with_witness(move |caller|async move {
             let _permit=permit;
             let result=tokio::select! {
-                result=probe::owned(&packet,mtu,egress.as_ref(),native,Some(caller),Some(prepared),max_probes)=>result,
+                result=probe::owned(&packet,mtu,egress.as_ref(),protector.as_deref(),native,Some(caller),Some(prepared),max_probes)=>result,
                 _=shutdown.changed()=>return,
             };
             match result {

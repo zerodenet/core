@@ -14,6 +14,7 @@ pub(super) struct Start {
     pub options: TunRuntimeOptions,
     pub managed_config: Option<zero_config::TunConfig>,
     pub dns_hijacked_queries: Arc<AtomicU64>,
+    pub external_fd: Option<i32>,
 }
 impl Proxy {
     pub(super) async fn prepare_live_tun_network(
@@ -84,13 +85,24 @@ impl Proxy {
         let limit = NonZeroUsize::new(config.runtime.effective_system_tun_task_limit(actual_tasks))
             .ok_or_else(|| io::Error::other("System TUN task ceiling must be positive"))?;
         let native_io = statistics::TunTraffic::prepare(self.engine(), &start.tag);
-        let source = source::SystemTunSourceOptions::new(
-            "system.tun.original".into(),
-            PacketDeviceBinding::Create {
+        let binding = match start.external_fd {
+            Some(fd) => PacketDeviceBinding::ExternalPacketFd {
+                fd,
+                interface: start
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| "tun0".to_owned())
+                    .into(),
+            },
+            None => PacketDeviceBinding::Create {
                 name: start.name.clone().map(Into::into),
                 addresses: address_pairs.clone(),
                 mtu: start.mtu,
             },
+        };
+        let source = source::SystemTunSourceOptions::new(
+            "system.tun.original".into(),
+            binding,
             address_pairs,
             start.mtu,
             start.tag.clone(),
@@ -163,7 +175,9 @@ impl Proxy {
             routes.clone(),
             metadata.clone(),
         );
-        completion.install_restart(Arc::new(start.clone()));
+        if start.external_fd.is_none() {
+            completion.install_restart(Arc::new(start.clone()));
+        }
         // Same exact native/Scope owner and cleanup path are durable before
         // discovery, driver registration, device acquisition or any await.
         *self.tun_control.lock().unwrap() = Some(TunControl {
@@ -175,8 +189,10 @@ impl Proxy {
         });
         let result=async {
             #[cfg(target_os="macos")]
-            metadata.install_macos_helper(lease.prepare_macos_helper(config.runtime.effective_file_read_max_bytes(),helper_request_capacity)?)
-                .map_err(std::io::Error::other)?;
+            if start.external_fd.is_none() {
+                metadata.install_macos_helper(lease.prepare_macos_helper(config.runtime.effective_file_read_max_bytes(),helper_request_capacity)?)
+                    .map_err(std::io::Error::other)?;
+            }
             let (route_recovery,recovery)=tokio::sync::mpsc::channel(1);
             let prepared=if let Some(routes)=&routes{
                 let tasks=lease.preparation_tasks()?;

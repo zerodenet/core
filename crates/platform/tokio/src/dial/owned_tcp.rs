@@ -41,6 +41,7 @@ impl PendingTcpConnect {
             stage: "validate_dial_policy",
             interface_bound: false,
             local_addr: None,
+            native_closed: false,
             error,
         })?;
         let socket = if dial.peer.is_ipv4() {
@@ -52,13 +53,36 @@ impl PendingTcpConnect {
             stage: "create_socket",
             interface_bound: false,
             local_addr: None,
+            native_closed: false,
             error,
         })?;
+        if let Err(error) =
+            crate::socket_protector::protect_socket(&socket, selection.socket_protector_ref())
+        {
+            // Explicitly close the raw OS socket and verify the close return
+            // code so a fail-closed protect_fd error proves native cleanup
+            // without poisoning the carrier slot as Unknown.
+            #[cfg(unix)]
+            let native_closed = unsafe { libc::close(socket.into_raw_fd()) == 0 };
+            #[cfg(not(unix))]
+            let native_closed = {
+                drop(socket);
+                false
+            };
+            return Err(TcpConnectError {
+                stage: "protect_socket",
+                interface_bound: false,
+                local_addr: None,
+                native_closed,
+                error,
+            });
+        }
         if let Some(source) = dial.source {
             socket.bind(source).map_err(|error| TcpConnectError {
                 stage: "bind_source",
                 interface_bound: false,
                 local_addr: socket.local_addr().ok(),
+                native_closed: false,
                 error,
             })?;
         }
@@ -68,6 +92,7 @@ impl PendingTcpConnect {
                     stage: "bind_interface",
                     interface_bound: false,
                     local_addr: socket.local_addr().ok(),
+                    native_closed: false,
                     error,
                 }
             })?;

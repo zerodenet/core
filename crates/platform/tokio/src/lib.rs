@@ -76,6 +76,7 @@ pub use cpu::{cpu_topology, CpuTopology};
 
 mod egress;
 mod process;
+mod socket_protector;
 mod system_dns;
 use egress::{bind_tcp_to_interface, bind_udp_to_interface, datagram_bind_address};
 pub use egress::{
@@ -87,6 +88,7 @@ pub use process::proc_net;
 pub use process::{
     LocalProcessInfo, LocalProcessLookup, LocalProcessLookupStart, LocalProcessTransport,
 };
+pub use socket_protector::{RawSocketDescriptor, SocketProtector};
 pub use system_dns::system_dns_servers;
 
 #[derive(Debug)]
@@ -94,6 +96,7 @@ pub struct TokioSocket {
     inner: TcpStorage,
     effective_addresses: Option<(SocketAddr, SocketAddr)>,
     egress_interface: Option<EgressInterface>,
+    socket_protector: Option<socket_protector::SocketProtectorHandle>,
     observer: Option<std::sync::Arc<dyn zero_traits::IoObserver>>,
 }
 
@@ -102,6 +105,7 @@ pub struct TcpConnectError {
     stage: &'static str,
     interface_bound: bool,
     local_addr: Option<SocketAddr>,
+    native_closed: bool,
     error: io::Error,
 }
 
@@ -127,6 +131,12 @@ impl TcpConnectError {
 
     pub fn local_addr(&self) -> Option<SocketAddr> {
         self.local_addr
+    }
+
+    /// True only when an explicit OS `close()` confirmed the raw socket was
+    /// closed (never inferred from `Drop`).
+    pub(crate) fn native_closed(&self) -> bool {
+        self.native_closed
     }
 
     pub fn error(&self) -> &io::Error {
@@ -155,6 +165,7 @@ impl TokioSocket {
             inner: TcpStorage::Native(inner),
             effective_addresses: None,
             egress_interface: None,
+            socket_protector: None,
             observer: None,
         }
     }
@@ -183,7 +194,15 @@ impl TokioSocket {
         addr: SocketAddr,
         interface: Option<&EgressInterface>,
     ) -> io::Result<Self> {
-        Self::connect_addr_on_observed(addr, interface)
+        Self::connect_addr_on_with_protector(addr, interface, None).await
+    }
+
+    pub async fn connect_addr_on_with_protector(
+        addr: SocketAddr,
+        interface: Option<&EgressInterface>,
+        protector: Option<std::sync::Arc<dyn SocketProtector>>,
+    ) -> io::Result<Self> {
+        Self::connect_addr_on_with_protector_observed(addr, interface, protector)
             .await
             .map_err(TcpConnectError::into_inner)
     }
@@ -191,6 +210,14 @@ impl TokioSocket {
     pub async fn connect_addr_on_observed(
         addr: SocketAddr,
         interface: Option<&EgressInterface>,
+    ) -> Result<Self, TcpConnectError> {
+        Self::connect_addr_on_with_protector_observed(addr, interface, None).await
+    }
+
+    pub async fn connect_addr_on_with_protector_observed(
+        addr: SocketAddr,
+        interface: Option<&EgressInterface>,
+        protector: Option<std::sync::Arc<dyn SocketProtector>>,
     ) -> Result<Self, TcpConnectError> {
         let socket = if addr.is_ipv4() {
             TcpSocket::new_v4()
@@ -201,7 +228,17 @@ impl TokioSocket {
             stage: "create_socket",
             interface_bound: false,
             local_addr: None,
+            native_closed: false,
             error,
+        })?;
+        socket_protector::protect_socket(&socket, protector.as_deref()).map_err(|error| {
+            TcpConnectError {
+                stage: "protect_socket",
+                interface_bound: false,
+                local_addr: None,
+                native_closed: false,
+                error,
+            }
         })?;
         let interface = interface.filter(|_| !addr.ip().is_loopback());
         if let Some(interface) = interface {
@@ -209,6 +246,7 @@ impl TokioSocket {
                 stage: "bind_interface",
                 interface_bound: false,
                 local_addr: socket.local_addr().ok(),
+                native_closed: false,
                 error,
             })?;
         }
@@ -221,6 +259,7 @@ impl TokioSocket {
                 stage: "connect_socket",
                 interface_bound,
                 local_addr,
+                native_closed: false,
                 error,
             })?;
         let local_addr = stream.local_addr().ok();
@@ -228,12 +267,14 @@ impl TokioSocket {
             stage: "configure_socket",
             interface_bound,
             local_addr,
+            native_closed: false,
             error,
         })?;
         Ok(Self {
             inner: TcpStorage::Native(stream),
             effective_addresses: None,
             egress_interface: interface.cloned(),
+            socket_protector: protector.map(socket_protector::SocketProtectorHandle::new),
             observer: None,
         })
     }
@@ -252,6 +293,7 @@ impl TokioSocket {
             inner: TcpStorage::Accepted(Box::new(io)),
             effective_addresses: None,
             egress_interface: None,
+            socket_protector: None,
             observer: None,
         }
     }
@@ -281,6 +323,14 @@ impl TokioSocket {
     /// Transport layers that open companion sockets must preserve it.
     pub fn egress_interface(&self) -> Option<&EgressInterface> {
         self.egress_interface.as_ref()
+    }
+
+    /// Outbound socket protector captured when this socket was created.
+    /// Transport layers that open companion sockets must preserve it.
+    pub fn socket_protector(&self) -> Option<std::sync::Arc<dyn SocketProtector>> {
+        self.socket_protector
+            .clone()
+            .map(socket_protector::SocketProtectorHandle::into_arc)
     }
 }
 
@@ -532,16 +582,26 @@ impl TokioDatagramSocket {
         addr: SocketAddr,
         interface: Option<&EgressInterface>,
     ) -> io::Result<Self> {
-        if interface.is_none() {
+        Self::bind_addr_on_with_protector(addr, interface, None).await
+    }
+
+    pub async fn bind_addr_on_with_protector(
+        addr: SocketAddr,
+        interface: Option<&EgressInterface>,
+        protector: Option<&dyn SocketProtector>,
+    ) -> io::Result<Self> {
+        if interface.is_none() && protector.is_none() {
             return Self::bind_addr(addr).await;
         }
-        let interface = interface.expect("checked above");
-        let socket = std::net::UdpSocket::bind(addr)?;
-        bind_udp_to_interface(&socket, addr, interface)?;
+        let (socket, bound) =
+            socket_protector::create_and_bind_udp_socket(addr, false, None, protector)?;
+        if let Some(interface) = interface {
+            bind_udp_to_interface(&socket, bound, interface)?;
+        }
         socket.set_nonblocking(true)?;
         UdpSocket::from_std(socket).map(|inner| Self {
             inner,
-            egress_interface: Some(interface.clone()),
+            egress_interface: interface.cloned(),
             observer: None,
         })
     }
@@ -552,7 +612,15 @@ impl TokioDatagramSocket {
         peer: SocketAddr,
         interface: Option<&EgressInterface>,
     ) -> io::Result<Self> {
-        Self::bind_for_peer_on_with_port(peer, interface, None).await
+        Self::bind_for_peer_on_with_port_and_protector(peer, interface, None, None).await
+    }
+
+    pub async fn bind_for_peer_on_with_protector(
+        peer: SocketAddr,
+        interface: Option<&EgressInterface>,
+        protector: Option<&dyn SocketProtector>,
+    ) -> io::Result<Self> {
+        Self::bind_for_peer_on_with_port_and_protector(peer, interface, None, protector).await
     }
 
     /// Bind for a peer while attempting to retain a caller-owned UDP source
@@ -563,8 +631,22 @@ impl TokioDatagramSocket {
         interface: Option<&EgressInterface>,
         preferred_port: Option<u16>,
     ) -> io::Result<Self> {
+        Self::bind_for_peer_on_with_port_and_protector(peer, interface, preferred_port, None).await
+    }
+
+    pub async fn bind_for_peer_on_with_port_and_protector(
+        peer: SocketAddr,
+        interface: Option<&EgressInterface>,
+        preferred_port: Option<u16>,
+        protector: Option<&dyn SocketProtector>,
+    ) -> io::Result<Self> {
         let egress_interface = interface.filter(|_| !peer.ip().is_loopback()).cloned();
-        let socket = bind_std_datagram_socket_for_peer_with_port(peer, interface, preferred_port)?;
+        let socket = bind_std_datagram_socket_for_peer_with_port_and_protector(
+            peer,
+            interface,
+            preferred_port,
+            protector,
+        )?;
         UdpSocket::from_std(socket).map(|inner| Self {
             inner,
             egress_interface,
@@ -609,7 +691,15 @@ pub fn bind_std_datagram_socket_for_peer(
     peer: SocketAddr,
     interface: Option<&EgressInterface>,
 ) -> io::Result<std::net::UdpSocket> {
-    bind_std_datagram_socket_for_peer_with_port(peer, interface, None)
+    bind_std_datagram_socket_for_peer_with_port_and_protector(peer, interface, None, None)
+}
+
+pub fn bind_std_datagram_socket_for_peer_with_protector(
+    peer: SocketAddr,
+    interface: Option<&EgressInterface>,
+    protector: Option<&dyn SocketProtector>,
+) -> io::Result<std::net::UdpSocket> {
+    bind_std_datagram_socket_for_peer_with_port_and_protector(peer, interface, None, protector)
 }
 
 pub fn bind_std_datagram_socket_for_peer_with_port(
@@ -617,18 +707,21 @@ pub fn bind_std_datagram_socket_for_peer_with_port(
     interface: Option<&EgressInterface>,
     preferred_port: Option<u16>,
 ) -> io::Result<std::net::UdpSocket> {
+    bind_std_datagram_socket_for_peer_with_port_and_protector(peer, interface, preferred_port, None)
+}
+
+pub fn bind_std_datagram_socket_for_peer_with_port_and_protector(
+    peer: SocketAddr,
+    interface: Option<&EgressInterface>,
+    preferred_port: Option<u16>,
+    protector: Option<&dyn SocketProtector>,
+) -> io::Result<std::net::UdpSocket> {
     let mut local = datagram_bind_address(peer, interface)?;
     local.set_port(preferred_port.unwrap_or(0));
-    let socket = match std::net::UdpSocket::bind(local) {
-        Ok(socket) => socket,
-        Err(_) if preferred_port.is_some() => {
-            local.set_port(0);
-            std::net::UdpSocket::bind(local)?
-        }
-        Err(error) => return Err(error),
-    };
+    let (socket, bound) =
+        socket_protector::create_and_bind_udp_socket(local, false, preferred_port, protector)?;
     if let Some(interface) = interface.filter(|_| !peer.ip().is_loopback()) {
-        bind_udp_to_interface(&socket, local, interface)?;
+        bind_udp_to_interface(&socket, bound, interface)?;
     }
     socket.set_nonblocking(true)?;
     Ok(socket)

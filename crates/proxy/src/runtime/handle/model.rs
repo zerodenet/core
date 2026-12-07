@@ -34,6 +34,48 @@ impl ProxyHandle {
         &self.inner
     }
 
+    /// Install, replace, or clear the platform outbound socket protector hook
+    /// (for example Android `VpnService.protect(fd)`).
+    pub fn set_socket_protector(
+        &self,
+        protector: Option<std::sync::Arc<dyn zero_platform_tokio::SocketProtector>>,
+    ) {
+        self.proxy.set_socket_protector(protector);
+    }
+
+    /// Notify the runtime that the underlying network changed (for example
+    /// Android Wi-Fi <-> cellular switch), advancing network generation and
+    /// invalidating stale connection pools and DNS caches.
+    pub fn notify_network_changed(&self) -> u64 {
+        self.proxy.notify_network_changed()
+    }
+
+    /// Current monotonic network topology generation.
+    pub fn network_generation(&self) -> u64 {
+        self.proxy.network_generation()
+    }
+
+    /// Attach an externally configured raw-IP TUN descriptor (for example
+    /// Android `VpnService.Builder.establish().detachFd()`) to this proxy.
+    #[cfg(unix)]
+    pub async fn start_tun_with_fd(
+        &self,
+        fd: std::os::fd::OwnedFd,
+        interface: crate::TunInterfaceOptions<'_>,
+        mtu: u16,
+        tag: &str,
+        options: crate::TunRuntimeOptions,
+    ) -> Result<(), zero_engine::EngineError> {
+        self.proxy
+            .start_tun_with_fd(fd, interface, mtu, tag, options)
+            .await
+    }
+
+    /// Stop the running TUN inbound and wait for native descriptor closure.
+    pub async fn stop_tun(&self) -> Result<(), zero_engine::EngineError> {
+        self.proxy.stop_tun().await
+    }
+
     /// Apply a complete configuration and wait until the proxy runtime has
     /// reconciled its listeners. This is stronger than the engine-level
     /// `config.apply` acknowledgement, which only confirms plan installation.

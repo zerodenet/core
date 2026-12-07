@@ -64,7 +64,15 @@ impl ControlledDatagramOwner {
             Ok(prepared) => prepared,
             Err(source) => return Err(self.no_native(&entry, phase("prepare", source))),
         };
-        self.acquire_native(entry, acquiring, source, preferred_port, v6_only, interface)
+        self.acquire_native(
+            entry,
+            acquiring,
+            source,
+            preferred_port,
+            v6_only,
+            interface,
+            selection.socket_protector_ref(),
+        )
     }
     /// Bind an exact server address without outbound policy or port fallback.
     pub(crate) fn bind_process_reservation(
@@ -85,8 +93,9 @@ impl ControlledDatagramOwner {
         source: SocketAddr,
     ) -> Result<ControlledDatagramSocket, DatagramAcquisitionError> {
         let (entry, acquiring) = self.reserve()?;
-        self.acquire_native(entry, acquiring, source, None, false, None)
+        self.acquire_native(entry, acquiring, source, None, false, None, None)
     }
+    #[allow(clippy::too_many_arguments)]
     fn acquire_native(
         &mut self,
         entry: Arc<Entry>,
@@ -95,6 +104,7 @@ impl ControlledDatagramOwner {
         preferred_port: Option<u16>,
         v6_only: bool,
         interface: Option<EgressInterface>,
+        protector: Option<&dyn crate::SocketProtector>,
     ) -> Result<ControlledDatagramSocket, DatagramAcquisitionError> {
         // A create panic/unknown return cannot leave a Reserved sentinel that
         // retirement could misread as known-no-native after the guard drops.
@@ -133,6 +143,7 @@ impl ControlledDatagramOwner {
                 preferred_port,
                 v6_only,
                 interface.as_ref(),
+                protector,
             )
         };
         if let Err(source) = configured {
@@ -223,10 +234,14 @@ fn configure(
     preferred: Option<u16>,
     v6_only: bool,
     interface: Option<&EgressInterface>,
+    protector: Option<&dyn crate::SocketProtector>,
 ) -> std_io::Result<()> {
     let socket = socket2::SockRef::from(original);
     super::flags::configure(&socket)
         .map_err(|source| std_io::Error::other(phase("configure_native_flags", source)))?;
+    // Fail-closed: protect strictly before bind or any network I/O.
+    crate::socket_protector::protect_socket(original, protector)
+        .map_err(|source| std_io::Error::other(phase("protect_socket", source)))?;
     if source.is_ipv6() && v6_only {
         socket
             .set_only_v6(true)

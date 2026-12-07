@@ -96,7 +96,13 @@ impl UdpDnsResolver {
 
     async fn exchange_with(&self, addr: SocketAddr, query: &[u8]) -> io::Result<Vec<u8>> {
         let interface = self.egress_interface.try_current_for_peer(addr)?;
-        let socket = TokioDatagramSocket::bind_for_peer_on(addr, interface.as_ref()).await?;
+        let protector = self.egress_interface.socket_protector();
+        let socket = TokioDatagramSocket::bind_for_peer_on_with_protector(
+            addr,
+            interface.as_ref(),
+            protector.as_deref(),
+        )
+        .await?;
         let selected = socket.egress_interface();
         tracing::debug!(
             server = %addr,

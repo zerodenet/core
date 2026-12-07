@@ -58,7 +58,11 @@ impl ProtocolInventory {
             let supported = cfg!(feature = "raw-ip-runtime")
                 && match device.backend {
                     zero_config::DirectPacketDeviceBackend::Descriptor => {
-                        cfg!(any(target_os = "linux", target_os = "macos"))
+                        cfg!(any(
+                            target_os = "linux",
+                            target_os = "android",
+                            target_os = "macos"
+                        ))
                     }
                     zero_config::DirectPacketDeviceBackend::Wintun => cfg!(target_os = "windows"),
                 };

@@ -13,6 +13,7 @@ pub(crate) fn process_endpoint_selection(
     Ok(EgressSelection {
         dial_policy: Some(zero_traits::DialPolicy::default()),
         dial_source_address: Some(SocketAddr::new(peer.ip(), 0)),
+        socket_protector: None,
         interface: None,
         configured_interface: None,
         generation: generation.0,

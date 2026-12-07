@@ -99,10 +99,19 @@ impl OutboundDatagramSocketFactory {
         self.egress.generation()
     }
 
+    pub fn socket_protector(&self) -> Option<Arc<dyn zero_platform_tokio::SocketProtector>> {
+        self.egress.socket_protector()
+    }
+
     pub fn bind_std(&self, peer: SocketAddr) -> io::Result<std::net::UdpSocket> {
         self.require_direct()?;
         let interface = self.egress.try_current_for_peer(peer)?;
-        zero_platform_tokio::bind_std_datagram_socket_for_peer(peer, interface.as_ref())
+        let protector = self.egress.socket_protector();
+        zero_platform_tokio::bind_std_datagram_socket_for_peer_with_protector(
+            peer,
+            interface.as_ref(),
+            protector.as_deref(),
+        )
     }
 
     /// Use the caller's already-installed finite original owner. This narrow
@@ -172,9 +181,14 @@ impl OutboundDatagramSocketFactory {
     pub async fn bind_tokio(&self, peer: SocketAddr) -> io::Result<TokioDatagramSocket> {
         self.require_direct()?;
         let interface = self.egress.try_current_for_peer(peer)?;
-        TokioDatagramSocket::bind_for_peer_on(peer, interface.as_ref())
-            .await
-            .map(|socket| socket.with_observer(self.observer.clone()))
+        let protector = self.egress.socket_protector();
+        TokioDatagramSocket::bind_for_peer_on_with_protector(
+            peer,
+            interface.as_ref(),
+            protector.as_deref(),
+        )
+        .await
+        .map(|socket| socket.with_observer(self.observer.clone()))
     }
 
     pub async fn bind_tokio_preserving_port(
@@ -184,9 +198,15 @@ impl OutboundDatagramSocketFactory {
     ) -> io::Result<TokioDatagramSocket> {
         self.require_direct()?;
         let interface = self.egress.try_current_for_peer(peer)?;
-        TokioDatagramSocket::bind_for_peer_on_with_port(peer, interface.as_ref(), preferred_port)
-            .await
-            .map(|socket| socket.with_observer(self.observer.clone()))
+        let protector = self.egress.socket_protector();
+        TokioDatagramSocket::bind_for_peer_on_with_port_and_protector(
+            peer,
+            interface.as_ref(),
+            preferred_port,
+            protector.as_deref(),
+        )
+        .await
+        .map(|socket| socket.with_observer(self.observer.clone()))
     }
 }
 

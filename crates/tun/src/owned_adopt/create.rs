@@ -8,22 +8,50 @@ impl AdoptedTunOwner {
         self: &Arc<Self>,
         name: Option<&str>,
     ) -> Result<AdoptedTunIo, TunAcquisitionError> {
+        #[cfg(target_os = "android")]
+        {
+            let _ = name;
+            let mut state = self.lock();
+            if !matches!(*state, State::Cold) {
+                return Err(TunAcquisitionError {
+                    outcome: state.outcome(),
+                    source: Arc::new(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "TUN original already attempted",
+                    )),
+                });
+            }
+            let source = Arc::new(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Android TUN requires an external VpnService file descriptor",
+            ));
+            self.remember_failure(source.clone());
+            *state = State::NoNative(source.clone());
+            return Err(TunAcquisitionError {
+                outcome: TunAcquisitionOutcome::KnownNoNative,
+                source,
+            });
+        }
         #[cfg(target_os = "macos")]
         if self.macos_helper.get().is_some() && unsafe { libc::geteuid() } != 0 {
             return self.create_with_retained_helper(name);
         }
-        #[cfg(target_os = "linux")]
-        let remote = false;
-        #[cfg(target_os = "macos")]
-        let remote =
-            unsafe { libc::geteuid() } != 0 && Backend::validate_created_name(name).is_ok();
-        self.create_with(
-            name,
-            remote,
-            Backend::open_created,
-            Backend::initialize_created,
-        )
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            #[cfg(target_os = "linux")]
+            let remote = false;
+            #[cfg(target_os = "macos")]
+            let remote =
+                unsafe { libc::geteuid() } != 0 && Backend::validate_created_name(name).is_ok();
+            self.create_with(
+                name,
+                remote,
+                Backend::open_created,
+                Backend::initialize_created,
+            )
+        }
     }
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     pub(super) fn create_with(
         self: &Arc<Self>,
         name: Option<&str>,

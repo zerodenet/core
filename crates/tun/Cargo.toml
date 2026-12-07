@@ -15,6 +15,9 @@ device = ["packet-memory", "dep:tokio", "dep:zero-traits", "dep:fs2", "dep:ipnet
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = { version = "0.2", optional = true }
 
+[target.'cfg(target_os = "android")'.dependencies]
+libc = { version = "0.2", optional = true }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = { version = "0.2", optional = true }
 

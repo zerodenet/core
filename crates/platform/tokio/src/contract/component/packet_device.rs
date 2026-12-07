@@ -7,6 +7,10 @@ use zero_core::component::ComponentInstanceId;
 pub enum PacketDeviceBinding {
     /// Duplicate this borrowed descriptor; never configure/close the supplied FD.
     Descriptor { fd: i32, interface: Arc<str> },
+    /// Duplicate an externally configured raw-IP packet descriptor (for example
+    /// Android `VpnService.Builder.establish().detachFd()`). Skips `/dev/net/tun`
+    /// open, interface `ioctl`, and system route configuration.
+    ExternalPacketFd { fd: i32, interface: Arc<str> },
     /// Own the original created device before configuring its local address.
     Create {
         name: Option<Arc<str>>,

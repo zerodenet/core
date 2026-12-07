@@ -16,10 +16,12 @@ pub(super) async fn probe(
     let mut socket = ProbeSocket::Legacy(IcmpSocket::bind(bind, egress)?);
     exchange(&mut socket, packet, mtu).await
 }
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn owned(
     packet: &[u8],
     mtu: u16,
     egress: Option<&EgressInterface>,
+    protector: Option<&dyn zero_platform_tokio::SocketProtector>,
     grant: Option<HostIcmpProbeGrant>,
     caller: Option<zero_platform_tokio::contract::scope::TaskJoinWitness>,
     prepared: Option<prepaid::Prepared>,
@@ -48,7 +50,7 @@ pub(super) async fn owned(
     let read = prepared.read.try_buffer().map_err(std::io::Error::other)?;
     let mut socket = ProbeSocket::Controlled(
         grant
-            .bind_for_task(bind, egress, &caller)
+            .bind_for_task_with_protector(bind, egress, protector, &caller)
             .map_err(std::io::Error::other)?,
     );
     let operation = prepaid::exchange(&mut socket, packet, mtu, prepared, read).await;

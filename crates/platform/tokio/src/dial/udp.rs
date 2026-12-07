@@ -50,8 +50,13 @@ impl TokioDatagramSocket {
         let v6_only = policy
             .effective_family()
             .is_ok_and(|family| family == AddressFamily::OnlyIpv6);
-        let (socket, source) = bind_native(source, v6_only, preferred_port)
-            .map_err(|error| phase("bind_source", error))?;
+        let (socket, source) = crate::socket_protector::create_and_bind_udp_socket(
+            source,
+            v6_only,
+            preferred_port,
+            selection.socket_protector_ref(),
+        )
+        .map_err(|error| phase("bind_source", error))?;
         if let Some(interface) = &dial.interface {
             bind_udp_to_interface(&socket, source, interface)
                 .map_err(|error| phase("bind_interface", error))?;
@@ -94,28 +99,6 @@ impl std::error::Error for BindPhaseError {
         Some(&self.source)
     }
 }
-fn bind_native(
-    source: SocketAddr,
-    v6_only: bool,
-    preferred_port: Option<u16>,
-) -> io::Result<(std::net::UdpSocket, SocketAddr)> {
-    let domain = if source.is_ipv4() {
-        socket2::Domain::IPV4
-    } else {
-        socket2::Domain::IPV6
-    };
-    let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
-    let sock_ref = socket2::SockRef::from(&socket);
-    #[cfg(windows)]
-    crate::windows_socket::disable_udp_connreset(&sock_ref)?;
-    if source.is_ipv6() && v6_only {
-        // A v6 socket must not provide a mapped-v4 escape from only_ipv6.
-        socket.set_only_v6(true)?;
-    }
-    let source = super::udp_bind::bind_source(&sock_ref, source, preferred_port)?;
-    Ok((socket.into(), source))
-}
-
 #[cfg(test)]
 #[path = "../../tests/dial_policy/udp_error.rs"]
 mod tests;

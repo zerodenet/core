@@ -438,12 +438,16 @@ async fn connect_tcp_carrier(
         interface_index = interface.as_ref().map(|value| value.index()),
         "selected DNS physical egress"
     );
-    zero_platform_tokio::TokioSocket::connect_addr_on(addr, interface.as_ref())
-        .await
-        .map(|stream| crate::DnsOutboundCarrier {
-            stream: stream.into(),
-            binding: None,
-        })
+    zero_platform_tokio::TokioSocket::connect_addr_on_with_protector(
+        addr,
+        interface.as_ref(),
+        selection.socket_protector(),
+    )
+    .await
+    .map(|stream| crate::DnsOutboundCarrier {
+        stream: stream.into(),
+        binding: None,
+    })
 }
 
 pub(crate) async fn write_framed<S: tokio::io::AsyncWrite + Unpin>(

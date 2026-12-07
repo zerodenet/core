@@ -112,6 +112,7 @@ impl PendingTcpConnect {
                 .as_ref()
                 .and_then(|socket| socket.local_addr().ok())
                 .or(self.last_local),
+            native_closed: false,
             error,
         })
     }
@@ -191,6 +192,7 @@ impl PendingTcpConnect {
                         stage,
                         interface_bound: socket.interface.is_some(),
                         local_addr: self.last_local,
+                        native_closed: false,
                         error: source,
                     })));
                 }
@@ -211,6 +213,7 @@ impl PendingTcpConnect {
             stage,
             interface_bound: self.interface_bound,
             local_addr: self.last_local,
+            native_closed: false,
             error,
         })
     }

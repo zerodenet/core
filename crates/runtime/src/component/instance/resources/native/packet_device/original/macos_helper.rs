@@ -195,6 +195,13 @@ impl Original {
             })?;
         let acquired = match binding {
             PacketDeviceBinding::Descriptor { fd, interface } => self.owner.acquire(*fd, interface),
+            PacketDeviceBinding::ExternalPacketFd { .. } => {
+                return Err(error(
+                    component,
+                    Reason::Unsupported,
+                    "raw-IP external packet FD is unavailable on macOS utun",
+                ))
+            }
             PacketDeviceBinding::Create { name, .. } => self.owner.create(name.as_deref()),
             PacketDeviceBinding::ExistingWindows { .. } => {
                 return Err(error(

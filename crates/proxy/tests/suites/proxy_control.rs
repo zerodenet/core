@@ -27,3 +27,5 @@ mod stats;
 
 #[path = "../host_traffic.rs"]
 mod host_traffic;
+#[path = "../mobile_android_runtime.rs"]
+mod mobile_android_runtime;

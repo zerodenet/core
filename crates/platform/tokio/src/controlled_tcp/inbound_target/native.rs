@@ -19,6 +19,7 @@ fn error(stage: &'static str, error: io::Error) -> Arc<TcpConnectError> {
         stage,
         interface_bound: false,
         local_addr: None,
+        native_closed: false,
         error,
     })
 }
@@ -100,6 +101,8 @@ impl InboundTargetNativeOwner {
         }
         let socket = state.slots[&index].raw.as_ref().unwrap();
         let configured = (|| {
+            crate::socket_protector::protect_socket(socket, selection.socket_protector_ref())
+                .map_err(|source| error("protect_socket", source))?;
             if let Some(source) = dial.source {
                 socket
                     .bind(source)

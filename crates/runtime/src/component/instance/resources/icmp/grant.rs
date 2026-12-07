@@ -32,7 +32,7 @@ impl HostIcmpProbeGrant {
         bind: IpAddr,
         egress: Option<&EgressInterface>,
     ) -> Result<ControlledIcmpSocket, ChannelError> {
-        self.bind_inner(bind, egress, None)
+        self.bind_inner(bind, egress, None, None)
     }
     /// Each live echo uses its own actual registered caller; refund does not
     /// wait for the containing long-lived Source's whole Scope to shut down.
@@ -42,7 +42,16 @@ impl HostIcmpProbeGrant {
         egress: Option<&EgressInterface>,
         caller: &zero_platform_tokio::contract::scope::TaskJoinWitness,
     ) -> Result<ControlledIcmpSocket, ChannelError> {
-        self.bind_inner(bind, egress, Some(caller))
+        self.bind_inner(bind, egress, None, Some(caller))
+    }
+    pub fn bind_for_task_with_protector(
+        &self,
+        bind: IpAddr,
+        egress: Option<&EgressInterface>,
+        protector: Option<&dyn zero_platform_tokio::SocketProtector>,
+        caller: &zero_platform_tokio::contract::scope::TaskJoinWitness,
+    ) -> Result<ControlledIcmpSocket, ChannelError> {
+        self.bind_inner(bind, egress, protector, Some(caller))
     }
     pub fn bind_authorized(
         &self,
@@ -70,6 +79,7 @@ impl HostIcmpProbeGrant {
         &self,
         bind: IpAddr,
         egress: Option<&EgressInterface>,
+        protector: Option<&dyn zero_platform_tokio::SocketProtector>,
         caller: Option<&zero_platform_tokio::contract::scope::TaskJoinWitness>,
     ) -> Result<ControlledIcmpSocket, ChannelError> {
         let shared = self.shared()?;
@@ -101,8 +111,10 @@ impl HostIcmpProbeGrant {
             ));
         }
         let result = match caller {
-            Some(caller) => state.native.bind_for_task(bind, egress, caller),
-            None => state.native.bind(bind, egress),
+            Some(caller) => state
+                .native
+                .bind_for_task_with_protector(bind, egress, protector, caller),
+            None => state.native.bind_with_protector(bind, egress, protector),
         };
         state.harvest();
         match result {

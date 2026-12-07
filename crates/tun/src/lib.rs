@@ -17,7 +17,10 @@ type TunPacketSender = tokio::sync::mpsc::Sender<Vec<u8>>;
 #[cfg(feature = "device")]
 type TunPacketReceiver = tokio::sync::mpsc::Receiver<Vec<u8>>;
 
-#[cfg(all(feature = "device", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "device",
+    any(target_os = "linux", target_os = "android", target_os = "macos")
+))]
 mod adopt;
 #[cfg(feature = "device")]
 mod channels;
@@ -29,13 +32,22 @@ mod owned_channels;
 pub use owned_channels::OwnedTunChannels;
 #[cfg(feature = "packet-memory")]
 pub use zero_packet_memory as packet_memory;
-#[cfg(all(feature = "device", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "device",
+    any(target_os = "linux", target_os = "android", target_os = "macos")
+))]
 mod owned_adopt;
-#[cfg(all(feature = "device", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "device",
+    any(target_os = "linux", target_os = "android", target_os = "macos")
+))]
 pub use adopt::adopt;
 #[cfg(feature = "device")]
 pub use owned::{OwnedTunClosed, OwnedTunDevice, OwnedTunIdentity, TunCloseReceipt};
-#[cfg(all(feature = "device", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "device",
+    any(target_os = "linux", target_os = "android", target_os = "macos")
+))]
 pub use owned_adopt::{AdoptedTunIo, AdoptedTunOwner, TunAcquisitionError, TunAcquisitionOutcome};
 #[cfg(feature = "device")]
 mod route;
@@ -151,10 +163,14 @@ pub trait TunDevice: AsyncRead + AsyncWrite + Send + Sync + Unpin {
 
 // ── Platform backends ─────────────────────────────────────────────────
 
-#[cfg(all(feature = "device", target_os = "linux"))]
+#[cfg(all(feature = "device", any(target_os = "linux", target_os = "android")))]
 mod linux;
+#[cfg(all(feature = "device", any(target_os = "linux", target_os = "android")))]
+pub use linux::adopt_owned_fd;
 #[cfg(all(feature = "device", target_os = "linux"))]
 pub use linux::LinuxTun;
+#[cfg(all(feature = "device", target_os = "android"))]
+pub use linux::LinuxTun as AndroidTun;
 
 #[cfg(all(feature = "device", target_os = "macos"))]
 mod macos;
@@ -179,26 +195,124 @@ pub use windows::{
     WindowsTun, WintunAcquisitionOutcome,
 };
 
+#[cfg(all(
+    feature = "device",
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "windows"
+    ))
+))]
+struct UnsupportedTun;
+
+#[cfg(all(
+    feature = "device",
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "windows"
+    ))
+))]
+impl AsyncRead for UnsupportedTun {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        _buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "TUN is not yet supported on this platform",
+        )))
+    }
+}
+
+#[cfg(all(
+    feature = "device",
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "windows"
+    ))
+))]
+impl AsyncWrite for UnsupportedTun {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        _buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        std::task::Poll::Ready(Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "TUN is not yet supported on this platform",
+        )))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(all(
+    feature = "device",
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "windows"
+    ))
+))]
+impl TunDevice for UnsupportedTun {
+    fn configure(&self, _addr: IpAddr, _mask: IpAddr, _mtu: u16) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "TUN is not yet supported on this platform",
+        ))
+    }
+
+    fn name(&self) -> &str {
+        ""
+    }
+}
+
 /// Create a new TUN device for the current platform.
 ///
-/// Returns `None` if the platform is not yet supported.
+/// Returns `Unsupported` on platforms that require an externally supplied
+/// packet descriptor (such as Android `VpnService`) or have no TUN backend.
 #[cfg(feature = "device")]
 pub fn create(name: Option<&str>) -> io::Result<impl TunDevice> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        return linux::LinuxTun::create(name);
+        linux::LinuxTun::create(name)
     }
     #[cfg(target_os = "macos")]
     {
-        return macos::Utun::create(name);
+        macos::Utun::create(name)
     }
     #[cfg(target_os = "windows")]
     {
-        return windows::WindowsTun::create(name);
+        windows::WindowsTun::create(name)
     }
-    #[allow(unreachable_code)]
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "windows"
+    )))]
     {
-        Err(io::Error::new(
+        let _ = name;
+        Err::<UnsupportedTun, _>(io::Error::new(
             io::ErrorKind::Unsupported,
             "TUN is not yet supported on this platform",
         ))

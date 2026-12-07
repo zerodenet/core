@@ -25,12 +25,14 @@ pub async fn connect(
     let addresses = sockets.resolve_server_addresses(server, port).await?;
     let mut last = None;
     for peer in addresses {
+        let protector = sockets.socket_protector();
         match sockets.open_socket(peer).await.and_then(|socket| {
-            crate::finalmask::Socket::wrap_with_egress(
+            crate::finalmask::Socket::wrap_with_egress_and_protector(
                 socket,
                 sockets.final_mask().udp(),
                 false,
                 sockets.egress_for(peer).as_ref(),
+                protector.as_deref(),
             )
         }) {
             Ok(socket) => {

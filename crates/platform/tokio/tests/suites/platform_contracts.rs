@@ -9,6 +9,8 @@ mod egress_interface;
 mod listener_latency;
 #[path = "../process_lookup.rs"]
 mod process_lookup;
+#[path = "../socket_protector.rs"]
+mod socket_protector;
 #[path = "../tcp_nodelay.rs"]
 mod tcp_nodelay;
 

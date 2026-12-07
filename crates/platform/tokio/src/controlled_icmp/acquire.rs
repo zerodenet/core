@@ -8,8 +8,16 @@ impl ControlledIcmpOwner {
         address: IpAddr,
         egress: Option<&EgressInterface>,
     ) -> Result<ControlledIcmpSocket, IcmpAcquisitionError> {
+        self.bind_with_protector(address, egress, None)
+    }
+    pub fn bind_with_protector(
+        &mut self,
+        address: IpAddr,
+        egress: Option<&EgressInterface>,
+        protector: Option<&dyn crate::SocketProtector>,
+    ) -> Result<ControlledIcmpSocket, IcmpAcquisitionError> {
         let entry = self.reserve(address.is_ipv6())?;
-        self.bind_entry(entry, address, egress, || {})
+        self.bind_entry_protected(entry, address, egress, protector, || {})
     }
     pub fn bind_for_task(
         &mut self,
@@ -17,13 +25,23 @@ impl ControlledIcmpOwner {
         egress: Option<&EgressInterface>,
         caller: &crate::contract::scope::TaskJoinWitness,
     ) -> Result<ControlledIcmpSocket, IcmpAcquisitionError> {
+        self.bind_for_task_with_protector(address, egress, None, caller)
+    }
+    pub fn bind_for_task_with_protector(
+        &mut self,
+        address: IpAddr,
+        egress: Option<&EgressInterface>,
+        protector: Option<&dyn crate::SocketProtector>,
+        caller: &crate::contract::scope::TaskJoinWitness,
+    ) -> Result<ControlledIcmpSocket, IcmpAcquisitionError> {
         let entry = self.reserve_for(address.is_ipv6(), Some(caller.clone()))?;
-        self.bind_entry(entry, address, egress, || {})
+        self.bind_entry_protected(entry, address, egress, protector, || {})
     }
     pub(crate) fn bind_for_metadata(
         &mut self,
         address: IpAddr,
         egress: Option<&EgressInterface>,
+        protector: Option<&dyn crate::SocketProtector>,
         caller: &crate::contract::scope::TaskJoinWitness,
         receiver: crate::controlled_datagram::metadata_pool::MetadataPoolRegistrationObservation,
         observation: &IcmpAttemptObservation,
@@ -31,13 +49,24 @@ impl ControlledIcmpOwner {
         let entry =
             self.reserve_observed(address.is_ipv6(), Some(caller.clone()), Some(receiver))?;
         observation.install(&entry);
-        self.bind_entry(entry, address, egress, || {})
+        self.bind_entry_protected(entry, address, egress, protector, || {})
     }
+    #[allow(dead_code)]
     pub(super) fn bind_entry(
         &mut self,
         entry: Arc<Entry>,
         address: IpAddr,
         egress: Option<&EgressInterface>,
+        after_create: impl FnOnce(),
+    ) -> Result<ControlledIcmpSocket, IcmpAcquisitionError> {
+        self.bind_entry_protected(entry, address, egress, None, after_create)
+    }
+    pub(super) fn bind_entry_protected(
+        &mut self,
+        entry: Arc<Entry>,
+        address: IpAddr,
+        egress: Option<&EgressInterface>,
+        protector: Option<&dyn crate::SocketProtector>,
         after_create: impl FnOnce(),
     ) -> Result<ControlledIcmpSocket, IcmpAcquisitionError> {
         let _creation = totals::Creation(entry.clone());
@@ -77,6 +106,8 @@ impl ControlledIcmpOwner {
                 socket.set_cloexec(true)?;
                 #[cfg(target_vendor = "apple")]
                 socket.set_nosigpipe(true)?;
+                // Fail-closed: protect strictly before bind or any network I/O.
+                crate::socket_protector::protect_socket(original, protector)?;
                 socket.bind(&SocketAddr::new(address, 0).into())?;
                 original.set_nonblocking(true)?;
                 if let Some(interface) = egress {

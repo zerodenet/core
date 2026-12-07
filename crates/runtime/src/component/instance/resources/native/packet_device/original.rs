@@ -15,7 +15,7 @@ pub(in crate::component) use macos_helper::original_failure_branches;
 pub(super) struct Original {
     #[cfg(target_os = "macos")]
     macos: Mutex<macos_helper::MacosState>,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     owner: Arc<zero_tun::AdoptedTunOwner>,
     #[cfg(target_os = "windows")]
     owner: Arc<zero_tun::OwnedWintunOwner>,
@@ -30,8 +30,17 @@ impl Original {
     pub(super) fn new(binding: &PacketDeviceBinding) -> Result<Self, &'static str> {
         let valid = match binding {
             PacketDeviceBinding::Descriptor { fd, interface } => {
-                cfg!(any(target_os = "linux", target_os = "macos"))
-                    && *fd >= 0
+                cfg!(any(
+                    target_os = "linux",
+                    target_os = "android",
+                    target_os = "macos"
+                )) && *fd >= 0
+                    && !interface.is_empty()
+                    && !interface.contains('\0')
+            }
+            PacketDeviceBinding::ExternalPacketFd { fd, interface } => {
+                cfg!(any(target_os = "linux", target_os = "android"))
+                    && *fd >= 3
                     && !interface.is_empty()
                     && !interface.contains('\0')
             }
@@ -71,7 +80,7 @@ impl Original {
         Ok(Self {
             #[cfg(target_os = "macos")]
             macos: Mutex::default(),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
             owner: zero_tun::AdoptedTunOwner::new(),
             #[cfg(target_os = "windows")]
             owner: zero_tun::OwnedWintunOwner::new(),
@@ -138,11 +147,14 @@ impl Original {
         {
             return self.acquire_macos(binding, component).await;
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             let acquired = match binding {
                 PacketDeviceBinding::Descriptor { fd, interface } => {
                     self.owner.acquire(*fd, interface)
+                }
+                PacketDeviceBinding::ExternalPacketFd { fd, interface } => {
+                    self.owner.acquire_external_fd(*fd, interface)
                 }
                 PacketDeviceBinding::Create { name, .. } => self.owner.create(name.as_deref()),
                 PacketDeviceBinding::ExistingWindows { .. } => {
@@ -194,7 +206,8 @@ impl Original {
                     addresses: addresses.clone(),
                     mtu: *mtu,
                 },
-                PacketDeviceBinding::Descriptor { .. } => {
+                PacketDeviceBinding::Descriptor { .. }
+                | PacketDeviceBinding::ExternalPacketFd { .. } => {
                     return Err(error(
                         component,
                         Reason::Unsupported,
@@ -225,7 +238,12 @@ impl Original {
                 Some(io.owned_identity().clone());
             self.configure_and_wrap(io, binding, component)
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "windows"
+        )))]
         {
             let _ = binding;
             Err(error(
@@ -264,7 +282,7 @@ impl Original {
         })
     }
     pub(super) fn physical_confirmed(&self, issued: Option<&OwnedTunIdentity>) -> bool {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
         {
             #[cfg(target_os = "macos")]
             if !self.helper_closed() {
@@ -290,14 +308,19 @@ impl Original {
                 zero_tun::WintunAcquisitionOutcome::Unknown => false,
             }
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "windows"
+        )))]
         {
             let _ = issued;
             false
         }
     }
     pub(super) fn receipt(&self) -> Option<Arc<TunCloseReceipt>> {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
         {
             match self.owner.outcome() {
                 zero_tun::TunAcquisitionOutcome::Closed(receipt) => Some(receipt),
@@ -308,11 +331,16 @@ impl Original {
         {
             self.owner.closed_receipt()
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "windows"
+        )))]
         None
     }
     pub(super) async fn close(&self) -> Result<Option<Arc<TunCloseReceipt>>, Arc<std::io::Error>> {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
         {
             match self.owner.outcome() {
                 zero_tun::TunAcquisitionOutcome::KnownNoNative => Ok(None),
@@ -324,7 +352,12 @@ impl Original {
         {
             self.owner.close().await
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "windows"
+        )))]
         Err(Arc::new(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "concrete Packet provider unavailable",

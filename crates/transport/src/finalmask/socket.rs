@@ -71,10 +71,26 @@ impl Socket {
         server: bool,
         egress: Option<&zero_platform_tokio::EgressInterface>,
     ) -> io::Result<Arc<dyn AsyncUdpSocket>> {
+        Self::wrap_with_egress_and_protector(inner, masks, server, egress, None)
+    }
+
+    pub fn wrap_with_egress_and_protector(
+        inner: Arc<dyn AsyncUdpSocket>,
+        masks: &[Mask],
+        server: bool,
+        egress: Option<&zero_platform_tokio::EgressInterface>,
+        protector: Option<&dyn zero_platform_tokio::SocketProtector>,
+    ) -> io::Result<Arc<dyn AsyncUdpSocket>> {
         super::udp::validate(masks)?;
         if let Some(Mask::Xicmp { ip, id }) = masks.first() {
-            let tunnel = super::xicmp::wrap(inner, ip, *id, server, egress)?;
-            return Self::wrap_with_egress(tunnel, &masks[1..], server, egress);
+            let tunnel = super::xicmp::wrap(inner, ip, *id, server, egress, protector)?;
+            return Self::wrap_with_egress_and_protector(
+                tunnel,
+                &masks[1..],
+                server,
+                egress,
+                protector,
+            );
         }
         if let Some(index) = masks
             .iter()
@@ -83,9 +99,21 @@ impl Socket {
             let Mask::Xdns { domain } = &masks[index] else {
                 unreachable!()
             };
-            let outer = Self::wrap_with_egress(inner, &masks[..index], server, egress)?;
+            let outer = Self::wrap_with_egress_and_protector(
+                inner,
+                &masks[..index],
+                server,
+                egress,
+                protector,
+            )?;
             let tunnel = super::xdns::wrap(outer, domain, server)?;
-            return Self::wrap_with_egress(tunnel, &masks[index + 1..], server, egress);
+            return Self::wrap_with_egress_and_protector(
+                tunnel,
+                &masks[index + 1..],
+                server,
+                egress,
+                protector,
+            );
         }
         if masks.is_empty() {
             return Ok(inner);

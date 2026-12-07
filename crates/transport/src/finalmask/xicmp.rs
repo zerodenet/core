@@ -25,10 +25,11 @@ pub(super) fn wrap(
     id: u16,
     server: bool,
     egress: Option<&EgressInterface>,
+    protector: Option<&dyn zero_platform_tokio::SocketProtector>,
 ) -> io::Result<Arc<dyn AsyncUdpSocket>> {
     let ip = address(ip)?;
     let ipv6 = ip.is_ipv6();
-    let raw = Arc::new(IcmpSocket::bind(ip, egress)?);
+    let raw = Arc::new(IcmpSocket::bind_with_protector(ip, egress, protector)?);
     let id = if id == 0 && !server {
         rand::random()
     } else {
