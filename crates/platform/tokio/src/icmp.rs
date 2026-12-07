@@ -5,7 +5,7 @@ use std::{
     future::poll_fn,
     io,
     net::{IpAddr, SocketAddr},
-    sync::Mutex,
+    sync::RwLock,
     task::Poll,
 };
 pub struct IcmpSocket {
@@ -15,7 +15,10 @@ pub struct IcmpSocket {
     egress_control: Option<EgressInterfaceControl>,
     bound_protector: Option<crate::socket_protector::SocketProtectorHandle>,
     protected_at_bind: bool,
-    connected_peer: Mutex<Option<IpAddr>>,
+    /// Strict lock order: `connected_peer` -> `egress_control` send guard.
+    /// `connect` holds write access across OS `connect` + peer update;
+    /// `send` holds read access across peer verification + single send syscall.
+    connected_peer: RwLock<Option<IpAddr>>,
 }
 impl IcmpSocket {
     pub fn bind(address: IpAddr, egress: Option<&EgressInterface>) -> io::Result<Self> {
@@ -104,7 +107,7 @@ impl IcmpSocket {
             egress_control,
             bound_protector,
             protected_at_bind,
-            connected_peer: Mutex::new(None),
+            connected_peer: RwLock::new(None),
         })
     }
 
@@ -148,6 +151,36 @@ impl IcmpSocket {
             Ok(sent_identifier)
         }
     }
+    #[cfg(test)]
+    pub(crate) fn from_test_udp(
+        socket: tokio::net::UdpSocket,
+        egress_control: Option<EgressInterfaceControl>,
+        bound_protector: Option<crate::socket_protector::SocketProtectorHandle>,
+        protected_at_bind: bool,
+    ) -> Self {
+        let ipv6 = socket
+            .local_addr()
+            .map(|addr| addr.is_ipv6())
+            .unwrap_or(false);
+        Self {
+            socket,
+            ipv6,
+            ping_datagram: true,
+            egress_control,
+            bound_protector,
+            protected_at_bind,
+            connected_peer: RwLock::new(None),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recorded_connected_peer(&self) -> Option<IpAddr> {
+        *self
+            .connected_peer
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub fn local_addr(&self) -> io::Result<IpAddr> {
         self.socket.local_addr().map(|addr| addr.ip())
     }
@@ -159,35 +192,58 @@ impl IcmpSocket {
             ));
         }
         {
+            // Strict lock order: `connected_peer.write()` -> `_send_guard`.
+            // Hold write access across peer validation, OS `connect`, and
+            // updating `connected_peer` so concurrent `send(&self)` calls
+            // cannot validate an old loopback peer and send to a new remote peer.
+            let mut connected_peer = self
+                .connected_peer
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let _send_guard = self.guard_peer_send(peer)?;
             socket2::SockRef::from(&self.socket).connect(&SocketAddr::new(peer, 0).into())?;
+            *connected_peer = Some(peer);
         }
-        *self
-            .connected_peer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(peer);
         self.local_addr()
     }
     pub async fn send(&self, bytes: &[u8]) -> io::Result<usize> {
-        poll_fn(|cx| {
-            let peer = {
-                let recorded = *self
+        poll_fn(|cx| loop {
+            // Wait for writable readiness outside both locks.
+            match self.socket.poll_send_ready(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Ready(Ok(())) => {}
+            }
+            let send_result = {
+                // Strict lock order: `connected_peer.read()` -> `_send_guard`.
+                let connected_peer = self
                     .connected_peer
-                    .lock()
+                    .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                match recorded {
+                let peer = match *connected_peer {
                     Some(peer) => peer,
                     None => match self.socket.peer_addr() {
                         Ok(addr) => addr.ip(),
                         Err(error) => return Poll::Ready(Err(error)),
                     },
+                };
+                let _send_guard = match self.guard_peer_send(peer) {
+                    Ok(guard) => guard,
+                    Err(error) => return Poll::Ready(Err(error)),
+                };
+                crate::datagram::try_single_send(&self.socket, bytes)
+            };
+            match send_result {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
                 }
-            };
-            let _send_guard = match self.guard_peer_send(peer) {
-                Ok(guard) => guard,
-                Err(error) => return Poll::Ready(Err(error)),
-            };
-            self.socket.poll_send(cx, bytes)
+                result => return Poll::Ready(result),
+            }
         })
         .await
     }
@@ -198,13 +254,32 @@ impl IcmpSocket {
                 "ICMP address family mismatch",
             ));
         }
-        poll_fn(|cx| {
-            let _send_guard = match self.guard_peer_send(peer) {
-                Ok(guard) => guard,
-                Err(error) => return Poll::Ready(Err(error)),
+        let target = SocketAddr::new(peer, 0);
+        poll_fn(|cx| loop {
+            // Wait for writable readiness outside `_send_guard`.
+            match self.socket.poll_send_ready(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Ready(Ok(())) => {}
+            }
+            let send_result = {
+                let _send_guard = match self.guard_peer_send(peer) {
+                    Ok(guard) => guard,
+                    Err(error) => return Poll::Ready(Err(error)),
+                };
+                crate::datagram::try_single_send_to(&self.socket, bytes, target)
             };
-            self.socket
-                .poll_send_to(cx, bytes, SocketAddr::new(peer, 0))
+            match send_result {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                result => return Poll::Ready(result),
+            }
         })
         .await
     }

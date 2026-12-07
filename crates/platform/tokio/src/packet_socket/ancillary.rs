@@ -52,7 +52,10 @@ pub(crate) fn send(
             "per-datagram interface selection is unavailable",
         ));
     }
-    socket.try_send_to(bytes, peer)
+    // Callers wrap `ancillary::send` in `socket.try_io(Interest::WRITABLE, ..)`;
+    // invoke one raw non-blocking OS send directly so Tokio readiness is never
+    // nested (critical on Android where `target_os != "linux"`).
+    crate::datagram::raw_single_send_to(socket, bytes, peer)
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]

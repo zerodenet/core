@@ -47,19 +47,22 @@ impl ControlledIcmpSocket {
         self.check_family(peer)?;
         let (egress, bound_protector, protected_at_bind) = self.protection_metadata();
         // Tokio's literal UDP connect uses this synchronous native operation;
-        // do not hold the native mutex over an await or borrowed Tokio future.
-        let local = self.with_live(|socket| {
-            let _send_guard = Self::guard_peer_send(
-                egress.as_ref(),
-                bound_protector.as_ref(),
-                protected_at_bind,
-                peer,
-            )?;
-            socket2::SockRef::from(socket).connect(&SocketAddr::new(peer, 0).into())?;
+        // hold `native` across OS `connect` and `connected_peer` update
+        // (respecting `native` -> `metadata` lock order) without holding any
+        // lock over an await.
+        self.with_live(|socket| {
+            {
+                let _send_guard = Self::guard_peer_send(
+                    egress.as_ref(),
+                    bound_protector.as_ref(),
+                    protected_at_bind,
+                    peer,
+                )?;
+                socket2::SockRef::from(socket).connect(&SocketAddr::new(peer, 0).into())?;
+            }
+            self.entry.metadata().connected_peer = Some(peer);
             socket.local_addr().map(|address| address.ip())
-        })?;
-        self.entry.metadata().connected_peer = Some(peer);
-        Ok(local)
+        })
     }
     fn protection_metadata(
         &self,
@@ -135,6 +138,14 @@ impl ControlledIcmpSocket {
             if std::future::Future::poll(cancelled.as_mut(), cx).is_ready() {
                 return Poll::Ready(Err(retired()));
             }
+            let native = self.entry.native();
+            if self.entry.cancel.is_cancelled() {
+                return Poll::Ready(Err(retired()));
+            }
+            let Native::Live(socket) = &*native else {
+                return Poll::Ready(Err(unavailable(&native)));
+            };
+            // Lock order: `native` -> `metadata`, matching `connect` / `close`.
             let (egress, bound_protector, protected_at_bind, connected_peer) = {
                 let metadata = self.entry.metadata();
                 (
@@ -144,19 +155,21 @@ impl ControlledIcmpSocket {
                     metadata.connected_peer,
                 )
             };
-            let native = self.entry.native();
-            if self.entry.cancel.is_cancelled() {
-                return Poll::Ready(Err(retired()));
-            }
-            match &*native {
-                Native::Live(socket) => {
-                    let peer = match connected_peer {
-                        Some(peer) => peer,
-                        None => match socket.peer_addr() {
-                            Ok(addr) => addr.ip(),
-                            Err(error) => return Poll::Ready(Err(error)),
-                        },
-                    };
+            let peer = match connected_peer {
+                Some(peer) => peer,
+                None => match socket.peer_addr() {
+                    Ok(addr) => addr.ip(),
+                    Err(error) => return Poll::Ready(Err(error)),
+                },
+            };
+            loop {
+                // Wait for writable readiness outside `_send_guard`.
+                match socket.poll_send_ready(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                    Poll::Ready(Ok(())) => {}
+                }
+                let send_result = {
                     let _send_guard = match Self::guard_peer_send(
                         egress.as_ref(),
                         bound_protector.as_ref(),
@@ -166,15 +179,26 @@ impl ControlledIcmpSocket {
                         Ok(guard) => guard,
                         Err(error) => return Poll::Ready(Err(error)),
                     };
-                    socket.poll_send(cx, bytes)
+                    crate::datagram::try_single_send(socket, bytes)
+                };
+                match send_result {
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std_io::ErrorKind::WouldBlock | std_io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        continue;
+                    }
+                    result => return Poll::Ready(result),
                 }
-                _ => Poll::Ready(Err(unavailable(&native))),
             }
         })
         .await
     }
     pub async fn send_to(&mut self, bytes: &[u8], peer: IpAddr) -> std_io::Result<usize> {
         self.check_family(peer)?;
+        let target = SocketAddr::new(peer, 0);
         let waiter = self.entry.wakes.write.waiter();
         let cancelled = self.entry.cancel.clone().cancelled_owned();
         tokio::pin!(cancelled);
@@ -185,13 +209,22 @@ impl ControlledIcmpSocket {
             if std::future::Future::poll(cancelled.as_mut(), cx).is_ready() {
                 return Poll::Ready(Err(retired()));
             }
-            let (egress, bound_protector, protected_at_bind) = self.protection_metadata();
             let native = self.entry.native();
             if self.entry.cancel.is_cancelled() {
                 return Poll::Ready(Err(retired()));
             }
-            match &*native {
-                Native::Live(socket) => {
+            let Native::Live(socket) = &*native else {
+                return Poll::Ready(Err(unavailable(&native)));
+            };
+            let (egress, bound_protector, protected_at_bind) = self.protection_metadata();
+            loop {
+                // Wait for writable readiness outside `_send_guard`.
+                match socket.poll_send_ready(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                    Poll::Ready(Ok(())) => {}
+                }
+                let send_result = {
                     let _send_guard = match Self::guard_peer_send(
                         egress.as_ref(),
                         bound_protector.as_ref(),
@@ -201,9 +234,19 @@ impl ControlledIcmpSocket {
                         Ok(guard) => guard,
                         Err(error) => return Poll::Ready(Err(error)),
                     };
-                    socket.poll_send_to(cx, bytes, SocketAddr::new(peer, 0))
+                    crate::datagram::try_single_send_to(socket, bytes, target)
+                };
+                match send_result {
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std_io::ErrorKind::WouldBlock | std_io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        continue;
+                    }
+                    result => return Poll::Ready(result),
                 }
-                _ => Poll::Ready(Err(unavailable(&native))),
             }
         })
         .await

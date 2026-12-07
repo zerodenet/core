@@ -276,14 +276,15 @@ impl OutboundDatagramSocketFactory {
         selection: &zero_platform_tokio::EgressSelection,
     ) -> io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
         let protection = selection.bound_fd_protection();
-        let socket = quinn::Runtime::wrap_udp_socket(
-            &quinn::TokioRuntime,
-            self.bind_std_with_selection(peer, selection)?,
-        )?;
+        let std_socket = self.bind_std_with_selection(peer, selection)?;
+        let inner =
+            zero_platform_tokio::controlled_datagram::metadata::GuardedMetadataUdpSocket::from_std(
+                std_socket,
+                Some(self.egress.clone()),
+                protection,
+            )?;
         let guarded: Arc<dyn quinn::AsyncUdpSocket> = Arc::new(GuardedAsyncUdpSocket {
-            inner: socket,
-            egress: self.egress.clone(),
-            protection,
+            inner: Arc::new(inner),
         });
         Ok(crate::observed_datagram::wrap(
             guarded,
@@ -303,21 +304,42 @@ impl OutboundDatagramSocketFactory {
 
 #[derive(Debug)]
 struct GuardedAsyncUdpSocket {
-    inner: Arc<dyn quinn::AsyncUdpSocket>,
-    egress: EgressInterfaceControl,
-    protection: zero_platform_tokio::BoundFdProtection,
+    inner: Arc<zero_platform_tokio::controlled_datagram::metadata::GuardedMetadataUdpSocket>,
+}
+
+#[derive(Debug)]
+struct GuardedUdpPoller(
+    zero_platform_tokio::controlled_datagram::metadata::GuardedMetadataWritePoller,
+);
+
+impl quinn::UdpPoller for GuardedUdpPoller {
+    fn poll_writable(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context,
+    ) -> std::task::Poll<io::Result<()>> {
+        self.get_mut().0.poll_writable(cx)
+    }
 }
 
 impl quinn::AsyncUdpSocket for GuardedAsyncUdpSocket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
-        self.inner.clone().create_io_poller()
+        Box::pin(GuardedUdpPoller(self.inner.create_write_poller()))
     }
 
     fn try_send(&self, transmit: &quinn::udp::Transmit) -> io::Result<()> {
-        let _send_guard = self
-            .egress
-            .guard_bound_fd_send_with_protection(transmit.destination, &self.protection)?;
-        self.inner.try_send(transmit)
+        use zero_platform_tokio::controlled_datagram::metadata::{DatagramEcn, MetadataTransmit};
+        let message = MetadataTransmit {
+            destination: transmit.destination,
+            contents: transmit.contents,
+            source_ip: transmit.src_ip,
+            ecn: transmit.ecn.map(|ecn| match ecn {
+                quinn::udp::EcnCodepoint::Ect0 => DatagramEcn::Ect0,
+                quinn::udp::EcnCodepoint::Ect1 => DatagramEcn::Ect1,
+                quinn::udp::EcnCodepoint::Ce => DatagramEcn::Ce,
+            }),
+            segment_size: transmit.segment_size,
+        };
+        self.inner.try_send(&message).map(|_| ())
     }
 
     fn poll_recv(
@@ -326,7 +348,40 @@ impl quinn::AsyncUdpSocket for GuardedAsyncUdpSocket {
         bufs: &mut [io::IoSliceMut<'_>],
         meta: &mut [quinn::udp::RecvMeta],
     ) -> std::task::Poll<io::Result<usize>> {
-        self.inner.poll_recv(cx, bufs, meta)
+        use zero_platform_tokio::controlled_datagram::metadata::{
+            DatagramEcn, MetadataReceive, BATCH_SIZE,
+        };
+        let count = bufs.len().min(meta.len()).min(BATCH_SIZE);
+        if count == 0 {
+            return std::task::Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Quinn metadata receive capacity is too small",
+            )));
+        }
+        let mut neutral = [MetadataReceive::default(); BATCH_SIZE];
+        match self
+            .inner
+            .poll_recv(cx, &mut bufs[..count], &mut neutral[..count])
+        {
+            std::task::Poll::Pending => std::task::Poll::Pending,
+            std::task::Poll::Ready(Err(error)) => std::task::Poll::Ready(Err(error)),
+            std::task::Poll::Ready(Ok(received)) => {
+                for (target, source) in meta.iter_mut().zip(neutral).take(received) {
+                    *target = quinn::udp::RecvMeta {
+                        addr: source.source,
+                        dst_ip: source.destination_ip,
+                        len: source.len,
+                        stride: source.stride,
+                        ecn: source.ecn.map(|ecn| match ecn {
+                            DatagramEcn::Ect0 => quinn::udp::EcnCodepoint::Ect0,
+                            DatagramEcn::Ect1 => quinn::udp::EcnCodepoint::Ect1,
+                            DatagramEcn::Ce => quinn::udp::EcnCodepoint::Ce,
+                        }),
+                    };
+                }
+                std::task::Poll::Ready(Ok(received))
+            }
+        }
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -334,14 +389,14 @@ impl quinn::AsyncUdpSocket for GuardedAsyncUdpSocket {
     }
 
     fn max_transmit_segments(&self) -> usize {
-        self.inner.max_transmit_segments()
+        self.inner.capabilities().transmit_segments
     }
 
     fn max_receive_segments(&self) -> usize {
-        self.inner.max_receive_segments()
+        self.inner.capabilities().receive_segments
     }
 
     fn may_fragment(&self) -> bool {
-        self.inner.may_fragment()
+        self.inner.capabilities().may_fragment
     }
 }

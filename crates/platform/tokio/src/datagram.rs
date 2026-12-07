@@ -18,6 +18,24 @@ impl crate::TokioDatagramSocket {
     ) -> crate::contract::datagram::BoxDatagramSession {
         fixed::session(self, association, peer, cancel)
     }
+    fn guard_send(&self, peer: SocketAddr) -> io::Result<Option<crate::BoundFdSendGuard<'_>>> {
+        if let Some(control) = &self.egress_control {
+            control
+                .guard_bound_fd_send(peer, self.bound_protector.as_ref())
+                .map(Some)
+        } else if cfg!(target_os = "android")
+            && !peer.ip().is_loopback()
+            && !self.is_protected_at_bind()
+        {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Android UDP socket FD requires SocketProtector for non-loopback send",
+            ))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Poll the actual UDP submission without adding a per-packet future/task.
     pub fn poll_send_to_addr(
         &self,
@@ -25,36 +43,39 @@ impl crate::TokioDatagramSocket {
         bytes: &[u8],
         peer: SocketAddr,
     ) -> Poll<io::Result<usize>> {
-        let result = {
-            let guarded = if let Some(control) = &self.egress_control {
-                control
-                    .guard_bound_fd_send(peer, self.bound_protector.as_ref())
-                    .map(Some)
-            } else if cfg!(target_os = "android")
-                && !peer.ip().is_loopback()
-                && !self.is_protected_at_bind()
-            {
-                Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "Android UDP socket FD requires SocketProtector for non-loopback send",
-                ))
-            } else {
-                Ok(None)
+        let result = loop {
+            // Wait for writable readiness outside `BoundFdSendGuard`.
+            match self.inner.poll_send_ready(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(error)) => break Err(error),
+                Poll::Ready(Ok(())) => {}
+            }
+            let send_result = {
+                let _send_guard = match self.guard_send(peer) {
+                    Ok(guard) => guard,
+                    Err(error) => break Err(error),
+                };
+                try_single_send_to(&self.inner, bytes, peer)
             };
-            match guarded {
-                Ok(_send_guard) => self.inner.poll_send_to(cx, bytes, peer),
-                Err(error) => Poll::Ready(Err(error)),
+            match send_result {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                result => break result,
             }
         };
-        if let Poll::Ready(result) = &result {
-            if let Some(observer) = &self.observer {
-                match result {
-                    Ok(size) => observer.sent_datagram(*size),
-                    Err(_) => observer.error(),
-                }
+        if let Some(observer) = &self.observer {
+            match &result {
+                Ok(size) => observer.sent_datagram(*size),
+                Err(_) => observer.error(),
             }
         }
-        result
+        Poll::Ready(result)
     }
 
     /// Consume the uniquely owned native socket and perform the OS close once.
@@ -119,6 +140,82 @@ impl crate::TokioDatagramSocket {
             }
         }
     }
+}
+
+/// Execute strictly one non-blocking OS `sendto` syscall without an internal
+/// `EINTR` retry loop or Tokio readiness wrapper. Callers MUST wrap this in
+/// a single `socket.try_io(Interest::WRITABLE, || ...)` so Tokio readiness is
+/// never nested and `BoundFdSendGuard` is dropped before any retry.
+#[cfg(unix)]
+pub(crate) fn raw_single_send_to(
+    socket: &tokio::net::UdpSocket,
+    bytes: &[u8],
+    peer: SocketAddr,
+) -> io::Result<usize> {
+    use std::os::fd::AsRawFd;
+    let address = socket2::SockAddr::from(peer);
+    let sent = unsafe {
+        libc::sendto(
+            socket.as_raw_fd(),
+            bytes.as_ptr().cast(),
+            bytes.len(),
+            0,
+            address.as_ptr().cast(),
+            address.len(),
+        )
+    };
+    if sent < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(sent as usize)
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn raw_single_send_to(
+    socket: &tokio::net::UdpSocket,
+    bytes: &[u8],
+    peer: SocketAddr,
+) -> io::Result<usize> {
+    socket2::SockRef::from(socket).send_to(bytes, &socket2::SockAddr::from(peer))
+}
+
+/// Execute strictly one non-blocking OS `send` syscall on a connected socket
+/// without an internal `EINTR` retry loop or Tokio readiness wrapper.
+#[cfg(unix)]
+pub(crate) fn raw_single_send(socket: &tokio::net::UdpSocket, bytes: &[u8]) -> io::Result<usize> {
+    use std::os::fd::AsRawFd;
+    let sent = unsafe { libc::send(socket.as_raw_fd(), bytes.as_ptr().cast(), bytes.len(), 0) };
+    if sent < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(sent as usize)
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn raw_single_send(socket: &tokio::net::UdpSocket, bytes: &[u8]) -> io::Result<usize> {
+    socket2::SockRef::from(socket).send(bytes)
+}
+
+/// Execute a single non-blocking `sendto` through one layer of Tokio `try_io`
+/// (no internal `WouldBlock` or `EINTR` retry loop).
+pub(crate) fn try_single_send_to(
+    socket: &tokio::net::UdpSocket,
+    bytes: &[u8],
+    peer: SocketAddr,
+) -> io::Result<usize> {
+    socket.try_io(tokio::io::Interest::WRITABLE, || {
+        raw_single_send_to(socket, bytes, peer)
+    })
+}
+
+/// Execute a single non-blocking `send` on a connected socket through one layer
+/// of Tokio `try_io` (no internal `WouldBlock` or `EINTR` retry loop).
+pub(crate) fn try_single_send(socket: &tokio::net::UdpSocket, bytes: &[u8]) -> io::Result<usize> {
+    socket.try_io(tokio::io::Interest::WRITABLE, || {
+        raw_single_send(socket, bytes)
+    })
 }
 
 /// Returns `true` for per-datagram OS network/route/ICMP errors commonly

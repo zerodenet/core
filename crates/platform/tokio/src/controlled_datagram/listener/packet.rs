@@ -98,39 +98,49 @@ fn poll_packet(
             Poll::Ready(Err(error)) => break Err(error),
             Poll::Ready(Ok(())) => {}
         }
-        // Hold the short synchronous protector-transition read lock across
-        // selection/protection verification and the single non-blocking
-        // `ancillary::send` syscall; release immediately on `WouldBlock` before
-        // returning to `poll_send_ready`.
-        let (selection, _send_guard) =
-            match control.guard_bound_fd_send_with_selection(peer, socket.bound_protector()) {
-                Ok(guarded) => guarded,
-                Err(error) => break Err(error),
-            };
-        // macOS PF authorizes Zero's effective UID. The strict-route mark
-        // identifies the published policy, and physical binding is supplied
-        // by the Darwin ancillary send on this same socket.
-        #[cfg(not(target_os = "linux"))]
-        if selection
-            .interface()
-            .is_some_and(|interface| interface.socket_mark().is_some())
-            && !(cfg!(target_os = "macos") && selection.tun_active())
-        {
-            // A retained firewall identity is not proof of a platform leak
-            // guard. This new backend has no such grant/receipt to verify.
-            break Err(std_io::Error::new(
-                std_io::ErrorKind::Unsupported,
-                "controlled packet sender has no platform leak-guard receipt for socket mark",
-            ));
-        }
-        if selection.generation() != control.generation() {
-            cx.waker().wake_by_ref();
-            return Poll::Pending;
-        }
-        match socket.inner.try_io(Interest::WRITABLE, || {
-            ancillary::send(&socket.inner, bytes, peer, selection.interface())
-        }) {
-            Err(error) if error.kind() == std_io::ErrorKind::WouldBlock => continue,
+        // Hold the short synchronous protector/topology read lock across
+        // selection, protection verification, and the single non-blocking
+        // `ancillary::send` syscall; release immediately on `WouldBlock` or
+        // `Interrupted` before returning to `poll_send_ready`.
+        let send_result = {
+            let (selection, _send_guard) =
+                match control.guard_bound_fd_send_with_selection(peer, socket.bound_protector()) {
+                    Ok(guarded) => guarded,
+                    Err(error) => break Err(error),
+                };
+            // macOS PF authorizes Zero's effective UID. The strict-route mark
+            // identifies the published policy, and physical binding is supplied
+            // by the Darwin ancillary send on this same socket.
+            #[cfg(not(target_os = "linux"))]
+            if selection
+                .interface()
+                .is_some_and(|interface| interface.socket_mark().is_some())
+                && !(cfg!(target_os = "macos") && selection.tun_active())
+            {
+                // A retained firewall identity is not proof of a platform leak
+                // guard. This new backend has no such grant/receipt to verify.
+                break Err(std_io::Error::new(
+                    std_io::ErrorKind::Unsupported,
+                    "controlled packet sender has no platform leak-guard receipt for socket mark",
+                ));
+            }
+            if selection.generation() != control.generation() {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            socket.inner.try_io(Interest::WRITABLE, || {
+                ancillary::send(&socket.inner, bytes, peer, selection.interface())
+            })
+        };
+        match send_result {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std_io::ErrorKind::WouldBlock | std_io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
             result => break result,
         }
     };

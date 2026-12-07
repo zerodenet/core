@@ -527,3 +527,367 @@ async fn b5_send_guards_never_deadlock_under_concurrent_protector_writer() {
     lctrl.close().unwrap();
     sock.close().unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn b5_round4_guarded_metadata_udp_socket_per_syscall_send_and_rotation() {
+    use crate::controlled_datagram::metadata::{
+        GuardedMetadataUdpSocket, MetadataReceive, MetadataSendErrorOrigin, MetadataTransmit,
+        BATCH_SIZE,
+    };
+    use std::io::IoSliceMut;
+    use std::sync::atomic::AtomicBool;
+
+    let egress = EgressInterfaceControl::default();
+    let p1 = CountingProtector::new();
+    let p2 = CountingProtector::new();
+    egress.set_socket_protector(Some(p1.clone())).unwrap();
+
+    let remote: SocketAddr = "1.1.1.1:443".parse().unwrap();
+    let selection = egress.select_for_peer(remote);
+    let protection = selection.bound_fd_protection();
+
+    let std_sock = crate::bind_std_datagram_socket_for_peer_with_protector(
+        remote,
+        selection.interface(),
+        Some(p1.as_ref()),
+    )
+    .expect("bind protected std UDP socket");
+    assert_eq!(p1.calls(), 1);
+    let guarded = Arc::new(
+        GuardedMetadataUdpSocket::from_std(std_sock, Some(egress.clone()), protection)
+            .expect("wrap GuardedMetadataUdpSocket"),
+    );
+
+    let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let sink_addr = sink.local_addr().unwrap();
+
+    let mut poller = guarded.create_write_poller();
+    std::future::poll_fn(|cx| poller.poll_writable(cx))
+        .await
+        .expect("GuardedMetadataUdpSocket becomes writable");
+
+    let outcome = guarded
+        .try_send(&MetadataTransmit {
+            destination: sink_addr,
+            contents: b"meta-round4",
+            source_ip: None,
+            ecn: None,
+            segment_size: None,
+        })
+        .expect("loopback send via GuardedMetadataUdpSocket succeeds");
+    assert_eq!(outcome.bytes, 11);
+
+    let mut rx_buf = [0u8; 32];
+    let (n, src) = sink.recv_from(&mut rx_buf).await.unwrap();
+    assert_eq!(&rx_buf[..n], b"meta-round4");
+
+    // Verify receive path on GuardedMetadataUdpSocket as well.
+    sink.send_to(b"reply-round4", src).await.unwrap();
+    let mut recv_storage = [0u8; 64];
+    let mut recv_meta = [MetadataReceive::default(); BATCH_SIZE];
+    let count = std::future::poll_fn(|cx| {
+        guarded.poll_recv(
+            cx,
+            &mut [IoSliceMut::new(&mut recv_storage)],
+            &mut recv_meta,
+        )
+    })
+    .await
+    .expect("GuardedMetadataUdpSocket poll_recv succeeds");
+    assert_eq!(count, 1);
+    assert_eq!(recv_meta[0].source, sink_addr);
+    assert_eq!(&recv_storage[..recv_meta[0].len], b"reply-round4");
+
+    // Stress concurrent protector rotation against loopback sends: zero deadlock.
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_writer = stop.clone();
+    let egress_writer = egress.clone();
+    let p1_w = p1.clone();
+    let p2_w = p2.clone();
+    let writer = std::thread::spawn(move || {
+        let mut toggle = false;
+        while !stop_writer.load(Ordering::Relaxed) {
+            let next: Arc<dyn SocketProtector> = if toggle { p1_w.clone() } else { p2_w.clone() };
+            egress_writer.set_socket_protector(Some(next)).unwrap();
+            toggle = !toggle;
+        }
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        for _ in 0..64 {
+            std::future::poll_fn(|cx| poller.poll_writable(cx))
+                .await
+                .unwrap();
+            let _ = guarded.try_send(&MetadataTransmit {
+                destination: sink_addr,
+                contents: b"hammer",
+                source_ip: None,
+                ecn: None,
+                segment_size: None,
+            });
+        }
+    })
+    .await
+    .expect("GuardedMetadataUdpSocket must never deadlock under concurrent protector writer");
+
+    stop.store(true, Ordering::Relaxed);
+    writer.join().unwrap();
+
+    // After rotating to p2, non-loopback send must fail closed locally.
+    egress.set_socket_protector(Some(p2)).unwrap();
+    let failure = guarded
+        .try_send_detailed(&MetadataTransmit {
+            destination: remote,
+            contents: b"stale",
+            source_ip: None,
+            ecn: None,
+            segment_size: None,
+        })
+        .expect_err("rotated protector must reject non-loopback GuardedMetadataUdpSocket send");
+    assert_eq!(failure.error.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(failure.origin, MetadataSendErrorOrigin::Local);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn b5_round4_icmp_connect_and_send_are_mutually_exclusive_across_peer_switch() {
+    use std::sync::atomic::AtomicBool;
+
+    let egress = EgressInterfaceControl::default();
+    let p1 = CountingProtector::new();
+    let p2 = CountingProtector::new();
+    egress.set_socket_protector(Some(p1.clone())).unwrap();
+    let h1 = SocketProtectorHandle::new(p1.clone());
+
+    let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let remote = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
+
+    let raw_udp = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
+    let icmp = Arc::new(crate::IcmpSocket::from_test_udp(
+        raw_udp,
+        Some(egress.clone()),
+        Some(h1),
+        true,
+    ));
+
+    // 1. Connect to loopback while p1 is active.
+    icmp.connect(loopback).await.expect("connect loopback");
+    assert_eq!(icmp.recorded_connected_peer(), Some(loopback));
+
+    // 2. Rotate protector to p2: switching connect to non-loopback must fail
+    //    closed and keep the previously connected loopback peer intact.
+    egress.set_socket_protector(Some(p2.clone())).unwrap();
+    let err = icmp
+        .connect(remote)
+        .await
+        .expect_err("connect to non-loopback must fail after protector rotation");
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(
+        icmp.recorded_connected_peer(),
+        Some(loopback),
+        "failed connect must not overwrite recorded connected_peer"
+    );
+
+    // 3. On a fresh 0.0.0.0-bound socket, connect to remote under p1, then
+    //    rotate to p2: send(&self) MUST observe the new remote peer and reject
+    //    with PermissionDenied (never pass as an earlier loopback peer).
+    egress.set_socket_protector(Some(p1.clone())).unwrap();
+    let h1_remote = SocketProtectorHandle::new(p1.clone());
+    let raw_udp_remote = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
+    let icmp_remote = crate::IcmpSocket::from_test_udp(
+        raw_udp_remote,
+        Some(egress.clone()),
+        Some(h1_remote),
+        true,
+    );
+    icmp_remote
+        .connect(remote)
+        .await
+        .expect("connect fresh 0.0.0.0 socket to non-loopback under matching protector");
+    assert_eq!(icmp_remote.recorded_connected_peer(), Some(remote));
+    egress.set_socket_protector(Some(p2.clone())).unwrap();
+    let err = icmp_remote
+        .send(b"must-be-blocked")
+        .await
+        .expect_err("send on remote-connected IcmpSocket must fail after rotation");
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+    // Also exercise a real OS IcmpSocket when the host kernel permits ICMP sockets.
+    egress.set_socket_protector(Some(p1.clone())).unwrap();
+    if let Ok(real_icmp) =
+        crate::IcmpSocket::bind_with_egress(IpAddr::V4(Ipv4Addr::UNSPECIFIED), None, Some(&egress))
+    {
+        if real_icmp.connect(remote).await.is_ok() {
+            assert_eq!(real_icmp.recorded_connected_peer(), Some(remote));
+            egress.set_socket_protector(Some(p2.clone())).unwrap();
+            let err = real_icmp
+                .send(b"must-be-blocked")
+                .await
+                .expect_err("send on real remote-connected IcmpSocket must fail after rotation");
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        }
+    }
+
+    // 4. Hammer concurrent connect(loopback <-> remote), send(&self), and
+    //    set_socket_protector: zero deadlocks and no stale peer bypass.
+    egress.set_socket_protector(Some(p1.clone())).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_rotator = stop.clone();
+    let egress_rotator = egress.clone();
+    let p1_r = p1.clone();
+    let p2_r = p2.clone();
+    let rotator = std::thread::spawn(move || {
+        let mut toggle = false;
+        while !stop_rotator.load(Ordering::Relaxed) {
+            let next: Arc<dyn SocketProtector> = if toggle { p1_r.clone() } else { p2_r.clone() };
+            egress_rotator.set_socket_protector(Some(next)).unwrap();
+            toggle = !toggle;
+        }
+    });
+
+    let icmp_conn = icmp.clone();
+    let stop_conn = stop.clone();
+    let connector = tokio::spawn(async move {
+        let mut use_remote = false;
+        while !stop_conn.load(Ordering::Relaxed) {
+            let peer = if use_remote { remote } else { loopback };
+            let _ = icmp_conn.connect(peer).await;
+            use_remote = !use_remote;
+            tokio::task::yield_now().await;
+        }
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        for _ in 0..80 {
+            let _ = icmp.send(b"ping").await;
+            let _ = icmp.send_to(b"ping", loopback).await;
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("concurrent IcmpSocket connect/send/protector rotation must not deadlock");
+
+    stop.store(true, Ordering::Relaxed);
+    connector.await.unwrap();
+    rotator.join().unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn b5_round4_topology_writes_serialize_against_bound_fd_send_guard_and_single_layer_raw_send()
+{
+    use crate::EgressInterface;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+    use tokio::io::Interest;
+
+    // 1. Holding BoundFdSendGuard MUST block every topology/generation writer
+    //    (`replace`, `replace_for`, `mark_unavailable_for`, `replace_tunnel_addresses`,
+    //    `invalidate_network`, `clear`) until the guard is dropped.
+    let egress = EgressInterfaceControl::default();
+    let iface = EgressInterface::new("eth0", 7).unwrap();
+    let loopback_peer = SocketAddr::from(([127, 0, 0, 1], 9));
+
+    let (selection, send_guard) = egress
+        .guard_bound_fd_send_with_selection(loopback_peer, None)
+        .expect("acquire bound-fd send guard");
+    let captured_gen = selection.generation();
+
+    let writer_finished = Arc::new(AtomicBool::new(false));
+    let writer_finished_bg = writer_finished.clone();
+    let egress_bg = egress.clone();
+    let iface_bg = iface.clone();
+    let writer = std::thread::spawn(move || {
+        egress_bg.replace_for(false, Some(iface_bg));
+        egress_bg.mark_unavailable_for(false, "link_down");
+        egress_bg.replace_tunnel_addresses([IpAddr::V4(Ipv4Addr::new(10, 66, 0, 1))]);
+        egress_bg.invalidate_network();
+        egress_bg.clear();
+        writer_finished_bg.store(true, Ordering::SeqCst);
+    });
+
+    // Give the writer thread time to hit `send.write()`. While `send_guard` is
+    // held, the generation MUST remain unchanged and the writer MUST stay blocked.
+    std::thread::sleep(Duration::from_millis(40));
+    assert!(
+        !writer_finished.load(Ordering::SeqCst),
+        "topology writer must block while BoundFdSendGuard is held"
+    );
+    assert_eq!(
+        egress.generation(),
+        captured_gen,
+        "egress generation must not advance while BoundFdSendGuard is held"
+    );
+
+    drop(send_guard);
+    writer.join().unwrap();
+    assert!(writer_finished.load(Ordering::SeqCst));
+    assert!(egress.generation() > captured_gen);
+
+    // 2. Concurrent `send_packet` + topology mutations must never deadlock.
+    let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let sink_addr = sink.local_addr().unwrap();
+    let mut owner = ControlledDatagramOwner::new(NonZeroUsize::new(2).unwrap());
+    let (rx, tx, mut ctrl) = owner
+        .bind_listener_with_egress(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            NonZeroUsize::new(4).unwrap(),
+            Some(&egress),
+        )
+        .unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_topo = stop.clone();
+    let egress_topo = egress.clone();
+    let topo_thread = std::thread::spawn(move || {
+        let mut toggle = false;
+        while !stop_topo.load(Ordering::Relaxed) {
+            if toggle {
+                egress_topo.replace_for(false, Some(iface.clone()));
+            } else {
+                egress_topo.mark_unavailable_for(false, "flap");
+            }
+            egress_topo.clear();
+            toggle = !toggle;
+        }
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for _ in 0..80 {
+            tx.send_packet(b"topo-ok", sink_addr, &egress)
+                .await
+                .unwrap();
+        }
+    })
+    .await
+    .expect("send_packet must never deadlock under concurrent topology writes");
+
+    stop.store(true, Ordering::Relaxed);
+    topo_thread.join().unwrap();
+    drop(rx);
+    drop(tx);
+    ctrl.close().unwrap();
+
+    // 3. Single-layer Tokio readiness check: raw_single_send_to inside one
+    //    `try_io(Interest::WRITABLE, ...)` handles both non-empty and empty UDP
+    //    datagrams without nesting Tokio readiness.
+    let single_sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let single_sink_addr = single_sink.local_addr().unwrap();
+    let sender = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    for payload in [b"single-layer".as_slice(), b"".as_slice()] {
+        sender.writable().await.unwrap();
+        let sent = sender
+            .try_io(Interest::WRITABLE, || {
+                crate::datagram::raw_single_send_to(&sender, payload, single_sink_addr)
+            })
+            .expect("single-layer try_io + raw_single_send_to succeeds");
+        assert_eq!(sent, payload.len());
+        let mut buf = [0u8; 32];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(1), single_sink.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], payload);
+    }
+}

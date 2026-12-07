@@ -280,4 +280,30 @@ async fn open_socket_guards_quinn_try_send_against_protector_rotation() {
             src_ip: None,
         })
         .expect("loopback try_send still succeeds after rotation");
+
+    // Verify receive roundtrip over the per-syscall guarded metadata socket as well.
+    let mut rx_buf = [0u8; 32];
+    let (n, from) = loopback_sink.recv_from(&mut rx_buf).await.unwrap();
+    assert_eq!(&rx_buf[..n], b"loop-ok");
+    let (n2, _) = loopback_sink.recv_from(&mut rx_buf).await.unwrap();
+    assert_eq!(&rx_buf[..n2], b"loop-after");
+    loopback_sink.send_to(b"pong", from).await.unwrap();
+    let mut recv_buf = [0u8; 32];
+    let mut meta = [quinn::udp::RecvMeta::default()];
+    let received = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        std::future::poll_fn(|cx| {
+            socket.poll_recv(
+                cx,
+                &mut [std::io::IoSliceMut::new(&mut recv_buf)],
+                &mut meta,
+            )
+        }),
+    )
+    .await
+    .expect("Quinn guarded socket poll_recv completes")
+    .expect("Quinn guarded socket poll_recv succeeds");
+    assert_eq!(received, 1);
+    assert_eq!(meta[0].addr, loopback_peer);
+    assert_eq!(&recv_buf[..meta[0].len], b"pong");
 }

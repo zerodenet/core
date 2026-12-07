@@ -257,24 +257,12 @@ impl ControlledDatagramListenerTx {
                     if let Err(error) = shared.check(*retired) {
                         return std::task::Poll::Ready(Err(error));
                     }
-                    let _send_guard = if let Some(control) = &shared.egress {
-                        match control.guard_bound_fd_send(peer, shared.socket.bound_protector()) {
-                            Ok(guard) => Some(guard),
-                            Err(error) => return std::task::Poll::Ready(Err(error)),
-                        }
-                    } else if cfg!(target_os = "android")
-                        && !peer.ip().is_loopback()
-                        && !shared.socket.is_protected_at_bind()
-                    {
-                        return std::task::Poll::Ready(Err(std_io::Error::new(
-                            std_io::ErrorKind::PermissionDenied,
-                            "Android UDP listener FD requires SocketProtector for non-loopback send",
-                        )));
-                    } else {
-                        None
-                    };
-                    let (result, observer) = shared.socket.poll_send_unobserved(&prepared, bytes, peer);
-                    drop(_send_guard);
+                    let (result, observer) = shared.socket.poll_send_guarded(
+                        &prepared,
+                        bytes,
+                        peer,
+                        shared.egress.as_ref(),
+                    );
                     drop(retired);
                     super::observation::send(observer, &result);
                     prepared.pending(result.is_pending());

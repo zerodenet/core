@@ -92,7 +92,14 @@ impl PacketSocketSender {
                 super::ancillary::send(socket, bytes, peer, selection.interface())
             });
             match result {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
                 Err(error) => {
                     self.selections.remove(&peer);
                     return Err(error);

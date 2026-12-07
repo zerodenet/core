@@ -255,8 +255,9 @@ pub struct EgressInterfaceControl(Arc<RwLock<EgressInterfaces>>, Arc<EgressTrans
 #[derive(Debug, Default)]
 struct EgressTransitionGates {
     /// Short-lived synchronous gate serializing non-blocking bound-FD send
-    /// syscalls (read lock) against `set_socket_protector` transitions (write
-    /// lock). NEVER held across `.await` or blocking operations.
+    /// syscalls (read lock) against `set_socket_protector` and topology /
+    /// generation transitions (write lock). NEVER held across `.await` or
+    /// blocking operations.
     send: RwLock<()>,
     /// Admission gate for blocking OS DNS (`getaddrinfo` / `to_socket_addrs`).
     /// Blocking lookups hold a read lock; `set_socket_protector(Some(_))`
@@ -440,11 +441,22 @@ impl EgressInterfaceControl {
             .subscribe()
     }
 
+    /// Serialize topology/generation mutations against non-blocking bound-FD
+    /// sends under the strict lock order `self.1.send` -> `self.0`.
+    fn write_topology<R>(&self, update: impl FnOnce(&mut EgressInterfaces) -> R) -> R {
+        let _send_write = self
+            .1
+            .send
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut interfaces = self.0.write().expect("egress interface lock poisoned");
+        update(&mut interfaces)
+    }
+
     /// Invalidate network-dependent caches after route repair or an explicit
     /// recovery request, even when the interface identity is unchanged.
     pub fn invalidate_network(&self) {
-        let mut interfaces = self.0.write().expect("egress interface lock poisoned");
-        bump_generation(&mut interfaces);
+        self.write_topology(bump_generation);
     }
 
     /// Install, replace, or clear the platform outbound socket protector hook
@@ -460,13 +472,7 @@ impl EgressInterfaceControl {
     ) -> io::Result<()> {
         let handle = protector.map(crate::socket_protector::SocketProtectorHandle::new);
         let installed = handle.is_some();
-        {
-            let _send_write = self
-                .1
-                .send
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut interfaces = self.0.write().expect("egress interface lock poisoned");
+        self.write_topology(|interfaces| {
             if handle.is_none() && interfaces.protector_pins > 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -475,9 +481,10 @@ impl EgressInterfaceControl {
             }
             if interfaces.socket_protector != handle {
                 interfaces.socket_protector = handle;
-                bump_generation(&mut interfaces);
+                bump_generation(interfaces);
             }
-        }
+            Ok(())
+        })?;
         // Strictly after releasing `interfaces` and `send`, drain any in-flight
         // blocking OS DNS lookups so none can overlap with protected mode.
         if crate::socket_protector::SOCKET_PROTECTOR_EFFECTIVE && installed {
@@ -659,12 +666,13 @@ impl EgressInterfaceControl {
     /// Advance the topology generation at most once for `expected_generation`
     /// when a bound socket observes same-generation source/interface drift.
     pub fn invalidate_generation(&self, expected_generation: u64) -> bool {
-        let mut interfaces = self.0.write().expect("egress interface lock poisoned");
-        if interfaces.generation != expected_generation {
-            return false;
-        }
-        bump_generation(&mut interfaces);
-        true
+        self.write_topology(|interfaces| {
+            if interfaces.generation != expected_generation {
+                return false;
+            }
+            bump_generation(interfaces);
+            true
+        })
     }
 
     pub fn current(&self) -> Option<EgressInterface> {
@@ -713,23 +721,24 @@ impl EgressInterfaceControl {
     }
 
     pub fn restore_for(&self, ipv6: bool, snapshot: EgressFamilySnapshot) {
-        let mut interfaces = self.0.write().expect("egress interface lock poisoned");
-        let topology_changed = if ipv6 {
-            let changed = interfaces.ipv6 != snapshot.interface
-                || interfaces.ipv6_unavailable_reason != snapshot.unavailable_reason;
-            interfaces.ipv6 = snapshot.interface;
-            interfaces.ipv6_unavailable_reason = snapshot.unavailable_reason;
-            changed
-        } else {
-            let changed = interfaces.ipv4 != snapshot.interface
-                || interfaces.ipv4_unavailable_reason != snapshot.unavailable_reason;
-            interfaces.ipv4 = snapshot.interface;
-            interfaces.ipv4_unavailable_reason = snapshot.unavailable_reason;
-            changed
-        };
-        if topology_changed {
-            bump_generation(&mut interfaces);
-        }
+        self.write_topology(|interfaces| {
+            let topology_changed = if ipv6 {
+                let changed = interfaces.ipv6 != snapshot.interface
+                    || interfaces.ipv6_unavailable_reason != snapshot.unavailable_reason;
+                interfaces.ipv6 = snapshot.interface;
+                interfaces.ipv6_unavailable_reason = snapshot.unavailable_reason;
+                changed
+            } else {
+                let changed = interfaces.ipv4 != snapshot.interface
+                    || interfaces.ipv4_unavailable_reason != snapshot.unavailable_reason;
+                interfaces.ipv4 = snapshot.interface;
+                interfaces.ipv4_unavailable_reason = snapshot.unavailable_reason;
+                changed
+            };
+            if topology_changed {
+                bump_generation(interfaces);
+            }
+        });
     }
 
     /// Whether the owning platform has published an authoritative state for
@@ -846,87 +855,92 @@ impl EgressInterfaceControl {
         let mut addresses: Vec<_> = addresses.into_iter().collect();
         addresses.sort_unstable();
         addresses.dedup();
-        let mut interfaces = self.0.write().expect("egress interface lock poisoned");
-        if interfaces.tunnel_addresses != addresses {
-            interfaces.tunnel_addresses = addresses;
-            bump_generation(&mut interfaces);
-        }
+        self.write_topology(|interfaces| {
+            if interfaces.tunnel_addresses != addresses {
+                interfaces.tunnel_addresses = addresses;
+                bump_generation(interfaces);
+            }
+        });
     }
 
     pub fn replace(&self, interface: Option<EgressInterface>) -> Option<EgressInterface> {
-        let mut interfaces = self.0.write().expect("egress interface lock poisoned");
-        let previous = interfaces.ipv4.clone().or_else(|| interfaces.ipv6.clone());
-        let topology_changed = interfaces.ipv4 != interface
-            || interfaces.ipv6 != interface
-            || interfaces.ipv4_unavailable_reason.is_some()
-            || interfaces.ipv6_unavailable_reason.is_some();
-        interfaces.ipv4 = interface.clone();
-        interfaces.ipv6 = interface;
-        interfaces.ipv4_unavailable_reason = None;
-        interfaces.ipv6_unavailable_reason = None;
-        if topology_changed {
-            bump_generation(&mut interfaces);
-        }
-        previous
+        self.write_topology(|interfaces| {
+            let previous = interfaces.ipv4.clone().or_else(|| interfaces.ipv6.clone());
+            let topology_changed = interfaces.ipv4 != interface
+                || interfaces.ipv6 != interface
+                || interfaces.ipv4_unavailable_reason.is_some()
+                || interfaces.ipv6_unavailable_reason.is_some();
+            interfaces.ipv4 = interface.clone();
+            interfaces.ipv6 = interface;
+            interfaces.ipv4_unavailable_reason = None;
+            interfaces.ipv6_unavailable_reason = None;
+            if topology_changed {
+                bump_generation(interfaces);
+            }
+            previous
+        })
     }
 
     pub fn replace_for(&self, ipv6: bool, interface: Option<EgressInterface>) {
-        let mut interfaces = self.0.write().expect("egress interface lock poisoned");
-        let topology_changed = if ipv6 {
-            let changed =
-                interfaces.ipv6 != interface || interfaces.ipv6_unavailable_reason.is_some();
-            interfaces.ipv6 = interface;
-            interfaces.ipv6_unavailable_reason = None;
-            changed
-        } else {
-            let changed =
-                interfaces.ipv4 != interface || interfaces.ipv4_unavailable_reason.is_some();
-            interfaces.ipv4 = interface;
-            interfaces.ipv4_unavailable_reason = None;
-            changed
-        };
-        if topology_changed {
-            bump_generation(&mut interfaces);
-        }
+        self.write_topology(|interfaces| {
+            let topology_changed = if ipv6 {
+                let changed =
+                    interfaces.ipv6 != interface || interfaces.ipv6_unavailable_reason.is_some();
+                interfaces.ipv6 = interface;
+                interfaces.ipv6_unavailable_reason = None;
+                changed
+            } else {
+                let changed =
+                    interfaces.ipv4 != interface || interfaces.ipv4_unavailable_reason.is_some();
+                interfaces.ipv4 = interface;
+                interfaces.ipv4_unavailable_reason = None;
+                changed
+            };
+            if topology_changed {
+                bump_generation(interfaces);
+            }
+        });
     }
 
     pub fn mark_unavailable_for(&self, ipv6: bool, reason: impl Into<String>) {
         let reason = reason.into();
-        let mut interfaces = self.0.write().expect("egress interface lock poisoned");
-        let topology_changed = if ipv6 {
-            let changed = interfaces.ipv6.is_some()
-                || interfaces.ipv6_unavailable_reason.as_deref() != Some(reason.as_str());
-            interfaces.ipv6 = None;
-            interfaces.ipv6_unavailable_reason = Some(reason);
-            changed
-        } else {
-            let changed = interfaces.ipv4.is_some()
-                || interfaces.ipv4_unavailable_reason.as_deref() != Some(reason.as_str());
-            interfaces.ipv4 = None;
-            interfaces.ipv4_unavailable_reason = Some(reason);
-            changed
-        };
-        if topology_changed {
-            bump_generation(&mut interfaces);
-        }
+        self.write_topology(|interfaces| {
+            let topology_changed = if ipv6 {
+                let changed = interfaces.ipv6.is_some()
+                    || interfaces.ipv6_unavailable_reason.as_deref() != Some(reason.as_str());
+                interfaces.ipv6 = None;
+                interfaces.ipv6_unavailable_reason = Some(reason);
+                changed
+            } else {
+                let changed = interfaces.ipv4.is_some()
+                    || interfaces.ipv4_unavailable_reason.as_deref() != Some(reason.as_str());
+                interfaces.ipv4 = None;
+                interfaces.ipv4_unavailable_reason = Some(reason);
+                changed
+            };
+            if topology_changed {
+                bump_generation(interfaces);
+            }
+        });
     }
 
     pub fn clear(&self) {
-        let mut interfaces = self.0.write().expect("egress interface lock poisoned");
-        let topology_changed = interfaces.ipv4.is_some()
-            || interfaces.ipv6.is_some()
-            || interfaces.ipv4_unavailable_reason.is_some()
-            || interfaces.ipv6_unavailable_reason.is_some()
-            || !interfaces.tunnel_addresses.is_empty();
-        interfaces.ipv4 = None;
-        interfaces.ipv6 = None;
-        interfaces.ipv4_unavailable_reason = None;
-        interfaces.ipv6_unavailable_reason = None;
-        interfaces.tunnel_addresses.clear();
-        interfaces.ipv6_to_ipv4_fallbacks = 0;
-        if topology_changed {
-            bump_generation(&mut interfaces);
-        }
+        self.write_topology(|interfaces| {
+            let topology_changed = interfaces.ipv4.is_some()
+                || interfaces.ipv6.is_some()
+                || interfaces.ipv4_unavailable_reason.is_some()
+                || interfaces.ipv6_unavailable_reason.is_some()
+                || !interfaces.tunnel_addresses.is_empty();
+            interfaces.ipv4 = None;
+            interfaces.ipv6 = None;
+            interfaces.ipv4_unavailable_reason = None;
+            interfaces.ipv6_unavailable_reason = None;
+            interfaces.tunnel_addresses.clear();
+            interfaces.ipv6_to_ipv4_fallbacks = 0;
+            if topology_changed {
+                bump_generation(interfaces);
+            }
+        });
     }
 }
 

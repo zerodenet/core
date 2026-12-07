@@ -8,6 +8,7 @@ pub use native_close::MetadataNativeClose;
 mod poller;
 mod probes;
 pub mod source_totals;
+mod standalone;
 mod sys;
 #[cfg(test)]
 mod tests;
@@ -16,6 +17,7 @@ pub mod users;
 mod views;
 use super::*;
 pub use poller::DatagramWritePoller;
+pub use standalone::{GuardedMetadataUdpSocket, GuardedMetadataWritePoller, BATCH_SIZE};
 use std::{net::SocketAddr, task::Poll};
 pub use types::*;
 pub use views::{

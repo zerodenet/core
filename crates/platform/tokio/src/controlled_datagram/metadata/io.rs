@@ -109,7 +109,10 @@ fn send_native(
     (result, socket.observer.clone())
 }
 
-fn validate(transmit: &MetadataTransmit<'_>, caps: MetadataCapabilities) -> std_io::Result<()> {
+pub(super) fn validate(
+    transmit: &MetadataTransmit<'_>,
+    caps: MetadataCapabilities,
+) -> std_io::Result<()> {
     if let Some(size) = transmit.segment_size {
         if size == 0 || size > u16::MAX as usize {
             return Err(std_io::Error::new(

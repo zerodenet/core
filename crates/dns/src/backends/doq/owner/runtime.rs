@@ -42,19 +42,21 @@ impl Runtime for OwnedRuntime {
         }
     }
     fn wrap_udp_socket(&self, socket: std::net::UdpSocket) -> io::Result<Arc<dyn AsyncUdpSocket>> {
+        let inner =
+            zero_platform_tokio::controlled_datagram::metadata::GuardedMetadataUdpSocket::from_std(
+                socket,
+                self.egress.clone(),
+                self.protection.clone(),
+            )?;
         Ok(Arc::new(RecordedSocket {
-            inner: quinn::TokioRuntime.wrap_udp_socket(socket)?,
+            inner: Arc::new(inner),
             status: self.status.clone(),
-            egress: self.egress.clone(),
-            protection: self.protection.clone(),
         }))
     }
 }
 struct RecordedSocket {
-    inner: Arc<dyn AsyncUdpSocket>,
+    inner: Arc<zero_platform_tokio::controlled_datagram::metadata::GuardedMetadataUdpSocket>,
     status: Arc<Status>,
-    egress: Option<zero_platform_tokio::EgressInterfaceControl>,
-    protection: zero_platform_tokio::BoundFdProtection,
 }
 impl std::fmt::Debug for RecordedSocket {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -64,28 +66,27 @@ impl std::fmt::Debug for RecordedSocket {
 impl AsyncUdpSocket for RecordedSocket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
         Box::pin(RecordedPoller {
-            inner: self.inner.clone().create_io_poller(),
+            inner: self.inner.create_write_poller(),
             status: self.status.clone(),
         })
     }
     fn try_send(&self, transmit: &quinn::udp::Transmit) -> io::Result<()> {
-        let send_result = {
-            let _send_guard = if let Some(egress) = &self.egress {
-                match egress
-                    .guard_bound_fd_send_with_protection(transmit.destination, &self.protection)
-                {
-                    Ok(guard) => Some(guard),
-                    Err(source) => return Err(self.status.io_error(source)),
-                }
-            } else {
-                if let Err(source) = self.protection.verify_unmanaged_send(transmit.destination) {
-                    return Err(self.status.io_error(source));
-                }
-                None
-            };
-            self.inner.try_send(transmit)
+        use zero_platform_tokio::controlled_datagram::metadata::{DatagramEcn, MetadataTransmit};
+        let message = MetadataTransmit {
+            destination: transmit.destination,
+            contents: transmit.contents,
+            source_ip: transmit.src_ip,
+            ecn: transmit.ecn.map(|ecn| match ecn {
+                quinn::udp::EcnCodepoint::Ect0 => DatagramEcn::Ect0,
+                quinn::udp::EcnCodepoint::Ect1 => DatagramEcn::Ect1,
+                quinn::udp::EcnCodepoint::Ce => DatagramEcn::Ce,
+            }),
+            segment_size: transmit.segment_size,
         };
-        send_result.map_err(|source| self.status.io_error(source))
+        self.inner
+            .try_send(&message)
+            .map(|_| ())
+            .map_err(|source| self.status.io_error(source))
     }
     fn poll_recv(
         &self,
@@ -93,25 +94,56 @@ impl AsyncUdpSocket for RecordedSocket {
         bufs: &mut [std::io::IoSliceMut<'_>],
         meta: &mut [quinn::udp::RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        self.inner
-            .poll_recv(cx, bufs, meta)
-            .map(|result| result.map_err(|source| self.status.io_error(source)))
+        use zero_platform_tokio::controlled_datagram::metadata::{
+            DatagramEcn, MetadataReceive, BATCH_SIZE,
+        };
+        let count = bufs.len().min(meta.len()).min(BATCH_SIZE);
+        if count == 0 {
+            return Poll::Ready(Err(self.status.io_error(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "DoQ metadata receive capacity is too small",
+            ))));
+        }
+        let mut neutral = [MetadataReceive::default(); BATCH_SIZE];
+        match self
+            .inner
+            .poll_recv(cx, &mut bufs[..count], &mut neutral[..count])
+        {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(source)) => Poll::Ready(Err(self.status.io_error(source))),
+            Poll::Ready(Ok(received)) => {
+                for (target, source) in meta.iter_mut().zip(neutral).take(received) {
+                    *target = quinn::udp::RecvMeta {
+                        addr: source.source,
+                        dst_ip: source.destination_ip,
+                        len: source.len,
+                        stride: source.stride,
+                        ecn: source.ecn.map(|ecn| match ecn {
+                            DatagramEcn::Ect0 => quinn::udp::EcnCodepoint::Ect0,
+                            DatagramEcn::Ect1 => quinn::udp::EcnCodepoint::Ect1,
+                            DatagramEcn::Ce => quinn::udp::EcnCodepoint::Ce,
+                        }),
+                    };
+                }
+                Poll::Ready(Ok(received))
+            }
+        }
     }
     fn local_addr(&self) -> io::Result<std::net::SocketAddr> {
         self.inner.local_addr()
     }
     fn max_transmit_segments(&self) -> usize {
-        self.inner.max_transmit_segments()
+        self.inner.capabilities().transmit_segments
     }
     fn max_receive_segments(&self) -> usize {
-        self.inner.max_receive_segments()
+        self.inner.capabilities().receive_segments
     }
     fn may_fragment(&self) -> bool {
-        self.inner.may_fragment()
+        self.inner.capabilities().may_fragment
     }
 }
 struct RecordedPoller {
-    inner: Pin<Box<dyn UdpPoller>>,
+    inner: zero_platform_tokio::controlled_datagram::metadata::GuardedMetadataWritePoller,
     status: Arc<Status>,
 }
 impl std::fmt::Debug for RecordedPoller {
@@ -120,11 +152,10 @@ impl std::fmt::Debug for RecordedPoller {
     }
 }
 impl UdpPoller for RecordedPoller {
-    fn poll_writable(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
-        let status = self.status.clone();
-        self.inner
-            .as_mut()
+    fn poll_writable(self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        this.inner
             .poll_writable(cx)
-            .map(|result| result.map_err(|source| status.io_error(source)))
+            .map(|result| result.map_err(|source| this.status.io_error(source)))
     }
 }

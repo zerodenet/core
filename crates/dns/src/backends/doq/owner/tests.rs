@@ -129,3 +129,70 @@ async fn doq_recorded_socket_try_send_rejects_rotated_protector_and_records_stat
         io::ErrorKind::PermissionDenied
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn doq_recorded_socket_roundtrips_via_per_syscall_guarded_metadata_socket() {
+    use std::io::IoSliceMut;
+    use std::net::SocketAddr;
+    use zero_platform_tokio::{EgressInterfaceControl, RawSocketDescriptor, SocketProtector};
+
+    struct NoopProtector;
+    impl SocketProtector for NoopProtector {
+        fn protect_fd(&self, _fd: RawSocketDescriptor) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let egress = EgressInterfaceControl::default();
+    let p1: Arc<dyn SocketProtector> = Arc::new(NoopProtector);
+    egress.set_socket_protector(Some(p1)).unwrap();
+
+    let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let sink_addr = sink.local_addr().unwrap();
+    let selection = egress.select_for_peer(sink_addr);
+    let protection = selection.bound_fd_protection();
+
+    let owner = EndpointOwner::new();
+    let runtime = runtime::OwnedRuntime {
+        owner: Arc::downgrade(&owner),
+        status: owner.status.clone(),
+        egress: Some(egress),
+        protection,
+    };
+    let std_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    std_sock.set_nonblocking(true).unwrap();
+    let quinn_sock = runtime.wrap_udp_socket(std_sock).unwrap();
+
+    let mut poller = quinn_sock.clone().create_io_poller();
+    std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx))
+        .await
+        .expect("DoQ RecordedSocket becomes writable");
+
+    quinn_sock
+        .try_send(&quinn::udp::Transmit {
+            destination: sink_addr,
+            contents: b"doq-ping",
+            ecn: None,
+            segment_size: None,
+            src_ip: None,
+        })
+        .expect("DoQ RecordedSocket loopback send succeeds");
+
+    let mut buf = [0u8; 32];
+    let (n, src) = sink.recv_from(&mut buf).await.unwrap();
+    assert_eq!(&buf[..n], b"doq-ping");
+
+    sink.send_to(b"doq-pong", src).await.unwrap();
+    let mut rx_buf = [0u8; 32];
+    let mut meta = [quinn::udp::RecvMeta::default()];
+    let count = std::future::poll_fn(|cx| {
+        quinn_sock.poll_recv(cx, &mut [IoSliceMut::new(&mut rx_buf)], &mut meta)
+    })
+    .await
+    .expect("DoQ RecordedSocket poll_recv succeeds");
+    assert_eq!(count, 1);
+    assert_eq!(meta[0].addr, sink_addr);
+    assert_eq!(&rx_buf[..meta[0].len], b"doq-pong");
+    assert!(owner.status.check().is_ok());
+}
