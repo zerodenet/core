@@ -83,7 +83,7 @@ exclude = ["vendor/quinn", "vendor/quinn-proto", "vendor/h2"]
 resolver = "2"
 
 [workspace.package]
-version = "0.0.3-dev.202612070113"
+version = "0.0.3-dev.202612070711"
 edition = "2021"
 authors = ["zerodenet <https://zerodenet.org>"]
 license = "MPL-2.0"
