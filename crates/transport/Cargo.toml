@@ -15,7 +15,7 @@ http_client = ["dep:tower-service", "dep:hyper", "dep:hyper-util", "dep:hyper-ru
 grpc = []
 h2 = []
 http_upgrade = []
-split_http = ["h2", "ws", "http_server", "dep:h3"]
+split_http = ["h2", "ws", "http_server", "dep:h3", "dep:httparse"]
 mkcp = []
 hysteria = ["quic", "http_server", "dep:h3"]
 quic = ["tls"]
@@ -32,6 +32,7 @@ data-encoding = "2"
 url = "2"
 percent-encoding = "2"
 httpdate = "1"
+httparse = { version = "1", optional = true }
 tower-service = { version = "0.3", optional = true }
 async-trait = "0.1"
 http-body-util = { version = "0.1", optional = true }
