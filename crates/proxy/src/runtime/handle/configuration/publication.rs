@@ -11,13 +11,16 @@ impl ProxyHandle {
         if self.proxy.host.apply().is_closing() {
             return Err("proxy stopped before configuration commit".to_owned());
         }
-        let token = self.retire_prepared_dns(timeout).await?;
+        let deadline = tokio::time::Instant::now() + timeout;
+        let token = self
+            .retire_prepared_dns(deadline.saturating_duration_since(tokio::time::Instant::now()))
+            .await?;
         let revoked_directions =
             snapshot.revoked_endpoint_directions(&self.proxy.engine.runtime_snapshot());
         let component_config = snapshot.resource_config().clone();
         self.proxy
             .protocols
-            .scan_components(&component_config, tokio::time::Instant::now() + timeout)
+            .scan_components(&component_config, deadline)
             .await
             .map_err(|error| error.to_string())?;
         let control = self
@@ -47,6 +50,8 @@ impl ProxyHandle {
             .engine
             .configuration_source()
             .defer_persistence_notifications();
+        let mut revoked_flows = Vec::new();
+        let mut revoked_packet_routes = Vec::new();
         let committed = self.proxy.host.apply().commit(|| {
             let components = self
                 .proxy
@@ -59,11 +64,7 @@ impl ProxyHandle {
                     .configuration_source()
                     .persist_ready_with_budget(
                         snapshot.config(),
-                        &format!(
-                            "{}:{}",
-                            self.proxy.engine.core_instance_id(),
-                            self.proxy.engine.config_revision()
-                        ),
+                        &format!("{}:apply", self.proxy.engine.core_instance_id()),
                         &self.proxy.host.control_budget(),
                         control.as_ref(),
                         self.proxy
@@ -94,10 +95,17 @@ impl ProxyHandle {
             self.proxy
                 .inbound_owners
                 .finish_recovery_transition(&component_config);
-            for (binding, directions) in revoked_directions {
-                self.proxy
-                    .engine
-                    .cancel_endpoint_flows(&binding, directions);
+            for (binding, directions) in &revoked_directions {
+                revoked_flows.extend(
+                    self.proxy
+                        .engine
+                        .cancel_endpoint_flows(binding, *directions),
+                );
+                revoked_packet_routes.extend(
+                    self.proxy
+                        .engine
+                        .begin_close_endpoint_packet_routes(binding, *directions),
+                );
             }
             Ok(())
         });
@@ -134,6 +142,15 @@ impl ProxyHandle {
             .map_err(|error| format!("configuration committed; System TUN completion remains owned: {error}; query current state"))?;
         self.proxy.publish_endpoint_facts(&snapshot);
         self.proxy.engine.notify_packet_route_policy_changed();
+        let drain_deadline = deadline.min(tokio::time::Instant::now() + Duration::from_secs(5));
+        self.wait_revoked_endpoint_cohort_retired(
+            &revoked_directions,
+            &revoked_flows,
+            &revoked_packet_routes,
+            drain_deadline,
+        )
+        .await
+        .map_err(|error| format!("configuration committed; {error}; query current state"))?;
         self.proxy.engine.configuration_source().finalize_committed()
             .map_err(|error| format!("configuration committed; source finalization failed: {error}; query current state"))
     }

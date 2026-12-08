@@ -142,6 +142,8 @@ impl ProxyHandle {
                 .validate(previous.config(), candidate.config())
                 .map_err(|message| ApiError::new(ApiErrorCode::InvalidArgument, message))?;
         }
+        let deadline = tokio::time::Instant::now() + TIMEOUT;
+        let mut committed = false;
         let result = async {
             if matches!(change, EndpointChange::Restart) {
                 let stopped = self.proxy.engine.prepare_endpoint_change(
@@ -158,14 +160,17 @@ impl ProxyHandle {
                         inbound: true,
                         outbound: true,
                     },
+                    deadline,
                 )
                 .await?;
                 // The temporary stop was Ready, not a second configuration
                 // publication. Retire its actual guard before the final pass.
                 #[cfg(feature = "raw-ip-runtime")]
-                self.proxy.protocols.discard_pending_device_candidates(
-                    tokio::time::Instant::now() + TIMEOUT,
-                ).await.map_err(|error| ApiError::new(ApiErrorCode::Internal, error.to_string()))?;
+                self.proxy
+                    .protocols
+                    .discard_pending_device_candidates(deadline)
+                    .await
+                    .map_err(|error| ApiError::new(ApiErrorCode::Internal, error.to_string()))?;
                 self.proxy.resolver.discard_prepared_reload();
                 // Allocate after the temporary stop so the final published
                 // intent revision cannot precede a visible stop revision.
@@ -179,15 +184,22 @@ impl ProxyHandle {
             }
             self.apply_endpoint_snapshot(candidate.clone(), false)
                 .await?;
-            let dns = self.retire_prepared_dns(TIMEOUT).await
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let dns = self
+                .retire_prepared_dns(remaining)
+                .await
                 .map_err(|message| ApiError::new(ApiErrorCode::Internal, message))?;
             let component_config = candidate.resource_config().clone();
             self.proxy
                 .protocols
-                .scan_components(&component_config, tokio::time::Instant::now() + TIMEOUT)
+                .scan_components(&component_config, deadline)
                 .await
                 .map_err(|error| ApiError::new(ApiErrorCode::Internal, error.to_string()))?;
-            let source_notifications = self.proxy.engine.configuration_source().defer_persistence_notifications();
+            let source_notifications = self
+                .proxy
+                .engine
+                .configuration_source()
+                .defer_persistence_notifications();
             self.proxy
                 .host
                 .apply()
@@ -198,11 +210,7 @@ impl ProxyHandle {
                             .configuration_source()
                             .persist_ready_with_budget(
                                 candidate.config(),
-                                &format!(
-                                    "{}:endpoint:{}",
-                                    self.proxy.engine.core_instance_id(),
-                                    candidate.config_revision()
-                                ),
+                                &format!("{}:endpoint", self.proxy.engine.core_instance_id()),
                                 &self.proxy.host.control_budget(),
                                 None,
                                 previous.config().runtime.effective_file_read_max_bytes(),
@@ -214,7 +222,9 @@ impl ProxyHandle {
                     self.proxy
                         .protocols
                         .commit_components(&component_config, || {
-                            self.proxy.resolver.commit_reload_resources(&dns)
+                            self.proxy
+                                .resolver
+                                .commit_reload_resources(&dns)
                                 .map_err(|error| format!("endpoint DNS commit failed: {error}"))?;
                             self.proxy
                                 .engine
@@ -231,26 +241,67 @@ impl ProxyHandle {
                     Ok(())
                 })
                 .map_err(|message| ApiError::new(ApiErrorCode::Internal, message))?;
+            committed = true;
             drop(source_notifications);
             #[cfg(feature = "raw-ip-runtime")]
-            self.proxy.protocols.finish_device_publication(&component_config).await
-                .map_err(|error| ApiError::new(ApiErrorCode::Internal, format!("endpoint committed; device completion remains owned: {error}")))?;
+            self.proxy
+                .protocols
+                .finish_device_publication(&component_config)
+                .await
+                .map_err(|error| {
+                    ApiError::new(
+                        ApiErrorCode::Internal,
+                        format!("endpoint committed; device completion remains owned: {error}"),
+                    )
+                })?;
             self.proxy.publish_endpoint_facts(&candidate);
             self.proxy.engine.notify_packet_route_policy_changed();
             // Revocation is irreversible. Failed application readiness or
             // source persistence must leave the old business sessions intact.
             if revoked.inbound || revoked.outbound {
-                self.proxy.engine.cancel_endpoint_flows(&binding, revoked);
-                self.wait_endpoint_flows_ended(&binding, revoked).await?;
+                let _ = self.proxy.engine.cancel_endpoint_flows(&binding, revoked);
+                self.wait_endpoint_flows_ended(&binding, revoked, deadline)
+                    .await
+                    .map_err(|error| {
+                        ApiError::new(
+                            ApiErrorCode::Internal,
+                            format!(
+                                "endpoint committed; {}; query current state",
+                                error.message
+                            ),
+                        )
+                    })?;
             }
             if let Some(reconciler) = &self.config_reconciler {
-                reconciler.committed(candidate.config().clone()).await.map_err(|message| ApiError::new(ApiErrorCode::Internal, format!("endpoint committed; application finalization failed: {message}")))?;
+                reconciler
+                    .committed(candidate.config().clone())
+                    .await
+                    .map_err(|message| {
+                        ApiError::new(
+                            ApiErrorCode::Internal,
+                            format!("endpoint committed; application finalization failed: {message}"),
+                        )
+                    })?;
             }
-            self.proxy.engine.configuration_source().finalize_committed().map_err(|error| ApiError::new(ApiErrorCode::Internal, format!("endpoint committed; source finalization failed: {error}; query current state")))?;
+            self.proxy
+                .engine
+                .configuration_source()
+                .finalize_committed()
+                .map_err(|error| {
+                    ApiError::new(
+                        ApiErrorCode::Internal,
+                        format!("endpoint committed; source finalization failed: {error}; query current state"),
+                    )
+                })?;
             Ok::<(), ApiError>(())
         }
         .await;
         if let Err(error) = result {
+            if committed {
+                // Once committed, do not misreport the operation as uncommitted
+                // or attempt to roll back already-published intent/resources.
+                return Err(error);
+            }
             // The candidate resolver is staged until application reconciliation
             // succeeds. Release that stage before preparing the old config.
             self.proxy.resolver.discard_prepared_reload();
@@ -382,29 +433,12 @@ impl ProxyHandle {
         &self,
         binding: &zero_config::EndpointBindingConfig,
         directions: EndpointDirections,
+        deadline: tokio::time::Instant,
     ) -> zero_api::ApiResult<()> {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                self.proxy.engine.cancel_endpoint_flows(binding, directions);
-                if self
-                    .proxy
-                    .engine
-                    .endpoint_flow_ids(binding, directions)
-                    .is_empty()
-                    && !self.endpoint_packet_roles_active(binding, directions)
-                {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .map_err(|_| {
-            ApiError::new(
-                ApiErrorCode::Internal,
-                "endpoint business termination was not confirmed",
-            )
-        })
+        let drain_deadline = deadline.min(tokio::time::Instant::now() + Duration::from_secs(5));
+        self.retire_endpoint_business(binding, directions, drain_deadline)
+            .await
+            .map_err(|message| ApiError::new(ApiErrorCode::Internal, message))
     }
 
     fn observed_endpoint(&self, id: &str) -> zero_api::ApiResult<zero_api::EndpointSnapshot> {

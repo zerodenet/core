@@ -241,3 +241,114 @@ async fn same_id_key_replacement_reports_real_new_generation_without_rebuilding_
     assert!(states(&proxy, "a").ends_with(&["starting".into(), "running".into()]));
     running.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn config_removal_waits_for_delayed_endpoint_flow_release_before_confirming() {
+    let (a, b) = (free_udp_port(), free_udp_port());
+    let initial = config(a, b);
+    let proxy = Proxy::new(initial.clone()).unwrap();
+    let handle = handle(&proxy);
+    let running = spawn_engine(proxy.clone());
+    ready(&handle).await;
+
+    let mut session = zero_core::Session::new(
+        0,
+        zero_core::Address::Domain("example.com".into()),
+        443,
+        zero_core::Network::Tcp,
+        zero_core::ProtocolType::new("socks5"),
+    );
+    proxy
+        .engine()
+        .prepare_session(&mut session, "socks")
+        .unwrap();
+    session.outbound_tag = Some("a".into());
+    proxy.engine().set_session_outbound(&session);
+    let tracked = proxy.engine().track_session(session.id);
+    let (cancelled_tx, cancelled_rx) = tokio::sync::oneshot::channel();
+    assert!(tracked.register_cancellation(move || {
+        let _ = cancelled_tx.send(());
+    }));
+
+    let mut source = serde_json::to_value(&initial).unwrap();
+    source["endpoints"].as_array_mut().unwrap().remove(0);
+    let removed = RuntimeConfig::parse(&source.to_string()).unwrap();
+
+    let apply_handle = handle.clone();
+    let mut apply = tokio::spawn(async move {
+        apply_handle
+            .apply_runtime_config_and_wait(removed, Duration::from_secs(5))
+            .await
+    });
+
+    // Wait for cancellation signal to reach the held session, then confirm
+    // apply_runtime_config_and_wait does NOT return early while still tracked.
+    tokio::time::timeout(Duration::from_secs(3), cancelled_rx)
+        .await
+        .expect("endpoint removal must cancel active endpoint flow")
+        .unwrap();
+    assert!(tracked.is_cancelled());
+    assert!(proxy.engine().has_active_session(session.id));
+    tokio::select! {
+        result = &mut apply => panic!("config removal returned before held flow retired: {result:?}"),
+        _ = tokio::time::sleep(Duration::from_millis(80)) => {}
+    }
+
+    // Releasing the session handle lets config removal confirm retirement.
+    drop(tracked);
+    let applied = tokio::time::timeout(Duration::from_secs(3), apply)
+        .await
+        .expect("config removal should finish after flow release")
+        .unwrap();
+    applied.expect("config removal succeeds once old flow exits");
+    assert!(!proxy.engine().has_active_session(session.id));
+    UdpSocket::bind(("127.0.0.1", a))
+        .await
+        .expect("removed endpoint UDP socket released");
+    running.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn config_removal_reports_committed_error_when_endpoint_flow_refuses_to_retire() {
+    let (a, b) = (free_udp_port(), free_udp_port());
+    let initial = config(a, b);
+    let proxy = Proxy::new(initial.clone()).unwrap();
+    let handle = handle(&proxy);
+    let running = spawn_engine(proxy.clone());
+    ready(&handle).await;
+
+    let mut session = zero_core::Session::new(
+        0,
+        zero_core::Address::Domain("example.com".into()),
+        443,
+        zero_core::Network::Tcp,
+        zero_core::ProtocolType::new("socks5"),
+    );
+    proxy
+        .engine()
+        .prepare_session(&mut session, "socks")
+        .unwrap();
+    session.outbound_tag = Some("a".into());
+    proxy.engine().set_session_outbound(&session);
+    let tracked = proxy.engine().track_session(session.id);
+
+    let mut source = serde_json::to_value(&initial).unwrap();
+    source["endpoints"].as_array_mut().unwrap().remove(0);
+    let removed = RuntimeConfig::parse(&source.to_string()).unwrap();
+
+    let error = handle
+        .apply_runtime_config_and_wait(removed, Duration::from_secs(7))
+        .await
+        .expect_err("stuck flow must prevent false success");
+    assert!(
+        error.contains("configuration committed"),
+        "post-commit timeout must report committed state truthfully: {error}"
+    );
+    assert!(
+        error.contains("endpoint business termination was not confirmed"),
+        "unexpected error message: {error}"
+    );
+
+    drop(tracked);
+    running.shutdown().await.unwrap();
+}

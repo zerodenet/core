@@ -234,6 +234,55 @@ impl Engine {
         }
         Ok((project(&control), PacketRouteControl { control }))
     }
+    /// Actively close every live packet route bound to the given endpoint
+    /// directions and return their control handles so callers can await real
+    /// pin and return-association retirement without depending on final
+    /// configuration publication or traffic counters.
+    pub fn begin_close_endpoint_packet_routes(
+        &self,
+        binding: &zero_config::EndpointBindingConfig,
+        directions: EndpointDirections,
+    ) -> Vec<PacketRouteControl> {
+        let matched = self.active_endpoint_packet_routes(binding, directions);
+        if matched.is_empty() {
+            return matched;
+        }
+        for route in &matched {
+            route.control.close.set(true);
+        }
+        self.notify_packet_route_policy_changed();
+        matched
+    }
+
+    /// Snapshot live packet routes currently bound to the given endpoint
+    /// directions (excluding routes whose lease and response handlers are both
+    /// already released).
+    pub fn active_endpoint_packet_routes(
+        &self,
+        binding: &zero_config::EndpointBindingConfig,
+        directions: EndpointDirections,
+    ) -> Vec<PacketRouteControl> {
+        let mut entries = self
+            .packet_routes
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        entries.retain(|_, e| {
+            e.upgrade()
+                .is_some_and(|c| !(c.released.get() && c.responses.get()))
+        });
+        entries
+            .values()
+            .filter_map(Weak::upgrade)
+            .filter(|c| {
+                (directions.inbound && binding.inbound_tags.contains(&c.snapshot.inbound_tag))
+                    || (directions.outbound
+                        && binding.outbound_tags.contains(&c.snapshot.outbound_tag))
+            })
+            .map(|control| PacketRouteControl { control })
+            .collect()
+    }
+
     pub fn record_packet_route_closed(
         &self,
         mut snapshot: PacketRouteSnapshot,

@@ -315,6 +315,14 @@ impl SessionRegistry {
         session_ids
     }
 
+    pub fn contains(&self, session_id: u64) -> bool {
+        self.inner
+            .lock()
+            .expect("session registry lock poisoned")
+            .sessions
+            .contains_key(&session_id)
+    }
+
     pub fn is_cancelled(&self, session_id: u64) -> bool {
         self.get(session_id)
             .is_some_and(|session| session.cancelled.load(Ordering::Acquire))

@@ -796,7 +796,10 @@ impl OrchestrationState {
         // cancellation of the old business sessions in revoked directions.
         if !proxy.pending_reload_matches(&self.applied_snapshot) {
             for (binding, directions) in revoked_directions {
-                proxy.engine.cancel_endpoint_flows(&binding, directions);
+                let _ = proxy.engine.cancel_endpoint_flows(&binding, directions);
+                let _ = proxy
+                    .engine
+                    .begin_close_endpoint_packet_routes(&binding, directions);
             }
         }
         // Accepted applies still hold the unpublished same-device guard at
