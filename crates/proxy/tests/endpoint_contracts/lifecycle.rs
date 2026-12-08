@@ -352,3 +352,84 @@ async fn config_removal_reports_committed_error_when_endpoint_flow_refuses_to_re
     drop(tracked);
     running.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn twenty_round_wireguard_toggle_and_restart_leaves_no_leaked_ports_or_routes() {
+    use zero_api::{
+        CommandRequest, CommandService, EndpointOperationCommand, PacketRouteListQuery,
+    };
+
+    let (a, b) = (free_udp_port(), free_udp_port());
+    let proxy = Proxy::new(config(a, b)).unwrap();
+    let handle = handle(&proxy);
+    let running = spawn_engine(proxy.clone());
+    ready(&handle).await;
+
+    let untouched_b = endpoint(&handle, "b");
+    let mut prev_generation = endpoint(&handle, "a").generation;
+
+    for round in 0..20 {
+        if round % 2 == 0 {
+            handle
+                .execute_acknowledged(management::set_state("a", false))
+                .await
+                .unwrap_or_else(|err| panic!("round {round} stop failed: {err:?}"));
+            let stopped = endpoint(&handle, "a");
+            assert_eq!(stopped.state, EndpointRuntimeState::Stopped);
+            let probe = UdpSocket::bind(("127.0.0.1", a))
+                .await
+                .unwrap_or_else(|err| panic!("round {round} socket not released: {err}"));
+            drop(probe);
+
+            handle
+                .execute_acknowledged(management::set_state("a", true))
+                .await
+                .unwrap_or_else(|err| panic!("round {round} start failed: {err:?}"));
+            let started = endpoint(&handle, "a");
+            assert_eq!(started.state, EndpointRuntimeState::Running);
+            assert!(
+                started.generation > prev_generation,
+                "round {round} start did not advance generation: {:?} <= {:?}",
+                started.generation,
+                prev_generation
+            );
+            prev_generation = started.generation;
+        } else {
+            handle
+                .execute_acknowledged(CommandRequest::EndpointRestart(EndpointOperationCommand {
+                    endpoint_id: "endpoint:a".into(),
+                    expected_core_instance_id: Some(proxy.engine().core_instance_id().to_owned()),
+                }))
+                .await
+                .unwrap_or_else(|err| panic!("round {round} restart failed: {err:?}"));
+            let restarted = endpoint(&handle, "a");
+            assert_eq!(restarted.state, EndpointRuntimeState::Running);
+            assert!(
+                restarted.generation > prev_generation,
+                "round {round} restart did not advance generation: {:?} <= {:?}",
+                restarted.generation,
+                prev_generation
+            );
+            prev_generation = restarted.generation;
+        }
+
+        assert_eq!(endpoint(&handle, "b").state, EndpointRuntimeState::Running);
+        assert_eq!(endpoint(&handle, "b").generation, untouched_b.generation);
+        assert!(UdpSocket::bind(("127.0.0.1", a)).await.is_err());
+    }
+
+    assert_eq!(
+        proxy
+            .engine()
+            .packet_routes_snapshot(&PacketRouteListQuery::default())
+            .total,
+        0
+    );
+    running.shutdown().await.unwrap();
+    UdpSocket::bind(("127.0.0.1", a))
+        .await
+        .expect("endpoint a port released after 20-round stress test");
+    UdpSocket::bind(("127.0.0.1", b))
+        .await
+        .expect("endpoint b port released after 20-round stress test");
+}
