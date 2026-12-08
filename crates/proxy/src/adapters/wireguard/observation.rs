@@ -145,8 +145,8 @@ impl EndpointObservationCapability for WireguardAdapter {
             health: health_state,
             generation: None,
             details: Some((
-                "zero.endpoint.wireguard.v1".into(),
-                1,
+                super::endpoint_details::SCHEMA_ID.into(),
+                super::endpoint_details::SCHEMA_VERSION,
                 json!({ "peers": peers }),
             )),
         })
