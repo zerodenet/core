@@ -71,7 +71,9 @@ impl AsyncUdpSocket for RecordedSocket {
         })
     }
     fn try_send(&self, transmit: &quinn::udp::Transmit) -> io::Result<()> {
-        use zero_platform_tokio::controlled_datagram::metadata::{DatagramEcn, MetadataTransmit};
+        use zero_platform_tokio::controlled_datagram::metadata::{
+            DatagramEcn, MetadataSendErrorOrigin, MetadataTransmit,
+        };
         let message = MetadataTransmit {
             destination: transmit.destination,
             contents: transmit.contents,
@@ -83,10 +85,24 @@ impl AsyncUdpSocket for RecordedSocket {
             }),
             segment_size: transmit.segment_size,
         };
-        self.inner
-            .try_send(&message)
-            .map(|_| ())
-            .map_err(|source| self.status.io_error(source))
+        match self.inner.try_send_detailed(&message) {
+            Ok(_) => Ok(()),
+            Err(failure)
+                if failure.origin == MetadataSendErrorOrigin::Native
+                    && failure.error.kind() != io::ErrorKind::WouldBlock
+                    && failure.error.raw_os_error().is_some() =>
+            {
+                tracing::warn!(error = %failure.error, "DoQ native UDP send dropped");
+                Ok(())
+            }
+            Err(failure) => {
+                if failure.error.kind() == io::ErrorKind::WouldBlock {
+                    Err(failure.error)
+                } else {
+                    Err(self.status.io_error(failure.error))
+                }
+            }
+        }
     }
     fn poll_recv(
         &self,
@@ -105,29 +121,43 @@ impl AsyncUdpSocket for RecordedSocket {
             ))));
         }
         let mut neutral = [MetadataReceive::default(); BATCH_SIZE];
-        match self
-            .inner
-            .poll_recv(cx, &mut bufs[..count], &mut neutral[..count])
-        {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(source)) => Poll::Ready(Err(self.status.io_error(source))),
-            Poll::Ready(Ok(received)) => {
-                for (target, source) in meta.iter_mut().zip(neutral).take(received) {
-                    *target = quinn::udp::RecvMeta {
-                        addr: source.source,
-                        dst_ip: source.destination_ip,
-                        len: source.len,
-                        stride: source.stride,
-                        ecn: source.ecn.map(|ecn| match ecn {
-                            DatagramEcn::Ect0 => quinn::udp::EcnCodepoint::Ect0,
-                            DatagramEcn::Ect1 => quinn::udp::EcnCodepoint::Ect1,
-                            DatagramEcn::Ce => quinn::udp::EcnCodepoint::Ce,
-                        }),
-                    };
+        for _ in 0..32 {
+            match self
+                .inner
+                .poll_recv(cx, &mut bufs[..count], &mut neutral[..count])
+            {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(error))
+                    if zero_platform_tokio::is_transient_datagram_io_error(&error) =>
+                {
+                    tracing::debug!(
+                        error = %error,
+                        "DoQ native UDP receive transient error dropped"
+                    );
                 }
-                Poll::Ready(Ok(received))
+                Poll::Ready(Err(source)) => {
+                    return Poll::Ready(Err(self.status.io_error(source)));
+                }
+                Poll::Ready(Ok(received)) => {
+                    for (target, source) in meta.iter_mut().zip(neutral).take(received) {
+                        *target = quinn::udp::RecvMeta {
+                            addr: source.source,
+                            dst_ip: source.destination_ip,
+                            len: source.len,
+                            stride: source.stride,
+                            ecn: source.ecn.map(|ecn| match ecn {
+                                DatagramEcn::Ect0 => quinn::udp::EcnCodepoint::Ect0,
+                                DatagramEcn::Ect1 => quinn::udp::EcnCodepoint::Ect1,
+                                DatagramEcn::Ce => quinn::udp::EcnCodepoint::Ce,
+                            }),
+                        };
+                    }
+                    return Poll::Ready(Ok(received));
+                }
             }
         }
+        cx.waker().wake_by_ref();
+        Poll::Pending
     }
     fn local_addr(&self) -> io::Result<std::net::SocketAddr> {
         self.inner.local_addr()

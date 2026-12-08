@@ -168,10 +168,7 @@ impl GuardedMetadataUdpSocket {
                     &mut native_metadata[..count],
                 )
             }) {
-                Err(error)
-                    if error.kind() == std_io::ErrorKind::WouldBlock
-                        || crate::is_transient_datagram_io_error(&error) =>
-                {
+                Err(error) if error.kind() == std_io::ErrorKind::WouldBlock => {
                     continue;
                 }
                 Err(error) => return Poll::Ready(Err(error)),

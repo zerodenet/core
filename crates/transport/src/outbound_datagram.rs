@@ -283,13 +283,14 @@ impl OutboundDatagramSocketFactory {
                 Some(self.egress.clone()),
                 protection,
             )?;
-        let guarded: Arc<dyn quinn::AsyncUdpSocket> = Arc::new(GuardedAsyncUdpSocket {
+        let observer = self.observer.clone();
+        if let Some(observer) = &observer {
+            observer.datagram_boundary();
+        }
+        Ok(Arc::new(GuardedAsyncUdpSocket {
             inner: Arc::new(inner),
-        });
-        Ok(crate::observed_datagram::wrap(
-            guarded,
-            self.observer.clone(),
-        ))
+            observer,
+        }))
     }
     fn require_direct(&self) -> io::Result<()> {
         if self.is_relay() {
@@ -305,6 +306,7 @@ impl OutboundDatagramSocketFactory {
 #[derive(Debug)]
 struct GuardedAsyncUdpSocket {
     inner: Arc<zero_platform_tokio::controlled_datagram::metadata::GuardedMetadataUdpSocket>,
+    observer: Option<Arc<dyn zero_traits::IoObserver>>,
 }
 
 #[derive(Debug)]
@@ -327,7 +329,9 @@ impl quinn::AsyncUdpSocket for GuardedAsyncUdpSocket {
     }
 
     fn try_send(&self, transmit: &quinn::udp::Transmit) -> io::Result<()> {
-        use zero_platform_tokio::controlled_datagram::metadata::{DatagramEcn, MetadataTransmit};
+        use zero_platform_tokio::controlled_datagram::metadata::{
+            DatagramEcn, MetadataSendErrorOrigin, MetadataTransmit,
+        };
         let message = MetadataTransmit {
             destination: transmit.destination,
             contents: transmit.contents,
@@ -339,7 +343,42 @@ impl quinn::AsyncUdpSocket for GuardedAsyncUdpSocket {
             }),
             segment_size: transmit.segment_size,
         };
-        self.inner.try_send(&message).map(|_| ())
+        match self.inner.try_send_detailed(&message) {
+            Ok(outcome) => {
+                if let Some(observer) = &self.observer {
+                    let stride = transmit.segment_size.map(|size| size.max(1));
+                    let mut remaining = outcome.bytes;
+                    for _ in 0..outcome.datagrams {
+                        let bytes = stride.map_or(remaining, |stride| remaining.min(stride));
+                        observer.sent_datagram(bytes);
+                        remaining -= bytes;
+                    }
+                }
+                Ok(())
+            }
+            Err(failure)
+                if failure.origin == MetadataSendErrorOrigin::Native
+                    && failure.error.kind() != io::ErrorKind::WouldBlock
+                    && failure.error.raw_os_error().is_some() =>
+            {
+                if let Some(observer) = &self.observer {
+                    observer.error();
+                }
+                tracing::warn!(
+                    error = %failure.error,
+                    "guarded native Quinn UDP send dropped"
+                );
+                Ok(())
+            }
+            Err(failure) => {
+                if failure.error.kind() != io::ErrorKind::WouldBlock {
+                    if let Some(observer) = &self.observer {
+                        observer.error();
+                    }
+                }
+                Err(failure.error)
+            }
+        }
     }
 
     fn poll_recv(
@@ -348,40 +387,83 @@ impl quinn::AsyncUdpSocket for GuardedAsyncUdpSocket {
         bufs: &mut [io::IoSliceMut<'_>],
         meta: &mut [quinn::udp::RecvMeta],
     ) -> std::task::Poll<io::Result<usize>> {
+        use std::task::Poll;
         use zero_platform_tokio::controlled_datagram::metadata::{
             DatagramEcn, MetadataReceive, BATCH_SIZE,
         };
         let count = bufs.len().min(meta.len()).min(BATCH_SIZE);
         if count == 0 {
-            return std::task::Poll::Ready(Err(io::Error::new(
+            if let Some(observer) = &self.observer {
+                observer.error();
+            }
+            return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Quinn metadata receive capacity is too small",
             )));
         }
         let mut neutral = [MetadataReceive::default(); BATCH_SIZE];
-        match self
-            .inner
-            .poll_recv(cx, &mut bufs[..count], &mut neutral[..count])
-        {
-            std::task::Poll::Pending => std::task::Poll::Pending,
-            std::task::Poll::Ready(Err(error)) => std::task::Poll::Ready(Err(error)),
-            std::task::Poll::Ready(Ok(received)) => {
-                for (target, source) in meta.iter_mut().zip(neutral).take(received) {
-                    *target = quinn::udp::RecvMeta {
-                        addr: source.source,
-                        dst_ip: source.destination_ip,
-                        len: source.len,
-                        stride: source.stride,
-                        ecn: source.ecn.map(|ecn| match ecn {
-                            DatagramEcn::Ect0 => quinn::udp::EcnCodepoint::Ect0,
-                            DatagramEcn::Ect1 => quinn::udp::EcnCodepoint::Ect1,
-                            DatagramEcn::Ce => quinn::udp::EcnCodepoint::Ce,
-                        }),
-                    };
+        for _ in 0..32 {
+            match self
+                .inner
+                .poll_recv(cx, &mut bufs[..count], &mut neutral[..count])
+            {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(error))
+                    if zero_platform_tokio::is_transient_datagram_io_error(&error) =>
+                {
+                    if let Some(observer) = &self.observer {
+                        observer.error();
+                    }
+                    tracing::debug!(
+                        error = %error,
+                        "guarded native Quinn UDP receive transient error dropped"
+                    );
                 }
-                std::task::Poll::Ready(Ok(received))
+                Poll::Ready(Err(error)) => {
+                    if error.kind() != io::ErrorKind::WouldBlock {
+                        if let Some(observer) = &self.observer {
+                            observer.error();
+                        }
+                    }
+                    return Poll::Ready(Err(error));
+                }
+                Poll::Ready(Ok(received)) => {
+                    for (target, source) in meta.iter_mut().zip(neutral).take(received) {
+                        *target = quinn::udp::RecvMeta {
+                            addr: source.source,
+                            dst_ip: source.destination_ip,
+                            len: source.len,
+                            stride: source.stride,
+                            ecn: source.ecn.map(|ecn| match ecn {
+                                DatagramEcn::Ect0 => quinn::udp::EcnCodepoint::Ect0,
+                                DatagramEcn::Ect1 => quinn::udp::EcnCodepoint::Ect1,
+                                DatagramEcn::Ce => quinn::udp::EcnCodepoint::Ce,
+                            }),
+                        };
+                    }
+                    if let Some(observer) = &self.observer {
+                        for item in meta.iter().take(received) {
+                            let mut remaining = item.len;
+                            loop {
+                                let bytes = if item.stride == 0 {
+                                    remaining
+                                } else {
+                                    remaining.min(item.stride)
+                                };
+                                observer.received_datagram(bytes);
+                                remaining -= bytes;
+                                if remaining == 0 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    return Poll::Ready(Ok(received));
+                }
             }
         }
+        cx.waker().wake_by_ref();
+        Poll::Pending
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {

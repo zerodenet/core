@@ -16,6 +16,7 @@ pub mod metered;
 #[cfg(any(feature = "grpc", feature = "h2"))]
 mod native_flush;
 pub mod observed;
+#[cfg(test)]
 mod observed_datagram;
 pub mod outbound_datagram;
 #[cfg(any(
