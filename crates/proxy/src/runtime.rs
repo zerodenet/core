@@ -139,7 +139,7 @@ pub(crate) struct TunControl {
     pub completion: Arc<crate::inbound::tun::completion::TunCompletion>,
     #[cfg(feature = "raw-ip-runtime")]
     pub budget_recovery: Option<Arc<crate::inbound::tun::budget::TunBudgetRecovery>>,
-    pub route_recovery: Option<tokio::sync::mpsc::Sender<oneshot::Sender<Result<(), String>>>>,
+    pub route_recovery: Option<tokio::sync::mpsc::Sender<oneshot::Sender<std::io::Result<()>>>>,
     #[allow(dead_code)]
     pub protector_pin: Option<Arc<zero_platform_tokio::SocketProtectorPin>>,
 }

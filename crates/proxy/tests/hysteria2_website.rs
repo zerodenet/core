@@ -60,11 +60,12 @@ async fn hysteria2_website_redirect_and_listener_reload_rollback_are_atomic() {
         failed["inbounds"][0]["protocol"]["masquerade"]["http"]["port"] = temporary.into();
         failed["inbounds"][0]["protocol"]["masquerade"]["https"]["port"] =
             occupied.local_addr().unwrap().port().into();
+        let before = engine.runtime_snapshot();
         assert!(handle
             .apply_config_and_wait(parse(&failed), Duration::from_secs(5))
             .await
             .is_err());
-        assert_eq!(engine.config_revision(), 1);
+        assert!(engine.runtime_snapshot().same_committed_baseline(&before));
         assert!(
             TcpListener::bind(("127.0.0.1", temporary)).await.is_ok(),
             "partial bind leaked HTTP port"

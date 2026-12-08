@@ -71,7 +71,7 @@ async fn wireguard_tcp_udp_recover_after_network_changes_without_config_reload()
     let proxy = Proxy::new(config).unwrap();
     let egress = proxy.egress_interface_control();
     let engine = proxy.engine().clone();
-    let revision = engine.config_revision();
+    let before = engine.runtime_snapshot();
     let client = spawn_engine(proxy);
     wait_for_listener(socks_port).await;
 
@@ -152,7 +152,7 @@ async fn wireguard_tcp_udp_recover_after_network_changes_without_config_reload()
             assert!(endpoint.generation > previous_generation);
         }
         previous_generation = endpoint.generation;
-        assert_eq!(engine.config_revision(), revision);
+        assert!(engine.runtime_snapshot().same_committed_baseline(&before));
     }
     tcp_echo.abort();
     udp_echo.abort();

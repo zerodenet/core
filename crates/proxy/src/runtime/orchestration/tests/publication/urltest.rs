@@ -110,9 +110,7 @@ async fn ready_urltest_candidate_waits_for_commit_then_accounts_its_first_real_2
                 serde_json::from_value(completed.payload).unwrap();
             assert_eq!(payload.trigger, "startup");
             assert!(payload.operation_id.starts_with("probe-"));
-            assert_eq!(payload.config_revision, snapshot.config_revision());
-            assert_eq!(payload.config_revision, proxy.engine().config_revision());
-            assert_ne!(payload.config_revision, previous.config_revision());
+            assert!(!snapshot.same_committed_baseline(&previous));
             assert_eq!(payload.core_instance_id, proxy.engine().core_instance_id());
             assert_eq!(payload.policy_tag, "auto");
             assert_eq!(payload.url, format!("http://{address}/publication"));

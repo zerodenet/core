@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ApiError, ErrorDetail, API_ID};
+use crate::{ApiError, ErrorDetail, API_ID, KERNEL_VERSION};
 
 // ── Error body ──────────────────────────────────────────────────────
 
@@ -46,6 +46,7 @@ impl EnvelopeError {
 #[derive(Debug, Serialize)]
 pub struct ApiResponse<T: Serialize> {
     pub api_id: &'static str,
+    pub version: &'static str,
     /// Request correlation ID for multiplexed connections (IPC) or
     /// request tracing (HTTP).
     ///
@@ -65,6 +66,7 @@ impl<T: Serialize> ApiResponse<T> {
     pub fn ok(result: T) -> Self {
         Self {
             api_id: API_ID,
+            version: KERNEL_VERSION,
             id: None,
             ok: true,
             result: Some(result),
@@ -75,6 +77,7 @@ impl<T: Serialize> ApiResponse<T> {
     pub fn ok_with_id(id: Option<serde_json::Value>, result: T) -> Self {
         Self {
             api_id: API_ID,
+            version: KERNEL_VERSION,
             id,
             ok: true,
             result: Some(result),
@@ -94,6 +97,7 @@ impl<T: Serialize> ApiResponse<T> {
     pub fn from_api_error(error: &ApiError) -> ApiResponse<()> {
         ApiResponse {
             api_id: API_ID,
+            version: KERNEL_VERSION,
             id: None,
             ok: false,
             result: None,
@@ -114,6 +118,7 @@ impl ApiResponse<()> {
     pub fn error_msg(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             api_id: API_ID,
+            version: KERNEL_VERSION,
             id: None,
             ok: false,
             result: None,
@@ -132,6 +137,8 @@ impl ApiResponse<()> {
 pub struct RawResponse {
     #[serde(default)]
     pub api_id: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
     #[serde(default)]
     pub id: Option<serde_json::Value>,
     pub ok: bool,

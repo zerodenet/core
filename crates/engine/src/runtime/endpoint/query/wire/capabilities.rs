@@ -53,10 +53,7 @@ impl Serialize for Operation {
                 source: self.source,
             },
         )?;
-        out.serialize_entry(
-            "preconditions",
-            &["expected_core_instance_id", "expected_intent_revision"],
-        )?;
+        out.serialize_entry("preconditions", &["expected_core_instance_id"])?;
         if let Some(direction) = self.contraction {
             out.serialize_entry("live_direction_contraction", &direction)?;
         }

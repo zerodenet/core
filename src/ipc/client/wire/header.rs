@@ -10,6 +10,9 @@ pub(super) struct Header<'a> {
     #[serde(borrow, default, deserialize_with = "optional_string")]
     #[serde(rename = "api_id")]
     _api_id: Option<&'a RawValue>,
+    #[serde(borrow, default, deserialize_with = "optional_string")]
+    #[serde(rename = "version")]
+    _version: Option<&'a RawValue>,
     #[serde(borrow, default)]
     #[serde(rename = "id")]
     pub(super) id: Option<&'a RawValue>,

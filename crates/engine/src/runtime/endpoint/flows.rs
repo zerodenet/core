@@ -70,7 +70,10 @@ impl Engine {
         let mut inbound = std::collections::BTreeSet::new();
         let mut outbound = std::collections::BTreeSet::new();
         for (id, intent) in &snapshot.endpoint_intents.entries {
-            if !self.endpoint_facts.confirms(id, intent.revision) {
+            if !self
+                .endpoint_facts
+                .confirms(id, intent.enabled(), intent.directions())
+            {
                 continue;
             }
             if !intent.enabled() || !intent.directions().inbound {
@@ -122,13 +125,19 @@ impl Engine {
         (stream, datagram)
     }
 
+    pub fn has_active_session(&self, session_id: u64) -> bool {
+        self.session_registry.contains(session_id)
+    }
+
     pub fn cancel_endpoint_flows(
         &self,
         binding: &EndpointBindingConfig,
         directions: EndpointDirections,
-    ) {
-        for id in self.endpoint_flow_ids(binding, directions) {
+    ) -> Vec<u64> {
+        let ids = self.endpoint_flow_ids(binding, directions);
+        for &id in &ids {
             self.session_registry.cancel(id, "endpoint_revoked");
         }
+        ids
     }
 }

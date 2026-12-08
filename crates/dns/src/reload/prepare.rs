@@ -103,7 +103,7 @@ impl DnsSystem {
             if guard.is_none() {
                 *guard = self
                     .fake_ip_state_path
-                    .as_ref()
+                    .get()
                     .map(|path| {
                         if self.hosted_fake_ip_journal {
                             Ok(fake_ip::StateLease::hosted(path.clone()))

@@ -23,7 +23,6 @@ impl Engine {
         current: &EngineRuntimeSnapshot,
         id: &str,
         expected_core_instance_id: Option<&str>,
-        expected_revision: Option<u64>,
     ) -> zero_api::ApiResult<()> {
         let conflict = |field: &str, message: &str| {
             let mut error = ApiError::new(ApiErrorCode::Conflict, message);
@@ -36,16 +35,10 @@ impl Engine {
                 "core instance changed",
             ));
         }
-        let entry = current.endpoint_intents.entries.get(id).ok_or_else(|| {
-            ApiError::new(
+        if !current.endpoint_intents.entries.contains_key(id) {
+            return Err(ApiError::new(
                 ApiErrorCode::NotFound,
                 format!("endpoint `{id}` was not found"),
-            )
-        })?;
-        if expected_revision.is_some_and(|expected| expected != entry.revision) {
-            return Err(conflict(
-                "expected_intent_revision",
-                "endpoint intent revision changed",
             ));
         }
         Ok(())
@@ -64,9 +57,8 @@ impl Engine {
         id: &str,
         change: EndpointChange,
         persist: bool,
-        expected_revision: Option<u64>,
     ) -> zero_api::ApiResult<Arc<EngineRuntimeSnapshot>> {
-        self.check_endpoint_preconditions(current, id, None, expected_revision)?;
+        self.check_endpoint_preconditions(current, id, None)?;
         let entry = &current.endpoint_intents.entries[id];
         if let EndpointChange::Directions(directions) = change {
             if !entry.binding.supported_directions.permits(directions) {
@@ -103,9 +95,16 @@ impl Engine {
                 .iter_mut()
                 .find(|endpoint| endpoint.endpoint_id() == id)
                 .expect("canonical endpoint binding");
+            let mut persisted_overlay = entry.overlay.clone();
             match change {
-                EndpointChange::Enabled(enabled) => endpoint.enabled = enabled,
-                EndpointChange::Directions(directions) => endpoint.directions = directions,
+                EndpointChange::Enabled(enabled) => {
+                    endpoint.enabled = enabled;
+                    persisted_overlay.enabled = None;
+                }
+                EndpointChange::Directions(directions) => {
+                    endpoint.directions = directions;
+                    persisted_overlay.directions = None;
+                }
                 _ => {
                     return Err(ApiError::new(
                         ApiErrorCode::InvalidArgument,
@@ -114,7 +113,11 @@ impl Engine {
                 }
             }
             intents = EndpointIntents::for_config(&candidate, Some(&intents))?;
-            intents.replace_override(id, Override::default(), false)?;
+            let binding = &intents.entries[id].binding;
+            persisted_overlay.normalize(binding);
+            if intents.entries[id].overlay != persisted_overlay {
+                intents.replace_override(id, persisted_overlay)?;
+            }
             config = Arc::new(candidate);
         } else {
             let mut overlay = entry.overlay.clone();
@@ -124,23 +127,23 @@ impl Engine {
                 EndpointChange::ClearOverrides => overlay = Override::default(),
                 EndpointChange::Restart => {}
             }
-            intents.replace_override(id, overlay, matches!(change, EndpointChange::Restart))?;
+            overlay.normalize(&entry.binding);
+            intents.replace_override(id, overlay)?;
         }
         if Arc::ptr_eq(&config, &current.config)
-            && intents.entries.get(id).map(|entry| entry.revision) == Some(entry.revision)
+            && !matches!(change, EndpointChange::Restart)
+            && intents.entries.get(id).map(|entry| &entry.overlay) == Some(&entry.overlay)
         {
             return Ok(current.clone());
         }
+        let intents = Arc::new(intents);
+        let resource_config = intents.resource_config_for(&config);
         Ok(Arc::new(EngineRuntimeSnapshot {
-            config_revision: Arc::new(std::sync::atomic::AtomicU64::new(current.config_revision())),
+            baseline: std::sync::RwLock::new(current.baseline()),
             publication: super::super::ConfigurationPublication::pending(),
-            resource_config: if persist {
-                None
-            } else {
-                current.resource_config.clone()
-            },
+            resource_config,
             config,
-            endpoint_intents: Arc::new(intents),
+            endpoint_intents: intents,
             plan: current.plan.clone(),
             dns_dispatch: current.dns_dispatch.clone(),
             router: current.router.clone(),

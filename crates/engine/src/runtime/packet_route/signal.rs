@@ -1,11 +1,56 @@
-//! Runtime-neutral single-waiter receipt; each path has one owner and pump.
+//! Runtime-neutral single-waiter receipt and multi-waiter policy generation.
 use std::{
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Mutex,
     },
     task::{Poll, Waker},
 };
+
+#[derive(Debug, Default)]
+pub(super) struct PolicyGeneration {
+    generation: AtomicU64,
+    waiters: Mutex<Vec<Waker>>,
+}
+
+impl PolicyGeneration {
+    pub fn current(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub fn bump(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        let waiters = std::mem::take(&mut *self.waiters.lock().unwrap_or_else(|e| e.into_inner()));
+        for waker in waiters {
+            waker.wake();
+        }
+    }
+
+    pub async fn wait_changed(&self, seen: &mut u64) {
+        std::future::poll_fn(|cx| {
+            let current = self.current();
+            if current != *seen {
+                *seen = current;
+                return Poll::Ready(());
+            }
+            let mut waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+            let current = self.current();
+            if current != *seen {
+                *seen = current;
+                return Poll::Ready(());
+            }
+            if !waiters
+                .iter()
+                .any(|existing| existing.will_wake(cx.waker()))
+            {
+                waiters.push(cx.waker().clone());
+            }
+            Poll::Pending
+        })
+        .await;
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Signal {
     value: AtomicBool,

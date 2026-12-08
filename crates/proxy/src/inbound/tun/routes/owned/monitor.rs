@@ -4,7 +4,7 @@ use futures_util::FutureExt;
 use std::panic::AssertUnwindSafe;
 pub(super) async fn run(
     original: PacketMetadataArc<Shared>,
-    recovery: mpsc::Receiver<oneshot::Sender<Result<(), String>>>,
+    recovery: mpsc::Receiver<oneshot::Sender<io::Result<()>>>,
 ) -> Result<(), ChannelError> {
     let result = AssertUnwindSafe(run_inner(&original, recovery))
         .catch_unwind()
@@ -19,7 +19,7 @@ pub(super) async fn run(
 }
 async fn run_inner(
     original: &PacketMetadataArc<Shared>,
-    mut recovery: mpsc::Receiver<oneshot::Sender<Result<(), String>>>,
+    mut recovery: mpsc::Receiver<oneshot::Sender<io::Result<()>>>,
 ) -> Result<(), ChannelError> {
     let interface = tokio::select! { biased;
         _ = original.cancel.cancelled()=>return Ok(()),
@@ -52,7 +52,7 @@ async fn run_inner(
     publish_ready(original, initial.clone());
     let mut snapshot = initial.map_err(channel)?;
     publish(original, &snapshot, ReconcileTrigger::Retry);
-    let mut retry = Some(0usize);
+    let mut retry = (!snapshot.healthy).then_some(0usize);
     let mut recovery_open = true;
     loop {
         let mut acknowledgement = None;
@@ -60,6 +60,7 @@ async fn run_inner(
             _ = original.cancel.cancelled()=>return Ok(()),
             request=recovery.recv(), if recovery_open=>{
                 match request {
+                    Some(reply) if reply.is_closed() => continue,
                     Some(reply)=>{acknowledgement=Some(reply);ReconcileTrigger::Manual}
                     None=>{recovery_open=false;continue;}
                 }
@@ -116,10 +117,9 @@ async fn run_inner(
                     if snapshot.healthy {
                         Ok(())
                     } else {
-                        Err(snapshot
-                            .error
-                            .clone()
-                            .unwrap_or_else(|| "TUN route recovery remains incomplete".into()))
+                        Err(io::Error::other(snapshot.error.clone().unwrap_or_else(
+                            || "TUN route recovery remains incomplete".into(),
+                        )))
                     },
                 );
                 retry = if snapshot.healthy {
@@ -132,7 +132,10 @@ async fn run_inner(
                 snapshot.error = Some(source.to_string());
                 snapshot.healthy = false;
                 publish(original, &snapshot, ReconcileTrigger::Retry);
-                acknowledge_recovery(&mut acknowledgement, Err(source.to_string()));
+                acknowledge_recovery(
+                    &mut acknowledgement,
+                    Err(io::Error::new(source.kind(), source.to_string())),
+                );
                 retry = Some(next_retry(retry));
             }
         }
@@ -197,6 +200,11 @@ fn channel(source: SourceError) -> ChannelError {
     error(Reason::Io, "original route monitor failed").with_source(SharedError(source))
 }
 fn publish(original: &Shared, snapshot: &Snapshot, trigger: ReconcileTrigger) {
+    original
+        .observed
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .latest = Some(snapshot.clone());
     let native = original
         .native
         .lock()
@@ -250,8 +258,8 @@ fn publish(original: &Shared, snapshot: &Snapshot, trigger: ReconcileTrigger) {
 }
 
 fn acknowledge_recovery(
-    acknowledgement: &mut Option<oneshot::Sender<Result<(), String>>>,
-    result: Result<(), String>,
+    acknowledgement: &mut Option<oneshot::Sender<io::Result<()>>>,
+    result: io::Result<()>,
 ) {
     if let Some(reply) = acknowledgement.take() {
         let _ = reply.send(result);

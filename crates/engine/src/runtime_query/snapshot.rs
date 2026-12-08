@@ -115,13 +115,12 @@ impl Serialize for Labels {
 impl Serialize for EngineFlowSnapshot<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let basis = &self.guard.basis;
-        let mut event = s.serialize_struct("ApiEvent", 11)?;
+        let mut event = s.serialize_struct("ApiEvent", 10)?;
         event.serialize_field("schema_id", zero_api::EVENT_SCHEMA_ID)?;
         event.serialize_field("event_id", &Identity(basis))?;
         event.serialize_field("event_type", self.event_type())?;
         event.serialize_field("occurred_at_unix_ms", &basis.occurred_at)?;
         event.serialize_field("core_instance_id", basis.core_instance_id)?;
-        event.serialize_field("config_revision", &basis.config_revision)?;
         event.serialize_field("source_id", &None::<&str>)?;
         event.serialize_field("sequence", &basis.watermark)?;
         event.serialize_field("principal_key", &None::<&str>)?;
@@ -174,7 +173,6 @@ impl EngineFlowSnapshot<'_> {
             event_type: self.event_type().to_owned(),
             occurred_at_unix_ms: basis.occurred_at,
             core_instance_id: Some(basis.core_instance_id.to_owned()),
-            config_revision: Some(basis.config_revision),
             source_id: None,
             sequence: Some(basis.watermark),
             principal_key: None,

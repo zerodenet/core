@@ -8,9 +8,9 @@ fn flat_query_and_borrowed_error_preserve_original_http_envelope_shapes() {
         serde_json::to_value(ApiResponse::ok(value)).unwrap()
     );
     let mut error = ApiError::new(zero_api::ApiErrorCode::Conflict, "actual original failure");
-    error.field_path = Some("params.expected_intent_revision".into());
+    error.field_path = Some("params.expected_core_instance_id".into());
     error.details.push(zero_api::ErrorDetail::new(
-        Some("params.expected_intent_revision"),
+        Some("params.expected_core_instance_id"),
         "actual structured diagnostic",
     ));
     let expected = serde_json::to_value(ApiResponse::<()>::from_api_error(&error)).unwrap();

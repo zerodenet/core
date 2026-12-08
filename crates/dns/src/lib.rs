@@ -114,7 +114,7 @@ pub struct DnsSystem {
     prepared_reload: std::sync::Mutex<Option<Arc<reload::PreparedDnsReload>>>,
     config_generation: Arc<AtomicU64>,
     egress_interface: zero_platform_tokio::EgressInterfaceControl,
-    fake_ip_state_path: Option<PathBuf>,
+    fake_ip_state_path: std::sync::OnceLock<PathBuf>,
     hosted_fake_ip_journal: bool,
     fake_ip_state_lease: std::sync::Mutex<Option<Arc<fake_ip::StateLease>>>,
     query_attempts: Arc<std::sync::Mutex<VecDeque<DnsQueryAttempt>>>,
@@ -353,6 +353,10 @@ impl DnsSystem {
         );
         let wire_query_coordinator =
             QueryCoordinator::with_graph_and_tasks(query_coordinator.shared_graph(), tasks);
+        let fake_ip_state_path_lock = std::sync::OnceLock::new();
+        if let Some(path) = fake_ip_state_path {
+            let _ = fake_ip_state_path_lock.set(path);
+        }
         Ok(Self {
             node_queries: None,
             owned_root,
@@ -362,7 +366,7 @@ impl DnsSystem {
             prepared_reload: std::sync::Mutex::new(None),
             config_generation: Arc::new(AtomicU64::new(0)),
             egress_interface,
-            fake_ip_state_path,
+            fake_ip_state_path: fake_ip_state_path_lock,
             hosted_fake_ip_journal,
             fake_ip_state_lease: std::sync::Mutex::new(fake_ip_state_lease),
             query_attempts: Arc::new(std::sync::Mutex::new(VecDeque::new())),

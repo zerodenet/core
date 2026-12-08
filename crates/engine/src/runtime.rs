@@ -62,7 +62,6 @@ pub struct Engine {
     principal_quotas: Arc<PrincipalQuotaRegistry>,
     completed_sessions: Arc<CompletedSessionHistory>,
     event_log: Arc<EngineEventLog>,
-    config_revision: Arc<AtomicU64>,
     stats: Arc<EngineStats>,
     traffic: Arc<crate::observability::traffic::TrafficRegistry>,
     device_load: Arc<std::sync::Mutex<Option<zero_api::DeviceLoadSnapshot>>>,
@@ -160,8 +159,7 @@ impl Engine {
         let outbound_group_state = OutboundGroupStateStore::for_plan(&plan, None);
 
         let event_log_capacity = config.runtime.event_log_capacity;
-        let config_revision = Arc::new(AtomicU64::new(1));
-        let event_log = EngineEventLog::shared(event_log_capacity, config_revision.clone());
+        let event_log = EngineEventLog::shared(event_log_capacity);
         event_log.configure_subscriber_limits(
             config.runtime.effective_event_log_stats_max_bytes(),
             crate::observability::SubscriberLimits::from_runtime(&config.runtime),
@@ -199,7 +197,7 @@ impl Engine {
         let packet_route_limit = config.runtime.effective_packet_route_max_routes();
         let engine = Self {
             runtime_snapshot: Arc::new(std::sync::RwLock::new(Arc::new(EngineRuntimeSnapshot {
-                config_revision: Arc::new(AtomicU64::new(1)),
+                baseline: std::sync::RwLock::new(Arc::new(snapshot::CommittedBaseline)),
                 publication: ConfigurationPublication::committed(),
                 endpoint_intents: Arc::new(
                     endpoint::EndpointIntents::for_config(&config, None).map_err(|error| {
@@ -228,7 +226,6 @@ impl Engine {
             principal_quotas,
             completed_sessions: CompletedSessionHistory::shared(),
             event_log,
-            config_revision,
             device_load: Arc::default(),
             dns_queries: crate::observability::DnsQueryHistory::shared(),
             traffic: Arc::new(crate::observability::traffic::TrafficRegistry::new(
@@ -250,9 +247,7 @@ impl Engine {
             sink_status: Arc::new(std::sync::Mutex::new(Vec::new())),
         };
         engine.stats.reconcile_outbounds(&engine.config());
-        engine
-            .traffic
-            .reconcile(&engine.config(), engine.config_revision());
+        engine.traffic.reconcile(&engine.config());
         Ok(engine)
     }
 
@@ -339,10 +334,6 @@ impl Engine {
 
     pub fn core_instance_id(&self) -> &str {
         self.event_log.core_instance_id()
-    }
-
-    pub fn config_revision(&self) -> u64 {
-        self.runtime_snapshot().config_revision()
     }
 
     pub fn operation_id(&self, requested: Option<&str>) -> String {

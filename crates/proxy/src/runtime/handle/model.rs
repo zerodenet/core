@@ -133,8 +133,9 @@ impl ProxyHandle {
             .map_err(|_| "timed out waiting for proxy runtime startup".to_owned())??;
         }
 
-        let (receiver, candidate) =
-            self.begin_acknowledged_reload(config, restore, compensating, wire)?;
+        let (receiver, candidate) = self
+            .begin_acknowledged_reload(config, restore, compensating, wire)
+            .await?;
         // The accepted host operation owns this exact acknowledgement. A
         // waiting caller's deadline/cancellation cannot clear it, construct a
         // second recovery candidate, or certify original resource cleanup.
@@ -217,7 +218,7 @@ impl ProxyHandle {
         }
     }
 
-    fn begin_acknowledged_reload(
+    async fn begin_acknowledged_reload(
         &self,
         config: zero_config::RuntimeConfig,
         restore: Option<std::sync::Arc<zero_engine::EngineRuntimeSnapshot>>,
@@ -226,17 +227,22 @@ impl ProxyHandle {
     ) -> Result<PreparedReloadAcknowledgement, String> {
         let candidate = match restore {
             Some(snapshot) => snapshot,
-            None => self
-                .proxy
-                .engine
-                .prepare_configuration_snapshot(
-                    zero_runtime::configuration::PreparedConfiguration::prepare_owned(
-                        config,
-                        self.proxy.engine.configuration_source_owner(),
-                    )
-                    .map_err(|error| error.to_string())?,
-                )
-                .map_err(|error| error.to_string())?,
+            None => {
+                let engine = self.proxy.engine.clone();
+                let source = engine.configuration_source_owner();
+                tokio::task::spawn_blocking(move || {
+                    let prepared =
+                        zero_runtime::configuration::PreparedConfiguration::prepare_owned(
+                            config, source,
+                        )
+                        .map_err(|error| error.to_string())?;
+                    engine
+                        .prepare_configuration_snapshot(prepared)
+                        .map_err(|error| error.to_string())
+                })
+                .await
+                .map_err(|error| format!("configuration preparation task failed: {error}"))??
+            }
         };
         if let Some(wire) = wire {
             wire.bind_snapshot(&candidate)?;

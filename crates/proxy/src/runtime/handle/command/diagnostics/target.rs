@@ -18,7 +18,6 @@ pub(super) fn target(
         let target_tag = cmd.target_tag.clone();
         let snapshot = proxy.engine().runtime_snapshot();
         let core_instance_id = proxy.engine().core_instance_id().to_owned();
-        let config_revision = snapshot.config_revision();
         let operation_id = proxy.engine().operation_id(cmd.operation_id.as_deref());
 
         let started_at_unix_ms = unix_timestamp_ms();
@@ -29,7 +28,6 @@ pub(super) fn target(
                 result: Some(serde_json::json!({
                     "operation_id": operation_id,
                     "core_instance_id": core_instance_id,
-                    "config_revision": config_revision,
                     "target_tag": target_tag,
                     "reachable": false,
                     "terminal_status": "failed",
@@ -60,7 +58,6 @@ pub(super) fn target(
             result: Some(serde_json::json!({
                 "operation_id": operation_id,
                 "core_instance_id": core_instance_id,
-                "config_revision": config_revision,
                 "target_tag": target_tag,
                 "server": host,
                 "port": port,

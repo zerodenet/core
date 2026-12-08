@@ -57,7 +57,7 @@ async fn wireguard_stale_outer_binding_does_not_stop_the_kernel_during_network_c
             .map_or(0, |counter| counter.packets)
     };
     let before = drops();
-    let revision = proxy.engine().config_revision();
+    let before_snapshot = proxy.engine().runtime_snapshot();
     let gate = proxy.host.apply_lock().lock().await;
     let mut reconciled = proxy.reconciled_device_generations();
     proxy.egress_interface.invalidate_network();
@@ -92,6 +92,9 @@ async fn wireguard_stale_outer_binding_does_not_stop_the_kernel_during_network_c
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(proxy.engine().config_revision(), revision);
+    assert!(proxy
+        .engine()
+        .runtime_snapshot()
+        .same_committed_baseline(&before_snapshot));
     running.shutdown().await.unwrap();
 }

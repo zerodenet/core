@@ -143,6 +143,19 @@ pub(super) fn prepare_dns_routes(
             "TUN DNS hijack requires a configured DNS server",
         ));
     }
+    if hijack
+        && !auto_route
+        && config
+            .runtime
+            .dns
+            .as_ref()
+            .is_some_and(zero_config::DnsConfig::uses_system_dns)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "TUN DNS hijack with `type: \"system\"` DNS requires `auto_route: true` to install physical bypass routes; configure an explicit UDP, DoH, DoT, or DoQ upstream or enable `auto_route`",
+        ));
+    }
     if !auto_route {
         return Ok((hijack, Vec::new()));
     }

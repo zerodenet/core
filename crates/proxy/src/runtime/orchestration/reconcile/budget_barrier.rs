@@ -708,7 +708,7 @@ impl OrchestrationState {
             // was actually installed by the original caller.
             let current = proxy.engine.runtime_snapshot();
             if !Arc::ptr_eq(&current, &self.applied_snapshot)
-                && current.config_revision() == self.applied_snapshot.config_revision()
+                && current.same_committed_baseline(&self.applied_snapshot)
             {
                 if let Err(error) = proxy
                     .engine
@@ -731,6 +731,7 @@ impl OrchestrationState {
                     "; active Source cold recovery remains unconfirmed: {error}"
                 ));
             }
+            self.publish_endpoint_facts(proxy);
             self.publish_rejected_endpoints(proxy, rejected, &message);
             proxy.complete_reload(rejected, Err(message));
         })

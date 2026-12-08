@@ -49,10 +49,7 @@ impl ProtocolInventory {
                     operation.into(),
                     EndpointOperationCapability {
                         persistence,
-                        preconditions: vec![
-                            "expected_core_instance_id".into(),
-                            "expected_intent_revision".into(),
-                        ],
+                        preconditions: vec!["expected_core_instance_id".into()],
                         live_direction_contraction: matches!(
                             operation,
                             "set_directions" | "clear_overrides"

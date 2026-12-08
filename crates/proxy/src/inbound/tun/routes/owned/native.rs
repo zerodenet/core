@@ -118,6 +118,8 @@ impl Native {
     ) -> io::Result<Snapshot> {
         let mut changed = false;
         let mut failed = None;
+        let mut failed_v4 = false;
+        let mut failed_v6 = false;
         let mark = self
             .spec
             .strict_route
@@ -180,7 +182,14 @@ impl Native {
                 }
                 Err(error) if self.spec.strict_route => return Err(error),
                 Err(error) => {
-                    failed.get_or_insert_with(|| error.to_string());
+                    let message = error.to_string();
+                    egress.mark_unavailable_for(address.is_ipv6(), &message);
+                    if address.is_ipv6() {
+                        failed_v6 = true;
+                    } else {
+                        failed_v4 = true;
+                    }
+                    failed.get_or_insert(message);
                 }
             }
         }
@@ -211,6 +220,9 @@ impl Native {
             }
         }
         let name = |ipv6| {
+            if (ipv6 && failed_v6) || (!ipv6 && failed_v4) {
+                return None;
+            }
             self.families
                 .iter()
                 .filter(|slot| slot.installed)

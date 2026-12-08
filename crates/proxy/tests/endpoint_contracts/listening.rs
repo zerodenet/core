@@ -194,7 +194,6 @@ async fn passive_peer_learns_authenticated_address_and_live_outbound_revocation_
                     outbound: false,
                 },
                 persistence: EndpointPersistence::SourceFile,
-                expected_intent_revision: None,
                 expected_core_instance_id: None,
             },
         ))
@@ -238,7 +237,6 @@ async fn passive_peer_learns_authenticated_address_and_live_outbound_revocation_
                 outbound,
             },
             persistence: EndpointPersistence::RuntimeOnly,
-            expected_intent_revision: None,
             expected_core_instance_id: None,
         })
     };

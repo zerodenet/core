@@ -38,7 +38,6 @@ pub struct EngineEventLog {
     subscriber_stats_limit: AtomicUsize,
     event_epoch: u128,
     core_instance_id: String,
-    config_revision: Arc<AtomicU64>,
     next_sequence: AtomicU64,
     next_identity: AtomicU64,
     inner: Mutex<budget::History>,
@@ -59,7 +58,6 @@ impl EngineEventLog {
             watermark: self.latest_sequence(),
             occurred_at: unix_timestamp_ms(),
             core_instance_id: &self.core_instance_id,
-            config_revision: self.config_revision.load(Ordering::Acquire),
         }
     }
     pub(crate) fn push_endpoint_state_changed(&self, fact: &crate::runtime::EndpointFact) {
@@ -79,7 +77,6 @@ impl EngineEventLog {
                 "endpoint_id": fact.endpoint_id,
                 "state": fact.state,
                 "generation": (fact.generation > 0).then_some(fact.generation),
-                "intent_revision": fact.intent_revision,
                 "enabled": fact.enabled,
                 "started_at_unix_ms": fact.started_at_unix_ms,
                 "last_error": fact.last_error,
@@ -96,7 +93,6 @@ impl EngineEventLog {
             subscriber_stats_limit: AtomicUsize::new(budget::SUBSCRIBER_STATS_BYTES),
             event_epoch,
             core_instance_id: format!("{event_epoch:032x}"),
-            config_revision: Arc::new(AtomicU64::new(1)),
             next_sequence: AtomicU64::new(1),
             next_identity: AtomicU64::new(1),
             inner: Mutex::new(budget::History::default()),
@@ -104,10 +100,8 @@ impl EngineEventLog {
         }
     }
 
-    pub fn shared(capacity: usize, config_revision: Arc<AtomicU64>) -> Arc<Self> {
-        let mut log = Self::with_capacity(capacity);
-        log.config_revision = config_revision;
-        Arc::new(log)
+    pub fn shared(capacity: usize) -> Arc<Self> {
+        Arc::new(Self::with_capacity(capacity))
     }
 
     pub(crate) fn core_instance_id(&self) -> &str {
@@ -188,16 +182,14 @@ impl EngineEventLog {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
-        let config_revision = payload.config_revision;
         let payload = serde_json::to_value(payload)
             .expect("policy probe completed event payload should be serializable");
-        let mut event = ApiEvent::new(
+        let event = ApiEvent::new(
             format!("probe-{}-{}", policy_tag, now_ms),
             event_type::POLICY_PROBE_COMPLETED,
             now_ms,
             payload,
         );
-        event.config_revision = Some(config_revision);
         self.push_generated(event);
     }
 
@@ -233,14 +225,13 @@ impl EngineEventLog {
         self.push_generated(event);
     }
 
-    pub fn push_config_changed(&self, config_revision: u64) {
+    pub fn push_config_changed(&self) {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
         let payload = json!({
             "changed_at_unix_ms": now_ms,
-            "config_revision": config_revision,
         });
         let event = ApiEvent::new(
             format!("config-{}", now_ms),
@@ -300,7 +291,6 @@ impl EngineEventLog {
             .map(|endpoint| {
                 json!({
                     "endpoint_id": endpoint.endpoint_id,
-                    "config_revision": endpoint.config_revision,
                     "generation": endpoint.generation,
                     "observed_at_unix_ms": endpoint.observed_at_unix_ms,
                     "counters": endpoint.counters,
@@ -586,9 +576,6 @@ impl EngineEventLog {
 
     fn qualify_metadata(&self, event: &mut RawApiEvent) {
         event.core_instance_id = Some(self.core_instance_id.clone());
-        if event.config_revision.is_none() {
-            event.config_revision = Some(self.config_revision.load(Ordering::Acquire));
-        }
     }
 
     pub(crate) fn push_generated(&self, event: RawApiEvent) {
@@ -618,7 +605,6 @@ pub(crate) struct SnapshotBasis<'a> {
     pub(crate) watermark: u64,
     pub(crate) occurred_at: u64,
     pub(crate) core_instance_id: &'a str,
-    pub(crate) config_revision: u64,
 }
 
 fn passive_health_target(target: &Address) -> String {

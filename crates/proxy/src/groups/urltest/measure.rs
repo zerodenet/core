@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use tokio::time::{sleep_until, Instant};
-use zero_engine::TargetId;
+use zero_engine::{EngineRuntimeSnapshot, TargetId};
 
 use crate::runtime::outbound_probe::{
     OutboundProbeError, OutboundProbeRequest, MAX_CONCURRENT_OUTBOUND_PROBES,
@@ -24,14 +24,18 @@ impl UrlTestRuntime {
         &self,
         members: &[TargetId],
         probe: &OutboundProbeRequest,
-        config_revision: u64,
+        runtime_snapshot: &EngineRuntimeSnapshot,
     ) -> Vec<Measurement> {
         let timeout = Duration::from_millis(self.outbound_probe.probe_deadline().timeout_ms);
         let egress = self.services.upstream().egress_control();
         let generation = egress.generation();
         let still_current = || {
             egress.generation() == generation
-                && self.services.engine().runtime_snapshot().config_revision() == config_revision
+                && self
+                    .services
+                    .engine()
+                    .runtime_snapshot()
+                    .same_committed_baseline(runtime_snapshot)
         };
 
         let mut remaining = members.iter().copied().enumerate();

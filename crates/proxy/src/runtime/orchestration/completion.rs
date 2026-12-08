@@ -95,7 +95,10 @@ impl OrchestrationState {
             outbound: true,
         };
         for binding in &bindings {
-            self.engine.cancel_endpoint_flows(binding, directions);
+            let _ = self.engine.cancel_endpoint_flows(binding, directions);
+            let _ = self
+                .engine
+                .begin_close_endpoint_packet_routes(binding, directions);
         }
         // Signal first, then drain all owners within one bounded grace period.
         let drained = tokio::time::timeout(Duration::from_secs(5), async {

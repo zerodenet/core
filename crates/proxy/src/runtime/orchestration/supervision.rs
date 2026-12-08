@@ -17,7 +17,6 @@ pub(in crate::runtime) fn component_failure(
             .stop_faulted_dependencies(&proxy.protocols);
     tracing::error!(
         core_instance_id = proxy.core_instance_id(),
-        config_revision = proxy.config_revision(),
         instance = ?failure.instance, kind = ?failure.kind,
         stage = ?failure.source.stage, reason = ?failure.source.reason,
         impact = ?failure.source.impact, delivery = ?failure.source.delivery,
@@ -38,7 +37,6 @@ pub(super) fn listener_failure(proxy: &Proxy, error: EngineError) -> Result<(), 
         None => {
             tracing::error!(
                 core_instance_id = proxy.core_instance_id(),
-                config_revision = proxy.config_revision(),
                 decision = "stop_host", source = ?error,
                 "unattributed listener supervision failure"
             );
@@ -82,7 +80,6 @@ fn source_failure(
             .stop_faulted_dependencies(&proxy.protocols);
     tracing::error!(
         core_instance_id = proxy.core_instance_id(),
-        config_revision = proxy.config_revision(),
         ?instance, kind, stage = ?error.stage, reason = ?error.reason,
         impact = ?error.impact, delivery = ?error.delivery,
         decision = if isolated { "isolate_source" } else { "stop_host" },

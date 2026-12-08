@@ -11,7 +11,7 @@ mod limits;
 mod query;
 mod signal;
 pub(crate) use query::{PacketQueryGuard, PacketQueryRows};
-use signal::Signal;
+use signal::{PolicyGeneration, Signal};
 use zero_api::*;
 const MAX_ROUTES: usize = 4_096;
 #[derive(Debug)]
@@ -19,6 +19,7 @@ pub(super) struct PacketRoutes {
     next: AtomicU64,
     limit: AtomicUsize,
     entries: Mutex<BTreeMap<String, Weak<Control>>>,
+    policy: PolicyGeneration,
 }
 #[derive(Debug)]
 struct Control {
@@ -73,6 +74,15 @@ impl Engine {
     pub fn packet_route_capacity(&self) -> std::num::NonZeroUsize {
         std::num::NonZeroUsize::new(MAX_ROUTES).expect("packet route capacity is nonzero")
     }
+    pub fn packet_route_policy_generation(&self) -> u64 {
+        self.packet_routes.policy.current()
+    }
+    pub async fn wait_packet_route_policy_changed(&self, seen: &mut u64) {
+        self.packet_routes.policy.wait_changed(seen).await;
+    }
+    pub fn notify_packet_route_policy_changed(&self) {
+        self.packet_routes.policy.bump();
+    }
     pub fn register_packet_route(
         &self,
         mut snapshot: PacketRouteSnapshot,
@@ -101,7 +111,6 @@ impl Engine {
             self.packet_routes.next.fetch_add(1, Ordering::Relaxed)
         );
         snapshot.core_instance_id = self.core_instance_id().to_owned();
-        snapshot.config_revision = basis.config_revision();
         snapshot.started_at_unix_ms = super::started_at_unix_ms();
         snapshot.endpoints = basis
             .config()
@@ -175,7 +184,6 @@ impl Engine {
         let end = query.offset.saturating_add(routes.len());
         PacketRouteListSnapshot {
             core_instance_id: self.core_instance_id().into(),
-            config_revision: self.config_revision(),
             observed_at_unix_ms: super::started_at_unix_ms(),
             routes,
             total,
@@ -206,15 +214,6 @@ impl Engine {
         if command.expected_core_instance_id != self.core_instance_id() {
             return Err(ApiError::new(ApiErrorCode::Conflict, "stale core instance"));
         }
-        if command
-            .expected_config_revision
-            .is_some_and(|r| r != self.config_revision())
-        {
-            return Err(ApiError::new(
-                ApiErrorCode::Conflict,
-                "stale configuration revision",
-            ));
-        }
         let control = self.packet_route_control(&command.route_id)?;
         if !control.close.claim() {
             return Err(ApiError::new(
@@ -224,6 +223,55 @@ impl Engine {
         }
         Ok((project(&control), PacketRouteControl { control }))
     }
+    /// Actively close every live packet route bound to the given endpoint
+    /// directions and return their control handles so callers can await real
+    /// pin and return-association retirement without depending on final
+    /// configuration publication or traffic counters.
+    pub fn begin_close_endpoint_packet_routes(
+        &self,
+        binding: &zero_config::EndpointBindingConfig,
+        directions: EndpointDirections,
+    ) -> Vec<PacketRouteControl> {
+        let matched = self.active_endpoint_packet_routes(binding, directions);
+        if matched.is_empty() {
+            return matched;
+        }
+        for route in &matched {
+            route.control.close.set(true);
+        }
+        self.notify_packet_route_policy_changed();
+        matched
+    }
+
+    /// Snapshot live packet routes currently bound to the given endpoint
+    /// directions (excluding routes whose lease and response handlers are both
+    /// already released).
+    pub fn active_endpoint_packet_routes(
+        &self,
+        binding: &zero_config::EndpointBindingConfig,
+        directions: EndpointDirections,
+    ) -> Vec<PacketRouteControl> {
+        let mut entries = self
+            .packet_routes
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        entries.retain(|_, e| {
+            e.upgrade()
+                .is_some_and(|c| !(c.released.get() && c.responses.get()))
+        });
+        entries
+            .values()
+            .filter_map(Weak::upgrade)
+            .filter(|c| {
+                (directions.inbound && binding.inbound_tags.contains(&c.snapshot.inbound_tag))
+                    || (directions.outbound
+                        && binding.outbound_tags.contains(&c.snapshot.outbound_tag))
+            })
+            .map(|control| PacketRouteControl { control })
+            .collect()
+    }
+
     pub fn record_packet_route_closed(
         &self,
         mut snapshot: PacketRouteSnapshot,

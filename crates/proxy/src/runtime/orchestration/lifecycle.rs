@@ -118,7 +118,6 @@ where
             _ = &mut shutdown => {
                 info!(
                     core_instance_id = proxy.core_instance_id(),
-                    config_revision = proxy.config_revision(),
                     reason = "shutdown_signal",
                     "proxy orchestration shutdown requested"
                 );
@@ -128,7 +127,6 @@ where
             Ok(()) = state.reload_changes.changed() => {
                 info!(
                     core_instance_id = proxy.core_instance_id(),
-                    config_revision = proxy.config_revision(),
                     reason = "config_reload",
                     "proxy orchestration reload requested"
                 );
@@ -201,7 +199,6 @@ where
                 ) {
                     error!(
                         core_instance_id = proxy.core_instance_id(),
-                        config_revision = proxy.config_revision(),
                         expected_listener_exits = state.expected_listener_exits,
                         active_listener_tasks = state.listeners.len(),
                         reason = "listener_task_exit",
@@ -215,7 +212,6 @@ where
                 if let Err(urltest_error) = handle_urltest_result(result, false) {
                     error!(
                         core_instance_id = proxy.core_instance_id(),
-                        config_revision = proxy.config_revision(),
                         active_listener_tasks = state.listeners.len(),
                         active_urltest_tasks = state.urltests.len(),
                         reason = "urltest_task_exit",

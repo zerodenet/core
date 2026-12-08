@@ -159,7 +159,6 @@ pub struct TrafficActivity {
 pub struct TrafficSnapshot {
     pub scope: TrafficScope,
     pub core_instance_id: String,
-    pub config_revision: u64,
     pub generation: Option<u64>,
     pub stats_epoch: String,
     pub epoch_started_at_unix_ms: u64,
@@ -197,8 +196,6 @@ pub struct TrafficListQuery {
     #[serde(default)]
     pub expected_core_instance_id: Option<String>,
     #[serde(default)]
-    pub expected_config_revision: Option<u64>,
-    #[serde(default)]
     pub expected_registry_revision: Option<u64>,
     /// Preserve legacy default pages. New clients opt in after capability discovery.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -212,7 +209,6 @@ fn is_false(value: &bool) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrafficListSnapshot {
     pub core_instance_id: String,
-    pub config_revision: u64,
     pub registry_revision: u64,
     pub sampled_at_unix_ms: u64,
     pub scopes: Vec<TrafficSnapshot>,

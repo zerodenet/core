@@ -65,7 +65,7 @@ async fn network_cutover_replaces_the_doh_backend_of_a_retired_scope_without_sto
     assert!(native.closed().unwrap().matches(native));
     assert!(doh_pool_witness(&proxy.resolver, "wire").unwrap().closing);
 
-    let revision = proxy.engine().config_revision();
+    let before = proxy.engine().runtime_snapshot();
     let mut reconciled = proxy.reconciled_device_generations();
     proxy.egress_interface.invalidate_network();
     let generation = proxy.egress_interface.generation();
@@ -86,7 +86,10 @@ async fn network_cutover_replaces_the_doh_backend_of_a_retired_scope_without_sto
         .task
         .scope_identity()
         .same_scope(&next.task.scope_identity()));
-    assert_eq!(proxy.engine().config_revision(), revision);
+    assert!(proxy
+        .engine()
+        .runtime_snapshot()
+        .same_committed_baseline(&before));
     running.shutdown().await.unwrap();
     peer.close().await;
 }

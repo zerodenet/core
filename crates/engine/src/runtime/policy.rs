@@ -14,9 +14,6 @@ impl Engine {
         mut payload: zero_api::PolicyProbeCompletedPayload,
     ) {
         payload.core_instance_id = self.core_instance_id().to_owned();
-        if payload.config_revision == 0 {
-            payload.config_revision = self.config_revision();
-        }
         self.event_log
             .push_policy_probe_completed(policy_tag, payload);
     }

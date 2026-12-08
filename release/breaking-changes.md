@@ -1,5 +1,35 @@
 # 控制面兼容性与破坏性变更
 
+### Unreleased (`zero.api.v2` / `zero.event.v2`): 移除 `config_revision` 与 `intent_revision`、新增 `version` 字段并统一 Endpoint 退休确认
+
+本次内核架构整改完成了以下破坏性与行为变更，控制面契约标识由 `zero.api.v1` / `zero.event.v1`（`CONTROL_API_VERSION = 1`）升级为 `zero.api.v2` / `zero.event.v2`（`CONTROL_API_VERSION = 2`，`minimum_supported = 2`）。配置文件格式 `schema_version` 保持为 `1`（省略时默认 `1`，不支持的版本在启动及重载校验阶段显式拒绝）；HTTP `/api/v1/*` 路径与 gRPC Protobuf 包名 `zero.api.v1` 保持不变。
+
+#### 1. 完整移除 `config_revision` 与 `intent_revision`（破坏性）
+
+- **Rust SDK 与内部类型**：删除 `zero_core::ConfigRevision`、`Engine::config_revision()`、`Proxy::config_revision()` 及全部快照/事件/查询/命令类型中的 `config_revision`、`expected_config_revision`、`intent_revision`、`expected_intent_revision` 字段（包括 `RuntimeSnapshot`、`HealthSnapshot`、`EndpointSnapshot`、`EndpointDetailsSnapshot`、`TrafficSnapshot`、`TrafficListQuery`、`TrafficListSnapshot`、`PacketRouteSnapshot`、`PacketRouteListSnapshot`、`PacketRouteListQuery`、`PacketRouteCloseCommand`、`RawApiEvent`、`PolicyProbeCompletedPayload`、`EndpointSetStateCommand`、`EndpointSetDirectionsCommand`、`EndpointOperationCommand`、`EndpointOperationCapabilities`、`EventFilter` 等）。
+- **配置事务隔离**：`Engine` 改用基于已提交快照所有权的零计数标识（`CommittedBaseline` + `Arc::ptr_eq`）与 `RuntimeHost` 串行配置锁进行候选提交/回滚保护，不再维护全局配置修订号。
+- **IPC / HTTP / gRPC JSON 载荷**：上述字段不再输出，且带 `deny_unknown_fields` 的命令与查询请求若继续传递 `expected_config_revision` 或 `expected_intent_revision`，将返回 `invalid_argument` / 反序列化拒绝错误。
+- **事件与重放**：`zero.event.v2` 信封及事件载荷不再自动注入 `config_revision`；事件排序与重放继续使用 `event_id`、`sequence`、`occurred_at_unix_ms` 与 `core_instance_id`。
+- **流量与分页**：移除 `TrafficListQuery.expected_config_revision` 与快照中的 `config_revision`；分页与统计边界继续使用 `core_instance_id`、`registry_revision`、`expected_registry_revision` 与 `stats_epoch`。
+- **Packet 路由**：移除 `PacketRouteCloseCommand.expected_config_revision` 及列表/路由快照中的 `config_revision`；关闭校验保留 `route_id` 与 `expected_core_instance_id`。
+- **外部消费者迁移指引**：
+  1. 将 `capabilities.api_id` / `capabilities.schema_id` 与 `control_api_version` 检查更新为 `zero.api.v2` / `zero.event.v2` / `2`。
+  2. 删除所有对 `config_revision`、`expected_config_revision`、`intent_revision`、`expected_intent_revision` 的读取与上行传参。
+  3. 需要防止跨进程重启误操作时，继续使用 `core_instance_id` / `expected_core_instance_id`；需要追踪具体资源重建与统计周期时，继续使用资源级 `generation`、`registry_revision`、`session_registry_revision` 与 `stats_epoch`。
+
+#### 2. 通信协议新增内核产品版本 `version` 字段
+
+- **IPC / HTTP JSON 响应信封**：所有成功与错误响应顶层新增 `"version": "<kernel-version>"`（当前构建产品版本 `zero_api::KERNEL_VERSION`）。
+- **HTTP SSE**：响应头新增 `X-Zero-Version: <kernel-version>`。
+- **gRPC**：所有控制面 RPC 响应初始元数据新增 `x-zero-version: <kernel-version>`。
+- 消费者仍可继续读取 `health.engine_build_id`，两者保持一致。
+
+#### 3. WireGuard Endpoint 统一 `RuntimeHost` 生命周期与退休确认修复
+
+- 修复活跃 `wg-in -> wg-out` Packet 路由存在时执行 `endpoints.restart(wg-out)` 导致 `StopOld` 等待旧路由释放超时回滚的问题：重启及禁用/方向收缩/移除事务现主动撤销受影响 Endpoint 的活跃 Flow 与 Packet 路由，并在统一预算内等待实际退休确认后再执行原生资源关闭与重建。
+- 修复 `config.apply` / `config.apply_runtime` 移除 Endpoint 时未等待延迟释放的关联 Flow 退出即提前返回成功的问题：提交阶段捕获并追踪受影响会话及 Packet 路由句柄，确认退休后才返回成功；若提交后等待超时，明确返回“configuration committed; endpoint business termination was not confirmed; query current state”，不再假回滚或误报成功。
+- 消除通用控制查询序列化层中硬编码的 `"zero.endpoint.wireguard.v1"`，改由协议观测器声明自身 detail schema 标识。
+
 ### 2026-11-28: taskless Stream admission and probe health
 
 `runtime.native_stream_max_originals` 的省略默认值由 4 调整为 256；显式配置不变，实际原件仍受同一 Host 的 `carrier_max_total_originals` 总账约束，未完成原件、转移视图及调用方 ACK 不会提前释放额度。无 deadline 的取消／关闭回收共享一轮最多五秒的清理宽限，取消仍可中断；宽限到期不是 native close 成功，也不会作为持久清理故障保存。域名候选只在真实 socket-connect 失败且原原件确认退休后重试，协议／TLS 握手错误不重放。
@@ -88,9 +118,9 @@ V1/API/events、CLI/FFI与消费者无需改动。具体计额及尚待资格边
 
 | 标识 | 当前值 | 何时必须变化 |
 |------|--------|--------------|
-| `api_id` | `zero.api.v1` | 请求、响应信封或既有字段出现不兼容 wire 变化 |
-| `schema_id` | `zero.event.v1` | 事件信封或既有事件字段出现不兼容 wire 变化 |
-| `engine_build_id` | Cargo 包版本 | wire 兼容但行为、时序或恢复语义发生变化 |
+| `api_id` | `zero.api.v2` | 请求、响应信封或既有字段出现不兼容 wire 变化 |
+| `schema_id` | `zero.event.v2` | 事件信封或既有事件字段出现不兼容 wire 变化 |
+| `engine_build_id` / `version` | Cargo 包版本 | wire 兼容但行为、时序或恢复语义发生变化 |
 
 新增可选字段、未知事件类型和新增 capability 通常保持向前兼容；消费者必须忽略不认识的可选字段和事件。改变 ACK 时序、快照含义、增量合并规则、重放范围或既有字段含义，即使 JSON 形状不变，也必须在本文登记。
 

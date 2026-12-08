@@ -23,7 +23,6 @@ fn route(
         .register_packet_route(PacketRouteSnapshot {
             route_id: String::new(),
             core_instance_id: String::new(),
-            config_revision: 0,
             inbound_tag: "test".into(),
             outbound_tag: "test".into(),
             endpoints: vec![],
@@ -49,7 +48,6 @@ fn route(
         PacketRouteCloseCommand {
             route_id: snapshot.route_id,
             expected_core_instance_id: engine.core_instance_id().into(),
-            expected_config_revision: None,
         },
     )
 }

@@ -144,31 +144,57 @@ impl Proxy {
         )?;
         let original = lease.owner();
         let routes = if start.options.auto_route {
-            Some(
-                routes::owned::OwnedRoutes::from_prepaid(
-                    self.clone(),
-                    routes::RouteRuntimeSpec {
-                        id,
-                        tun_name: String::new(),
-                        recovery_key: routes::owned::copy_key(&start.tag),
-                        primary_ipv6: start.addresses[0].address.is_ipv6(),
-                        addresses: routes::owned::copy_addresses(&start.route_addresses),
-                        include_cidrs: routes::owned::copy_prefixes(&start.options.include_cidrs),
-                        exclude_cidrs: routes::owned::copy_prefixes(&start.options.exclude_cidrs),
-                        dns_hijack: start.options.dns_hijack,
-                        strict_route: start.options.strict_route,
-                    },
-                    metadata.clone(),
-                    original.task_access().cancellation().child_token(),
-                    route_credit.take().expect("same prepaid auto-route source"),
-                )
-                .map_err(io::Error::other)?,
+            match routes::owned::OwnedRoutes::from_prepaid(
+                self.clone(),
+                routes::RouteRuntimeSpec {
+                    id,
+                    tun_name: String::new(),
+                    recovery_key: routes::owned::copy_key(&start.tag),
+                    primary_ipv6: start.addresses[0].address.is_ipv6(),
+                    addresses: routes::owned::copy_addresses(&start.route_addresses),
+                    include_cidrs: routes::owned::copy_prefixes(&start.options.include_cidrs),
+                    exclude_cidrs: routes::owned::copy_prefixes(&start.options.exclude_cidrs),
+                    dns_hijack: start.options.dns_hijack,
+                    strict_route: start.options.strict_route,
+                },
+                metadata.clone(),
+                original.task_access().cancellation().child_token(),
+                route_credit.take().expect("same prepaid auto-route source"),
             )
+            .map_err(io::Error::other)
+            {
+                Ok(routes) => Some(routes),
+                Err(source) => {
+                    drop(lease);
+                    if let Ok(Some(receipt)) = registry
+                        .confirm_shutdown(
+                            crate::runtime::inbound_owners::system_tun::SYSTEM_TUN_OWNER,
+                            deadline(),
+                        )
+                        .await
+                    {
+                        let _ = registry.release_closed(receipt, |_| Ok(()));
+                    }
+                    return Err(source.into());
+                }
+            }
         } else {
             None
         };
         if let Some(routes) = &routes {
-            lease.register_after_scope(routes.resource())?;
+            if let Err(source) = lease.register_after_scope(routes.resource()) {
+                drop(lease);
+                if let Ok(Some(receipt)) = registry
+                    .confirm_shutdown(
+                        crate::runtime::inbound_owners::system_tun::SYSTEM_TUN_OWNER,
+                        deadline(),
+                    )
+                    .await
+                {
+                    let _ = registry.release_closed(receipt, |_| Ok(()));
+                }
+                return Err(source);
+            }
         }
         let completion = completion::TunCompletion::for_source(
             registry.clone(),
@@ -209,14 +235,10 @@ impl Proxy {
                 routes.prepare(&tasks,config.clone(),recovery).map_err(io::Error::other)?;
                 routes.prepared(deadline()).await.map_err(io::Error::other)?
             }else{
-                let prepared=config::prepare_dns_routes(config.as_ref(),start.options.dns_hijack,false,||{
+                let (dns_hijack,route_exclusions)=config::prepare_dns_routes(config.as_ref(),start.options.dns_hijack,false,||{
                     unreachable!("automatic routes disabled: no system DNS discovery is needed")
-                });
-                match prepared{
-                    Ok((dns_hijack,route_exclusions))=>PreparedTunNetwork{dns_hijack,route_exclusions},
-                    Err(source)if start.options.strict_route=>return Err(EngineError::Io(source)),
-                    Err(source)=>{tracing::warn!(%source,"TUN DNS interception disabled after preparation failure");PreparedTunNetwork{dns_hijack:false,route_exclusions:vec![]}},
-                }
+                })?;
+                PreparedTunNetwork{dns_hijack,route_exclusions}
             };
             let dns_hijacked_queries=start.dns_hijacked_queries.clone();
             let (sniff, sniff_override_destination) = start
@@ -243,9 +265,12 @@ impl Proxy {
             if provider.instance()!=owner.identity()||metadata.driver().is_none_or(|driver|!driver.same_registration(provider.driver())){
                 return Err(io::Error::other("System TUN ready facts differ from the original native owner/driver").into());
             }
-            let before=self.egress_interface.generation();
-            self.egress_interface.replace_tunnel_addresses(start.addresses.iter().map(|address|address.address));
-            log_tun_generation_change(&self.egress_interface,before,"tun_addresses_published",None);
+            if start.options.auto_route || start.external_fd.is_some() {
+                let before=self.egress_interface.generation();
+                self.egress_interface.replace_tunnel_addresses(start.addresses.iter().map(|address|address.address));
+                log_tun_generation_change(&self.egress_interface,before,"tun_addresses_published",None);
+            }
+            let route_state=routes.as_ref().and_then(|routes|routes.latest_snapshot()).or(route_state);
             let v4=route_state.as_ref().and_then(|state|state.v4.clone());
             let v6=route_state.as_ref().and_then(|state|state.v6.clone());
             let egress=if start.addresses[0].address.is_ipv6(){v6.clone().or_else(||v4.clone())}else{v4.clone().or_else(||v6.clone())};
@@ -302,11 +327,11 @@ impl Proxy {
                     }
                 }
                 cancel_guard.disarm();
-                *self.tun_last_error.lock().unwrap() = Some(source.to_string());
-                let failure = match closed {
+                let failure: EngineError = match closed {
                     Ok(()) => source,
                     Err(cleanup) => io::Error::other(StartFailure { source, cleanup }).into(),
                 };
+                *self.tun_last_error.lock().unwrap() = Some(failure.to_string());
                 Err(completion.observe_start_failure(failure))
             }
         }

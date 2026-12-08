@@ -43,7 +43,6 @@ impl Engine {
                 endpoint_id: endpoint.endpoint_id.clone(),
             },
             self.core_instance_id(),
-            endpoint.config_revision,
         ) {
             endpoint.stats_epoch = Some(snapshot.stats_epoch);
             endpoint.stats_epoch_started_at_unix_ms = Some(snapshot.epoch_started_at_unix_ms);
@@ -110,11 +109,9 @@ impl Engine {
         &self,
         query: &TrafficGetQuery,
     ) -> zero_api::ApiResult<TrafficSnapshot> {
-        let mut result = self.traffic.snapshot(
-            &query.scope,
-            self.core_instance_id(),
-            self.config_revision(),
-        )?;
+        let mut result = self
+            .traffic
+            .snapshot(&query.scope, self.core_instance_id())?;
         self.attach_traffic_activity(std::slice::from_mut(&mut result));
         Ok(result)
     }
@@ -122,9 +119,7 @@ impl Engine {
         &self,
         query: &TrafficListQuery,
     ) -> zero_api::ApiResult<TrafficListSnapshot> {
-        let mut result =
-            self.traffic
-                .list(query, self.core_instance_id(), self.config_revision())?;
+        let mut result = self.traffic.list(query, self.core_instance_id())?;
         self.attach_traffic_activity(&mut result.scopes);
         Ok(result)
     }
@@ -135,12 +130,10 @@ impl Engine {
         let result = self.traffic.reset(
             request,
             self.core_instance_id(),
-            self.config_revision(),
             self.operation_id(request.operation_id.as_deref()),
             |result| {
                 self.attach_traffic_activity(&mut result.snapshots);
-                let revision = result.snapshots.first().map(|s| s.config_revision);
-                let mut event = ApiEvent::new(
+                let event = ApiEvent::new(
                     format!(
                         "stats-reset-{}-{}",
                         result.operation_id, result.snapshots[0].stats_epoch
@@ -149,7 +142,6 @@ impl Engine {
                     super::started_at_unix_ms(),
                     serde_json::to_value(result).expect("statistics reset serialization"),
                 );
-                event.config_revision = revision;
                 self.event_log.push_generated(event);
             },
         )?;

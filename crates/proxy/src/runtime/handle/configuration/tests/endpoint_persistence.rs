@@ -71,7 +71,6 @@ async fn failed_endpoint_source_write_joins_and_closes_original_before_recovery_
             endpoint_id: a_query.endpoint_id.clone(),
             enabled: false,
             persistence: EndpointPersistence::SourceFile,
-            expected_intent_revision: Some(before.intent_revision),
             expected_core_instance_id: Some(before.core_instance_id.clone()),
         }))
         .await
@@ -100,7 +99,7 @@ async fn failed_endpoint_source_write_joins_and_closes_original_before_recovery_
     assert!(untouched.terminal_for_test().is_none());
     let after = proxy.engine().endpoint_snapshot(&a_query).unwrap();
     assert_eq!(after.state, EndpointRuntimeState::Running);
-    assert_eq!(after.intent_revision, before.intent_revision);
+    assert!(after.enabled);
     assert!(after.generation > before.generation);
     assert_eq!(
         proxy

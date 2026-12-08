@@ -64,7 +64,7 @@ async fn cancelled_config_waiter_does_not_abandon_actual_dns_commit() {
         .with_config_apply_reconciler(reconciler.clone());
     drop(reserved);
     let running = proxy.spawn();
-    let before = proxy.engine().config_revision();
+    let before = proxy.engine().runtime_snapshot();
     let request = tokio::spawn(async move {
         handle
             .apply_runtime_config_and_wait(config("198.19.0.0/24", port), Duration::from_secs(5))
@@ -81,7 +81,10 @@ async fn cancelled_config_waiter_does_not_abandon_actual_dns_commit() {
         .await
         .unwrap()
         .unwrap();
-    assert!(proxy.engine().config_revision() > before);
+    assert!(!proxy
+        .engine()
+        .runtime_snapshot()
+        .same_committed_baseline(&before));
     assert!(resolver
         .lookup_fake_ip(&IpAddress::V4([198, 18, 0, 1]))
         .await
@@ -109,7 +112,7 @@ async fn cancelled_config_waiter_does_not_abandon_actual_application_and_dns_rol
         .with_config_apply_reconciler(reconciler.clone());
     drop(reserved);
     let running = proxy.spawn();
-    let before = proxy.engine().config_revision();
+    let before = proxy.engine().runtime_snapshot();
     let request = tokio::spawn(async move {
         handle
             .apply_runtime_config_and_wait(config("198.19.0.0/24", port), Duration::from_secs(5))
@@ -126,7 +129,10 @@ async fn cancelled_config_waiter_does_not_abandon_actual_application_and_dns_rol
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(proxy.engine().config_revision(), before);
+    assert!(proxy
+        .engine()
+        .runtime_snapshot()
+        .same_committed_baseline(&before));
     assert_eq!(
         resolver
             .lookup_fake_ip(&IpAddress::V4([198, 18, 0, 1]))
@@ -155,7 +161,6 @@ async fn host_stop_drives_the_accepted_transaction_rollback_and_joins_before_suc
         .with_config_apply_reconciler(reconciler.clone());
     drop(reserved);
     let running = proxy.spawn();
-    let before = proxy.engine().config_revision();
     let request = tokio::spawn(async move {
         handle
             .apply_runtime_config_and_wait(config("198.19.0.0/24", port), Duration::from_secs(5))
@@ -179,7 +184,6 @@ async fn host_stop_drives_the_accepted_transaction_rollback_and_joins_before_suc
         .unwrap_err()
         .contains("stopped before configuration commit"));
     stopped.await.unwrap().unwrap();
-    assert_eq!(proxy.engine().config_revision(), before);
     assert!(Arc::ptr_eq(&proxy.engine().runtime_snapshot(), &previous));
     assert_eq!(
         proxy

@@ -2,6 +2,10 @@
 use crate::adapters::wireguard::{EndpointObservationRows, EndpointPeerRow};
 use serde::ser::{SerializeMap, SerializeSeq, SerializeStruct};
 use serde::{Serialize, Serializer};
+
+pub(crate) const SCHEMA_ID: &str = "zero.endpoint.wireguard.v1";
+pub(crate) const SCHEMA_VERSION: u32 = 1;
+
 pub(crate) struct Details<'a> {
     pub(crate) facts: &'a EndpointObservationRows,
     pub(crate) config: &'a zero_config::RuntimeConfig,

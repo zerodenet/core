@@ -65,7 +65,6 @@ pub struct EngineEndpointRow<'a> {
     pub(super) traffic: Option<EndpointTrafficRow<'a>>,
     pub(super) counters: EndpointCounters,
     pub(super) core: &'a str,
-    pub(super) revision: u64,
     pub(super) observed: u64,
     pub(super) source: &'a SourceWriteView<'a>,
     pub(super) path: bool,
@@ -140,7 +139,6 @@ impl EngineEndpointQueryGuard<'_> {
         let active = (count != 0)
             .then(|| self.active.traffic_rows(workspace))
             .transpose()?;
-        let revision = self.snapshot.config_revision();
         let observed = super::super::started_at_unix_ms();
         for intent in self.selected() {
             let binding = &intent.binding;
@@ -160,7 +158,6 @@ impl EngineEndpointQueryGuard<'_> {
                 traffic,
                 counters,
                 core: self.engine.core_instance_id(),
-                revision,
                 observed,
                 source: &self.source,
                 path: self.engine.config_path().is_some(),
@@ -202,9 +199,6 @@ impl EngineEndpointRow<'_> {
     }
     pub fn core_instance_id(&self) -> &str {
         self.core
-    }
-    pub fn config_revision(&self) -> u64 {
-        self.revision
     }
     pub fn observed_at_unix_ms(&self) -> u64 {
         self.observed

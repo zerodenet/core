@@ -21,15 +21,13 @@ impl Serialize for Planes<'_> {
 struct Snapshot<'a> {
     row: &'a TrafficRow<'a>,
     core: &'a str,
-    revision: u64,
 }
 impl Serialize for Snapshot<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let r = self.row;
-        let mut out = s.serialize_struct("TrafficSnapshot", 14)?;
+        let mut out = s.serialize_struct("TrafficSnapshot", 13)?;
         out.serialize_field("scope", r.scope)?;
         out.serialize_field("core_instance_id", self.core)?;
-        out.serialize_field("config_revision", &self.revision)?;
         out.serialize_field("generation", &r.generation)?;
         out.serialize_field("stats_epoch", &r.period.epoch)?;
         out.serialize_field("epoch_started_at_unix_ms", &r.period.started)?;
@@ -52,7 +50,6 @@ impl Serialize for Rows<'_> {
             out.serialize_element(&Snapshot {
                 row,
                 core: self.0.core,
-                revision: self.0.revision,
             })?;
         }
         out.end()
@@ -64,13 +61,11 @@ impl Serialize for TrafficQueryRows<'_> {
             return Snapshot {
                 row: &self.rows[0],
                 core: self.core,
-                revision: self.revision,
             }
             .serialize(s);
         }
-        let mut out = s.serialize_struct("TrafficListSnapshot", 7)?;
+        let mut out = s.serialize_struct("TrafficListSnapshot", 6)?;
         out.serialize_field("core_instance_id", self.core)?;
-        out.serialize_field("config_revision", &self.revision)?;
         out.serialize_field("registry_revision", &self.registry_revision)?;
         out.serialize_field("sampled_at_unix_ms", &self.sampled)?;
         out.serialize_field("scopes", &Rows(self))?;

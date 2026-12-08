@@ -36,7 +36,6 @@ fn configuration_metadata_keeps_base_directions_separate_from_runtime_override()
             "endpoint:a",
             EndpointChange::Directions(zero_api::EndpointDirections::outbound_only()),
             false,
-            None,
         )
         .unwrap();
     engine.restore_staged_snapshot(changed, false).unwrap();

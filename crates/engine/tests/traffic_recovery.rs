@@ -163,7 +163,6 @@ fn large_scope_sampling_rotates_bounded_pages_and_recovers_after_configuration_c
             .traffic_snapshots(&TrafficListQuery {
                 offset: 64,
                 expected_core_instance_id: Some(first.core_instance_id),
-                expected_config_revision: Some(first.config_revision),
                 expected_registry_revision: Some(first.registry_revision),
                 ..Default::default()
             })

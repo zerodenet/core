@@ -129,7 +129,10 @@ fn proxy_exports_network_facts_and_stable_global_limitations() {
     #[cfg(not(feature = "wireguard"))]
     expected_limitations.push("endpoint_runtime_lifecycle_commands_not_registered");
 
-    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    #[cfg(all(
+        feature = "udp-runtime",
+        any(target_os = "windows", target_os = "linux", target_os = "macos")
+    ))]
     {
         expected_features.extend([
             "traffic_host_tun_io_v1",
@@ -154,21 +157,22 @@ fn proxy_exports_network_facts_and_stable_global_limitations() {
         ]);
     }
 
-    #[cfg(any(
-        not(any(
+    #[cfg(not(all(
+        feature = "udp-runtime",
+        any(
             target_os = "windows",
             target_os = "linux",
             target_os = "android",
             target_os = "macos"
-        )),
-        all(target_os = "android", not(feature = "udp-runtime"))
-    ))]
+        )
+    )))]
     expected_limitations.push("tun_platform_unsupported");
 
     #[cfg(feature = "dns")]
     {
+        #[cfg(feature = "udp-runtime")]
+        expected_features.push("tun_dns_hijack_udp_tcp");
         expected_features.extend([
-            "tun_dns_hijack_udp_tcp",
             "dns_split_dispatch",
             "dns_fake_ip_dual_stack",
             "dns_fake_ip_persistence",
@@ -182,12 +186,16 @@ fn proxy_exports_network_facts_and_stable_global_limitations() {
             "dns_encrypted_client_queries_not_intercepted",
             "dns_ech_hostname_recovery_unavailable",
             "dns_doq_detour_unsupported",
+            "dns_system_upstream_no_egress_binding",
         ]);
-        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+        #[cfg(all(
+            feature = "udp-runtime",
+            any(target_os = "windows", target_os = "linux", target_os = "macos")
+        ))]
         expected_features.push("tun_dns_system_auto");
     }
 
-    #[cfg(not(feature = "dns"))]
+    #[cfg(not(all(feature = "dns", feature = "udp-runtime")))]
     expected_limitations.push("tun_dns_hijack_unavailable");
 
     expected_features.sort_unstable();

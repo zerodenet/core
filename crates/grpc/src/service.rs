@@ -1,6 +1,16 @@
 //! The existing typed control handlers; protocol JSON and ACK semantics are unchanged.
 use super::*;
 
+fn with_version<T>(payload: T) -> Response<T> {
+    let mut response = Response::new(payload);
+    if let Ok(value) = tonic::metadata::MetadataValue::try_from(env!("CARGO_PKG_VERSION")) {
+        response
+            .metadata_mut()
+            .insert(zero_api::VERSION_GRPC_METADATA, value);
+    }
+    response
+}
+
 async fn error_status(
     original: &Option<Arc<messages::Record>>,
     code: tonic::Code,
@@ -99,17 +109,17 @@ where
             return prepared
                 .finish(original.as_ref().expect("same admitted Proxy request"))
                 .await
-                .map(|payload| Response::new(QueryResponse { payload }));
+                .map(|payload| with_version(QueryResponse { payload }));
         }
         if let (Some(engine), Some(original)) = (&self.source.engine, &original) {
             if let Some(result) = original.config_query(engine, &query).await {
-                return result.map(|payload| Response::new(QueryResponse { payload }));
+                return result.map(|payload| with_version(QueryResponse { payload }));
             }
             if let Some(result) = original.runtime_query(engine, &query) {
-                return result.map(|payload| Response::new(QueryResponse { payload }));
+                return result.map(|payload| with_version(QueryResponse { payload }));
             }
             if let Some(result) = original.traffic_query(engine, &query).await {
-                return result.map(|payload| Response::new(QueryResponse { payload }));
+                return result.map(|payload| with_version(QueryResponse { payload }));
             }
         }
         let result = match self.handle.query(query) {
@@ -122,7 +132,7 @@ where
             Some(original) => original.json(messages::Payload::Query(&result)).await?,
             None => serde_json::to_vec(&result).map_err(|e| Status::internal(e.to_string()))?,
         };
-        Ok(Response::new(QueryResponse { payload: json }))
+        Ok(with_version(QueryResponse { payload: json }))
     }
 
     async fn execute(
@@ -171,7 +181,7 @@ where
             Some(original) => original.json(messages::Payload::Command(&result)).await?,
             None => serde_json::to_vec(&result).map_err(|e| Status::internal(e.to_string()))?,
         };
-        Ok(Response::new(ExecuteResponse { payload: json }))
+        Ok(with_version(ExecuteResponse { payload: json }))
     }
 
     type SubscribeStream = std::pin::Pin<
@@ -327,6 +337,6 @@ where
         let _ = begin.send(());
 
         let stream = budget::Events(rx);
-        Ok(Response::new(Box::pin(stream) as Self::SubscribeStream))
+        Ok(with_version(Box::pin(stream) as Self::SubscribeStream))
     }
 }

@@ -109,7 +109,10 @@ pub(in crate::runtime::handle) fn visit_codes(
     ] {
         limitation(code);
     }
-    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    #[cfg(all(
+        feature = "udp-runtime",
+        any(target_os = "windows", target_os = "linux", target_os = "macos")
+    ))]
     {
         for code in [
             "traffic_host_tun_io_v1",
@@ -140,20 +143,21 @@ pub(in crate::runtime::handle) fn visit_codes(
             limitation(code);
         }
     }
-    #[cfg(any(
-        not(any(
+    #[cfg(not(all(
+        feature = "udp-runtime",
+        any(
             target_os = "windows",
             target_os = "linux",
             target_os = "android",
             target_os = "macos"
-        )),
-        all(target_os = "android", not(feature = "udp-runtime"))
-    ))]
+        )
+    )))]
     limitation("tun_platform_unsupported");
     #[cfg(feature = "dns")]
     {
+        #[cfg(feature = "udp-runtime")]
+        feature("tun_dns_hijack_udp_tcp");
         for code in [
-            "tun_dns_hijack_udp_tcp",
             "dns_split_dispatch",
             "dns_fake_ip_dual_stack",
             "dns_fake_ip_persistence",
@@ -169,15 +173,17 @@ pub(in crate::runtime::handle) fn visit_codes(
             "dns_encrypted_client_queries_not_intercepted",
             "dns_ech_hostname_recovery_unavailable",
             "dns_doq_detour_unsupported",
+            "dns_system_upstream_no_egress_binding",
         ] {
             limitation(code);
         }
     }
     #[cfg(all(
         feature = "dns",
+        feature = "udp-runtime",
         any(target_os = "windows", target_os = "linux", target_os = "macos")
     ))]
     feature("tun_dns_system_auto");
-    #[cfg(not(feature = "dns"))]
+    #[cfg(not(all(feature = "dns", feature = "udp-runtime")))]
     limitation("tun_dns_hijack_unavailable");
 }

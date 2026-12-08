@@ -13,22 +13,19 @@ impl TrafficRegistry {
         &self,
         scope: &TrafficScope,
         core: &str,
-        _revision: u64,
     ) -> zero_api::ApiResult<TrafficSnapshot> {
         let _guard = self.management.lock().unwrap_or_else(|e| e.into_inner());
-        let revision = self.config_revision.load(Ordering::Relaxed);
         let entries = self.entries.read().unwrap_or_else(|e| e.into_inner());
         let entry = entries.get(scope).ok_or_else(|| {
             ApiError::new(ApiErrorCode::NotFound, "statistics scope no longer exists")
         })?;
         let period = entry.period.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(project(scope, entry, &period, core, revision))
+        Ok(project(scope, entry, &period, core))
     }
     pub fn list(
         &self,
         query: &TrafficListQuery,
         core: &str,
-        _revision: u64,
     ) -> zero_api::ApiResult<TrafficListSnapshot> {
         if query.scopes.len() > 256 {
             return Err(ApiError::new(
@@ -37,18 +34,14 @@ impl TrafficRegistry {
             ));
         }
         let _guard = self.management.lock().unwrap_or_else(|e| e.into_inner());
-        let revision = self.config_revision.load(Ordering::Relaxed);
         if query
             .expected_core_instance_id
             .as_deref()
             .is_some_and(|expected| expected != core)
-            || query
-                .expected_config_revision
-                .is_some_and(|expected| expected != revision)
         {
             return Err(ApiError::new(
                 ApiErrorCode::Conflict,
-                "statistics query instance or configuration changed",
+                "statistics query core instance changed",
             ));
         }
         let entries = self.entries.read().unwrap_or_else(|e| e.into_inner());
@@ -101,13 +94,12 @@ impl TrafficRegistry {
             .into_iter()
             .map(|(scope, entry)| {
                 let period = entry.period.lock().unwrap_or_else(|e| e.into_inner());
-                project(scope, entry, &period, core, revision)
+                project(scope, entry, &period, core)
             })
             .collect::<Vec<_>>();
         let end = query.offset.saturating_add(scopes.len());
         Ok(TrafficListSnapshot {
             core_instance_id: core.into(),
-            config_revision: revision,
             registry_revision: self.revision.load(Ordering::Relaxed),
             sampled_at_unix_ms: now(),
             scopes,
@@ -121,7 +113,6 @@ pub(super) fn project(
     entry: &CounterSet,
     period: &Period,
     core: &str,
-    revision: u64,
 ) -> TrafficSnapshot {
     let started = now();
     let values = entry.capture();
@@ -154,7 +145,6 @@ pub(super) fn project(
     TrafficSnapshot {
         scope: scope.clone(),
         core_instance_id: core.into(),
-        config_revision: revision,
         generation: *entry.generation.lock().unwrap_or_else(|e| e.into_inner()),
         stats_epoch: period.epoch.clone(),
         epoch_started_at_unix_ms: period.started,

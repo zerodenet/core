@@ -101,7 +101,7 @@ impl ApiContractVersions {
     pub fn current() -> Self {
         Self {
             capabilities: ContractVersionRange::new(CAPABILITIES_CONTRACT_VERSION, 1),
-            control_api: ContractVersionRange::new(CONTROL_API_VERSION, 1),
+            control_api: ContractVersionRange::new(CONTROL_API_VERSION, CONTROL_API_VERSION),
             config_schema: ContractVersionRange::new(CONFIG_SCHEMA_VERSION, 1),
             error_codes: ContractVersionRange::new(ERROR_CODE_CONTRACT_VERSION, 1),
         }

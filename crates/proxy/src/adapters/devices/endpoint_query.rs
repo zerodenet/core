@@ -40,6 +40,22 @@ impl Devices {
 }
 
 impl EndpointDeviceRows {
+    pub(crate) fn detail_schema(&self) -> Option<(&'static str, u32)> {
+        #[cfg(feature = "wireguard")]
+        {
+            let _ = self;
+            Some((
+                super::super::wireguard::endpoint_details::SCHEMA_ID,
+                super::super::wireguard::endpoint_details::SCHEMA_VERSION,
+            ))
+        }
+        #[cfg(not(feature = "wireguard"))]
+        {
+            let _ = self;
+            None
+        }
+    }
+
     pub(crate) fn serialize_details<S: serde::Serializer>(
         &self,
         config: &RuntimeConfig,

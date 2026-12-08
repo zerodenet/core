@@ -1181,17 +1181,21 @@ fn validate_tun_config(
             )));
         }
     }
-    if tun.dns_hijack && tun.strict_route {
-        runtime
-            .dns
-            .as_ref()
-            .ok_or_else(|| {
-                ConfigError::InvalidRuntime(
-                    "TUN DNS hijack requires a configured DNS server".to_owned(),
-                )
-            })?
-            .tun_route_exclusion_addresses()
-            .map_err(ConfigError::InvalidRuntime)?;
+    if tun.dns_hijack {
+        let dns = runtime.dns.as_ref().ok_or_else(|| {
+            ConfigError::InvalidRuntime(
+                "TUN DNS hijack requires a configured DNS server".to_owned(),
+            )
+        })?;
+        if !tun.auto_route && dns.uses_system_dns() {
+            return Err(ConfigError::InvalidRuntime(
+                "TUN DNS hijack with `type: \"system\"` DNS requires `auto_route: true` to install physical bypass routes; configure an explicit UDP, DoH, DoT, or DoQ upstream or enable `auto_route`".to_owned(),
+            ));
+        }
+        if tun.strict_route {
+            dns.tun_route_exclusion_addresses()
+                .map_err(ConfigError::InvalidRuntime)?;
+        }
     }
     Ok(())
 }

@@ -1826,6 +1826,46 @@ fn strict_tun_dns_hijack_accepts_system_dns_for_runtime_discovery() {
 }
 
 #[test]
+fn tun_dns_hijack_rejects_missing_dns_even_when_non_strict_and_rejects_system_dns_without_auto_route(
+) {
+    let missing_dns = RuntimeConfig::parse(
+        r#"{
+            "runtime": {
+                "tun": { "addr": "10.23.0.1/24", "strict_route": false, "dns_hijack": true }
+            },
+            "route": { "rules": [], "final": { "type": "direct" } }
+        }"#,
+    )
+    .expect_err("dns_hijack without DNS server must be rejected even when strict_route is false");
+    assert!(
+        missing_dns
+            .to_string()
+            .contains("TUN DNS hijack requires a configured DNS server"),
+        "{missing_dns}"
+    );
+
+    let system_without_auto_route = RuntimeConfig::parse(
+        r#"{
+            "runtime": {
+                "dns": {
+                    "servers": { "system-auto": { "type": "system" } },
+                    "default_server": "system-auto"
+                },
+                "tun": { "addr": "10.23.0.1/24", "auto_route": false, "dns_hijack": true }
+            },
+            "route": { "rules": [], "final": { "type": "direct" } }
+        }"#,
+    )
+    .expect_err("dns_hijack + type: system + auto_route: false must be rejected to avoid DNS loop");
+    assert!(
+        system_without_auto_route
+            .to_string()
+            .contains("requires `auto_route: true`"),
+        "{system_without_auto_route}"
+    );
+}
+
+#[test]
 fn validates_declarative_tun_capture_cidrs() {
     for tun in [
         r#"{ "addr": "10.0.0.1/24", "auto_route": false, "include_cidrs": ["10.0.0.0/8"] }"#,

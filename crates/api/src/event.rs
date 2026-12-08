@@ -90,8 +90,6 @@ pub struct ApiEvent<P = serde_json::Value> {
     pub occurred_at_unix_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub core_instance_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub config_revision: Option<u64>,
     pub source_id: Option<String>,
     pub sequence: Option<u64>,
     pub principal_key: Option<String>,
@@ -112,7 +110,6 @@ impl<P> ApiEvent<P> {
             event_type: event_type.into(),
             occurred_at_unix_ms,
             core_instance_id: None,
-            config_revision: None,
             source_id: None,
             sequence: None,
             principal_key: None,

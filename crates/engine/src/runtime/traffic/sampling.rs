@@ -32,8 +32,7 @@ impl Engine {
         if let Ok(page) = self.traffic_snapshots(&query) {
             cursor.store(page.next_offset.unwrap_or(0) as u64, Ordering::Relaxed);
             if !page.scopes.is_empty() {
-                let revision = page.config_revision;
-                let mut event = ApiEvent::new(
+                let event = ApiEvent::new(
                     format!(
                         "{kind}-{}-{offset}-{}",
                         page.sampled_at_unix_ms,
@@ -43,7 +42,6 @@ impl Engine {
                     page.sampled_at_unix_ms,
                     serde_json::to_value(page).expect("statistics sample serialization"),
                 );
-                event.config_revision = Some(revision);
                 self.event_log.push_generated(event);
             }
         }

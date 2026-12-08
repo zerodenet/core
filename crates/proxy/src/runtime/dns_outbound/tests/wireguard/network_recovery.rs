@@ -204,7 +204,7 @@ async fn rejected_wireguard_candidate_releases_staging_before_tun_generation_rec
         .test_packet_source_origins(proxy.engine().config().as_ref())
         .remove(0);
     native_pending(old_doh.original.as_ref().unwrap(), &old_root);
-    let old_revision = proxy.engine().config_revision();
+    let old_snapshot = proxy.engine().runtime_snapshot();
     let mut candidate = (*proxy.engine().config()).clone();
     candidate.runtime.carrier_max_total_originals = Some(32);
     let handle = crate::ProxyHandle::new(
@@ -219,7 +219,10 @@ async fn rejected_wireguard_candidate_releases_staging_before_tun_generation_rec
         error.contains("actual DNS query or blocking worker remains live"),
         "{error}"
     );
-    assert_eq!(proxy.engine().config_revision(), old_revision);
+    assert!(proxy
+        .engine()
+        .runtime_snapshot()
+        .same_committed_baseline(&old_snapshot));
     assert!(old_root.closed().is_none() && !old_doh.task.is_joined());
 
     let expected = [198, 51, 100, 4];
@@ -262,7 +265,10 @@ async fn rejected_wireguard_candidate_releases_staging_before_tun_generation_rec
     let joined = old_doh.task.try_joined().unwrap();
     assert!(old_doh.task.matches_joined(&joined) && joined.registration_released());
     returned(old_doh.original.as_ref().unwrap());
-    assert_eq!(proxy.engine().config_revision(), old_revision);
+    assert!(proxy
+        .engine()
+        .runtime_snapshot()
+        .same_committed_baseline(&old_snapshot));
 
     zero_dns::test_support::install_doh_ca(&proxy.resolver, "query", tls.certificate.clone())
         .unwrap();
