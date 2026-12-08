@@ -80,6 +80,12 @@ pub use traits::{
 
 pub const API_ID: &str = "zero.api.v1";
 pub const EVENT_SCHEMA_ID: &str = "zero.event.v1";
+/// Product version of the running Zero kernel binary.
+pub const KERNEL_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// HTTP response header carrying the running kernel version on streaming endpoints (SSE).
+pub const VERSION_HTTP_HEADER: &str = "X-Zero-Version";
+/// gRPC initial response metadata key carrying the running kernel version.
+pub const VERSION_GRPC_METADATA: &str = "x-zero-version";
 /// Schema version of the machine-readable capabilities manifest.
 pub const CAPABILITIES_CONTRACT_VERSION: u32 = 1;
 /// Version of query, command, response-envelope, and event control semantics.

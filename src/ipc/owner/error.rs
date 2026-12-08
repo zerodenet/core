@@ -4,6 +4,7 @@ use zero_api::ApiError;
 #[derive(Serialize)]
 pub(crate) struct BorrowedErrorResponse<'a> {
     api_id: &'static str,
+    version: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     id: Option<&'a serde_json::Value>,
     ok: bool,
@@ -22,6 +23,7 @@ impl<'a> BorrowedErrorResponse<'a> {
     pub(crate) fn new(id: Option<&'a serde_json::Value>, error: &'a ApiError) -> Self {
         Self {
             api_id: zero_api::API_ID,
+            version: env!("CARGO_PKG_VERSION"),
             id,
             ok: false,
             error: Envelope {

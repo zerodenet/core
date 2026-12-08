@@ -103,13 +103,26 @@ async fn sse_original_frame_write_and_queue_hold_shrink_busy_until_actual_worker
         ));
         let mut client = BufReader::new(client);
         phase.set("read original SSE headers");
+        let mut saw_version_header = false;
+        let expected_version_header = format!(
+            "{}: {}\r\n",
+            zero_api::VERSION_HTTP_HEADER,
+            env!("CARGO_PKG_VERSION")
+        );
         loop {
             let mut line = String::new();
             assert!(client.read_line(&mut line).await.unwrap() > 0);
+            if line == expected_version_header {
+                saw_version_header = true;
+            }
             if line == "\r\n" {
                 break;
             }
         }
+        assert!(
+            saw_version_header,
+            "SSE response headers must include {expected_version_header:?}"
+        );
         phase.set("observe original TCP write Pending while pumping real frames");
         // At most 16 MiB of real payload, stopping at the first actual Pending.
         // Await each real frame completion before emitting another so subscriber
