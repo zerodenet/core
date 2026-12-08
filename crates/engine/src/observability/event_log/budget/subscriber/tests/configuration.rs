@@ -26,12 +26,12 @@ fn ordinary_configuration_grows_same_receiver_and_rechecks_dequeued_originals_be
     engine.reload_runtime_config(grown).unwrap();
     engine.emit_event((*event()).clone());
     let second = subscriber.try_recv_retained().unwrap();
-    let revision = engine.config_revision();
+    let before = engine.runtime_snapshot();
     let error = engine.reload_runtime_config(cold.clone()).unwrap_err();
     assert!(
         matches!(error, crate::EngineError::Io(ref original) if original.kind() == io::ErrorKind::WouldBlock)
     );
-    assert_eq!(engine.config_revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&engine.runtime_snapshot(), &before));
     assert_eq!(
         engine.config().runtime.event_subscriber_max_pending_events,
         Some(2)

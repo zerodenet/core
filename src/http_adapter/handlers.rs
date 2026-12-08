@@ -182,7 +182,7 @@ fn replay_capacity(error: io::Error) -> HttpApiError {
 /// This keeps HTTP responses flat and predictable:
 ///
 /// ```json
-/// {"api_id":"zero.api.v1","ok":true,"result":{"engine_build_id":"0.0.9",...}}
+/// {"api_id":"zero.api.v2","version":"0.0.3","ok":true,"result":{"engine_build_id":"0.0.3",...}}
 /// ```
 ///
 /// IPC responses preserve the externally-tagged enum for typed dispatch.

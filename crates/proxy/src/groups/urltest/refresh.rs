@@ -18,7 +18,6 @@ impl UrlTestRuntime {
         operation_id: &str,
     ) {
         let runtime_snapshot = self.services.snapshot();
-        let config_revision = runtime_snapshot.config_revision();
         let plan = runtime_snapshot.plan();
         let Some(group) = plan.target(group_id) else {
             debug!(
@@ -49,7 +48,7 @@ impl UrlTestRuntime {
             .unwrap_or_default();
 
         let probe_results = self
-            .measure_members(urltest.members(), probe, config_revision)
+            .measure_members(urltest.members(), probe, runtime_snapshot)
             .await;
 
         let mut member_states = Vec::with_capacity(probe_results.len());
@@ -171,7 +170,6 @@ impl UrlTestRuntime {
         let event_payload = PolicyProbeCompletedPayload {
             operation_id: operation_id.to_owned(),
             core_instance_id: self.services.engine().core_instance_id().to_owned(),
-            config_revision,
             policy_tag: group_tag.to_owned(),
             trigger: trigger.to_owned(),
             url: probe.url.clone(),
@@ -206,7 +204,6 @@ impl UrlTestRuntime {
             completed_at_unix_ms,
             duration_ms,
             operation_id,
-            config_revision,
             terminal_status,
             selection_reason = selection.reason.as_str(),
             tolerance_ms = selection.tolerance_ms,

@@ -1,6 +1,6 @@
 use zero_core::{
     channel::{DeliveryState, RetryClass, SendReceipt},
-    component::{ConfigRevision, EndpointId, NetworkGeneration, ResourceGeneration},
+    component::{EndpointId, NetworkGeneration, ResourceGeneration},
     packet::{InvalidIpPacket, IpFamily, IpPacket, ReturnAssociation},
 };
 
@@ -15,8 +15,10 @@ fn association() -> ReturnAssociation {
 
 #[test]
 fn generations_exhaust_instead_of_reusing_an_old_identity() {
-    assert_eq!(ConfigRevision(0).checked_next(), Some(ConfigRevision(1)));
-    assert_eq!(ConfigRevision(u64::MAX).checked_next(), None);
+    assert_eq!(
+        ResourceGeneration(0).checked_next(),
+        Some(ResourceGeneration(1))
+    );
     assert_eq!(NetworkGeneration(u64::MAX).checked_next(), None);
     assert_eq!(ResourceGeneration(u64::MAX).checked_next(), None);
 }

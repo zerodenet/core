@@ -64,8 +64,7 @@ impl Engine {
             "engine-only-restore",
             || self.install_prepared_snapshot(snapshot, false),
         )?;
-        self.traffic
-            .reconcile(&self.config(), self.config_revision());
+        self.traffic.reconcile(&self.config());
         self.notify_reload();
         Ok(())
     }
@@ -74,7 +73,7 @@ impl Engine {
         &self,
         config: RuntimeConfig,
         persist: bool,
-        commit_revision: bool,
+        commit_change: bool,
     ) -> Result<(), EngineError> {
         self.config_source
             .ensure_available()
@@ -93,7 +92,7 @@ impl Engine {
             || {
                 self.publish_prepared_snapshot(snapshot)?;
                 self.notify_reload();
-                if commit_revision {
+                if commit_change {
                     self.commit_config_change();
                 }
                 Ok::<(), EngineError>(())
@@ -159,7 +158,6 @@ impl Engine {
         let config = Arc::new(config);
         let resource_config = endpoint_intents.resource_config_for(&config);
         Ok(Arc::new(super::EngineRuntimeSnapshot {
-            config_revision: Arc::new(std::sync::atomic::AtomicU64::new(current.config_revision())),
             baseline: std::sync::RwLock::new(current.baseline()),
             publication: super::ConfigurationPublication::pending(),
             config,
@@ -338,46 +336,33 @@ impl Engine {
         Ok(())
     }
 
-    /// Publish the currently staged runtime snapshot as one committed
-    /// configuration generation.
-    pub fn commit_config_change(&self) -> u64 {
-        let revision = {
+    /// Publish the currently staged runtime snapshot as the new committed
+    /// baseline, reconcile outbound/traffic statistics, notify packet policy
+    /// observers, and emit a configuration change event.
+    pub fn commit_config_change(&self) {
+        {
             let current = self
                 .runtime_snapshot
                 .write()
                 .expect("runtime snapshot lock poisoned");
-            let revision = self
-                .config_revision
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
-                .saturating_add(1);
-            current
-                .config_revision
-                .store(revision, std::sync::atomic::Ordering::Release);
             current.set_baseline(Arc::new(super::snapshot::CommittedBaseline));
-            revision
-        };
+        }
         self.stats.reconcile_outbounds(&self.config());
-        self.traffic.reconcile(&self.config(), revision);
+        self.traffic.reconcile(&self.config());
         self.notify_packet_route_policy_changed();
-        self.event_log.push_config_changed(revision);
-        revision
+        self.event_log.push_config_changed();
     }
 
-    pub(crate) fn commit_mode_change(&self, mode: ModeConfig) -> u64 {
-        let revision = {
+    pub(crate) fn commit_mode_change(&self, mode: ModeConfig) {
+        {
             let mut current_guard = self
                 .runtime_snapshot
                 .write()
                 .expect("runtime snapshot lock poisoned");
-            let revision = self
-                .config_revision
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
-                .saturating_add(1);
             let current = current_guard.clone();
             let mut config = (*current.config).clone();
             config.mode = mode;
             *current_guard = Arc::new(super::EngineRuntimeSnapshot {
-                config_revision: Arc::new(std::sync::atomic::AtomicU64::new(revision)),
                 baseline: std::sync::RwLock::new(Arc::new(super::snapshot::CommittedBaseline)),
                 publication: current.publication.clone(),
                 config: Arc::new(config),
@@ -389,13 +374,11 @@ impl Engine {
                 bypass: current.bypass.clone(),
                 outbound_group_state: current.outbound_group_state.clone(),
             });
-            revision
-        };
+        }
         self.stats.reconcile_outbounds(&self.config());
-        self.traffic.reconcile(&self.config(), revision);
+        self.traffic.reconcile(&self.config());
         self.notify_packet_route_policy_changed();
-        self.event_log.push_config_changed(revision);
-        revision
+        self.event_log.push_config_changed();
     }
 }
 

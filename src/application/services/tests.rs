@@ -403,7 +403,7 @@ async fn config_apply_registers_complete_webhook_url_in_process() {
     assert!(request
         .to_ascii_lowercase()
         .contains("x-receiver-token: opaque-token"));
-    assert!(request.contains("\"schema_id\":\"zero.event.v1\""));
+    assert!(request.contains("\"schema_id\":\"zero.event.v2\""));
     assert!(request.contains("\"event_type\":\"engine.warning\""));
 
     running.shutdown().await.unwrap();

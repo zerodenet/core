@@ -226,7 +226,6 @@ async fn local_echo_requires_allowed_peer_source_and_inbound_direction() {
                 directions: EndpointDirections::outbound_only(),
                 persistence: EndpointPersistence::RuntimeOnly,
                 expected_core_instance_id: Some(before.core_instance_id),
-                expected_intent_revision: Some(before.intent_revision),
             },
         ))
         .await

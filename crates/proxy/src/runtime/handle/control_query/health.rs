@@ -63,10 +63,9 @@ impl Serialize for Body<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let view = self.0;
         let mut out =
-            s.serialize_struct("HealthSnapshot", if view.rows.is_empty() { 5 } else { 6 })?;
+            s.serialize_struct("HealthSnapshot", if view.rows.is_empty() { 4 } else { 5 })?;
         out.serialize_field("engine_build_id", env!("CARGO_PKG_VERSION"))?;
         out.serialize_field("core_instance_id", view.engine.core_instance_id())?;
-        out.serialize_field("config_revision", &view.snapshot.config_revision())?;
         out.serialize_field("started_at_unix_ms", &view.engine.started_at_unix_ms())?;
         out.serialize_field("healthy", &true)?;
         if !view.rows.is_empty() {

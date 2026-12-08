@@ -114,10 +114,8 @@ impl Engine {
                     outbound_tags: binding.outbound_tags,
                     enabled: intent.enabled(),
                     allowed: intent.directions(),
-                    intent_revision: intent.revision,
                     state_source: intent.source(),
                     core_instance_id: self.core_instance_id().to_owned(),
-                    config_revision: snapshot.config_revision(),
                     observed_at_unix_ms: super::started_at_unix_ms(),
                     counters: zero_api::EndpointCounters {
                         active_stream_flows: Some(stream),
@@ -174,10 +172,8 @@ impl Engine {
             outbound_tags: binding.outbound_tags,
             enabled: intent.enabled(),
             allowed: intent.directions(),
-            intent_revision: intent.revision,
             state_source: intent.source(),
             core_instance_id: self.core_instance_id().to_owned(),
-            config_revision: snapshot.config_revision(),
             observed_at_unix_ms: super::started_at_unix_ms(),
             counters: zero_api::EndpointCounters {
                 active_stream_flows: Some(stream),

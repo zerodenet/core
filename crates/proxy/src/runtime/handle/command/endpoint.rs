@@ -27,33 +27,29 @@ impl ProxyHandle {
         &self,
         command: CommandRequest,
     ) -> zero_api::ApiResult<CommandResponse> {
-        let (id, change, persist, expected, expected_core) = match command {
+        let (id, change, persist, expected_core) = match command {
             CommandRequest::EndpointSetState(request) => (
                 request.endpoint_id,
                 EndpointChange::Enabled(request.enabled),
                 request.persistence == EndpointPersistence::SourceFile,
-                request.expected_intent_revision,
                 request.expected_core_instance_id,
             ),
             CommandRequest::EndpointSetDirections(request) => (
                 request.endpoint_id,
                 EndpointChange::Directions(request.directions),
                 request.persistence == EndpointPersistence::SourceFile,
-                request.expected_intent_revision,
                 request.expected_core_instance_id,
             ),
             CommandRequest::EndpointRestart(request) => (
                 request.endpoint_id,
                 EndpointChange::Restart,
                 false,
-                request.expected_intent_revision,
                 request.expected_core_instance_id,
             ),
             CommandRequest::EndpointClearOverrides(request) => (
                 request.endpoint_id,
                 EndpointChange::ClearOverrides,
                 false,
-                request.expected_intent_revision,
                 request.expected_core_instance_id,
             ),
             _ => {
@@ -64,7 +60,7 @@ impl ProxyHandle {
             }
         };
         // The same lock serializes config.apply, runtime overlays, restart and
-        // resource control. Admission and revision checks happen under it.
+        // resource control. Admission and preconditions happen under it.
         // The persistent apply owner already holds the shared serialization
         // guard; waiting HTTP/IPC futures do not own this transaction.
         let previous = self.proxy.engine.runtime_snapshot();
@@ -73,12 +69,9 @@ impl ProxyHandle {
             .configuration_source()
             .ensure_available()
             .map_err(|error| ApiError::new(ApiErrorCode::Internal, error.to_string()))?;
-        self.proxy.engine.check_endpoint_preconditions(
-            &previous,
-            &id,
-            expected_core.as_deref(),
-            expected,
-        )?;
+        self.proxy
+            .engine
+            .check_endpoint_preconditions(&previous, &id, expected_core.as_deref())?;
         let binding = previous
             .config()
             .endpoint_bindings()
@@ -99,7 +92,7 @@ impl ProxyHandle {
         let mut candidate = self
             .proxy
             .engine
-            .prepare_endpoint_change(&previous, &id, change, persist, expected)?;
+            .prepare_endpoint_change(&previous, &id, change, persist)?;
         let old = self.observed_endpoint(&id)?;
         let next = self.proxy.engine.endpoint_snapshot_in(
             &candidate,
@@ -151,7 +144,6 @@ impl ProxyHandle {
                     &id,
                     EndpointChange::Enabled(false),
                     false,
-                    None,
                 )?;
                 self.apply_endpoint_snapshot(stopped, false).await?;
                 self.wait_endpoint_flows_ended(
@@ -179,7 +171,6 @@ impl ProxyHandle {
                     &id,
                     EndpointChange::Restart,
                     false,
-                    None,
                 )?;
             }
             self.apply_endpoint_snapshot(candidate.clone(), false)

@@ -216,7 +216,6 @@ async fn ordered_catchup_reserves_its_real_working_frame_before_the_same_worker_
         // Measure that same real envelope, not an unqualified synthetic event.
         let caught = engine.latest(1, filter.clone()).unwrap().pop().unwrap();
         assert!(caught.core_instance_id.is_some());
-        assert!(caught.config_revision.is_some());
         let subscriber = engine.subscribe(filter).unwrap();
         let mut limits =
             ControlBudgetLimits::from_runtime(&zero_config::RuntimeOptionsConfig::default());

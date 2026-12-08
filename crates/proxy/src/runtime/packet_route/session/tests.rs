@@ -330,7 +330,6 @@ async fn closing_one_managed_packet_lease_cancels_its_response_queue_and_preserv
         .begin_close_packet_route(&zero_api::PacketRouteCloseCommand {
             route_id: list.routes[0].route_id.clone(),
             expected_core_instance_id: engine.core_instance_id().into(),
-            expected_config_revision: None,
         })
         .unwrap();
     timeout(Duration::from_secs(1), pins.management_changed())
@@ -437,7 +436,6 @@ async fn close_wakes_idle_owner_even_when_the_response_consumer_is_blocked() {
         .begin_close_packet_route(&zero_api::PacketRouteCloseCommand {
             route_id: route.route_id,
             expected_core_instance_id: engine.core_instance_id().into(),
-            expected_config_revision: None,
         })
         .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(1), pins.management_changed())

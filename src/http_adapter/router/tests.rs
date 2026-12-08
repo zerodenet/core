@@ -93,8 +93,7 @@ async fn endpoint_http_control_accepts_instance_condition_and_returns_conflict_w
         headers: vec![],
         body: serde_json::to_vec(&json!({"method":"endpoints.set_state","params":{
             "endpoint_id":observed["result"]["endpoint_id"], "enabled":false,
-            "expected_core_instance_id":"stale-instance",
-            "expected_intent_revision":observed["result"]["intent_revision"]}}))
+            "expected_core_instance_id":"stale-instance"}}))
         .unwrap(),
     };
     for (permissions, expected_status, expected_code) in [
@@ -130,10 +129,8 @@ async fn endpoint_http_control_accepts_instance_condition_and_returns_conflict_w
     )
     .await;
     assert_eq!(after["result"]["enabled"], observed["result"]["enabled"]);
-    assert_eq!(
-        after["result"]["intent_revision"],
-        observed["result"]["intent_revision"]
-    );
+    assert!(after["result"].get("intent_revision").is_none());
+    assert!(after["result"].get("config_revision").is_none());
 }
 
 #[tokio::test]

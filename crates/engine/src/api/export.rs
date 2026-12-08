@@ -32,7 +32,6 @@ impl Engine {
         let config = snapshot.config();
         let plan = snapshot.plan();
         ConfigSnapshot {
-            config_revision: snapshot.config_revision(),
             mode: mode_to_snapshot(&config.mode),
             rule_count: config.route.rules.len(),
             listeners: config.inbounds.iter().map(inbound_to_listener).collect(),
@@ -59,7 +58,6 @@ impl Engine {
         let config = snapshot.config();
         RuntimeSnapshot {
             core_instance_id: self.core_instance_id().to_owned(),
-            config_revision: snapshot.config_revision(),
             stats: self.stats_snapshot(),
             udp_upstream_idle_timeout_seconds: self
                 .udp_upstream_idle_timeout_in_snapshot(snapshot)

@@ -22,7 +22,6 @@ impl ProxyHandle {
         let target_tag = cmd.target_tag.clone();
         let snapshot = handle.proxy.engine().runtime_snapshot();
         let core_instance_id = handle.proxy.engine().core_instance_id().to_owned();
-        let config_revision = snapshot.config_revision();
         let operation_id = handle
             .proxy
             .engine()
@@ -49,7 +48,6 @@ impl ProxyHandle {
             phase = "started",
             operation_id,
             core_instance_id,
-            config_revision,
             target_tag,
             url,
             started_at_unix_ms,
@@ -82,7 +80,6 @@ impl ProxyHandle {
                     phase = "completed",
                     operation_id,
                     core_instance_id,
-                    config_revision,
                     target_tag,
                     url,
                     started_at_unix_ms,
@@ -105,7 +102,6 @@ impl ProxyHandle {
                     result: Some(serde_json::json!({
                         "operation_id": operation_id,
                         "core_instance_id": core_instance_id,
-                        "config_revision": config_revision,
                         "operation_kind": "diagnostic_outbound",
                         "target_tag": target_tag,
                         "url": url,
@@ -134,7 +130,6 @@ impl ProxyHandle {
                     phase = "completed",
                     operation_id,
                     core_instance_id,
-                    config_revision,
                     target_tag,
                     url,
                     started_at_unix_ms,
@@ -158,7 +153,6 @@ impl ProxyHandle {
                     result: Some(serde_json::json!({
                         "operation_id": operation_id,
                         "core_instance_id": core_instance_id,
-                        "config_revision": config_revision,
                         "operation_kind": "diagnostic_outbound",
                         "target_tag": target_tag,
                         "url": url,

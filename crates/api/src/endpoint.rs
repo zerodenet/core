@@ -152,8 +152,6 @@ pub struct EndpointSnapshot {
     pub health: EndpointHealthState,
     pub state_source: EndpointStateSource,
     pub core_instance_id: String,
-    pub config_revision: u64,
-    pub intent_revision: u64,
     pub generation: Option<u64>,
     pub observed_at_unix_ms: u64,
     pub started_at_unix_ms: Option<u64>,
@@ -195,8 +193,6 @@ pub struct EndpointDetailsSnapshot {
     #[serde(default)]
     pub core_instance_id: String,
     #[serde(default)]
-    pub config_revision: u64,
-    #[serde(default)]
     pub observed_at_unix_ms: u64,
     pub generation: Option<u64>,
     pub schema_id: String,
@@ -219,8 +215,6 @@ pub struct EndpointSetStateCommand {
     pub enabled: bool,
     #[serde(default)]
     pub persistence: EndpointPersistence,
-    #[serde(default)]
-    pub expected_intent_revision: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_core_instance_id: Option<String>,
 }
@@ -232,8 +226,6 @@ pub struct EndpointSetDirectionsCommand {
     pub directions: EndpointDirections,
     #[serde(default)]
     pub persistence: EndpointPersistence,
-    #[serde(default)]
-    pub expected_intent_revision: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_core_instance_id: Option<String>,
 }
@@ -242,8 +234,6 @@ pub struct EndpointSetDirectionsCommand {
 #[serde(deny_unknown_fields)]
 pub struct EndpointOperationCommand {
     pub endpoint_id: String,
-    #[serde(default)]
-    pub expected_intent_revision: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_core_instance_id: Option<String>,
 }

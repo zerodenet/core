@@ -11,7 +11,6 @@ fn descriptor(input: &str, output: &str) -> PacketRouteSnapshot {
     PacketRouteSnapshot {
         route_id: String::new(),
         core_instance_id: String::new(),
-        config_revision: 0,
         inbound_tag: input.into(),
         outbound_tag: output.into(),
         endpoints: vec![],
@@ -40,19 +39,12 @@ async fn route_close_checks_instance_revision_and_waits_for_actual_owner_receipt
     let mut c = PacketRouteCloseCommand {
         route_id: id.clone(),
         expected_core_instance_id: "old".into(),
-        expected_config_revision: None,
     };
     assert_eq!(
         e.begin_close_packet_route(&c).err().unwrap().code,
         ApiErrorCode::Conflict
     );
     c.expected_core_instance_id = e.core_instance_id().into();
-    c.expected_config_revision = Some(e.config_revision() + 1);
-    assert_eq!(
-        e.begin_close_packet_route(&c).err().unwrap().code,
-        ApiErrorCode::Conflict
-    );
-    c.expected_config_revision = None;
     let (snapshot, closed) = e.begin_close_packet_route(&c).unwrap();
     assert_eq!(snapshot.state, PacketRouteState::Closing);
     assert!(!b.control().is_closed());
@@ -114,7 +106,6 @@ fn packet_route_queries_paginate_and_do_not_include_flow_connections() {
         CommandRequest::PacketRouteClose(PacketRouteCloseCommand {
             route_id: "x".into(),
             expected_core_instance_id: "y".into(),
-            expected_config_revision: None
         })
         .required_permission(),
         Permission::Admin

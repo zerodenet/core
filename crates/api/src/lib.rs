@@ -78,8 +78,8 @@ pub use traits::{
     QueryService,
 };
 
-pub const API_ID: &str = "zero.api.v1";
-pub const EVENT_SCHEMA_ID: &str = "zero.event.v1";
+pub const API_ID: &str = "zero.api.v2";
+pub const EVENT_SCHEMA_ID: &str = "zero.event.v2";
 /// Product version of the running Zero kernel binary.
 pub const KERNEL_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// HTTP response header carrying the running kernel version on streaming endpoints (SSE).
@@ -89,7 +89,7 @@ pub const VERSION_GRPC_METADATA: &str = "x-zero-version";
 /// Schema version of the machine-readable capabilities manifest.
 pub const CAPABILITIES_CONTRACT_VERSION: u32 = 1;
 /// Version of query, command, response-envelope, and event control semantics.
-pub const CONTROL_API_VERSION: u32 = 1;
+pub const CONTROL_API_VERSION: u32 = 2;
 /// Version of the accepted and exported runtime configuration JSON schema.
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 /// Version of the stable API error-code catalog.

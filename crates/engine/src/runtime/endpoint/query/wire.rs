@@ -98,8 +98,6 @@ impl Serialize for Observed<'_> {
         out.serialize_entry("health", &health)?;
         out.serialize_entry("state_source", &row.intent.source())?;
         out.serialize_entry("core_instance_id", row.core)?;
-        out.serialize_entry("config_revision", &row.revision)?;
-        out.serialize_entry("intent_revision", &row.intent.revision)?;
         out.serialize_entry("generation", &generation)?;
         out.serialize_entry("observed_at_unix_ms", &row.observed)?;
         out.serialize_entry(

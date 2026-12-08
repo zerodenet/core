@@ -251,7 +251,6 @@ async fn run_with_source(
     if let Err(error) = &proxy_result {
         tracing::error!(
             core_instance_id = engine.core_instance_id(),
-            config_revision = engine.config_revision(),
             reason = "runtime_error",
             error = %error,
             "proxy runtime terminated unexpectedly"

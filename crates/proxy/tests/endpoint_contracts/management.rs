@@ -16,7 +16,6 @@ use zero_proxy::Proxy;
 fn operation(tag: &str) -> EndpointOperationCommand {
     EndpointOperationCommand {
         endpoint_id: format!("endpoint:{tag}"),
-        expected_intent_revision: None,
         expected_core_instance_id: None,
     }
 }
@@ -51,10 +50,8 @@ async fn stop_releases_one_listener_reload_retains_override_and_clear_restarts_i
         .execute_acknowledged(set_state("a", false))
         .await
         .unwrap();
-    assert_eq!(
-        first.intent_revision,
-        endpoint(&handle, "a").intent_revision
-    );
+    assert_eq!(first.state, endpoint(&handle, "a").state);
+    assert_eq!(first.generation, endpoint(&handle, "a").generation);
     handle
         .apply_runtime_config_and_wait(initial, Duration::from_secs(5))
         .await
@@ -180,7 +177,7 @@ async fn failed_start_restores_disabled_intent_and_other_endpoint_keeps_running(
     );
     let restored = endpoint(&handle, "a");
     assert!(!restored.enabled);
-    assert_eq!(restored.intent_revision, stopped.intent_revision);
+    assert_eq!(restored.generation, stopped.generation);
     assert_eq!(restored.state, EndpointRuntimeState::Stopped);
     assert!(restored.last_error.is_some());
     assert_eq!(endpoint(&handle, "b").state, EndpointRuntimeState::Running);
@@ -232,12 +229,11 @@ async fn restart_is_conditional_and_outbound_contraction_preserves_the_listener(
         .unwrap();
     let restarted = endpoint(&handle, "a");
     assert_eq!(restarted.state, EndpointRuntimeState::Running);
-    assert!(restarted.intent_revision > original.intent_revision);
+    assert!(restarted.generation > original.generation);
     assert_eq!(endpoint(&handle, "b").state, EndpointRuntimeState::Running);
     let error = handle
         .execute_acknowledged(CommandRequest::EndpointSetState(EndpointSetStateCommand {
-            expected_intent_revision: Some(original.intent_revision),
-            expected_core_instance_id: None,
+            expected_core_instance_id: Some("obsolete-core-instance".into()),
             ..match set_state("a", false) {
                 CommandRequest::EndpointSetState(command) => command,
                 _ => unreachable!(),
@@ -253,7 +249,6 @@ async fn restart_is_conditional_and_outbound_contraction_preserves_the_listener(
             outbound: false,
         },
         persistence: EndpointPersistence::RuntimeOnly,
-        expected_intent_revision: None,
         expected_core_instance_id: None,
     });
     handle
@@ -319,7 +314,6 @@ async fn source_file_control_persists_canonical_config_and_clears_runtime_overri
             endpoint_id: "endpoint:a".into(),
             enabled: false,
             persistence: EndpointPersistence::SourceFile,
-            expected_intent_revision: None,
             expected_core_instance_id: None,
         }))
         .await
@@ -418,7 +412,6 @@ async fn reload_explicit_endpoint_change_supersedes_runtime_override_and_preserv
                     outbound: false,
                 },
                 persistence: EndpointPersistence::RuntimeOnly,
-                expected_intent_revision: None,
                 expected_core_instance_id: None,
             },
         ))
@@ -429,7 +422,6 @@ async fn reload_explicit_endpoint_change_supersedes_runtime_override_and_preserv
             endpoint_id: "endpoint:a".into(),
             enabled: false,
             persistence: EndpointPersistence::SourceFile,
-            expected_intent_revision: None,
             expected_core_instance_id: None,
         }))
         .await

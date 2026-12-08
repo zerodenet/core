@@ -19,8 +19,6 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigSnapshot {
     #[serde(default)]
-    pub config_revision: u64,
-    #[serde(default)]
     pub mode: ModeSnapshot,
     #[serde(default)]
     pub rule_count: usize,
@@ -36,8 +34,6 @@ pub struct ConfigSnapshot {
 pub struct RuntimeSnapshot {
     #[serde(default)]
     pub core_instance_id: String,
-    #[serde(default)]
-    pub config_revision: u64,
     #[serde(default)]
     pub stats: StatsSnapshot,
     #[serde(default)]

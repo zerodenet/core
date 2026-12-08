@@ -610,7 +610,6 @@ impl OrchestrationState {
             let message = error.to_string();
             warn!(
                 core_instance_id = proxy.core_instance_id(),
-                config_revision = proxy.config_revision(),
                 reason = "listener_reconcile_error",
                 %error,
                 sources = %crate::logging::sources::Sources(&error),

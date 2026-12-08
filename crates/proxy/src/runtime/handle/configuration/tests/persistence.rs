@@ -17,7 +17,6 @@ async fn persistent_candidate_keeps_actual_last_good_source_until_application_re
         .with_config_apply_reconciler(reconciler.clone());
     drop(reserved);
     let running = proxy.spawn();
-    let revision = proxy.engine().config_revision();
     let committed = proxy.engine().runtime_snapshot();
     let request = tokio::spawn(async move {
         handle
@@ -30,7 +29,6 @@ async fn persistent_candidate_keeps_actual_last_good_source_until_application_re
     assert!(!request.is_finished());
     assert_eq!(std::fs::read(&path).unwrap(), original);
     assert_eq!(proxy.engine().config_source_write_generation(), 0);
-    assert_eq!(proxy.engine().config_revision(), revision);
     assert!(Arc::ptr_eq(&proxy.engine().runtime_snapshot(), &committed));
     assert_eq!(
         proxy
@@ -47,7 +45,10 @@ async fn persistent_candidate_keeps_actual_last_good_source_until_application_re
     );
     reconciler.release.notify_one();
     request.await.unwrap().unwrap();
-    assert_eq!(proxy.engine().config_revision(), revision + 1);
+    assert!(!proxy
+        .engine()
+        .runtime_snapshot()
+        .same_committed_baseline(&committed));
     assert_eq!(proxy.engine().config_source_write_generation(), 1);
     let persisted = zero_runtime::configuration::ConfigurationSource::load_document(&path).unwrap();
     assert_eq!(
@@ -113,7 +114,7 @@ async fn waiter_timeout_retains_same_accepted_transaction_until_real_final_ack()
         .with_config_apply_reconciler(reconciler.clone());
     drop(reserved);
     let running = proxy.spawn();
-    let before = proxy.engine().config_revision();
+    let before = proxy.engine().runtime_snapshot();
     let request = tokio::spawn(async move {
         handle
             .apply_runtime_config_and_wait(
@@ -130,7 +131,10 @@ async fn waiter_timeout_retains_same_accepted_transaction_until_real_final_ack()
         .unwrap()
         .unwrap_err()
         .contains("configuration wait timed out"));
-    assert_eq!(proxy.engine().config_revision(), before);
+    assert!(proxy
+        .engine()
+        .runtime_snapshot()
+        .same_committed_baseline(&before));
     let mut idle = Box::pin(proxy.host.apply().wait_idle());
     std::future::poll_fn(|context| {
         use std::future::Future;
@@ -140,7 +144,10 @@ async fn waiter_timeout_retains_same_accepted_transaction_until_real_final_ack()
     .await;
     reconciler.release.notify_one();
     idle.await.unwrap();
-    assert_eq!(proxy.engine().config_revision(), before + 1);
+    assert!(!proxy
+        .engine()
+        .runtime_snapshot()
+        .same_committed_baseline(&before));
     assert_eq!(*reconciler.calls.lock().unwrap(), vec!["198.19.0.0/24"]);
     running.shutdown().await.unwrap();
 }

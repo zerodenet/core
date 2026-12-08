@@ -70,7 +70,10 @@ impl Engine {
         let mut inbound = std::collections::BTreeSet::new();
         let mut outbound = std::collections::BTreeSet::new();
         for (id, intent) in &snapshot.endpoint_intents.entries {
-            if !self.endpoint_facts.confirms(id, intent.revision) {
+            if !self
+                .endpoint_facts
+                .confirms(id, intent.enabled(), intent.directions())
+            {
                 continue;
             }
             if !intent.enabled() || !intent.directions().inbound {

@@ -10,7 +10,6 @@ impl TrafficRegistry {
         &self,
         request: &StatsResetCommand,
         core: &str,
-        _revision: u64,
         operation_id: String,
         publish: impl FnOnce(&mut StatsResetSnapshot),
     ) -> zero_api::ApiResult<StatsResetSnapshot> {
@@ -27,9 +26,6 @@ impl TrafficRegistry {
             ));
         }
         let _guard = self.management.lock().unwrap_or_else(|e| e.into_inner());
-        let revision = self
-            .config_revision
-            .load(std::sync::atomic::Ordering::Relaxed);
         let entries = self.entries.read().unwrap_or_else(|e| e.into_inner());
         let mut seen = std::collections::BTreeSet::new();
         for (index, target) in request.targets.iter().enumerate() {
@@ -56,7 +52,7 @@ impl TrafficRegistry {
                     "resource generation changed or was not supplied",
                 ));
             }
-            if project(&target.scope, entry, &period, core, revision)
+            if project(&target.scope, entry, &period, core)
                 .planes
                 .iter()
                 .all(|p| p.resettable_metrics.is_empty() && p.drop_reasons.is_empty())
@@ -74,7 +70,7 @@ impl TrafficRegistry {
             period.baseline = entry.capture();
             period.epoch = epoch();
             period.started = now();
-            snapshots.push(project(&target.scope, entry, &period, core, revision));
+            snapshots.push(project(&target.scope, entry, &period, core));
         }
         let mut result = StatsResetSnapshot {
             operation_id,

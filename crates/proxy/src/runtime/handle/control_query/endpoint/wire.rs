@@ -39,10 +39,9 @@ impl Serialize for Body<'_> {
             let (schema_id, schema_version) = observed.facts.detail_schema().ok_or_else(|| {
                 serde::ser::Error::custom("endpoint protocol has no registered detail observer")
             })?;
-            let mut out = s.serialize_struct("EndpointDetailsSnapshot", 8)?;
+            let mut out = s.serialize_struct("EndpointDetailsSnapshot", 7)?;
             out.serialize_field("endpoint_id", &row.binding().endpoint_id)?;
             out.serialize_field("core_instance_id", row.core_instance_id())?;
-            out.serialize_field("config_revision", &row.config_revision())?;
             out.serialize_field("observed_at_unix_ms", &row.observed_at_unix_ms())?;
             out.serialize_field(
                 "generation",

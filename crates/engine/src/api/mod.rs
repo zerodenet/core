@@ -93,7 +93,6 @@ fn query_engine(engine: &Engine, request: QueryRequest) -> zero_api::ApiResult<Q
         QueryRequest::Health(_) => Ok(QueryResponse::Health(zero_api::HealthSnapshot {
             engine_build_id: env!("CARGO_PKG_VERSION").to_owned(),
             core_instance_id: engine.core_instance_id().to_owned(),
-            config_revision: engine.config_revision(),
             started_at_unix_ms: Some(engine.started_at_unix_ms()),
             healthy: true,
             outbound_devices: Vec::new(),
@@ -298,7 +297,6 @@ fn execute_engine_command(
                         "operation_id": ack.operation_id,
                         "coalesced": ack.coalesced,
                         "core_instance_id": engine.core_instance_id(),
-                        "config_revision": engine.config_revision(),
                     })),
                 }),
                 Err(error) => Err(engine_error_to_api(error)),
@@ -391,7 +389,6 @@ fn apply_config_command(
         result: Some(json!({
             "applied": true,
             "core_instance_id": engine.core_instance_id(),
-            "config_revision": engine.config_revision(),
         })),
     })
 }
@@ -411,7 +408,6 @@ fn apply_runtime_config_command(
             "applied": true,
             "persistence": "runtime_only",
             "core_instance_id": engine.core_instance_id(),
-            "config_revision": engine.config_revision(),
         })),
     })
 }

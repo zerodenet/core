@@ -1,10 +1,7 @@
 //! Immutable endpoint policy for one published engine snapshot.
 
 use std::collections::BTreeMap;
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Arc,
-};
+use std::sync::Arc;
 use zero_api::{ApiError, ApiErrorCode, EndpointDirections, EndpointStateSource};
 use zero_config::{EndpointBindingConfig, RuntimeConfig};
 
@@ -29,7 +26,6 @@ impl Override {
 pub(in crate::runtime) struct Intent {
     pub binding: EndpointBindingConfig,
     pub overlay: Override,
-    pub revision: u64,
 }
 
 impl Intent {
@@ -57,19 +53,13 @@ impl Intent {
 #[derive(Debug, Clone, Default)]
 pub(in crate::runtime) struct EndpointIntents {
     pub entries: BTreeMap<String, Intent>,
-    // Historical snapshots share only the allocator. Rollback must not reuse
-    // a token that a reader could have observed during reconciliation.
-    revisions: Arc<AtomicU64>,
     inbound_ids: BTreeMap<String, String>,
     outbound_ids: BTreeMap<String, String>,
 }
 
 impl EndpointIntents {
     pub fn for_config(config: &RuntimeConfig, previous: Option<&Self>) -> Result<Self, ApiError> {
-        let mut next = Self {
-            revisions: previous.map_or_else(Default::default, |state| state.revisions.clone()),
-            ..Self::default()
-        };
+        let mut next = Self::default();
         for binding in config.endpoint_bindings() {
             let old = previous.and_then(|state| state.entries.get(&binding.endpoint_id));
             let mut overlay = match old {
@@ -98,13 +88,6 @@ impl EndpointIntents {
                 None => Override::default(),
             };
             overlay.normalize(&binding);
-            let revision = if let Some(old) =
-                old.filter(|old| old.binding == binding && old.overlay == overlay)
-            {
-                old.revision
-            } else {
-                next.allocate_revision()?
-            };
             for tag in &binding.inbound_tags {
                 next.inbound_ids
                     .insert(tag.clone(), binding.endpoint_id.clone());
@@ -113,14 +96,8 @@ impl EndpointIntents {
                 next.outbound_ids
                     .insert(tag.clone(), binding.endpoint_id.clone());
             }
-            next.entries.insert(
-                binding.endpoint_id.clone(),
-                Intent {
-                    binding,
-                    overlay,
-                    revision,
-                },
-            );
+            next.entries
+                .insert(binding.endpoint_id.clone(), Intent { binding, overlay });
         }
         Ok(next)
     }
@@ -159,36 +136,14 @@ impl EndpointIntents {
             .and_then(|id| self.entries.get(id))
     }
 
-    pub fn allocate_revision(&mut self) -> Result<u64, ApiError> {
-        self.revisions
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
-                value.checked_add(1)
-            })
-            .map(|previous| previous + 1)
-            .map_err(|_| {
-                ApiError::new(ApiErrorCode::Internal, "endpoint intent revision exhausted")
-            })
-    }
-
-    pub fn replace_override(
-        &mut self,
-        id: &str,
-        overlay: Override,
-        force: bool,
-    ) -> Result<(), ApiError> {
-        let entry = self.entries.get(id).ok_or_else(|| {
+    pub fn replace_override(&mut self, id: &str, overlay: Override) -> Result<(), ApiError> {
+        let entry = self.entries.get_mut(id).ok_or_else(|| {
             ApiError::new(
                 ApiErrorCode::NotFound,
                 format!("endpoint `{id}` was not found"),
             )
         })?;
-        if entry.overlay == overlay && !force {
-            return Ok(());
-        }
-        let revision = self.allocate_revision()?;
-        let entry = self.entries.get_mut(id).expect("validated endpoint");
         entry.overlay = overlay;
-        entry.revision = revision;
         Ok(())
     }
 }

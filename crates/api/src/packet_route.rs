@@ -20,7 +20,6 @@ pub struct PacketRouteGetQuery {
 pub struct PacketRouteCloseCommand {
     pub route_id: String,
     pub expected_core_instance_id: String,
-    pub expected_config_revision: Option<u64>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -33,7 +32,6 @@ pub enum PacketRouteState {
 pub struct PacketRouteSnapshot {
     pub route_id: String,
     pub core_instance_id: String,
-    pub config_revision: u64,
     pub inbound_tag: String,
     pub outbound_tag: String,
     pub endpoints: Vec<PacketRouteEndpointRef>,
@@ -47,7 +45,6 @@ pub struct PacketRouteSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PacketRouteListSnapshot {
     pub core_instance_id: String,
-    pub config_revision: u64,
     pub observed_at_unix_ms: u64,
     pub routes: Vec<PacketRouteSnapshot>,
     pub total: usize,

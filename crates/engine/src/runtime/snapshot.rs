@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use zero_config::RuntimeConfig;
@@ -75,7 +75,6 @@ pub(super) struct CommittedBaseline;
 /// their target IDs must never be interpreted by a different snapshot's plan.
 #[derive(Debug)]
 pub struct EngineRuntimeSnapshot {
-    pub(super) config_revision: Arc<AtomicU64>,
     pub(super) baseline: RwLock<Arc<CommittedBaseline>>,
     pub(super) publication: ConfigurationPublication,
     pub(super) config: Arc<RuntimeConfig>,
@@ -96,10 +95,6 @@ impl EngineRuntimeSnapshot {
     /// DNS dispatch shares the actual prepared matcher resources of this snapshot.
     pub fn dns_dispatch(&self) -> Option<zero_router::DomainDispatcher<String>> {
         self.dns_dispatch.clone()
-    }
-
-    pub fn config_revision(&self) -> u64 {
-        self.config_revision.load(Ordering::Acquire)
     }
 
     pub(super) fn baseline(&self) -> Arc<CommittedBaseline> {

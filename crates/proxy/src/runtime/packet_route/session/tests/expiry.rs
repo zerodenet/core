@@ -159,7 +159,6 @@ async fn closed_packet_pin_stays_denied_until_exact_idle_expiry() {
         .begin_close_packet_route(&zero_api::PacketRouteCloseCommand {
             route_id: route.route_id,
             expected_core_instance_id: engine.core_instance_id().into(),
-            expected_config_revision: None,
         })
         .unwrap();
     let route_key = key(1);

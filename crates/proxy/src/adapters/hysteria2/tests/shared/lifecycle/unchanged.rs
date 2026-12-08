@@ -65,7 +65,7 @@ async fn unchanged(with_ca: bool) {
         let udp = reload::loan(&proxy, 930).await;
         let root = udp.owner.original().clone();
         let original = reload::original(&root);
-        let revision = proxy.engine().config_revision();
+        let before = proxy.engine().runtime_snapshot();
         let dns = proxy.resolver.generation();
         handle
             .apply_runtime_config_and_wait(config, Duration::from_secs(5))
@@ -73,7 +73,7 @@ async fn unchanged(with_ca: bool) {
             .expect(
                 "unchanged pure profiles must acknowledge without returning active TCP/UDP users",
             );
-        assert_eq!(proxy.engine().config_revision(), revision + 1);
+        assert!(!proxy.engine().runtime_snapshot().same_committed_baseline(&before));
         assert_eq!(
             proxy.resolver.generation(),
             dns,

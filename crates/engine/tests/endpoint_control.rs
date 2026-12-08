@@ -20,14 +20,12 @@ fn query() -> EndpointGetQuery {
 fn override_survives_reload_and_clear_restores_config_intent() {
     let engine = Engine::new(config()).unwrap();
     let original = engine.runtime_snapshot();
-    let revision = engine.endpoint_snapshot(&query()).unwrap().intent_revision;
     let stopped = engine
         .prepare_endpoint_change(
             &original,
             "endpoint:a",
             EndpointChange::Enabled(false),
             false,
-            Some(revision),
         )
         .unwrap();
     engine.restore_staged_snapshot(stopped, false).unwrap();
@@ -50,7 +48,6 @@ fn override_survives_reload_and_clear_restores_config_intent() {
             "endpoint:a",
             EndpointChange::ClearOverrides,
             false,
-            None,
         )
         .unwrap();
     engine.restore_staged_snapshot(clear, false).unwrap();
@@ -62,17 +59,11 @@ fn override_survives_reload_and_clear_restores_config_intent() {
 }
 
 #[test]
-fn revisions_are_conditional_and_repeat_commands_are_idempotent() {
+fn repeat_commands_are_idempotent_and_disabled_endpoint_cannot_restart() {
     let engine = Engine::new(config()).unwrap();
     let old = engine.runtime_snapshot();
     let stopped = engine
-        .prepare_endpoint_change(
-            &old,
-            "endpoint:a",
-            EndpointChange::Enabled(false),
-            false,
-            None,
-        )
+        .prepare_endpoint_change(&old, "endpoint:a", EndpointChange::Enabled(false), false)
         .unwrap();
     engine
         .restore_staged_snapshot(stopped.clone(), false)
@@ -83,26 +74,12 @@ fn revisions_are_conditional_and_repeat_commands_are_idempotent() {
             "endpoint:a",
             EndpointChange::Enabled(false),
             false,
-            None,
         )
         .unwrap();
     assert!(std::sync::Arc::ptr_eq(&stopped, &repeated));
     assert_eq!(
         engine
-            .prepare_endpoint_change(
-                &stopped,
-                "endpoint:a",
-                EndpointChange::Enabled(true),
-                false,
-                Some(1)
-            )
-            .unwrap_err()
-            .code,
-        ApiErrorCode::Conflict
-    );
-    assert_eq!(
-        engine
-            .prepare_endpoint_change(&stopped, "endpoint:a", EndpointChange::Restart, false, None)
+            .prepare_endpoint_change(&stopped, "endpoint:a", EndpointChange::Restart, false)
             .unwrap_err()
             .code,
         ApiErrorCode::InvalidArgument
@@ -110,7 +87,7 @@ fn revisions_are_conditional_and_repeat_commands_are_idempotent() {
 }
 
 #[test]
-fn removal_clears_override_and_recreated_id_gets_a_new_revision() {
+fn removal_clears_override_and_recreated_id_uses_config_source() {
     let engine = Engine::new(config()).unwrap();
     let stop = engine
         .prepare_endpoint_change(
@@ -118,11 +95,9 @@ fn removal_clears_override_and_recreated_id_gets_a_new_revision() {
             "endpoint:a",
             EndpointChange::Enabled(false),
             false,
-            None,
         )
         .unwrap();
     engine.restore_staged_snapshot(stop, false).unwrap();
-    let previous_revision = engine.endpoint_snapshot(&query()).unwrap().intent_revision;
     engine
         .reload_runtime_config(
             RuntimeConfig::parse(r#"{"route":{"rules":[],"final":{"type":"direct"}}}"#).unwrap(),
@@ -132,7 +107,6 @@ fn removal_clears_override_and_recreated_id_gets_a_new_revision() {
     let next = engine.endpoint_snapshot(&query()).unwrap();
     assert!(next.enabled);
     assert_eq!(next.state_source, EndpointStateSource::Config);
-    assert!(next.intent_revision > previous_revision);
 }
 
 #[test]
@@ -146,19 +120,12 @@ fn source_file_change_clears_override_and_rollback_restores_policy() {
             "endpoint:a",
             EndpointChange::Enabled(false),
             false,
-            None,
         )
         .unwrap();
     engine.restore_staged_snapshot(stop, false).unwrap();
     let previous = engine.runtime_snapshot();
     let next = engine
-        .prepare_endpoint_change(
-            &previous,
-            "endpoint:a",
-            EndpointChange::Enabled(true),
-            true,
-            None,
-        )
+        .prepare_endpoint_change(&previous, "endpoint:a", EndpointChange::Enabled(true), true)
         .unwrap();
     engine.restore_staged_snapshot(next, true).unwrap();
     assert!(engine.endpoint_snapshot(&query()).unwrap().enabled);
@@ -166,23 +133,19 @@ fn source_file_change_clears_override_and_rollback_restores_policy() {
         engine.endpoint_snapshot(&query()).unwrap().state_source,
         EndpointStateSource::Config
     );
-    let revision = engine.endpoint_snapshot(&query()).unwrap().intent_revision;
     let repeated = engine
         .prepare_endpoint_change(
             &engine.runtime_snapshot(),
             "endpoint:a",
             EndpointChange::Enabled(true),
             true,
-            Some(revision),
         )
         .unwrap();
-    assert_eq!(
+    assert!(
         engine
             .endpoint_snapshot_in(&repeated, &query())
             .unwrap()
-            .intent_revision,
-        revision,
-        "writing an identical source intent does not create a new intent revision"
+            .enabled
     );
     engine.restore_staged_snapshot(previous, true).unwrap();
     assert!(!engine.endpoint_snapshot(&query()).unwrap().enabled);
@@ -192,44 +155,6 @@ fn source_file_change_clears_override_and_rollback_restores_policy() {
             .endpoints[0]
             .enabled,
         "rollback writes base configuration, never a runtime override"
-    );
-}
-
-#[test]
-fn discarded_candidate_revision_is_not_reused_after_rollback() {
-    let engine = Engine::new(config()).unwrap();
-    let previous = engine.runtime_snapshot();
-    let candidate = engine
-        .prepare_endpoint_change(
-            &previous,
-            "endpoint:a",
-            EndpointChange::Enabled(false),
-            false,
-            None,
-        )
-        .unwrap();
-    let discarded = engine
-        .endpoint_snapshot_in(&candidate, &query())
-        .unwrap()
-        .intent_revision;
-    engine
-        .restore_staged_snapshot(previous.clone(), false)
-        .unwrap();
-    let retry = engine
-        .prepare_endpoint_change(
-            &previous,
-            "endpoint:a",
-            EndpointChange::Enabled(false),
-            false,
-            None,
-        )
-        .unwrap();
-    assert!(
-        engine
-            .endpoint_snapshot_in(&retry, &query())
-            .unwrap()
-            .intent_revision
-            > discarded
     );
 }
 
@@ -246,7 +171,6 @@ fn packet_pin_cleanup_waits_for_confirmed_role_revocation() {
             "endpoint:a",
             EndpointChange::Directions(zero_api::EndpointDirections::default()),
             false,
-            None,
         )
         .unwrap();
     engine.restore_staged_snapshot(candidate, false).unwrap();

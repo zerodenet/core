@@ -77,7 +77,6 @@ fn omitted_tolerance_preserves_strict_best_and_reload_updates_the_plan() {
     let new = engine.runtime_snapshot();
     let new_group = new.plan().target_id("auto").unwrap();
     let new_urltest = new.plan().target(new_group).unwrap().as_urltest().unwrap();
-    assert_eq!(new.config_revision(), 2);
     assert_eq!(new_urltest.tolerance_ms(), 25);
 }
 

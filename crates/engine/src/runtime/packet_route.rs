@@ -111,7 +111,6 @@ impl Engine {
             self.packet_routes.next.fetch_add(1, Ordering::Relaxed)
         );
         snapshot.core_instance_id = self.core_instance_id().to_owned();
-        snapshot.config_revision = basis.config_revision();
         snapshot.started_at_unix_ms = super::started_at_unix_ms();
         snapshot.endpoints = basis
             .config()
@@ -185,7 +184,6 @@ impl Engine {
         let end = query.offset.saturating_add(routes.len());
         PacketRouteListSnapshot {
             core_instance_id: self.core_instance_id().into(),
-            config_revision: self.config_revision(),
             observed_at_unix_ms: super::started_at_unix_ms(),
             routes,
             total,
@@ -215,15 +213,6 @@ impl Engine {
     ) -> ApiResult<(PacketRouteSnapshot, PacketRouteControl)> {
         if command.expected_core_instance_id != self.core_instance_id() {
             return Err(ApiError::new(ApiErrorCode::Conflict, "stale core instance"));
-        }
-        if command
-            .expected_config_revision
-            .is_some_and(|r| r != self.config_revision())
-        {
-            return Err(ApiError::new(
-                ApiErrorCode::Conflict,
-                "stale configuration revision",
-            ));
         }
         let control = self.packet_route_control(&command.route_id)?;
         if !control.close.claim() {

@@ -44,7 +44,6 @@ pub(crate) struct TrafficQueryGuard<'a> {
 }
 pub(crate) struct TrafficQueryRows<'a> {
     core: &'a str,
-    revision: u64,
     registry_revision: u64,
     sampled: u64,
     list: bool,
@@ -95,12 +94,11 @@ impl TrafficRegistry {
             ));
         }
         let management = self.management.lock().unwrap_or_else(|e| e.into_inner());
-        let revision = self.config_revision.load(Ordering::Relaxed);
-        if matches!(kind,Kind::List(q) if q.expected_core_instance_id.as_deref().is_some_and(|v|v!=core)||q.expected_config_revision.is_some_and(|v|v!=revision))
+        if matches!(kind,Kind::List(q) if q.expected_core_instance_id.as_deref().is_some_and(|v|v!=core))
         {
             return Err(TrafficQueryError::new(
                 Code::Conflict,
-                "statistics query instance or configuration changed",
+                "statistics query core instance changed",
             ));
         }
         let entries = self.entries.read().unwrap_or_else(|e| e.into_inner());
@@ -243,7 +241,6 @@ impl TrafficQueryGuard<'_> {
         let end = offset.saturating_add(rows.len());
         Ok(TrafficQueryRows {
             core,
-            revision: self.registry.config_revision.load(Ordering::Relaxed),
             registry_revision: self.registry.revision.load(Ordering::Relaxed),
             sampled: now(),
             list,

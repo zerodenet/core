@@ -33,7 +33,6 @@ pub(crate) struct TrafficRegistry {
     pub(super) management: Mutex<()>,
     configuration: Mutex<Option<TrafficConfiguration>>,
     pub(super) revision: AtomicU64,
-    pub(super) config_revision: AtomicU64,
     pending: source::PendingSources,
     transient: Mutex<BTreeMap<TrafficScope, usize>>,
     declared: Mutex<std::collections::BTreeSet<TrafficScope>>,
@@ -60,7 +59,6 @@ impl TrafficRegistry {
             management: Mutex::new(()),
             configuration: Mutex::new(None),
             revision: AtomicU64::new(1),
-            config_revision: AtomicU64::new(1),
             sample_offset: AtomicU64::new(0),
         }
     }
@@ -103,11 +101,10 @@ impl TrafficRegistry {
             }
         }
     }
-    pub fn reconcile(&self, config: &Arc<zero_config::RuntimeConfig>, revision: u64) {
+    pub fn reconcile(&self, config: &Arc<zero_config::RuntimeConfig>) {
         let _guard = self.management.lock().unwrap_or_else(|e| e.into_inner());
         *self.configuration.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(TrafficConfiguration(config.clone()));
-        self.config_revision.store(revision, Ordering::Relaxed);
         let mut current = std::collections::BTreeSet::from([
             TrafficScope::Global,
             TrafficScope::Outbound {

@@ -490,7 +490,6 @@ async fn restarting_wireguard_outbound_retires_active_packet_route_without_timeo
     handle
         .execute_acknowledged(CommandRequest::EndpointRestart(EndpointOperationCommand {
             endpoint_id: "endpoint:wg-out".into(),
-            expected_intent_revision: None,
             expected_core_instance_id: None,
         }))
         .await

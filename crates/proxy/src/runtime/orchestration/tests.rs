@@ -155,7 +155,6 @@ async fn duplicate_reload_wakeup_preserves_dns_prepared_for_transaction_commit()
         &snapshot,
         &proxy.engine().runtime_snapshot()
     ));
-    assert_eq!(proxy.engine().config_revision(), 1);
     proxy
         .resolver
         .commit_prepared_reload()
