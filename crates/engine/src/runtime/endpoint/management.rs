@@ -155,6 +155,7 @@ impl Engine {
         let resource_config = intents.resource_config_for(&config);
         Ok(Arc::new(EngineRuntimeSnapshot {
             config_revision: Arc::new(std::sync::atomic::AtomicU64::new(current.config_revision())),
+            baseline: std::sync::RwLock::new(current.baseline()),
             publication: super::super::ConfigurationPublication::pending(),
             resource_config,
             config,

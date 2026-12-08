@@ -47,7 +47,7 @@ impl Engine {
         snapshot: Arc<super::EngineRuntimeSnapshot>,
         persist: bool,
     ) -> Result<(), EngineError> {
-        if snapshot.config_revision() != self.config_revision() {
+        if !snapshot.same_committed_baseline(&self.runtime_snapshot()) {
             return Err(EngineError::InvalidPlan {
                 message: "cannot restore a snapshot across a committed configuration change"
                     .to_owned(),
@@ -160,6 +160,7 @@ impl Engine {
         let resource_config = endpoint_intents.resource_config_for(&config);
         Ok(Arc::new(super::EngineRuntimeSnapshot {
             config_revision: Arc::new(std::sync::atomic::AtomicU64::new(current.config_revision())),
+            baseline: std::sync::RwLock::new(current.baseline()),
             publication: super::ConfigurationPublication::pending(),
             config,
             resource_config,
@@ -272,7 +273,7 @@ impl Engine {
             .runtime_snapshot
             .write()
             .expect("runtime snapshot lock poisoned");
-        if snapshot.config_revision() != current.config_revision() {
+        if !snapshot.same_committed_baseline(&current) {
             return Err(EngineError::InvalidPlan {
                 message: "cannot publish a snapshot across a committed configuration change"
                     .to_owned(),
@@ -340,14 +341,21 @@ impl Engine {
     /// Publish the currently staged runtime snapshot as one committed
     /// configuration generation.
     pub fn commit_config_change(&self) -> u64 {
-        let revision = self
-            .config_revision
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
-            .saturating_add(1);
-        let current = self.runtime_snapshot();
-        current
-            .config_revision
-            .store(revision, std::sync::atomic::Ordering::Release);
+        let revision = {
+            let current = self
+                .runtime_snapshot
+                .write()
+                .expect("runtime snapshot lock poisoned");
+            let revision = self
+                .config_revision
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                .saturating_add(1);
+            current
+                .config_revision
+                .store(revision, std::sync::atomic::Ordering::Release);
+            current.set_baseline(Arc::new(super::snapshot::CommittedBaseline));
+            revision
+        };
         self.stats.reconcile_outbounds(&self.config());
         self.traffic.reconcile(&self.config(), revision);
         self.notify_packet_route_policy_changed();
@@ -356,28 +364,33 @@ impl Engine {
     }
 
     pub(crate) fn commit_mode_change(&self, mode: ModeConfig) -> u64 {
-        let revision = self
-            .config_revision
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
-            .saturating_add(1);
-        let current = self.runtime_snapshot();
-        let mut config = (*current.config).clone();
-        config.mode = mode;
-        *self
-            .runtime_snapshot
-            .write()
-            .expect("runtime snapshot lock poisoned") = Arc::new(super::EngineRuntimeSnapshot {
-            config_revision: Arc::new(std::sync::atomic::AtomicU64::new(revision)),
-            publication: current.publication.clone(),
-            config: Arc::new(config),
-            resource_config: Some(current.resource_config().clone()),
-            endpoint_intents: current.endpoint_intents.clone(),
-            plan: current.plan.clone(),
-            dns_dispatch: current.dns_dispatch.clone(),
-            router: current.router.clone(),
-            bypass: current.bypass.clone(),
-            outbound_group_state: current.outbound_group_state.clone(),
-        });
+        let revision = {
+            let mut current_guard = self
+                .runtime_snapshot
+                .write()
+                .expect("runtime snapshot lock poisoned");
+            let revision = self
+                .config_revision
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                .saturating_add(1);
+            let current = current_guard.clone();
+            let mut config = (*current.config).clone();
+            config.mode = mode;
+            *current_guard = Arc::new(super::EngineRuntimeSnapshot {
+                config_revision: Arc::new(std::sync::atomic::AtomicU64::new(revision)),
+                baseline: std::sync::RwLock::new(Arc::new(super::snapshot::CommittedBaseline)),
+                publication: current.publication.clone(),
+                config: Arc::new(config),
+                resource_config: Some(current.resource_config().clone()),
+                endpoint_intents: current.endpoint_intents.clone(),
+                plan: current.plan.clone(),
+                dns_dispatch: current.dns_dispatch.clone(),
+                router: current.router.clone(),
+                bypass: current.bypass.clone(),
+                outbound_group_state: current.outbound_group_state.clone(),
+            });
+            revision
+        };
         self.stats.reconcile_outbounds(&self.config());
         self.traffic.reconcile(&self.config(), revision);
         self.notify_packet_route_policy_changed();

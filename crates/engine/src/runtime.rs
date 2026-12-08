@@ -200,6 +200,7 @@ impl Engine {
         let engine = Self {
             runtime_snapshot: Arc::new(std::sync::RwLock::new(Arc::new(EngineRuntimeSnapshot {
                 config_revision: Arc::new(AtomicU64::new(1)),
+                baseline: std::sync::RwLock::new(Arc::new(snapshot::CommittedBaseline)),
                 publication: ConfigurationPublication::committed(),
                 endpoint_intents: Arc::new(
                     endpoint::EndpointIntents::for_config(&config, None).map_err(|error| {

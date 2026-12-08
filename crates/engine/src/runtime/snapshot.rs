@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use zero_config::RuntimeConfig;
 use zero_router::RuleSet;
@@ -58,6 +58,15 @@ impl ConfigurationPublication {
     }
 }
 
+/// Opaque heap-allocated identity for one committed configuration state.
+///
+/// Comparing `Arc::ptr_eq` between a candidate snapshot's baseline and the
+/// current live snapshot fences stale publications and restores without any
+/// monotonic revision counter. Any live stale snapshot pins its own allocation,
+/// preventing address reuse (ABA) for as long as that snapshot exists.
+#[derive(Debug)]
+pub(super) struct CommittedBaseline;
+
 /// One immutable generation of the configuration-derived engine state.
 ///
 /// Keeping these values in one `Arc` prevents consumers from combining a plan
@@ -67,6 +76,7 @@ impl ConfigurationPublication {
 #[derive(Debug)]
 pub struct EngineRuntimeSnapshot {
     pub(super) config_revision: Arc<AtomicU64>,
+    pub(super) baseline: RwLock<Arc<CommittedBaseline>>,
     pub(super) publication: ConfigurationPublication,
     pub(super) config: Arc<RuntimeConfig>,
     pub(super) resource_config: Option<Arc<RuntimeConfig>>,
@@ -90,6 +100,26 @@ impl EngineRuntimeSnapshot {
 
     pub fn config_revision(&self) -> u64 {
         self.config_revision.load(Ordering::Acquire)
+    }
+
+    pub(super) fn baseline(&self) -> Arc<CommittedBaseline> {
+        self.baseline
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    pub(super) fn set_baseline(&self, baseline: Arc<CommittedBaseline>) {
+        *self
+            .baseline
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = baseline;
+    }
+
+    /// Returns true if both snapshots belong to the same committed baseline
+    /// (no committed configuration or mode change occurred between them).
+    pub fn same_committed_baseline(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.baseline(), &other.baseline())
     }
 
     pub fn config(&self) -> &Arc<RuntimeConfig> {
