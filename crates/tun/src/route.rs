@@ -22,6 +22,7 @@ mod windows;
 use journal::{RouteJournal, RouteLease};
 pub use leak::{strict_route_socket_mark, SystemLeakGuard};
 pub use monitor::RouteChangeMonitor;
+pub use reconcile::RouteReconcileOutcome;
 
 /// Concrete route installation inputs; this description starts no work.
 #[derive(Clone, Copy, Debug)]
@@ -183,7 +184,7 @@ impl SystemRouteGuard {
         unreachable!("unsupported route guard cannot be constructed")
     }
 
-    pub fn reconcile(&mut self, _excluded: &[IpAddr]) -> io::Result<bool> {
+    pub fn reconcile(&mut self, _excluded: &[IpAddr]) -> io::Result<RouteReconcileOutcome> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "automatic TUN routes are unsupported on this platform",

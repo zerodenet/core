@@ -21,7 +21,7 @@ pub(in crate::inbound::tun) struct Snapshot {
     pub v6: Option<String>,
     pub error: Option<String>,
     pub healthy: bool,
-    pub changed: bool,
+    pub outcome: zero_tun::RouteReconcileOutcome,
 }
 impl Native {
     pub(super) fn families_layout(
@@ -116,7 +116,7 @@ impl Native {
         exclusions: &[IpAddr],
         egress: &zero_platform_tokio::EgressInterfaceControl,
     ) -> io::Result<Snapshot> {
-        let mut changed = false;
+        let mut outcome = zero_tun::RouteReconcileOutcome::default();
         let mut failed = None;
         let mut failed_v4 = false;
         let mut failed_v6 = false;
@@ -161,12 +161,16 @@ impl Native {
                 )
                 .map(|()| {
                     slot.installed = true;
-                    true
+                    zero_tun::RouteReconcileOutcome {
+                        egress_or_gateway_changed: true,
+                        exclusions_changed: false,
+                        routes_repaired: false,
+                    }
                 })
             };
             match result {
                 Ok(actual) => {
-                    changed |= actual;
+                    outcome = outcome.merge(actual);
                     let original = slot.original.as_ref().expect("same installed family");
                     publish_family_egress(
                         egress,
@@ -207,7 +211,7 @@ impl Native {
             .collect::<Vec<_>>();
         if self.spec.strict_route {
             if let Some(original) = self.leak.as_mut() {
-                changed |= original.reconcile(&protected, exclusions)?;
+                outcome = outcome.merge(original.reconcile(&protected, exclusions)?);
             } else {
                 SystemLeakGuard::install_retained(
                     &mut self.leak,
@@ -216,7 +220,7 @@ impl Native {
                     &protected,
                     exclusions,
                 )?;
-                changed = true;
+                outcome.exclusions_changed = true;
             }
         }
         let name = |ipv6| {
@@ -237,7 +241,7 @@ impl Native {
             v6: name(true),
             healthy: failed.is_none() && self.families.iter().all(|slot| slot.installed),
             error: failed,
-            changed,
+            outcome,
         })
     }
     pub fn close(&mut self) -> io::Result<()> {
