@@ -6,6 +6,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     time::{timeout, Instant},
 };
+use zero_api::CommandService;
 
 #[tokio::test]
 async fn actual_wg_original_cleanup_timeout_is_isolated_while_independent_tcp_remains_live() {
@@ -13,7 +14,11 @@ async fn actual_wg_original_cleanup_timeout_is_isolated_while_independent_tcp_re
     let target_port = target.local_addr().unwrap().port();
     // Port zero binds the actual native sockets once, with no reservation/rebind gap.
     let config = WgCleanupFence::config(0, 0, target_port);
-    let proxy = Proxy::new(config).unwrap();
+    let proxy = Proxy::new(config.clone()).unwrap();
+    let handle = crate::ProxyHandle::new(
+        zero_engine::EngineHandle::new(proxy.engine().clone()),
+        proxy.clone(),
+    );
     let echo = tokio::spawn(async move {
         for _ in 0..2 {
             let (mut stream, _) = target.accept().await.unwrap();
@@ -29,7 +34,19 @@ async fn actual_wg_original_cleanup_timeout_is_isolated_while_independent_tcp_re
     let direct_port = WgCleanupFence::direct_address(&proxy).port();
     round_trip(direct_port).await;
     let original = WgCleanupFence::arm(&proxy);
-    proxy.egress_interface_control().invalidate_network();
+    let restart_task = tokio::spawn({
+        let handle = handle.clone();
+        async move {
+            handle
+                .execute_acknowledged(zero_api::CommandRequest::EndpointRestart(
+                    zero_api::EndpointOperationCommand {
+                        endpoint_id: "endpoint:ipc-test".into(),
+                        expected_core_instance_id: None,
+                    },
+                ))
+                .await
+        }
+    });
     timeout(
         Duration::from_secs(10),
         original.wait_original_return_pending(),
@@ -39,6 +56,14 @@ async fn actual_wg_original_cleanup_timeout_is_isolated_while_independent_tcp_re
     let fault = timeout(Duration::from_secs(20), original.wait_isolated(&proxy))
         .await
         .unwrap();
+    assert!(
+        timeout(Duration::from_secs(15), restart_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err(),
+        "stalled WG cleanup must fail the conflicting endpoint restart"
+    );
     round_trip(direct_port).await;
     let _same_root_admission = proxy
         .application_control_budget()
@@ -46,6 +71,7 @@ async fn actual_wg_original_cleanup_timeout_is_isolated_while_independent_tcp_re
         .expect("WG component debt must not close the Host control root");
     original.assert_replacement_fenced(&proxy);
     original.finish().await;
+    proxy.egress_interface_control().invalidate_network();
     timeout(Duration::from_secs(20), original.wait_replaced(&proxy))
         .await
         .expect("new actual WG graph must build after original ACK");
@@ -141,7 +167,11 @@ async fn stalled_wg_endpoint_cleanup_keeps_dns_normal_outbound_and_sibling_wg_op
         .to_string(),
     )
     .unwrap();
-    let proxy = Proxy::new(config).unwrap();
+    let proxy = Proxy::new(config.clone()).unwrap();
+    let handle = crate::ProxyHandle::new(
+        zero_engine::EngineHandle::new(proxy.engine().clone()),
+        proxy.clone(),
+    );
     let echo = tokio::spawn(async move {
         for _ in 0..2 {
             let (mut stream, _) = target.accept().await.unwrap();
@@ -158,7 +188,7 @@ async fn stalled_wg_endpoint_cleanup_keeps_dns_normal_outbound_and_sibling_wg_op
     round_trip(direct_port).await;
 
     // Warm direct DNS AND record a real (proxy.dns_queries -> wg-a)
-    // background loan via wg-dns before network invalidation.
+    // background loan via wg-dns before triggering wg-a cleanup stall.
     let before_dns = proxy
         .resolver
         .resolve("before-stall.direct.test")
@@ -183,10 +213,20 @@ async fn stalled_wg_endpoint_cleanup_keeps_dns_normal_outbound_and_sibling_wg_op
         );
     }
 
-    let old_gen = proxy.egress_interface.generation();
-    let target_gen = old_gen + 1;
     let original = WgCleanupFence::arm(&proxy);
-    proxy.egress_interface_control().invalidate_network();
+    let restart_task = tokio::spawn({
+        let handle = handle.clone();
+        async move {
+            handle
+                .execute_acknowledged(zero_api::CommandRequest::EndpointRestart(
+                    zero_api::EndpointOperationCommand {
+                        endpoint_id: "endpoint:wg-a".into(),
+                        expected_core_instance_id: None,
+                    },
+                ))
+                .await
+        }
+    });
     timeout(
         Duration::from_secs(10),
         original.wait_original_return_pending(),
@@ -201,18 +241,34 @@ async fn stalled_wg_endpoint_cleanup_keeps_dns_normal_outbound_and_sibling_wg_op
         fault.as_ref(),
         Some("endpoint_driver:"),
     );
+    assert!(
+        timeout(Duration::from_secs(15), restart_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err(),
+        "stalled wg-a cleanup must fail the conflicting endpoint restart"
+    );
 
-    // Wait for the stalled attempt's Retrying recovery fact to be published.
-    let wg_a_retrying = timeout(Duration::from_secs(10), async {
+    // Now trigger a physical network switch while wg-a is STILL stalled inside
+    // WgCleanupFence: sibling standalone wg-b must rebind in-place, while DNS
+    // and direct TCP remain operational.
+    let old_gen = proxy.egress_interface.generation();
+    let target_gen = old_gen + 1;
+    proxy.egress_interface_control().invalidate_network();
+
+    // Sibling standalone WG endpoint B MUST recover in-place even while WG
+    // endpoint A is still stalled inside WgCleanupFence.
+    let wg_b = timeout(Duration::from_secs(10), async {
         loop {
             let snap = proxy
                 .engine()
                 .endpoint_snapshot(&zero_api::EndpointGetQuery {
-                    endpoint_id: "endpoint:wg-a".into(),
+                    endpoint_id: "legacy:outbound:wg-b".into(),
                 })
                 .unwrap();
             if snap.recovery.as_ref().is_some_and(|r| {
-                r.phase == zero_api::EndpointRecoveryPhase::Retrying
+                r.phase == zero_api::EndpointRecoveryPhase::Recovered
                     && r.network_generation == target_gen
             }) {
                 break snap;
@@ -221,27 +277,8 @@ async fn stalled_wg_endpoint_cleanup_keeps_dns_normal_outbound_and_sibling_wg_op
         }
     })
     .await
-    .unwrap();
-    assert_eq!(
-        wg_a_retrying.health,
-        zero_api::EndpointHealthState::Degraded
-    );
-    let wg_a_rec = wg_a_retrying.recovery.as_ref().unwrap();
-    assert_eq!(wg_a_rec.reconciled_network_generation, Some(old_gen));
-    assert_eq!(wg_a_rec.reason.as_deref(), Some("egress_changed"));
-
-    // Sibling standalone WG endpoint B MUST have recovered independently even
-    // while WG endpoint A is still stalled inside WgCleanupFence.
-    let wg_b = proxy
-        .engine()
-        .endpoint_snapshot(&zero_api::EndpointGetQuery {
-            endpoint_id: "legacy:outbound:wg-b".into(),
-        })
-        .unwrap();
-    let wg_b_rec = wg_b
-        .recovery
-        .as_ref()
-        .expect("sibling WG endpoint must record independent recovery");
+    .expect("sibling WG endpoint must record independent in-place recovery");
+    let wg_b_rec = wg_b.recovery.as_ref().unwrap();
     assert_eq!(wg_b_rec.phase, zero_api::EndpointRecoveryPhase::Recovered);
     assert_eq!(wg_b_rec.network_generation, target_gen);
     assert_eq!(wg_b_rec.reconciled_network_generation, Some(target_gen));
@@ -285,16 +322,7 @@ async fn stalled_wg_endpoint_cleanup_keeps_dns_normal_outbound_and_sibling_wg_op
             endpoint_id: "endpoint:wg-a".into(),
         })
         .unwrap();
-    let wg_a_after_rec = wg_a_after.recovery.as_ref().unwrap();
-    assert_eq!(
-        wg_a_after_rec.phase,
-        zero_api::EndpointRecoveryPhase::Recovered
-    );
-    assert_eq!(wg_a_after_rec.network_generation, target_gen);
-    assert_eq!(
-        wg_a_after_rec.reconciled_network_generation,
-        Some(target_gen)
-    );
+    assert_eq!(wg_a_after.state, zero_api::EndpointRuntimeState::Running);
 
     echo.await.unwrap();
     dns_server.abort();

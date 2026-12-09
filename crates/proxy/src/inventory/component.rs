@@ -282,6 +282,18 @@ impl super::ProtocolInventory {
             .network_reconcile_clusters(config, target_generation)
     }
     #[cfg(feature = "raw-ip-runtime")]
+    pub(crate) async fn rebind_direct_wireguard_endpoints(
+        &self,
+        config: &RuntimeConfig,
+        upstream: &crate::protocol_registry::UpstreamConnectServices,
+        target_generation: u64,
+        deadline: tokio::time::Instant,
+    ) -> Vec<(String, Result<(), zero_engine::EngineError>)> {
+        self.devices
+            .rebind_direct_wireguard_endpoints(config, upstream, target_generation, deadline)
+            .await
+    }
+    #[cfg(feature = "raw-ip-runtime")]
     pub(crate) fn active_network_generation(
         &self,
         config: &RuntimeConfig,

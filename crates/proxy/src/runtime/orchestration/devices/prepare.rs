@@ -114,6 +114,11 @@ impl OrchestrationState {
         let deadline = Instant::now() + Duration::from_secs(5);
         proxy
             .protocols
+            .discard_pending_device_candidates(deadline)
+            .await
+            .map_err(PrepareNetworkFailure::previous_cleanup_pending)?;
+        proxy
+            .protocols
             .discard_device_components(config, deadline)
             .await
             .map_err(PrepareNetworkFailure::previous_cleanup_pending)?;

@@ -120,6 +120,14 @@ pub(crate) trait RawIpInboundDevice: Send {
     ) -> crate::runtime::raw_ip::OwnedWireResult<Vec<RawIpInboundAction>> {
         crate::runtime::raw_ip::OwnedWireResult::unsupported(None, control)
     }
+    fn initiate_handshake_peer_owned(
+        &mut self,
+        _peer: usize,
+        control: zero_traits::PacketBuffer,
+        _memory: &zero_tun::packet_memory::PacketDatagramWorkspaces,
+    ) -> crate::runtime::raw_ip::OwnedWireResult<Vec<RawIpInboundAction>> {
+        crate::runtime::raw_ip::OwnedWireResult::unsupported(None, control)
+    }
     /// Actual protocol-owned pending inner payloads, not timer/key metadata.
     /// An implementation without a complete observation cannot ACK idle.
     fn quiescent(&self) -> bool {
@@ -244,6 +252,7 @@ type OuterMemoryLimits = Vec<Option<Arc<[Arc<[std::num::NonZeroUsize]>]>>>;
 #[cfg(feature = "peer-raw-ip-runtime")]
 pub(crate) struct EndpointPeerState {
     pub(crate) revision: u64,
+    pub(crate) network_generation: u64,
     pub(crate) devices: Vec<Arc<SharedRawIpDevice>>,
     pub(crate) initial_endpoints: Vec<Option<SocketAddr>>,
     pub(crate) prepared_outer: Vec<Option<crate::adapters::devices::PreparedDevicePacketPath>>,

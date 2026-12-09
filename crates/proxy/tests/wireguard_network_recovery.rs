@@ -149,7 +149,16 @@ async fn wireguard_tcp_udp_recover_after_network_changes_without_config_reload()
         .await
         .unwrap();
         if round > 0 {
-            assert!(endpoint.generation > previous_generation);
+            assert_eq!(
+                endpoint.generation, previous_generation,
+                "in-place WireGuard network rebind must keep component generation stable"
+            );
+            let recovery = endpoint.recovery.as_ref().unwrap();
+            assert_eq!(
+                recovery.reconciled_network_generation,
+                Some(egress.generation())
+            );
+            assert_eq!(recovery.reason.as_deref(), Some("egress_changed"));
         }
         previous_generation = endpoint.generation;
         assert!(engine.runtime_snapshot().same_committed_baseline(&before));

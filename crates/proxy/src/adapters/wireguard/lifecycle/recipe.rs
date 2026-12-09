@@ -138,7 +138,13 @@ impl LinkedEndpointRecipe {
             }
         }
         hash.update(settings.identity);
-        hash.update(settings.network_generation.0.to_le_bytes());
+        // Direct linked WireGuard selects egress per datagram at syscall time
+        // and refreshes peer endpoints/handshakes in-place without rebuilding
+        // virtual stacks. Outer-proxied WG still tracks network generation so
+        // its proxy carrier graph rebuilds.
+        if settings.outer.is_some() {
+            hash.update(settings.network_generation.0.to_le_bytes());
+        }
         hash.update((settings.stacks.len() as u64).to_le_bytes());
         for options in &settings.stacks {
             hash.update(options.identity(settings.identity));

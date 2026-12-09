@@ -36,7 +36,7 @@ pub(crate) use device::returns::{PacketReturnTotals, PacketReturns};
 #[cfg(feature = "peer-raw-ip-runtime")]
 pub(crate) use device::{
     EndpointPacket, EndpointStackOwner, EndpointStackRecipe, PendingNativeWire, SharedRawIpDevice,
-    WireStackRecipe,
+    WireRebindRequest, WireStackRecipe,
 };
 #[cfg(feature = "peer-raw-ip-runtime")]
 pub(crate) use device::{

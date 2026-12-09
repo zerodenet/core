@@ -141,6 +141,28 @@ impl RawIpInboundDevice for WireguardInboundDevice {
             actions.into_iter().map(map_action).collect()
         })
     }
+    fn initiate_handshake_peer_owned(
+        &mut self,
+        peer: usize,
+        control: zero_traits::PacketBuffer,
+        memory: &zero_tun::packet_memory::PacketDatagramWorkspaces,
+    ) -> crate::runtime::raw_ip::OwnedWireResult<Vec<RawIpInboundAction>> {
+        let _read = memory.reads[0].defer_notifications();
+        let _decode = memory.reads[1].defer_notifications();
+        let _control = memory
+            .control
+            .as_ref()
+            .map(|grant| grant.defer_notifications());
+        let output = self
+            .0
+            .device
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .initiate_handshake_peer_owned(peer, control);
+        inbound_owned(output, |actions| {
+            actions.into_iter().map(map_action).collect()
+        })
+    }
     fn quiescent(&self) -> bool {
         self.0
             .device

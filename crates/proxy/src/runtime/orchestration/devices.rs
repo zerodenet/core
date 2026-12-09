@@ -164,34 +164,237 @@ impl OrchestrationState {
         }
         let snapshot = self.applied_snapshot.clone();
         let config = snapshot.resource_config();
-        let mut clusters = proxy
-            .protocols
-            .network_reconcile_clusters(config, generation);
-        if clusters.is_empty() {
+        let host = proxy.protocols.runtime_host();
+        let catalog = host.components();
+        let current_plan = proxy.protocols.current_components(config);
+
+        let mut any_failed = false;
+        let mut superseded = false;
+        let mut failed_tags: Option<BTreeSet<String>> = None;
+        let mut last_error: Option<String> = None;
+
+        // Phase 0: If any non-deferred component (such as `proxy.dns_queries`
+        // or `proxy.dns_node_queries`) is retired, restore it FIRST before
+        // running Phase 1 in-place WireGuard rebinds (which may need Node DNS)
+        // or attempting any faulted device cluster.
+        if current_plan
+            .as_ref()
+            .is_some_and(|plan| plan.has_retired_non_deferred_components())
+        {
             if let Err(error) = self
                 .services
-                .restore(
-                    proxy.tcp_runtime_services_for_snapshot(snapshot),
-                    self.shutdown_rx.clone(),
-                )
+                .prepare_restoration(&proxy.tcp_runtime_services_for_snapshot(snapshot.clone()))
                 .await
             {
                 self.schedule_device_retry(proxy, generation, None, &error.to_string(), false);
-            } else {
-                self.device_generation = generation;
-                proxy.publish_reconciled_device_generation(generation);
-                self.device_retry_at = None;
-                self.device_retry_delay = INITIAL_DEVICE_RETRY_DELAY;
+                return;
+            }
+            if let Err(error) = self.services.suspend_for_replacement().await {
+                self.schedule_device_retry(proxy, generation, None, &error.to_string(), false);
+                return;
+            }
+            let empty = BTreeSet::new();
+            let prepared = self.prepare_network_devices(proxy, &snapshot, &empty).await;
+            match prepared {
+                Ok(prepared) => {
+                    let preparing = self.preparing_inbounds.clone();
+                    let publication = async {
+                        proxy.protocols.stage_device_publication(config, prepared)?;
+                        proxy
+                            .protocols
+                            .scan_components(config, Instant::now() + Duration::from_secs(5))
+                            .await?;
+                        preparing.ensure_open()?;
+                        proxy
+                            .protocols
+                            .commit_components(config, || Ok(()))
+                            .map_err(|error| {
+                                zero_engine::EngineError::Io(std::io::Error::other(error))
+                            })
+                    }
+                    .await;
+                    if let Err(error) = publication {
+                        let _ = proxy
+                            .protocols
+                            .discard_device_components(
+                                config,
+                                Instant::now() + Duration::from_secs(5),
+                            )
+                            .await;
+                        any_failed = true;
+                        last_error = Some(error.to_string());
+                    } else if let Err(error) =
+                        proxy.protocols.finish_device_publication(config).await
+                    {
+                        any_failed = true;
+                        last_error = Some(error.to_string());
+                    } else {
+                        let committed_services =
+                            proxy.tcp_runtime_services_for_snapshot(snapshot.clone());
+                        self.inbound_runtime_factory =
+                            crate::runtime::route_runtime::InboundListenerRuntimeFactory::new(
+                                crate::runtime::route_runtime::SharedIngressRuntimeServices::new(
+                                    committed_services.clone(),
+                                ),
+                                proxy.inbound_owners.clone(),
+                            );
+                        self.preparing_inbounds = Default::default();
+                        self.urltest_runtime =
+                            crate::groups::UrlTestRuntime::new(committed_services);
+                    }
+                }
+                Err(failure) => {
+                    if failure.needs_discard {
+                        let _ = proxy
+                            .protocols
+                            .discard_device_components(
+                                config,
+                                Instant::now() + Duration::from_secs(5),
+                            )
+                            .await;
+                    }
+                    any_failed = true;
+                    last_error = Some(failure.error.to_string());
+                }
+            }
+            let _ = self
+                .services
+                .restore(
+                    proxy.tcp_runtime_services_for_snapshot(snapshot.clone()),
+                    self.shutdown_rx.clone(),
+                )
+                .await;
+        }
+
+        // Phase 1: Rebind direct WireGuard endpoints in-place (sing-box
+        // `BindUpdate` model). Virtual TCP/UDP stacks, sibling endpoints,
+        // DNS backends, and ingress services stay live without teardown.
+        #[cfg(feature = "raw-ip-runtime")]
+        {
+            let upstream = proxy
+                .tcp_runtime_services_for_snapshot(snapshot.clone())
+                .upstream();
+            let rebind_outcomes = proxy
+                .protocols
+                .rebind_direct_wireguard_endpoints(
+                    config,
+                    &upstream,
+                    generation,
+                    Instant::now() + Duration::from_secs(5),
+                )
+                .await;
+            for (tag, outcome) in rebind_outcomes {
+                let mut single = BTreeSet::new();
+                single.insert(tag.clone());
+                match outcome {
+                    Ok(()) => {
+                        self.publish_network_recovery(
+                            proxy,
+                            generation,
+                            zero_api::EndpointRecoveryPhase::Recovered,
+                            Some(&single),
+                            None,
+                            None,
+                        );
+                    }
+                    Err(error) => {
+                        if proxy.egress_interface.generation() != generation {
+                            superseded = true;
+                            self.publish_network_recovery(
+                                proxy,
+                                generation,
+                                zero_api::EndpointRecoveryPhase::Superseded,
+                                Some(&single),
+                                None,
+                                None,
+                            );
+                        } else {
+                            any_failed = true;
+                            failed_tags.get_or_insert_with(BTreeSet::new).insert(tag);
+                            last_error = Some(error.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        // Phase 2: Only invoke `ComponentCatalog` replacement when an
+        // outer-proxied WireGuard cluster requires rebuild OR a retired/faulted
+        // device slot needs recovery.
+        let faulted: BTreeSet<_> = catalog.faulted_instances().into_iter().collect();
+        let current_plan = proxy.protocols.current_components(config);
+        let needs_retired_scope_recovery = !faulted.is_empty()
+            || current_plan
+                .as_ref()
+                .is_some_and(|plan| plan.has_retired_components());
+
+        let mut clusters = proxy
+            .protocols
+            .network_reconcile_clusters(config, generation);
+        if clusters.is_empty() && !needs_retired_scope_recovery {
+            if !any_failed && !superseded {
+                if let Err(error) = self
+                    .services
+                    .restore(
+                        proxy.tcp_runtime_services_for_snapshot(snapshot),
+                        self.shutdown_rx.clone(),
+                    )
+                    .await
+                {
+                    self.schedule_device_retry(proxy, generation, None, &error.to_string(), false);
+                } else {
+                    self.device_generation = generation;
+                    proxy.publish_reconciled_device_generation(generation);
+                    self.device_retry_at = None;
+                    self.device_retry_delay = INITIAL_DEVICE_RETRY_DELAY;
+                    info!(
+                        generation,
+                        reason = "egress_changed",
+                        "outbound devices rebound in-place after network change"
+                    );
+                }
+            } else if any_failed {
+                let error =
+                    last_error.unwrap_or_else(|| "network reconciliation failed".to_owned());
+                let retry_ms = self.device_retry_delay.as_millis() as u64;
+                warn!(
+                    generation,
+                    retry_ms,
+                    %error,
+                    "direct WireGuard in-place network rebind failed; retrying"
+                );
+                self.schedule_device_retry(proxy, generation, failed_tags.as_ref(), &error, true);
             }
             return;
         }
+        if needs_retired_scope_recovery {
+            if let Some(current_plan) = &current_plan {
+                let admission = zero_engine::EndpointAdmission::from_config(config);
+                for outbound in &config.outbounds {
+                    if !matches!(
+                        outbound.protocol,
+                        zero_config::OutboundProtocolConfig::Wireguard { .. }
+                    ) || !admission.device_enabled(&outbound.tag)
+                    {
+                        continue;
+                    }
+                    if clusters.iter().any(|c| c.contains(&outbound.tag)) {
+                        continue;
+                    }
+                    let single = BTreeSet::from([outbound.tag.clone()]);
+                    let instances = current_plan.deferred_cluster_instances(&single);
+                    if instances.iter().any(|instance| {
+                        faulted.contains(instance) || current_plan.slot_retired(*instance)
+                    }) {
+                        clusters.push(vec![outbound.tag.clone()]);
+                    }
+                }
+            }
+        }
         // Reconcile healthy independent clusters before any previously faulted
         // cluster so one slow/stalled endpoint cannot hold sibling endpoints hostage.
-        let host = proxy.protocols.runtime_host();
-        let catalog = host.components();
-        let faulted: BTreeSet<_> = catalog.faulted_instances().into_iter().collect();
         if !faulted.is_empty() {
-            if let Some(current_plan) = proxy.protocols.current_components(config) {
+            if let Some(current_plan) = &current_plan {
                 clusters.sort_by_key(|cluster| {
                     let tags: BTreeSet<String> = cluster.iter().cloned().collect();
                     current_plan
@@ -200,6 +403,9 @@ impl OrchestrationState {
                         .any(|instance| faulted.contains(instance))
                 });
             }
+        }
+        if clusters.is_empty() && needs_retired_scope_recovery {
+            clusters.push(Vec::new());
         }
         // The same active Sources are transitive borrowers of this network's
         // native originals. Return their real loans/accepted graphs before any
@@ -216,11 +422,6 @@ impl OrchestrationState {
             self.schedule_device_retry(proxy, generation, None, &error.to_string(), false);
             return;
         }
-
-        let mut any_failed = false;
-        let mut superseded = false;
-        let mut failed_tags: Option<BTreeSet<String>> = None;
-        let mut last_error: Option<String> = None;
 
         for cluster in clusters {
             let cluster_tags: BTreeSet<String> = cluster.into_iter().collect();

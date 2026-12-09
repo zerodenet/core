@@ -121,6 +121,11 @@ pub(super) async fn run(
         .endpoint
         .as_ref()
         .map(|endpoint| endpoint.peers.clone());
+    let mut peer_network_generation = operation
+        .endpoint
+        .as_ref()
+        .map(|endpoint| endpoint.peers.borrow().network_generation)
+        .unwrap_or(0);
     let mut timers = PeerTimers::default();
     let mut timer_revision = None;
     let mut pause_request = None;
@@ -155,6 +160,69 @@ pub(super) async fn run(
             &mut endpoint_fragments,
             &initial_endpoints,
         );
+        if pause_request.is_none() {
+            if let Some(endpoint) = operation.endpoint.as_ref() {
+                let peers = endpoint.peers.borrow().clone();
+                if peers.network_generation != peer_network_generation {
+                    peer_network_generation = peers.network_generation;
+                    for (peer, resolved) in peers.initial_endpoints.iter().enumerate() {
+                        if let Some(slot) = initial_endpoints.get_mut(peer) {
+                            if *slot != *resolved {
+                                *slot = *resolved;
+                                if let (Some(target), Some(addr)) =
+                                    (endpoints.get_mut(peer), resolved)
+                                {
+                                    *target = Some(*addr);
+                                }
+                            }
+                        }
+                    }
+                    for peer in 0..operation.device.peer_count() {
+                        if peers.devices.get(peer).is_none() {
+                            continue;
+                        }
+                        let Some(target) = endpoints.get(peer).copied().flatten() else {
+                            continue;
+                        };
+                        let carrier = peer_uses_proxy
+                            .get(peer)
+                            .copied()
+                            .unwrap_or(false)
+                            .then(|| peer_carrier(&operation.carriers, peer))
+                            .flatten();
+                        match owned_result(operation.device.initiate_handshake_peer_owned(
+                            peer,
+                            control_buffer(&read_memory.1)?,
+                            &protocol_memory,
+                        )) {
+                            Ok(actions) => {
+                                timers.update(peer, operation.device.timer_schedule(peer));
+                                if !send_network_actions(
+                                    &mut wire_sender,
+                                    carrier,
+                                    target,
+                                    &actions,
+                                    &traffic.peer(Some(peer)),
+                                    &mut shutdown,
+                                )
+                                .await
+                                {
+                                    break 'wire Ok(());
+                                }
+                            }
+                            Err(error) => {
+                                traffic.peer(Some(peer)).error(TrafficPlane::Outer, true);
+                                tracing::debug!(
+                                    %error,
+                                    peer,
+                                    "raw-IP inbound network-change handshake initiation failed"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if timer_revision != Some((peer_revision, generation)) {
             traffic.refresh(operation.device.as_ref());
             timers.rebuild(operation.device.peer_count(), |peer| {

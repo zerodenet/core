@@ -34,14 +34,130 @@ impl WireguardAdapter {
                 .get(&outbound.tag)
                 .and_then(|profile| profile.graph.as_ref())
                 .and_then(super::WeakStandaloneGraph::upgrade)
-                .map(|root| root.binding.network_generation.0),
+                .map(|root| root.active_network_generation()),
             _ => None,
         }
     }
 
-    /// Partition enabled WireGuard outbounds into independent connected clusters
-    /// under `outer_udp_proxy` links, returning only clusters that have not yet
-    /// reconciled to `target_generation`.
+    /// Rebind direct WireGuard endpoints (`outer_udp_proxy: None`) in-place for
+    /// `target_generation` without tearing down virtual TCP/UDP stacks or
+    /// running `ComponentCatalog` replacement.
+    pub(crate) async fn rebind_direct_endpoints(
+        &self,
+        config: &zero_config::RuntimeConfig,
+        upstream: &crate::protocol_registry::UpstreamConnectServices,
+        target_generation: u64,
+        deadline: tokio::time::Instant,
+    ) -> Vec<(String, Result<(), EngineError>)> {
+        let admission = zero_engine::EndpointAdmission::from_config(config);
+        let mut results = Vec::new();
+        for outbound in &config.outbounds {
+            if !admission.device_enabled(&outbound.tag) {
+                continue;
+            }
+            match &outbound.protocol {
+                OutboundProtocolConfig::Wireguard {
+                    inbound_tag: None,
+                    outer_udp_proxy: None,
+                    ..
+                } => {
+                    let root = {
+                        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+                        active
+                            .profiles
+                            .get(&outbound.tag)
+                            .and_then(|profile| profile.graph.as_ref())
+                            .and_then(super::WeakStandaloneGraph::upgrade)
+                    };
+                    let Some(root) = root else {
+                        continue;
+                    };
+                    if root.active_network_generation() == target_generation {
+                        continue;
+                    }
+                    let outcome = root
+                        .rebind_network(upstream, target_generation, deadline)
+                        .await;
+                    if outcome.is_ok() {
+                        self.pool
+                            .update_egress_generation(&outbound.tag, target_generation);
+                    }
+                    results.push((outbound.tag.clone(), outcome));
+                }
+                OutboundProtocolConfig::Wireguard {
+                    inbound_tag: Some(inbound_tag),
+                    outer_udp_proxy: None,
+                    ..
+                } => {
+                    let link = {
+                        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+                        active.linked_endpoints.get(inbound_tag).cloned()
+                    };
+                    let Some(link) = link else {
+                        continue;
+                    };
+                    let (current_gen, usable) = {
+                        let state = link.state.lock().unwrap_or_else(|e| e.into_inner());
+                        (
+                            state.generation,
+                            state.devices.iter().all(|device| device.is_usable()),
+                        )
+                    };
+                    if !usable {
+                        // Retired/faulted linked graph must recover via the
+                        // component catalog rather than in-place refresh.
+                        continue;
+                    }
+                    if current_gen == target_generation {
+                        continue;
+                    }
+                    let outcome = async {
+                        let plan = WireguardRawIpPlan::from_protocol(&outbound.protocol)?;
+                        let mut resolved = Vec::with_capacity(plan.peer_count());
+                        for peer in 0..plan.peer_count() {
+                            let Some((host, port)) = plan.peer_endpoint(peer) else {
+                                resolved.push(None);
+                                continue;
+                            };
+                            let address = match host.parse::<std::net::IpAddr>() {
+                                Ok(std::net::IpAddr::V4(ip)) => {
+                                    zero_core::Address::Ipv4(ip.octets())
+                                }
+                                Ok(std::net::IpAddr::V6(ip)) => {
+                                    zero_core::Address::Ipv6(ip.octets())
+                                }
+                                Err(_) => zero_core::Address::Domain(host.to_owned()),
+                            };
+                            let addr = tokio::time::timeout_at(
+                                deadline,
+                                upstream.resolve_node_address(
+                                    &address,
+                                    port,
+                                    "WireGuard peer endpoint",
+                                ),
+                            )
+                            .await
+                            .map_err(std::io::Error::other)??;
+                            resolved.push(Some(addr));
+                        }
+                        link.refresh_network_endpoints(target_generation, resolved);
+                        self.pool
+                            .update_egress_generation(&outbound.tag, target_generation);
+                        Ok(())
+                    }
+                    .await;
+                    results.push((outbound.tag.clone(), outcome));
+                }
+                _ => {}
+            }
+        }
+        results
+    }
+
+    /// Partition enabled outer-proxied WireGuard outbounds into independent
+    /// connected clusters under `outer_udp_proxy` links, returning only clusters
+    /// that require component rebuild for `target_generation`. Direct WireGuard
+    /// endpoints rebind in-place via `rebind_direct_endpoints`.
     pub(crate) fn network_reconcile_clusters(
         &self,
         config: &zero_config::RuntimeConfig,
@@ -52,8 +168,13 @@ impl WireguardAdapter {
             .outbounds
             .iter()
             .filter(|outbound| {
-                matches!(outbound.protocol, OutboundProtocolConfig::Wireguard { .. })
-                    && admission.device_enabled(&outbound.tag)
+                matches!(
+                    outbound.protocol,
+                    OutboundProtocolConfig::Wireguard {
+                        outer_udp_proxy: Some(_),
+                        ..
+                    }
+                ) && admission.device_enabled(&outbound.tag)
             })
             .collect();
         if wg_outbounds.is_empty() {

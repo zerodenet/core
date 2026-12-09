@@ -64,7 +64,9 @@ async fn run_device_inner(
 ) -> Result<(), EngineError> {
     if let Some(input) = device.input.take() {
         return match input.receive().await? {
-            Some((reads, checkpoint)) => native::run(device, ready, reads, checkpoint).await,
+            Some((reads, checkpoint, rebind)) => {
+                native::run(device, ready, reads, checkpoint, rebind).await
+            }
             None => Ok(()),
         };
     }

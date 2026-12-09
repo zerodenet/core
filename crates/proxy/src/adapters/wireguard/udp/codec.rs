@@ -15,6 +15,19 @@ impl RawIpTunnel for WireguardRawIpTunnel {
             .map(|grant| grant.defer_notifications());
         owned_result(self.tunnel.initiate_handshake_owned(control), convert)
     }
+    fn reinitiate_handshake_owned(
+        &mut self,
+        control: zero_traits::PacketBuffer,
+        memory: &zero_tun::packet_memory::PacketDatagramWorkspaces,
+    ) -> crate::runtime::raw_ip::OwnedWireResult<Vec<RawIpAction>> {
+        let _read = memory.reads[0].defer_notifications();
+        let _decode = memory.reads[1].defer_notifications();
+        let _control = memory
+            .control
+            .as_ref()
+            .map(|grant| grant.defer_notifications());
+        owned_result(self.tunnel.reinitiate_handshake_owned(control), convert)
+    }
     fn send_ip_packet_owned(
         &mut self,
         packet: zero_traits::PacketBuffer,

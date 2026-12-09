@@ -9,12 +9,14 @@ pub(super) async fn run(
     ready: &watch::Sender<Option<Result<(), String>>>,
     reads: super::super::wire::WireReads,
     checkpoint: crate::runtime::packet_route::host::pause::Checkpoint,
+    mut rebind: Option<super::super::wire::HostedWireRebind>,
 ) -> Result<(), EngineError> {
+    let mut wire_ready = true;
     let output = device
         .tunnel
-        .initiate_handshake_owned(control(&reads.control)?, &reads.memory());
+        .reinitiate_handshake_owned(control(&reads.control)?, &reads.memory());
     let actions = owned(output).inspect_err(|_| device.traffic.error(TrafficPlane::Outer, true))?;
-    network(device, actions).await?;
+    network(device, actions, wire_ready).await?;
     device.refresh_handshake_health();
     ready.send_replace(Some(Ok(())));
     let mut cleanup = tokio::time::interval(Duration::from_secs(5));
@@ -67,6 +69,18 @@ pub(super) async fn run(
                 });
                 checkpoint.resumed(request).await;
             }
+            request = recv_rebind(&mut rebind) => {
+                let result = handle_hosted_rebind(
+                    device,
+                    &reads,
+                    rebind.as_ref().expect("same hosted wire rebind context"),
+                    &mut wire_ready,
+                    request.endpoint,
+                    request.network_generation,
+                )
+                .await;
+                let _ = request.reply.send(result);
+            }
             allocated = reads.reads[0].buffer(), if buffer.is_none() => {
                 buffer = Some(allocated.map_err(std::io::Error::other)?);
             }
@@ -83,7 +97,7 @@ pub(super) async fn run(
                     device.tcp.fragment_outbound_packet_batch(packet).await.map_err(std::io::Error::other)?
                 } else { zero_traits::PacketBatch::one(packet) };
                 for packet in packets {
-                    send_inner(device, packet, observer.as_deref(), &reads).await?;
+                    send_inner(device, packet, observer.as_deref(), &reads, wire_ready).await?;
                 }
             }
             packets = device.forwarded_packets.recv() => {
@@ -94,11 +108,11 @@ pub(super) async fn run(
                         if let Some(observer) = &observer { observer.dropped_reason(zero_traits::PacketDropReason::QueueClosed); }
                         continue;
                     }
-                    send_inner(device, packet, observer.as_deref(), &reads).await?;
+                    send_inner(device, packet, observer.as_deref(), &reads, wire_ready).await?;
                 }
             }
             received = async { device.carrier.recv(buffer.as_mut().expect("same prepaid wire read").as_mut_bytes()).await },
-                if buffer.is_some() && decode.is_some() && receiving.is_none() && pending_deliveries.is_empty() => {
+                if wire_ready && buffer.is_some() && decode.is_some() && receiving.is_none() && pending_deliveries.is_empty() => {
                 let (size, sender) = match received {
                     Ok(received) => received,
                     Err(error)
@@ -149,7 +163,7 @@ pub(super) async fn run(
                     }
                     device.endpoint = sender;
                 }
-                if let Some(packet) = receive_inner(device, actions, &mut fragments, &mut pending_deliveries).await? {
+                if let Some(packet) = receive_inner(device, actions, &mut fragments, &mut pending_deliveries, wire_ready).await? {
                     receiving = Some(Box::pin(
                         Delivery {
                             packet,
@@ -166,7 +180,7 @@ pub(super) async fn run(
                 deadline = None;
                 let output = device.tunnel.tick_owned(control(&reads.control)?, &reads.memory());
                 let actions = owned(output).inspect_err(|_| device.traffic.error(TrafficPlane::Outer, true))?;
-                network(device, actions).await?;
+                network(device, actions, wire_ready).await?;
                 device.refresh_handshake_health();
             }
             _ = cleanup.tick() => {
@@ -183,11 +197,57 @@ pub(super) async fn run(
     }
 }
 
+async fn recv_rebind(
+    rebind: &mut Option<super::super::wire::HostedWireRebind>,
+) -> super::super::wire::WireRebindRequest {
+    match rebind {
+        Some(ctx) => match ctx.receiver.recv().await {
+            Some(request) => request,
+            None => std::future::pending().await,
+        },
+        None => std::future::pending().await,
+    }
+}
+
+async fn handle_hosted_rebind(
+    device: &mut Device,
+    reads: &super::super::wire::WireReads,
+    ctx: &super::super::wire::HostedWireRebind,
+    wire_ready: &mut bool,
+    endpoint: SocketAddr,
+    network_generation: zero_core::component::NetworkGeneration,
+) -> Result<(), EngineError> {
+    // `tokio::select!` already cancelled any in-flight `carrier.recv`, so no
+    // task holds a read guard on `hosted.view`. Return the old view before
+    // `HostResources` deterministically closes the old OS UDP descriptor.
+    *wire_ready = false;
+    ctx.hosted.return_view().await;
+    let granted = ctx
+        .resources
+        .rebind_bound_datagram(ctx.ordinal, endpoint, network_generation)
+        .map_err(|error| EngineError::Io(std::io::Error::other(error)))?;
+    ctx.hosted
+        .replace(granted.socket, &ctx.driver)
+        .await
+        .map_err(EngineError::Io)?;
+    device.endpoint = endpoint;
+    device.stale_send_logged = false;
+    *wire_ready = true;
+    let output = device
+        .tunnel
+        .reinitiate_handshake_owned(control(&reads.control)?, &reads.memory());
+    let actions = owned(output).inspect_err(|_| device.traffic.error(TrafficPlane::Outer, true))?;
+    network(device, actions, true).await?;
+    device.refresh_handshake_health();
+    Ok(())
+}
+
 async fn send_inner(
     device: &mut Device,
     packet: zero_traits::PacketBuffer,
     observer: Option<&dyn zero_traits::IoObserver>,
     reads: &super::super::wire::WireReads,
+    wire_ready: bool,
 ) -> Result<(), EngineError> {
     let length = packet.len();
     let output =
@@ -209,11 +269,15 @@ async fn send_inner(
     if let Some(observer) = observer {
         observer.sent(length);
     }
-    network(device, actions).await?;
+    network(device, actions, wire_ready).await?;
     device.refresh_handshake_health();
     Ok(())
 }
-async fn network(device: &mut Device, actions: Vec<RawIpAction>) -> Result<(), EngineError> {
+async fn network(
+    device: &mut Device,
+    actions: Vec<RawIpAction>,
+    wire_ready: bool,
+) -> Result<(), EngineError> {
     for action in actions {
         let RawIpAction::SendNetwork(packet) = action else {
             return Err(std::io::Error::new(
@@ -222,6 +286,14 @@ async fn network(device: &mut Device, actions: Vec<RawIpAction>) -> Result<(), E
             )
             .into());
         };
+        if !wire_ready {
+            device.traffic.dropped_reason(
+                TrafficPlane::Outer,
+                true,
+                zero_api::TrafficDropReason::IoFailure,
+            );
+            continue;
+        }
         device.send_outer_packet(&packet).await?;
     }
     Ok(())
@@ -231,12 +303,13 @@ async fn receive_inner(
     actions: Vec<RawIpAction>,
     fragments: &mut OwnedFragmentReassembler<()>,
     pending_deliveries: &mut std::collections::VecDeque<zero_traits::PacketBuffer>,
+    wire_ready: bool,
 ) -> Result<Option<zero_traits::PacketBuffer>, EngineError> {
     let mut first = None;
     for action in actions {
         match action {
             RawIpAction::SendNetwork(packet) => {
-                network(device, vec![RawIpAction::SendNetwork(packet)]).await?
+                network(device, vec![RawIpAction::SendNetwork(packet)], wire_ready).await?
             }
             RawIpAction::ReceiveIp { packet, source } => {
                 if !device.tunnel.allows_source(source) {

@@ -189,8 +189,21 @@ impl ResourceLifecycle for Owner {
                     expected_network_generation: self.options.binding.network_generation,
                 })
                 .map_err(|failure| failure.into_parts().0)?;
+            let (rebind_tx, rebind_rx) = tokio::sync::mpsc::channel(4);
+            peer.rebind
+                .set(rebind_tx)
+                .map_err(|_| error(Stage::Prepare, Reason::StalePlan))?;
             pending
-                .install(granted, reads, control, driver, checkpoint)
+                .install(
+                    granted,
+                    reads,
+                    control,
+                    driver,
+                    checkpoint,
+                    resources.clone(),
+                    ordinal,
+                    rebind_rx,
+                )
                 .map_err(|source| failure(Stage::Prepare, source))?;
             tokio::time::timeout_at(deadline, device.wait_ready())
                 .await

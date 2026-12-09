@@ -17,7 +17,7 @@ pub(crate) use standard_packet::PacketSubmission;
 #[cfg(test)]
 mod tests;
 mod wire;
-pub(crate) use wire::{PendingNativeWire, WireStackRecipe};
+pub(crate) use wire::{PendingNativeWire, WireRebindRequest, WireStackRecipe};
 mod workers;
 
 use std::{

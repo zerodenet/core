@@ -118,6 +118,7 @@ async fn refresh_endpoint_peers_drains_full_proxied_channel_without_deadlock_and
     let (_pkt_tx, pkt_rx) = mpsc::channel(4);
     let initial_state = Arc::new(EndpointPeerState {
         revision: 1,
+        network_generation: 0,
         devices: Vec::new(),
         initial_endpoints: vec![
             Some("192.0.2.9:51820".parse().unwrap()),
@@ -184,6 +185,7 @@ async fn refresh_endpoint_peers_drains_full_proxied_channel_without_deadlock_and
     // Trigger peer revision bump while proxied_tx is 100% full and a reader is parked.
     peers_tx.send_replace(Arc::new(EndpointPeerState {
         revision: 2,
+        network_generation: 0,
         devices: Vec::new(),
         initial_endpoints: vec![
             Some("192.0.2.11:51820".parse().unwrap()),

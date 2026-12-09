@@ -3,8 +3,8 @@ use super::*;
 mod carrier;
 mod native;
 pub(super) use carrier::Carrier;
-pub(crate) use native::PendingNativeWire;
-pub(super) use native::{NativeWireInput, WireReads};
+pub(super) use native::{HostedWireRebind, NativeWireInput, WireReads};
+pub(crate) use native::{PendingNativeWire, WireRebindRequest};
 enum WireOriginal {
     #[cfg(test)]
     Existing(Arc<dyn RawIpWireCarrier>),

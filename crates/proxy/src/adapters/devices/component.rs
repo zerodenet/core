@@ -129,6 +129,22 @@ impl Devices {
         let _ = (config, target_generation);
         Vec::new()
     }
+    pub(crate) async fn rebind_direct_wireguard_endpoints(
+        &self,
+        config: &RuntimeConfig,
+        upstream: &crate::protocol_registry::UpstreamConnectServices,
+        target_generation: u64,
+        deadline: tokio::time::Instant,
+    ) -> Vec<(String, Result<(), EngineError>)> {
+        #[cfg(feature = "wireguard")]
+        if let Some(owner) = &self.wireguard {
+            return owner
+                .rebind_direct_endpoints(config, upstream, target_generation, deadline)
+                .await;
+        }
+        let _ = (config, upstream, target_generation, deadline);
+        Vec::new()
+    }
     pub(crate) fn active_network_generation(
         &self,
         config: &RuntimeConfig,

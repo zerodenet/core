@@ -82,7 +82,7 @@ impl OrchestrationState {
         snapshot: &'a Arc<EngineRuntimeSnapshot>,
         components: &'a Arc<ComponentPlan>,
         retire_active_queries: bool,
-    ) -> zero_platform_tokio::contract::BoxFuture<'a, io::Result<()>> {
+    ) -> zero_platform_tokio::contract::BoxFuture<'a, io::Result<bool>> {
         Box::pin(async move {
             let replaced = proxy
                 .protocols
@@ -101,7 +101,17 @@ impl OrchestrationState {
             proxy
                 .protocols
                 .drive_component_supervision(proxy.resolver.retire_paused_donors(&resources, end))
-                .await
+                .await?;
+            let paused_providers = proxy.resolver.paused_provider_instances(&resources);
+            if !paused_providers.is_empty() && !replaced.is_empty() {
+                proxy
+                    .protocols
+                    .runtime_host()
+                    .components()
+                    .release_confirmed_loans(&paused_providers, &replaced);
+                return Ok(true);
+            }
+            Ok(false)
         })
     }
     pub(super) fn dns_reload_resources(
