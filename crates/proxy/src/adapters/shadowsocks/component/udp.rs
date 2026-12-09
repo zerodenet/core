@@ -71,6 +71,7 @@ impl ShadowsocksAdapter {
     ) -> Result<(ComponentId, Arc<UdpPoolOptions>), RegistrationError> {
         let leaf = super::super::transport_leaf(&self.outbound_state, input.tag(), &input.protocol)
             .ok_or_else(|| options_error("expected SS outbound UDP configuration"))?;
+        let udp_plugin = matches!(&input.protocol,OutboundProtocolConfig::Shadowsocks {plugin:Some(plugin),..} if plugin.mode.udp());
         let mut pool = self
             .outbound_state
             .udp_component_options(
@@ -78,11 +79,18 @@ impl ShadowsocksAdapter {
                 UpstreamBinding {
                     prefix: vec![],
                     dial: input.dial.to_policy(),
-                    network_generation: NetworkGeneration(network.egress.generation()),
+                    // Ordinary Shadowsocks UDP sockets rotate in-place on
+                    // network generation changes so sibling TCP roles on the
+                    // same outbound component are never torn down. SIP003 UDP
+                    // plugins remain bound to their process endpoint generation.
+                    network_generation: if udp_plugin {
+                        NetworkGeneration(network.egress.generation())
+                    } else {
+                        NetworkGeneration(0)
+                    },
                 },
             )
             .map_err(options_error)?;
-        let udp_plugin = matches!(&input.protocol,OutboundProtocolConfig::Shadowsocks {plugin:Some(plugin),..} if plugin.mode.udp());
         if udp_plugin {
             pool = pool.with_process_dependency(
                 process
