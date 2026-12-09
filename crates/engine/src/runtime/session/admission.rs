@@ -52,7 +52,9 @@ impl Engine {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
-        let mode = self.mode.lock().unwrap_or_else(|error| error.into_inner());
+        // Stamp the same observed mode on the hook and session, without
+        // holding its mutex across the embedder's reentrant flow hook.
+        let mode = self.mode_kind();
         self.principal_policies.validate(session.auth.as_ref())?;
         let hook = self
             .flow_hook
@@ -60,7 +62,7 @@ impl Engine {
             .expect("flow hook lock poisoned")
             .clone();
         if let Some(hook) = hook {
-            let context = FlowContext::from_session(session, mode.kind(), now_ms);
+            let context = FlowContext::from_session(session, mode, now_ms);
             if let Err(reason) = hook.on_flow_start(&context) {
                 tracing::warn!(flow_id = session.id, reason = %reason.message, "flow blocked by hook");
                 return Err(EngineError::AdmissionDenied {
@@ -71,12 +73,9 @@ impl Engine {
         let device_registration =
             self.acquire_principal_device(session.auth.as_ref(), session.source_ip.as_ref())?;
         let quota_registration = self.principal_quotas.acquire(session.auth.as_ref())?;
-        let inserted = self.session_registry.insert(
-            session,
-            mode.kind(),
-            device_registration,
-            quota_registration,
-        );
+        let inserted =
+            self.session_registry
+                .insert(session, mode, device_registration, quota_registration);
         self.session_registry.bind_traffic(
             session.id,
             false,

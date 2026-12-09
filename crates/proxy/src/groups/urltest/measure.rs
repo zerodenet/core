@@ -35,7 +35,7 @@ impl UrlTestRuntime {
                     .services
                     .engine()
                     .runtime_snapshot()
-                    .same_committed_baseline(runtime_snapshot)
+                    .same_committed_publication(runtime_snapshot)
         };
 
         let mut remaining = members.iter().copied().enumerate();

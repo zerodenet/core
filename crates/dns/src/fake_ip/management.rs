@@ -89,6 +89,7 @@ impl FakeIpAllocator {
                 }
                 false
             });
+            state.checkpoint_bytes = None;
         }
         Ok(FakeIpClearResult {
             removed_mappings,

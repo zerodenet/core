@@ -260,6 +260,25 @@ impl super::ProtocolInventory {
         }
         Ok(())
     }
+    #[cfg(feature = "raw-ip-runtime")]
+    pub(crate) async fn shutdown_components_preserving_devices(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), zero_engine::EngineError> {
+        self.host.cancel_probes();
+        let probes = self
+            .drive_component_supervision(self.host.drain_probes(deadline))
+            .await;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let components = self
+            .host
+            .components()
+            .shutdown_independent_of_devices(deadline)
+            .await;
+        probes
+            .and(components)
+            .map_err(|source| std::io::Error::other(source).into())
+    }
     pub(crate) fn prepare_components(
         &self,
         config: Arc<RuntimeConfig>,

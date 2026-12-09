@@ -11,6 +11,8 @@ use zero_proxy::Proxy;
 
 #[path = "urltest_health_scope/local_capacity.rs"]
 mod local_capacity;
+#[path = "urltest_health_scope/shutdown_and_mode.rs"]
+mod shutdown_and_mode;
 
 #[tokio::test]
 async fn successful_policy_probe_restores_a_cooling_candidate() {

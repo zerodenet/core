@@ -58,6 +58,9 @@ struct AllocatorState {
     reverse: HashMap<IpAddr, String>,
     retired: HashMap<IpAddr, RetiredAddress>,
     persistence: Option<FakeIpPersistence>,
+    // Canonical checkpoint bytes, including its header (not journal length).
+    // Bulk restore/clear invalidates it; a normal commit updates it by delta.
+    checkpoint_bytes: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy)]

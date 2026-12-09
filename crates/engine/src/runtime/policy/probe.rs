@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use super::{Engine, EngineRuntimeSnapshot, TargetId, UrlTestGroupState, UrlTestMemberState};
 
 impl Engine {
@@ -16,7 +14,7 @@ impl Engine {
             .runtime_snapshot
             .read()
             .expect("runtime snapshot lock poisoned");
-        if !Arc::ptr_eq(current.config(), snapshot.config()) {
+        if !current.same_committed_publication(snapshot) {
             return None;
         }
         let group = snapshot.plan().target(group_id)?.as_urltest()?;

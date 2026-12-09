@@ -1,17 +1,41 @@
 use super::*;
 impl FakeIpAllocator {
     pub async fn alloc_ipv4(&self, domain: &str) -> io::Result<Option<IpAddress>> {
-        self.alloc(domain, AddressFamily::Ipv4).await
+        Ok(self
+            .alloc(domain, AddressFamily::Ipv4, false)
+            .await?
+            .map(|(address, _)| address))
     }
 
     pub async fn alloc_ipv6(&self, domain: &str) -> io::Result<Option<IpAddress>> {
         if self.ipv6_network.is_none() {
             return Ok(None);
         }
-        self.alloc(domain, AddressFamily::Ipv6).await
+        Ok(self
+            .alloc(domain, AddressFamily::Ipv6, false)
+            .await?
+            .map(|(address, _)| address))
     }
 
-    async fn alloc(&self, domain: &str, family: AddressFamily) -> io::Result<Option<IpAddress>> {
+    pub(crate) async fn alloc_wire(
+        &self,
+        domain: &str,
+        ipv6: bool,
+    ) -> io::Result<Option<(IpAddress, u32)>> {
+        let family = if ipv6 {
+            AddressFamily::Ipv6
+        } else {
+            AddressFamily::Ipv4
+        };
+        self.alloc(domain, family, true).await
+    }
+
+    async fn alloc(
+        &self,
+        domain: &str,
+        family: AddressFamily,
+        advertise_remaining: bool,
+    ) -> io::Result<Option<(IpAddress, u32)>> {
         let domain = normalize_domain(domain)?;
         if crate::localhost::is_localhost(&domain) {
             return Ok(None);
@@ -33,6 +57,33 @@ impl FakeIpAllocator {
         } else {
             0
         };
+        if advertise_remaining && state.persistence.is_some() {
+            // A wire answer may reuse the durable lease without extending it.
+            // Floor both clocks to seconds and never advertise past either
+            // deadline. Refresh normally when the remaining TTL is short.
+            let reusable = state.forward.get(&domain).and_then(|row| {
+                let seconds = row
+                    .expires_at
+                    .saturating_duration_since(now)
+                    .as_secs()
+                    .min(row.expires_at_unix_ms.saturating_sub(now_unix_ms) / 1_000);
+                let ttl = seconds.min(u64::from(self.ttl_seconds())) as u32;
+                (ttl >= self.ttl_seconds().div_ceil(2))
+                    .then(|| row.address(family).map(|ip| (ip, ttl)))
+                    .flatten()
+            });
+            if let Some((address, ttl)) = reusable {
+                state
+                    .persistence
+                    .as_ref()
+                    .unwrap()
+                    .check_committed_lease()?;
+                state.clock = state.clock.wrapping_add(1);
+                let clock = state.clock;
+                state.forward.get_mut(&domain).unwrap().last_used = clock;
+                return Ok(Some((to_trait_address(address), ttl)));
+            }
+        }
         expire_mappings(&mut state, now, now_unix_ms, self.ttl, &self.stats)?;
         prune_retired(&mut state, now);
         state.clock = state.clock.wrapping_add(1);
@@ -56,7 +107,7 @@ impl FakeIpAllocator {
                 mapping.last_used = clock;
             }
             compact_if_needed(&mut state);
-            return Ok(Some(to_trait_address(address)));
+            return Ok(Some((to_trait_address(address), self.ttl_seconds())));
         }
 
         let Some(address) = allocate_free(
@@ -85,13 +136,24 @@ impl FakeIpAllocator {
             .map(|mapping| mapping.addresses().collect::<Vec<_>>())
             .unwrap_or_default();
         persisted_addresses.push(address);
-        let persisted = checkpoint::persist_allocation(
-            &state,
-            &domain,
-            &persisted_addresses,
-            expires_at_unix_ms,
-            victim.as_deref(),
-            now_unix_ms.saturating_add(duration_millis(self.ttl)),
+        let victim_addresses = victim
+            .as_ref()
+            .map(|name| state.forward[name].addresses().collect::<Vec<_>>());
+        checkpoint::persist_change(
+            &mut state,
+            Some(checkpoint::Upsert {
+                domain: &domain,
+                addresses: &persisted_addresses,
+                expires: expires_at_unix_ms,
+            }),
+            victim
+                .as_deref()
+                .zip(victim_addresses.as_deref())
+                .map(|(domain, addresses)| checkpoint::Retire {
+                    domain,
+                    addresses,
+                    reusable_after: now_unix_ms.saturating_add(duration_millis(self.ttl)),
+                }),
         )?;
         if let Some(victim) = &victim {
             retire_domain_in_memory(
@@ -103,15 +165,6 @@ impl FakeIpAllocator {
                 },
             );
             self.stats.evictions.fetch_add(1, Ordering::Relaxed);
-        }
-
-        if !persisted {
-            persist_addresses(
-                &mut state,
-                &domain,
-                &persisted_addresses,
-                expires_at_unix_ms,
-            )?;
         }
 
         state.reverse.insert(address, domain.clone());
@@ -137,6 +190,6 @@ impl FakeIpAllocator {
         }
         self.stats.allocations.fetch_add(1, Ordering::Relaxed);
         compact_if_needed(&mut state);
-        Ok(Some(to_trait_address(address)))
+        Ok(Some((to_trait_address(address), self.ttl_seconds())))
     }
 }

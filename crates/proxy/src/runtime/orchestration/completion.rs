@@ -17,6 +17,10 @@ impl OrchestrationState {
         #[cfg(feature = "raw-ip-runtime")]
         proxy.set_device_reconciliation_active(false);
         proxy.host.embedded_commands().begin_shutdown();
+        // URLTest continuations are owned by this orchestrator, not by the
+        // async clock. Fence triggers and return waiters before the first
+        // shutdown await. Their originals are still observed by the Host.
+        self.stop_urltest_schedules();
         // No component/Engine resource may close while its original sampling
         // worker still reads it. The cold Proxy retains this exact Scope even
         // when a shutdown waiter is cancelled.
@@ -76,11 +80,13 @@ impl OrchestrationState {
             {
                 let error = std::io::Error::other(source);
                 tracing::warn!(%error, "device shutdown is waiting for its original borrowers");
-                self.publish_terminal(Some(&error.to_string()));
-                self.finished = true;
-                return result.and(Err(error.into()));
+                cleanup_errors.push(format!("device borrower shutdown failed: {error}"));
+                if result.is_ok() {
+                    result = Err(error.into());
+                }
+            } else {
+                self.draining_device_borrowers = false;
             }
-            self.draining_device_borrowers = false;
         }
         self.propagate_shutdown();
         if let Err(error) = proxy.stop_tun_if_running().await {
@@ -200,11 +206,36 @@ impl OrchestrationState {
         // Source/component owners still retain their actual background
         // Datagram views. Let those original producers return the views and
         // drive their own retained controller before the final global drain.
-        if let Err(error) = proxy
-            .protocols
-            .shutdown_components(tokio::time::Instant::now() + Duration::from_secs(5))
-            .await
-        {
+        #[cfg(feature = "raw-ip-runtime")]
+        if self.draining_device_borrowers {
+            // Stopping Sources may have released a borrower that could not
+            // progress earlier. Retry the same receipt, without erasing the
+            // original failure or stopping a donor on a timeout.
+            let retry_end = tokio::time::Instant::now() + Duration::from_secs(1);
+            if proxy
+                .host
+                .components()
+                .shutdown_device_borrowers(retry_end)
+                .await
+                .is_ok()
+            {
+                self.draining_device_borrowers = false;
+                self.outbound_devices.request_device_shutdown();
+            }
+        }
+        let end = tokio::time::Instant::now() + Duration::from_secs(5);
+        #[cfg(feature = "raw-ip-runtime")]
+        let components = if self.draining_device_borrowers {
+            proxy
+                .protocols
+                .shutdown_components_preserving_devices(end)
+                .await
+        } else {
+            proxy.protocols.shutdown_components(end).await
+        };
+        #[cfg(not(feature = "raw-ip-runtime"))]
+        let components = proxy.protocols.shutdown_components(end).await;
+        if let Err(error) = components {
             cleanup_errors.push(format!("component shutdown failed: {error}"));
             if result.is_ok() {
                 result = Err(error);
@@ -227,7 +258,7 @@ impl OrchestrationState {
         self.listener_stops.clear();
         self.active_inbounds.clear();
         #[cfg(feature = "raw-ip-runtime")]
-        {
+        if !self.draining_device_borrowers {
             let completion = tokio::time::timeout(
                 Duration::from_secs(5),
                 self.outbound_devices.close_devices(),
@@ -370,12 +401,6 @@ impl Drop for OrchestrationState {
             self.publish_terminal(Some(
                 "orchestration interrupted before shutdown confirmation",
             ));
-            #[cfg(feature = "raw-ip-runtime")]
-            if self.draining_device_borrowers {
-                // The catalog still owns the interrupted close; its device
-                // donors must stay live until that close has been confirmed.
-                return;
-            }
             self.propagate_shutdown();
         }
     }

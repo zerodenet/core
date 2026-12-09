@@ -4,6 +4,9 @@ use crate::component::catalog::supervision::{safely_component_scoped, Supervisio
 #[path = "scoped_supervision/error_chain.rs"]
 mod error_chain;
 use super::tests::fixtures;
+#[cfg(feature = "raw-ip-runtime")]
+#[path = "scoped_supervision/device_shutdown.rs"]
+mod device_shutdown;
 #[path = "scoped_supervision/host_priority.rs"]
 mod host_priority;
 use std::{

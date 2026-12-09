@@ -136,6 +136,8 @@ where
                     tokio::pin!(reconciliation);
                     tokio::select! { biased;
                         _ = &mut shutdown => {
+                            proxy.engine.probe_trigger_registry().clear();
+                            proxy.host.stop_probes();
                             proxy.host.apply().begin_shutdown();
                             proxy.protocols.stop_component_admission();
                             preparing.begin_shutdown();
@@ -179,6 +181,8 @@ where
                     tokio::pin!(reconciliation);
                     tokio::select! { biased;
                         _ = &mut shutdown => {
+                            proxy.engine.probe_trigger_registry().clear();
+                            proxy.host.stop_probes();
                             proxy.host.apply().begin_shutdown();
                             proxy.protocols.stop_component_admission();
                             preparing.begin_shutdown();

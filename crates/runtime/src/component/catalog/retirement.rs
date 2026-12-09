@@ -20,14 +20,88 @@ impl ComponentCatalog {
                 .await
                 .map_err(|_| invalid(Reason::Timeout, "component transition remains owned"))?;
             let plans = self.shutdown_plans();
-            if plans.iter().all(|plan| plan.deferred_devices.is_empty()) {
+            let donors = plans
+                .iter()
+                .flat_map(|plan| plan.device_instances())
+                .collect();
+            if BTreeSet::is_empty(&donors) {
                 return Ok(());
             }
             self.admission.freeze_loans().retain();
+            let mut failure = None;
             for plan in plans {
-                plan.shutdown_device_borrowers(deadline).await?;
+                let borrowers = plan.device_borrowers(&donors);
+                if borrowers.is_empty() {
+                    continue;
+                }
+                if let Err(error) = plan.confirm_instances(&borrowers, deadline).await {
+                    failure.get_or_insert(error);
+                }
             }
-            Ok(())
+            failure.map_or(Ok(()), Err)
+        })
+        .await
+    }
+
+    /// Progress only independent catalog owners while the external device
+    /// publication still owes a borrower receipt. Retain the published graph
+    /// and its donors; this is not a full catalog shutdown receipt.
+    pub async fn shutdown_independent_of_devices(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), ChannelError> {
+        self.drive_supervised(async {
+            let _transition = tokio::time::timeout_at(deadline, self.transition.lock())
+                .await
+                .map_err(|_| invalid(Reason::Timeout, "component transition remains owned"))?;
+            self.admission.close();
+            let plans = self.shutdown_plans();
+            let donors: BTreeSet<_> = plans
+                .iter()
+                .flat_map(|plan| plan.device_instances())
+                .collect();
+            let mut keep = donors.clone();
+            for plan in &plans {
+                let confirmed = plan
+                    .confirmed_declared_close
+                    .lock()
+                    .expect("component close proof poisoned");
+                keep.extend(
+                    plan.device_borrowers(&donors)
+                        .into_iter()
+                        .filter(|id| !confirmed.contains(id)),
+                );
+            }
+            loop {
+                let before = keep.len();
+                for (plan, slot) in plans
+                    .iter()
+                    .flat_map(|plan| plan.order.iter().map(move |slot| (plan, slot)))
+                {
+                    if keep.contains(&slot.instance_id()) {
+                        keep.extend(plan.retirement_dependencies(slot));
+                    }
+                }
+                if keep.len() == before {
+                    break;
+                }
+            }
+            let mut failure = None;
+            for plan in plans {
+                let independent = plan
+                    .order
+                    .iter()
+                    .map(|slot| slot.instance_id())
+                    .filter(|instance| !keep.contains(instance))
+                    .collect();
+                if let Err(error) = plan.confirm_instances(&independent, deadline).await {
+                    failure.get_or_insert(error);
+                }
+                if let Some(error) = plan.retirement_faults(&independent).first() {
+                    failure.get_or_insert_with(|| error.retained());
+                }
+            }
+            failure.map_or(Ok(()), Err)
         })
         .await
     }
@@ -35,19 +109,24 @@ impl ComponentCatalog {
 
 impl ComponentPlan {
     #[cfg(feature = "raw-ip-runtime")]
-    async fn shutdown_device_borrowers(
+    fn device_instances(&self) -> impl Iterator<Item = ComponentInstanceId> + '_ {
+        self.order
+            .iter()
+            .filter(|slot| self.deferred_devices.contains(&slot.id))
+            .map(|slot| slot.instance_id())
+    }
+
+    #[cfg(feature = "raw-ip-runtime")]
+    fn device_borrowers(
         &self,
-        deadline: tokio::time::Instant,
-    ) -> Result<(), ChannelError> {
+        donors: &BTreeSet<ComponentInstanceId>,
+    ) -> BTreeSet<ComponentInstanceId> {
         let loans = self.borrowing.loan_snapshot().1;
         // A loan edge to a deferred device was recorded only after its
         // actual carrier provider admitted the generation.
         let mut consumers = loans
             .iter()
-            .filter(|(_, donor)| {
-                self.deferred_devices.contains(&donor.component)
-                    && self.order.iter().any(|slot| slot.instance_id() == *donor)
-            })
+            .filter(|(_, donor)| donors.contains(donor))
             .map(|(consumer, _)| *consumer)
             .filter(|consumer| {
                 self.order
@@ -56,7 +135,7 @@ impl ComponentPlan {
             })
             .collect::<BTreeSet<_>>();
         if consumers.is_empty() {
-            return Ok(());
+            return consumers;
         }
         loop {
             let before = consumers.len();
@@ -73,7 +152,7 @@ impl ComponentPlan {
                 break;
             }
         }
-        self.confirm_instances(&consumers, deadline).await
+        consumers
     }
 
     /// The slot combines actual protocol/task receipts with declaration-wide

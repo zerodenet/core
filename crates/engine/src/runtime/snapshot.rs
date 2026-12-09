@@ -117,6 +117,12 @@ impl EngineRuntimeSnapshot {
         Arc::ptr_eq(&self.baseline(), &other.baseline())
     }
 
+    /// The committed resource/plan publication survives a mode-only snapshot
+    /// replacement. An actual candidate receives a new publication identity.
+    pub fn same_committed_publication(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.publication.0, &other.publication.0) && self.publication.is_committed()
+    }
+
     pub fn config(&self) -> &Arc<RuntimeConfig> {
         &self.config
     }

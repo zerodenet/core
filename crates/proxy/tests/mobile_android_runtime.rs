@@ -739,7 +739,10 @@ async fn proxy_protected_mode_rejects_hostname_listener_os_dns_but_allows_localh
         .unwrap();
 }
 
-#[cfg(all(unix, feature = "udp-runtime"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    feature = "udp-runtime"
+))]
 #[tokio::test]
 async fn external_tun_fd_drop_on_non_tokio_thread_self_cleans_and_preserves_next_tun_egress() {
     use std::future::Future;

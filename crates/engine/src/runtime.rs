@@ -421,11 +421,7 @@ impl Engine {
 
     /// Atomically switch the global proxy mode at runtime.
     pub fn set_mode(&self, new_mode: ModeConfig) {
-        let mut mode = self.mode.lock().unwrap_or_else(|e| e.into_inner());
-        *mode = new_mode.clone();
-        drop(mode);
-        self.commit_mode_change(new_mode.clone());
-        info!(mode = new_mode.kind(), "proxy mode switched");
+        self.commit_mode_change(new_mode);
     }
 
     pub fn route_for(&self, address: &Address) -> RouteAction {

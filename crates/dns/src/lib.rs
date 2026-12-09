@@ -1037,8 +1037,8 @@ impl DnsSystem {
         {
             if !allocator.is_excluded(&question.domain) {
                 if question.query_type == message::TYPE_A {
-                    return match allocator.alloc_ipv4(&question.domain).await {
-                        Ok(Some(address)) => {
+                    return match allocator.alloc_wire(&question.domain, false).await {
+                        Ok(Some((address, ttl))) => {
                             self.emit_observation(DnsQueryObservation {
                                 occurred_at_unix_ms: observation::unix_ms(),
                                 origin: DnsObservedOrigin::Wire,
@@ -1048,16 +1048,11 @@ impl DnsSystem {
                                 outcome: DnsObservedOutcome::FakeIp,
                                 rcode: Some("NOERROR".to_owned()),
                                 answers: observation::format_answers(&[address]),
-                                ttl_secs: Some(allocator.ttl_seconds()),
+                                ttl_secs: Some(ttl),
                                 latency_ms: observation::elapsed_ms(started),
                                 error: None,
                             });
-                            DnsWireResponse::addresses(
-                                query,
-                                &[address],
-                                allocator.ttl_seconds(),
-                                memory.as_ref(),
-                            )
+                            DnsWireResponse::addresses(query, &[address], ttl, memory.as_ref())
                         }
                         Ok(None) => {
                             self.emit_observation(DnsQueryObservation {
@@ -1130,8 +1125,8 @@ impl DnsSystem {
                             memory.as_ref(),
                         );
                     }
-                    return match allocator.alloc_ipv6(&question.domain).await {
-                        Ok(Some(address)) => {
+                    return match allocator.alloc_wire(&question.domain, true).await {
+                        Ok(Some((address, ttl))) => {
                             self.emit_observation(DnsQueryObservation {
                                 occurred_at_unix_ms: observation::unix_ms(),
                                 origin: DnsObservedOrigin::Wire,
@@ -1141,16 +1136,11 @@ impl DnsSystem {
                                 outcome: DnsObservedOutcome::FakeIp,
                                 rcode: Some("NOERROR".to_owned()),
                                 answers: observation::format_answers(&[address]),
-                                ttl_secs: Some(allocator.ttl_seconds()),
+                                ttl_secs: Some(ttl),
                                 latency_ms: observation::elapsed_ms(started),
                                 error: None,
                             });
-                            DnsWireResponse::addresses(
-                                query,
-                                &[address],
-                                allocator.ttl_seconds(),
-                                memory.as_ref(),
-                            )
+                            DnsWireResponse::addresses(query, &[address], ttl, memory.as_ref())
                         }
                         Ok(None) => {
                             self.emit_observation(DnsQueryObservation {

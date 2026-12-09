@@ -354,12 +354,20 @@ impl Engine {
     }
 
     pub(crate) fn commit_mode_change(&self, mode: ModeConfig) {
+        let kind = mode.kind();
         {
             let mut current_guard = self
                 .runtime_snapshot
                 .write()
                 .expect("runtime snapshot lock poisoned");
+            if current_guard.config.mode == mode {
+                return;
+            }
             let current = current_guard.clone();
+            // Keep the effective routing mode in the same lock order as
+            // configuration publication. Retain the actual publication for
+            // users of the unchanged resource plan (including URLTest).
+            *self.mode.lock().unwrap_or_else(|error| error.into_inner()) = mode.clone();
             let mut config = (*current.config).clone();
             config.mode = mode;
             *current_guard = Arc::new(super::EngineRuntimeSnapshot {
@@ -375,10 +383,9 @@ impl Engine {
                 outbound_group_state: current.outbound_group_state.clone(),
             });
         }
-        self.stats.reconcile_outbounds(&self.config());
-        self.traffic.reconcile(&self.config());
         self.notify_packet_route_policy_changed();
         self.event_log.push_config_changed();
+        tracing::info!(mode = kind, "proxy mode switched");
     }
 }
 

@@ -75,6 +75,7 @@ impl FakeIpAllocator {
                 reverse: HashMap::new(),
                 retired: HashMap::new(),
                 persistence: Some(persistence),
+                checkpoint_bytes: None,
             };
             let valid = restore_mappings(
                 &mut restored,
