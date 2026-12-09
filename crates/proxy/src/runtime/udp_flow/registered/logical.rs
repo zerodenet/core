@@ -78,6 +78,9 @@ impl std::fmt::Debug for LogicalConnection {
     }
 }
 impl LogicalConnection {
+    pub(super) fn is_revoked(&self) -> bool {
+        self.0.closed.load(Ordering::Acquire)
+    }
     pub(crate) fn observed_remote(&self) -> Option<std::net::SocketAddr> {
         match &self.0.io {
             ConnectionIo::Datagram(connection) => connection.remote,
@@ -217,6 +220,18 @@ impl LogicalConnection {
     }
 }
 impl RegisteredUdpState {
+    pub(crate) fn revoked_logical_sessions(&self) -> Vec<u64> {
+        self.logical_sessions
+            .iter()
+            .filter_map(|(&session_id, id)| {
+                matches!(
+                    self.connections.get(id),
+                    Some(RegisteredUdpConnection::Logical(connection)) if connection.is_revoked()
+                )
+                .then_some(session_id)
+            })
+            .collect()
+    }
     pub(crate) fn register_logical(
         &mut self,
         session_id: u64,

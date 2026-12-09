@@ -85,8 +85,12 @@ async fn socks5_udp_associate(socks_addr: SocketAddr) -> (TcpStream, SocketAddr)
     (control, SocketAddr::from((ip, port)))
 }
 
-async fn socks5_udp_echo(relay: SocketAddr, target: SocketAddr, payload: &[u8]) {
-    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+async fn socks5_udp_echo_on(
+    client: &UdpSocket,
+    relay: SocketAddr,
+    target: SocketAddr,
+    payload: &[u8],
+) {
     let std::net::IpAddr::V4(ip) = target.ip() else {
         panic!("expected IPv4 loopback target");
     };
@@ -101,6 +105,11 @@ async fn socks5_udp_echo(relay: SocketAddr, target: SocketAddr, payload: &[u8]) 
         .expect("SOCKS5 UDP echo timed out")
         .unwrap();
     assert_eq!(&buf[10..n], payload);
+}
+
+async fn socks5_udp_echo(relay: SocketAddr, target: SocketAddr, payload: &[u8]) {
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socks5_udp_echo_on(&client, relay, target, payload).await;
 }
 
 async fn start_ss_upstream() -> (crate::runtime::RunningProxy, SocketAddr, SocketAddr) {
@@ -393,15 +402,29 @@ async fn retired_bidirectional_wg_after_cleanup_timeout_recovers_with_sibling_br
         .unwrap();
     let socks_addr = proxy.test_original_listener_address("socks-in");
 
-    // Hold a live UDP association on ss1 and verify baseline ss0 TCP.
+    // Hold a live UDP association on ss1 AND 10 concurrent heartbeat TCP
+    // streams on ss0 before triggering the network switch and WG timeout.
     let (udp_ctrl, udp_relay) = socks5_udp_associate(socks_addr).await;
     socks5_udp_echo(udp_relay, udp_echo_addr, b"udp-before-timeout").await;
-    let mut baseline_tcp = socks5_connect(socks_addr, tcp_echo_addr).await;
-    baseline_tcp.write_all(b"base").await.unwrap();
-    let mut base_reply = [0_u8; 4];
-    baseline_tcp.read_exact(&mut base_reply).await.unwrap();
-    assert_eq!(&base_reply, b"base");
-    drop(baseline_tcp);
+    let mut tcp_streams = Vec::with_capacity(10);
+    for idx in 0..10 {
+        let mut stream = socks5_connect(socks_addr, tcp_echo_addr).await;
+        let msg = format!("hb0-{idx:02}");
+        stream.write_all(msg.as_bytes()).await.unwrap();
+        let mut reply = vec![0_u8; msg.len()];
+        timeout(Duration::from_secs(5), stream.read_exact(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply, msg.as_bytes());
+        tcp_streams.push(stream);
+    }
+
+    let before_plan = proxy
+        .protocols
+        .current_components(&proxy.engine().config())
+        .unwrap();
+    let ss0_before = before_plan.configured("ss0").unwrap().instance_id();
 
     // Arm the cleanup fence on bidirectional `wg` so round 1 StopOld times out
     // and faults `wg`'s slot, causing round 2 to prioritize `branch` while `wg`
@@ -421,11 +444,25 @@ async fn retired_bidirectional_wg_after_cleanup_timeout_recovers_with_sibling_br
         .await
         .expect("wg must isolate after StopOld cleanup timeout");
 
+    // Even while `wg` is stalled past its first StopOld deadline and UDP on
+    // `ss1` has NOT yet been released, all 10 existing `ss0` TCP streams must
+    // remain operational.
+    for (idx, stream) in tcp_streams.iter_mut().enumerate() {
+        let msg = format!("hb1-{idx:02}");
+        stream.write_all(msg.as_bytes()).await.unwrap();
+        let mut reply = vec![0_u8; msg.len()];
+        timeout(Duration::from_secs(5), stream.read_exact(&mut reply))
+            .await
+            .expect("existing ss0 TCP stream must stay alive while wg is stalled")
+            .unwrap();
+        assert_eq!(reply, msg.as_bytes());
+    }
+
     // Release the cleanup fence and UDP association; subsequent retry rounds
     // must reconcile both `branch` and `wg` without any recipe/demand
-    // network_generation mismatch and without breaking new `ss0` TCP connections.
+    // network_generation mismatch and without breaking existing or new `ss0` TCP.
     drop(udp_ctrl);
-    fence.release();
+    fence.finish().await;
 
     timeout(
         Duration::from_secs(15),
@@ -434,6 +471,43 @@ async fn retired_bidirectional_wg_after_cleanup_timeout_recovers_with_sibling_br
     .await
     .expect("candidate graph must recover and publish after wg cleanup release")
     .unwrap();
+
+    let after_plan = proxy
+        .protocols
+        .current_components(&proxy.engine().config())
+        .unwrap();
+    assert_eq!(
+        ss0_before,
+        after_plan.configured("ss0").unwrap().instance_id(),
+        "independent ss0 TCP component must survive multi-endpoint WG timeout and recovery"
+    );
+
+    // All 10 existing ss0 TCP streams must still be alive after full recovery.
+    for (idx, stream) in tcp_streams.iter_mut().enumerate() {
+        let msg = format!("hb2-{idx:02}");
+        stream.write_all(msg.as_bytes()).await.unwrap();
+        let mut reply = vec![0_u8; msg.len()];
+        timeout(Duration::from_secs(5), stream.read_exact(&mut reply))
+            .await
+            .expect("existing ss0 TCP stream must survive full wg recovery")
+            .unwrap();
+        assert_eq!(reply, msg.as_bytes());
+    }
+    drop(tcp_streams);
+
+    // Verify both endpoints report Recovered at the target network generation.
+    for endpoint_id in ["endpoint:wg", "endpoint:branch"] {
+        let snap = proxy
+            .engine()
+            .endpoint_snapshot(&zero_api::EndpointGetQuery {
+                endpoint_id: endpoint_id.into(),
+            })
+            .unwrap();
+        assert_eq!(snap.state, zero_api::EndpointRuntimeState::Running);
+        let rec = snap.recovery.as_ref().expect("recovery recorded");
+        assert_eq!(rec.phase, zero_api::EndpointRecoveryPhase::Recovered);
+        assert_eq!(rec.reconciled_network_generation, Some(target));
+    }
 
     // Verify new ss0 TCP connections succeed repeatedly after recovery (never
     // stuck on a revoked/unsubmitted gen-1 component).
@@ -457,5 +531,117 @@ async fn retired_bidirectional_wg_after_cleanup_timeout_recovers_with_sibling_br
     running.shutdown().await.unwrap();
     upstream.shutdown().await.unwrap();
     tcp_echo_task.abort();
+    udp_echo_task.abort();
+}
+
+#[tokio::test]
+async fn revoked_shadowsocks_udp_logical_session_releases_promptly_while_ingress_remains_open() {
+    let (udp_echo_addr, udp_echo_task) = spawn_udp_echo().await;
+    let (upstream, ss0_addr, ss1_addr) = start_ss_upstream().await;
+
+    let initial_cfg = zero_config::RuntimeConfig::parse(
+        &serde_json::json!({
+            "inbounds": [{
+                "tag": "socks-in",
+                "listen": { "address": "127.0.0.1", "port": 0 },
+                "protocol": { "type": "socks5" }
+            }],
+            "outbounds": [
+                {
+                    "tag": "ss1",
+                    "protocol": {
+                        "type": "shadowsocks",
+                        "server": "127.0.0.1",
+                        "port": ss1_addr.port(),
+                        "cipher": "aes-128-gcm",
+                        "password": "ss1-test-password"
+                    }
+                }
+            ],
+            "route": {
+                "final": { "type": "route", "outbound": "ss1" }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let proxy = Proxy::new(initial_cfg).unwrap();
+    let running = proxy.spawn();
+    running
+        .wait_ready(tokio::time::Instant::now() + Duration::from_secs(5))
+        .await
+        .unwrap();
+    let socks_addr = proxy.test_original_listener_address("socks-in");
+
+    // Open a live SOCKS5 UDP association and keep its TCP control connection
+    // OPEN while reloading config to replace `ss1` with `ss0` (triggering
+    // StopOld on `ss1` and its `shadowsocks.udp.cache`).
+    let (_keep_ingress_open, udp_relay) = socks5_udp_associate(socks_addr).await;
+    let udp_client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socks5_udp_echo_on(&udp_client, udp_relay, udp_echo_addr, b"before-revoke").await;
+
+    let replacement_cfg = zero_config::RuntimeConfig::parse(
+        &serde_json::json!({
+            "inbounds": [{
+                "tag": "socks-in",
+                "listen": { "address": "127.0.0.1", "port": 0 },
+                "protocol": { "type": "socks5" }
+            }],
+            "outbounds": [
+                {
+                    "tag": "ss0",
+                    "protocol": {
+                        "type": "shadowsocks",
+                        "server": "127.0.0.1",
+                        "port": ss0_addr.port(),
+                        "cipher": "aes-128-gcm",
+                        "password": "ss0-test-password"
+                    }
+                }
+            ],
+            "route": {
+                "final": { "type": "route", "outbound": "ss0" }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let handle = crate::ProxyHandle::new(
+        zero_engine::EngineHandle::new(proxy.engine().clone()),
+        proxy.clone(),
+    );
+    let started = tokio::time::Instant::now();
+    handle
+        .apply_runtime_config_and_wait(replacement_cfg, Duration::from_secs(5))
+        .await
+        .expect(
+            "revoked ss1 UDP logical session must release immediately even while ingress stays open",
+        );
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "ss1 shutdown must not stall waiting on revoked logical UDP views (elapsed={:?})",
+        started.elapsed()
+    );
+
+    // Next datagram over the STILL-OPEN SOCKS5 UDP association routes cleanly
+    // through the replacement outbound `ss0`.
+    assert_eq!(
+        proxy.test_original_listener_address("socks-in"),
+        socks_addr,
+        "socks-in listener must stay live without restart across ss1 -> ss0 reload"
+    );
+    socks5_udp_echo_on(
+        &udp_client,
+        udp_relay,
+        udp_echo_addr,
+        b"after-revoke-reopen",
+    )
+    .await;
+    drop(_keep_ingress_open);
+
+    running.shutdown().await.unwrap();
+    upstream.shutdown().await.unwrap();
     udp_echo_task.abort();
 }

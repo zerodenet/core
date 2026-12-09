@@ -134,7 +134,7 @@ pub(super) async fn upstream(
 }
 pub(super) async fn chain(
     runtime: &UdpIngressRuntime,
-    dispatch: &UdpDispatch,
+    dispatch: &mut UdpDispatch,
     tx: &mut Tx,
     control: &mut dyn DynChannelControl,
     limits: &DatagramLimits,
@@ -163,7 +163,14 @@ pub(super) async fn chain(
             })
             .await?;
         }
-        Ok(Err(error)) => tracing::warn!(error = %error, "chain upstream read error"),
+        Ok(Err(error)) => {
+            let released = dispatch.release_revoked_logical_flows(&error);
+            tracing::warn!(
+                error = %error,
+                released_logical_flows = released,
+                "chain upstream read error"
+            );
+        }
         Err(error) => tracing::warn!(error = %error, "chain response task failed"),
     }
     Ok(())

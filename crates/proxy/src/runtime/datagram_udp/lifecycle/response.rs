@@ -46,7 +46,7 @@ pub(super) async fn handle_direct_response<S, R>(
 
 pub(super) async fn handle_chain_result<S, R>(
     context: &DatagramUdpLoopContext<'_>,
-    dispatch: &UdpDispatch,
+    dispatch: &mut UdpDispatch,
     source: &S,
     responder: &mut R,
     chain_result: ChainUdpResponseResult,
@@ -77,7 +77,14 @@ pub(super) async fn handle_chain_result<S, R>(
             })
             .await;
         }
-        Ok(Err(error)) => tracing::warn!(error = %error, "datagram udp chain response error"),
+        Ok(Err(error)) => {
+            let released = dispatch.release_revoked_logical_flows(&error);
+            tracing::warn!(
+                error = %error,
+                released_logical_flows = released,
+                "datagram udp chain response error"
+            );
+        }
         Err(error) => tracing::warn!(error = %error, "datagram udp chain task panicked"),
     }
 }

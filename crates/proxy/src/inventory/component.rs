@@ -500,21 +500,24 @@ impl super::ProtocolInventory {
             result = preparation => result,
         }
     }
-    #[cfg(feature = "raw-ip-runtime")]
     pub(crate) async fn discard_device_components(
         &self,
         config: &Arc<RuntimeConfig>,
         deadline: tokio::time::Instant,
     ) -> Result<(), zero_engine::EngineError> {
+        #[cfg(feature = "raw-ip-runtime")]
         let publication = self.stop_device_publication(Some(config), deadline).await?;
         self.host
             .components()
             .discard_device_candidate(config, deadline)
             .await
             .map_err(|error| zero_engine::EngineError::Io(std::io::Error::other(error)))?;
-        self.devices.cleanup_discarded_resources(config).await?;
-        if let Some(publication) = publication {
-            self.clear_device_publication(&publication);
+        #[cfg(feature = "raw-ip-runtime")]
+        {
+            self.devices.cleanup_discarded_resources(config).await?;
+            if let Some(publication) = publication {
+                self.clear_device_publication(&publication);
+            }
         }
         Ok(())
     }
