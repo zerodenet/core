@@ -27,7 +27,8 @@ impl WireguardAdapter {
         &self,
         config: &Arc<zero_config::RuntimeConfig>,
         resources: &mut crate::component::ResourcePreparation<'_>,
-        generation: NetworkGeneration,
+        effective_generation: NetworkGeneration,
+        current_generation: NetworkGeneration,
         network: &Arc<crate::component::background::BackgroundNetwork>,
         options: &RawIpStackOptions,
         registry: &crate::protocol_registry::ProtocolRegistry,
@@ -118,7 +119,7 @@ impl WireguardAdapter {
                 outbound,
                 plan.clone(),
                 options.clone(),
-                generation,
+                effective_generation,
                 dependencies.clone(),
                 plan.peer_count(),
                 outer.clone(),
@@ -144,19 +145,21 @@ impl WireguardAdapter {
                 .map(|root| Candidate { root, owned: false });
             let reused = staged.or(current).filter(|candidate| {
                 candidate.root.spec == fresh.spec
+                    && (!candidate.owned
+                        || candidate.root.binding.network_generation == current_generation)
                     && actual
                         .as_ref()
                         .is_some_and(|actual| candidate.root.reusable_in(resources, actual))
             });
-            let (candidate, fresh) = match reused {
-                Some(current) => (current, false),
+            let (candidate, fresh, applied_generation) = match reused {
+                Some(current) => (current, false, effective_generation),
                 None if !admission.device_enabled(&outbound.tag) => (
                     Candidate {
                         root: Arc::new(StandaloneStackOptions::new(
                             outbound,
                             plan,
                             options.clone(),
-                            generation,
+                            current_generation,
                             dependencies,
                             0,
                             outer.clone(),
@@ -165,14 +168,26 @@ impl WireguardAdapter {
                         owned: true,
                     },
                     true,
+                    current_generation,
                 ),
-                None => (
-                    Candidate {
-                        root: fresh,
-                        owned: true,
-                    },
-                    true,
-                ),
+                None => {
+                    let root = if effective_generation == current_generation {
+                        fresh
+                    } else {
+                        let peer_count = plan.peer_count();
+                        Arc::new(StandaloneStackOptions::new(
+                            outbound,
+                            plan,
+                            options.clone(),
+                            current_generation,
+                            dependencies,
+                            peer_count,
+                            outer.clone(),
+                            device_identity,
+                        )?)
+                    };
+                    (Candidate { root, owned: true }, true, current_generation)
+                }
             };
             let mut recipe = crate::component::ComponentRecipe::from_validated(
                 Arc::new(component::Factory),
@@ -187,7 +202,7 @@ impl WireguardAdapter {
                         index * 2,
                         network.egress.clone(),
                         outbound.dial.to_policy(),
-                        generation,
+                        applied_generation,
                     )
                     .map_err(std::io::Error::other)?;
             }

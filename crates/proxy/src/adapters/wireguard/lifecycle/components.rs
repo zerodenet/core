@@ -418,7 +418,6 @@ impl WireguardAdapter {
                     .unwrap_or(generation),
                 _ => generation,
             };
-            prepared_generations.insert(outbound.tag.clone(), effective_generation);
             if matches!(
                 outbound.protocol,
                 OutboundProtocolConfig::Wireguard {
@@ -430,6 +429,7 @@ impl WireguardAdapter {
                     config,
                     resources,
                     NetworkGeneration(effective_generation),
+                    NetworkGeneration(generation),
                     network.as_ref().ok_or_else(|| {
                         invalid("plain WireGuard requires its actual host network")
                     })?,
@@ -439,6 +439,8 @@ impl WireguardAdapter {
                     Some(outbound.tag()),
                 )?;
                 for (tag, candidate) in roots {
+                    prepared_generations
+                        .insert(tag.clone(), candidate.root.active_network_generation());
                     declared_peers = declared_peers
                         .checked_add(candidate.root.peers.len())
                         .ok_or_else(|| invalid("WireGuard peer bound overflow"))?;
@@ -456,10 +458,13 @@ impl WireguardAdapter {
                     resources,
                     registry,
                     effective_generation,
+                    generation,
                     &network,
                     &options,
                     &mut outer_materials,
                 )?;
+                prepared_generations
+                    .insert(outbound.tag.clone(), recipe.binding().network_generation.0);
                 let tag = match &outbound.protocol {
                     OutboundProtocolConfig::Wireguard {
                         inbound_tag: Some(tag),
