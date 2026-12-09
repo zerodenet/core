@@ -1,0 +1,80 @@
+[package]
+autotests = false
+name = "tailscale"
+# Tailscale v1.106.4, commit 495fc46e0376ace00c2c941cafd9d43a7be01e73.
+# The node advertises capability version 151 (see `CAPABILITY_VERSION`).
+version = "1.106.4"
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[features]
+default = []
+validation = []
+runtime = [
+    "validation",
+    "dep:base64",
+    "dep:blake2",
+    "dep:bytes",
+    "dep:chacha20poly1305",
+    "dep:crc32fast",
+    "dep:crypto_box",
+    "dep:h2",
+    "dep:hex",
+    "dep:hmac",
+    "dep:http",
+    "dep:httparse",
+    "dep:rand",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:tokio",
+    "dep:tracing",
+    "dep:wireguard",
+    "dep:x25519-dalek",
+    "dep:zeroize",
+    "dep:zero-platform-tokio",
+    "dep:zero-transport",
+    "dep:zstd",
+]
+
+[dependencies]
+base64 = { version = "0.22", optional = true }
+blake2 = { version = "0.10", optional = true }
+bytes = { version = "1", optional = true }
+chacha20poly1305 = { version = "0.10", optional = true }
+crc32fast = { version = "1", optional = true }
+crypto_box = { version = "0.9", features = ["std"], optional = true }
+h2 = { version = "=0.4.14", optional = true }
+hex = { version = "0.4", optional = true }
+hmac = { version = "0.12", optional = true }
+http = { version = "1", optional = true }
+httparse = { version = "1.10", optional = true }
+rand = { version = "0.9", optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+wireguard = { path = "../wireguard", default-features = false, features = ["runtime"], optional = true }
+x25519-dalek = { version = "2.0.1", default-features = false, features = ["static_secrets", "zeroize"], optional = true }
+zeroize = { version = "1", default-features = false, features = ["derive"], optional = true }
+zero-platform-tokio = { path = "../../crates/platform/tokio", optional = true }
+zero-traits = { path = "../../crates/traits" }
+zero-transport = { path = "../../crates/transport", features = ["tls"], optional = true }
+zstd = { version = "0.13", optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
+# Integration suites are explicit; scripts/check-test-layout.py guards coverage.
+
+[[test]]
+name = "tailscale_validation"
+path = "tests/suites/tailscale_validation.rs"
+required-features = ["validation"]
+
+[[test]]
+name = "tailscale_runtime"
+path = "tests/suites/tailscale_runtime.rs"
+required-features = ["runtime"]

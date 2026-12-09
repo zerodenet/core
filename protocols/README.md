@@ -16,6 +16,8 @@
 | `socks5` | SOCKS5 | RFC 1928 | ✅ | ✅ | — | TCP |
 | `http` | HTTP CONNECT | RFC 7231 | ✅ | — | — | TCP |
 | `vmess` | VMess | Xray-core | ⚠️ stub | ⚠️ | ⚠️ | — |
+| `wireguard` | WireGuard | wireguard-go | ✅ | ✅ | — | UDP |
+| `tailscale` | Tailscale | tailscale v1.106.4 | ✅ | ✅ | — | UDP / TLS (DERP + ts2021) |
 
 ## 不是外部协议
 

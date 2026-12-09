@@ -29,7 +29,7 @@ Root `src/main.rs` builds the `zero` binary and is limited to process initializa
 
 ### Protocols
 
-External protocol implementations under `protocols/`: `socks5`, `http`, `vless`, `hysteria2`, `shadowsocks`, `trojan`, `vmess`, `mieru`, `wireguard`. Runtime-neutral surfaces use `zero-core` and `zero-traits` plus protocol crypto. Optional `runtime` features may consume `zero-platform-tokio` contracts and generic `zero-transport` carriers/runners without depending on `zero-config`, `zero-engine`, `zero-proxy` or `zero-runtime`; validation-only consumers must not enable `runtime` modules.
+External protocol implementations under `protocols/`: `socks5`, `http`, `vless`, `hysteria2`, `shadowsocks`, `trojan`, `vmess`, `mieru`, `wireguard`, `tailscale`. Runtime-neutral surfaces use `zero-core` and `zero-traits` plus protocol crypto. Optional `runtime` features may consume `zero-platform-tokio` contracts and generic `zero-transport` carriers/runners without depending on `zero-config`, `zero-engine`, `zero-proxy` or `zero-runtime`; validation-only consumers must not enable `runtime` modules.
 
 Protocol package versions track the explicitly selected upstream implementation version one-to-one; they do not inherit the Zero product version. Compare feature completeness against that exact upstream tag and immutable commit, keeping lockfile versions, reference docs, interop tooling and CI aligned. RFC-only protocols have no upstream implementation release to mirror.
 

@@ -84,3 +84,42 @@ async fn domain_vless_with_node_detour_selects_its_actual_factory_without_a_lega
         .await
         .unwrap();
 }
+
+#[test]
+fn node_detour_through_tailscale_is_rejected() {
+    let config = RuntimeConfig::parse(
+        &serde_json::json!({
+            "runtime": {
+                "dns": {
+                    "servers": {
+                        "node": {
+                            "type": "udp",
+                            "host": "203.0.113.53",
+                            "port": 53,
+                            "detour": "ts0"
+                        }
+                    },
+                    "default_server": "node",
+                    "policy": { "node_server": "node" }
+                }
+            },
+            "endpoints": [
+                {
+                    "tag": "ts0",
+                    "enabled": false,
+                    "protocol": {
+                        "type": "tailscale",
+                        "control_url": "https://controlplane.tailscale.com",
+                        "auth_key": "tskey-auth-test"
+                    }
+                }
+            ],
+            "route": { "final": { "type": "direct" } }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let error = validate(&config).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    assert!(error.to_string().contains("independent carrier bootstrap"));
+}

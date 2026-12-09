@@ -5,7 +5,7 @@ pub(super) use tls::validate_ech_name;
 use crate::{
     ConfigError, Hysteria2UserConfig, InboundProtocolConfig, InboundRealityConfig, MieruUserConfig,
     OutboundProtocolConfig, RealityConfig, ShadowsocksUserConfig, Socks5UserConfig,
-    TrojanUserConfig, VlessUserConfig, VmessUserConfig, WireguardSecret,
+    TailscaleSecret, TrojanUserConfig, VlessUserConfig, VmessUserConfig, WireguardSecret,
 };
 
 pub(super) fn validate_inbound_protocol(
@@ -938,6 +938,45 @@ pub(super) fn validate_outbound_protocol(
             }
             .map_err(|error| {
                 ConfigError::InvalidOutbound(format!("`wireguard` outbound {error}"))
+            })?;
+            Ok(())
+        }
+        OutboundProtocolConfig::Tailscale {
+            control_url,
+            auth_key,
+            hostname,
+            state_path,
+            ephemeral,
+            exit_node,
+            exit_node_allow_lan_access,
+            accept_routes,
+            advertise_routes,
+            advertise_exit_node,
+            accept_dns,
+            mtu,
+            udp_port,
+        } => {
+            let advertise_routes = advertise_routes
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            let input = tailscale::validation::EndpointInput {
+                control_url,
+                auth_key: auth_key.as_ref().map(TailscaleSecret::as_str),
+                hostname: hostname.as_deref(),
+                state_path: state_path.as_deref(),
+                ephemeral: *ephemeral,
+                exit_node: exit_node.as_deref(),
+                exit_node_allow_lan_access: *exit_node_allow_lan_access,
+                accept_routes: *accept_routes,
+                advertise_routes: &advertise_routes,
+                advertise_exit_node: *advertise_exit_node,
+                accept_dns: *accept_dns,
+                mtu: *mtu,
+                udp_port: *udp_port,
+            };
+            tailscale::validation::validate_endpoint(&input).map_err(|error| {
+                ConfigError::InvalidOutbound(format!("`tailscale` outbound {error}"))
             })?;
             Ok(())
         }

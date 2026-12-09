@@ -67,7 +67,7 @@ struct SocketEntry {
 }
 
 struct Inner {
-    local_addresses: Vec<IpAddr>,
+    local_addresses: std::sync::RwLock<Vec<IpAddr>>,
     outbound: crate::packet_output::PacketSender,
     mtu: usize,
     next_fragment_id: AtomicU32,

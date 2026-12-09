@@ -109,6 +109,7 @@ mieru = [
     "mieru/runtime",
 ]
 wireguard = ["peer-raw-ip-runtime", "datagram-route-runtime", "dep:sha2", "dep:wireguard", "wireguard/runtime"]
+tailscale = ["peer-raw-ip-runtime", "datagram-route-runtime", "dep:sha2", "dep:tailscale", "tailscale/runtime", "zero-transport/tls"]
 dns = ["zero-dns/udp", "zero-dns/doh", "zero-dns/dot", "zero-dns/doq", "zero-transport/quic", "dep:quinn"]
 
 [dependencies]
@@ -137,6 +138,7 @@ trojan = { path = "../../protocols/trojan", optional = true, default-features = 
 vmess = { path = "../../protocols/vmess", optional = true, default-features = false }
 mieru = { path = "../../protocols/mieru", optional = true, default-features = false }
 wireguard = { path = "../../protocols/wireguard", optional = true, default-features = false }
+tailscale = { path = "../../protocols/tailscale", optional = true, default-features = false }
 zero-api = { path = "../api" }
 serde_json.workspace = true
 serde.workspace = true
@@ -202,6 +204,11 @@ path = "tests/suites/proxy_hysteria2.rs"
 [[test]]
 name = "proxy_wireguard"
 path = "tests/suites/proxy_wireguard.rs"
+
+[[test]]
+name = "proxy_tailscale"
+path = "tests/suites/proxy_tailscale.rs"
+required-features = ["tailscale"]
 
 [[test]]
 name = "endpoint_contracts"

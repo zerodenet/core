@@ -72,7 +72,7 @@ fn all_canonical_legacy_directions_details_and_page_wire_match_genuine_owned_que
                 assert!(peer["peer_id"].as_str().unwrap().starts_with("wireguard:"));
                 assert!(peer.get("private_key").is_none());
                 assert!(peer.get("preshared_key").is_none());
-                let facts = &view.observations[0].as_ref().unwrap().facts.wireguard;
+                let facts = view.observations[0].as_ref().unwrap().facts.wireguard();
                 assert!(
                     facts
                         .peers
@@ -128,7 +128,7 @@ fn peer_and_endpoint_storage_refusal_holds_no_guard_or_native_authority_and_can_
                 .as_ref()
                 .unwrap()
                 .facts
-                .wireguard
+                .wireguard()
                 .peers
                 .len(),
             1

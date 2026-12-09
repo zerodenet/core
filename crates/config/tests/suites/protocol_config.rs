@@ -10,6 +10,8 @@ mod mieru_transport;
 mod reality_config;
 #[path = "../shadowsocks_options.rs"]
 mod shadowsocks_options;
+#[path = "../tailscale.rs"]
+mod tailscale;
 #[path = "../vless_encryption.rs"]
 mod vless_encryption;
 #[path = "../vless_identity.rs"]

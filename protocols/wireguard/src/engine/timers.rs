@@ -134,6 +134,20 @@ impl Timers {
         self.want_handshake = None;
         self.want_keepalive = None;
     }
+
+    pub(crate) fn set_persistent_keepalive(&mut self, keepalive_secs: Option<u16>) {
+        let next = keepalive_secs.map(|s| Duration::from_secs(u64::from(s)));
+        if self.persistent_keepalive == next {
+            return;
+        }
+        let was_disabled = self.persistent_keepalive.is_none();
+        self.persistent_keepalive = next;
+        if next.is_none() {
+            self.persistent_keepalive_due = false;
+        } else if was_disabled {
+            self.persistent_keepalive_due = true;
+        }
+    }
 }
 
 impl Tunn {

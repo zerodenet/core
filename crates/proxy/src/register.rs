@@ -123,6 +123,7 @@ pub(crate) fn compiled_registries_with_network(
         node_network.as_ref(),
     );
     packet_and_quic::register_mieru_and_wireguard(&mut bundle, node_network.as_ref());
+    packet_and_quic::register_tailscale(&mut bundle);
     standard::register_mixed(&mut bundle);
 
     #[cfg(feature = "udp-runtime")]

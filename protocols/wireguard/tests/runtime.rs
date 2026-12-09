@@ -563,3 +563,6 @@ mod multi_peer;
 
 #[path = "runtime/buffer.rs"]
 mod buffer;
+
+#[path = "runtime/dynamic.rs"]
+mod dynamic;

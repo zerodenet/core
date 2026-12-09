@@ -1,4 +1,5 @@
 //! VLESS, Shadowsocks, Trojan, and VMess protocol registrations.
+#[allow(unused_imports)]
 use std::sync::Arc;
 
 use super::{BackgroundNetwork, RegistrationBundle};

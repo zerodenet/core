@@ -107,6 +107,10 @@ impl Tunn {
         self.packet_queue.len()
     }
 
+    pub(crate) fn set_persistent_keepalive(&mut self, keepalive_secs: Option<u16>) {
+        self.timers.set_persistent_keepalive(keepalive_secs);
+    }
+
     #[cfg(test)]
     pub(crate) fn stats(&self) -> (Option<Duration>, usize, usize, f32, Option<u32>) {
         (

@@ -7,6 +7,17 @@ pub struct IpNetwork {
 }
 
 impl IpNetwork {
+    pub fn new(address: IpAddr, prefix_len: u8) -> Result<Self, NetworkError> {
+        let max = if address.is_ipv4() { 32 } else { 128 };
+        if prefix_len > max {
+            return Err(NetworkError::InvalidPrefix);
+        }
+        Ok(Self {
+            address,
+            prefix_len,
+        })
+    }
+
     pub const fn address(self) -> IpAddr {
         self.address
     }
@@ -64,12 +75,5 @@ pub fn parse_network(value: &str) -> Result<IpNetwork, NetworkError> {
     let prefix_len = prefix
         .parse::<u8>()
         .map_err(|_| NetworkError::InvalidPrefix)?;
-    let max = if address.is_ipv4() { 32 } else { 128 };
-    if prefix_len > max {
-        return Err(NetworkError::InvalidPrefix);
-    }
-    Ok(IpNetwork {
-        address,
-        prefix_len,
-    })
+    IpNetwork::new(address, prefix_len)
 }

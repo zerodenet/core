@@ -65,7 +65,7 @@ impl std::error::Error for ClientTcpStackError {
 }
 
 pub struct ClientTcpStack {
-    local_addresses: Vec<IpAddr>,
+    local_addresses: std::sync::RwLock<Vec<IpAddr>>,
     connections: Arc<Mutex<HashMap<ConnKey, Conn>>>,
     outbound: crate::packet_output::PacketSender,
     control_packets: TcpControlPackets,
@@ -159,7 +159,7 @@ impl ClientTcpStack {
         }
         let mss = crate::tcp_mss_for_mtu(mtu);
         Ok(Self {
-            local_addresses,
+            local_addresses: std::sync::RwLock::new(local_addresses),
             connections: Arc::new(Mutex::new(HashMap::new())),
             control_packets: TcpControlPackets::new_with_tasks(
                 outbound.clone(),
@@ -172,6 +172,25 @@ impl ClientTcpStack {
             revoked: AtomicBool::new(false),
             task_spawner,
         })
+    }
+
+    /// Updates the allowed local source addresses for subsequent connects
+    /// without rebuilding the stack.
+    pub fn set_local_addresses(
+        &self,
+        local_addresses: Vec<IpAddr>,
+    ) -> Result<(), ClientTcpStackError> {
+        if local_addresses.is_empty() {
+            return Err(ClientTcpStackError::MissingLocalAddress);
+        }
+        if self.mtu < 68 || (local_addresses.iter().any(IpAddr::is_ipv6) && self.mtu < 1_280) {
+            return Err(ClientTcpStackError::InvalidMtu);
+        }
+        *self
+            .local_addresses
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = local_addresses;
+        Ok(())
     }
 
     pub async fn connect(
@@ -201,7 +220,12 @@ impl ClientTcpStack {
         if original.is_some_and(ClientTcpSocketControl::is_stopped) {
             return Err(ClientTcpStackError::OutboundClosed);
         }
-        if !self.local_addresses.contains(&local_ip) {
+        if !self
+            .local_addresses
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&local_ip)
+        {
             return Err(ClientTcpStackError::UnknownLocalAddress);
         }
         if local_ip.is_ipv4() != remote.ip().is_ipv4() {

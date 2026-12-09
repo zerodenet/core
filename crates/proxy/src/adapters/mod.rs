@@ -21,6 +21,8 @@ pub(crate) mod security_budgets;
 pub(crate) mod shadowsocks;
 #[cfg(feature = "socks5")]
 pub(crate) mod socks5;
+#[cfg(feature = "tailscale")]
+pub(crate) mod tailscale;
 #[cfg(feature = "trojan")]
 pub(crate) mod trojan;
 #[cfg(feature = "vless")]

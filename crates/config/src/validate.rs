@@ -226,6 +226,19 @@ fn validate_connector_state_paths(config: &RuntimeConfig) -> Result<(), ConfigEr
             ));
         }
     }
+    for (index, endpoint) in config.endpoints.iter().enumerate() {
+        if let crate::EndpointProtocolConfig::Tailscale {
+            state_path: Some(path),
+            ..
+        } = &endpoint.protocol
+        {
+            paths.push((
+                format!("endpoints[{index}].protocol.state_path"),
+                path.as_str(),
+                true,
+            ));
+        }
+    }
     let mut owners = HashMap::new();
     let mut normalized_paths = Vec::new();
     for (field, path, leased) in paths {

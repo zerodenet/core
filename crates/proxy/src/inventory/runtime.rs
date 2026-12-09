@@ -183,9 +183,17 @@ impl ProtocolInventory {
         }
         // Device Stream opens the same original stack under the actual caller;
         // strict Packet no longer constructs a private Flow converter.
+        let has_logical_packet_workspaces = slot.recipe.spec().resources.iter().any(|resource| {
+            matches!(
+                resource,
+                zero_platform_tokio::contract::component::ResourceDeclaration::LogicalPacketWorkspaces { .. }
+            )
+        });
         let endpoint = match outbound.protocol.endpoint() {
             Some((server, port)) => Some((server.into(), port)),
-            None if slot.accepted_carrier_provider().is_some() => None,
+            None if slot.accepted_carrier_provider().is_some() || has_logical_packet_workspaces => {
+                None
+            }
             None if [zero_platform_tokio::contract::component::RoleKind::Packet,
                      zero_platform_tokio::contract::component::RoleKind::Stream,
                      zero_platform_tokio::contract::component::RoleKind::Datagram]

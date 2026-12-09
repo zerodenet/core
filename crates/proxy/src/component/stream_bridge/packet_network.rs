@@ -206,8 +206,15 @@ pub(super) async fn connect(
         .components
         .as_ref()
         .map_err(|source| failure(super::super::instance::retained(source.clone())))?;
+    let has_logical_packet_workspaces = slot.recipe.spec().resources.iter().any(|resource| {
+        matches!(
+            resource,
+            zero_platform_tokio::contract::component::ResourceDeclaration::LogicalPacketWorkspaces { .. }
+        )
+    });
     if !plan.has_device_carrier_provider(slot.role_id())
         && slot.accepted_carrier_provider().is_none()
+        && !has_logical_packet_workspaces
     {
         return Err(failure(invalid(
             Reason::StalePlan,

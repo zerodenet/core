@@ -1,4 +1,5 @@
 //! Standard built-in, SOCKS5, HTTP, and Mixed protocol registrations.
+#[allow(unused_imports)]
 use std::sync::Arc;
 
 use super::{BackgroundNetwork, RegistrationBundle};

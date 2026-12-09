@@ -53,7 +53,7 @@ impl ClientUdpStack {
         Self::validate_configuration(&local_addresses, mtu, receive_queue)?;
         Ok(Self {
             inner: Arc::new(Inner {
-                local_addresses,
+                local_addresses: std::sync::RwLock::new(local_addresses),
                 outbound,
                 mtu: usize::from(mtu),
                 next_fragment_id: AtomicU32::new(1),
@@ -90,6 +90,22 @@ impl ClientUdpStack {
         Ok(())
     }
 
+    /// Updates the allowed local source addresses for subsequent binds without
+    /// rebuilding the stack.
+    pub fn set_local_addresses(
+        &self,
+        local_addresses: Vec<IpAddr>,
+    ) -> Result<(), ClientUdpStackError> {
+        let mtu = u16::try_from(self.inner.mtu).map_err(|_| ClientUdpStackError::InvalidMtu)?;
+        Self::validate_configuration(&local_addresses, mtu, self.inner.receive_queue)?;
+        *self
+            .inner
+            .local_addresses
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = local_addresses;
+        Ok(())
+    }
+
     /// Allocate a bounded receive queue and a randomized ephemeral source port.
     pub fn bind(&self, local: IpAddr) -> Result<ClientUdpSocket, ClientUdpStackError> {
         self.bind_observed(local, None)
@@ -100,7 +116,13 @@ impl ClientUdpStack {
         local: IpAddr,
         observer: Option<Arc<dyn zero_traits::IoObserver>>,
     ) -> Result<ClientUdpSocket, ClientUdpStackError> {
-        if !self.inner.local_addresses.contains(&local) {
+        if !self
+            .inner
+            .local_addresses
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&local)
+        {
             return Err(ClientUdpStackError::UnknownLocalAddress);
         }
         let mut sockets = self.inner.sockets.lock().unwrap_or_else(|e| e.into_inner());
