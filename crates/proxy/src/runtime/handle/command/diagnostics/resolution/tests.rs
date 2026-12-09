@@ -13,7 +13,7 @@ async fn actual_cancel(trace: bool) {
   let handle=ProxyHandle::new(zero_engine::EngineHandle::new(proxy.engine().clone()),proxy.clone());
   handle.apply_runtime_config_and_wait(config,Duration::from_secs(5)).await.unwrap();
   let command=if trace{zero_api::CommandRequest::DiagnosticsTraceRoute(zero_api::DiagnosticsTraceRouteCommand{target:"trace.actual.example".into(),port:80,protocol:Some("tcp".into()),inbound_tag:None})}
-   else{zero_api::CommandRequest::DiagnosticsDnsLookup(zero_api::DiagnosticsDnsLookupCommand{hostname:"lookup.actual.example".into()})};
+   else{zero_api::CommandRequest::DiagnosticsDnsLookup(zero_api::DiagnosticsDnsLookupCommand{hostname:"lookup.actual.example".into(),record_type:None})};
   let observation=zero_runtime::ApplyObservation::new();let observed=observation.clone();
   let stop=zero_platform_tokio::contract::CancellationToken::new();let stopping=stop.clone();
   let request=tokio::spawn(async move{observed.scope_with_stop(stopping,handle.execute_acknowledged(command)).await});

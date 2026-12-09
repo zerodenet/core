@@ -12,7 +12,7 @@ async fn actual_cancel() {
   let proxy=Proxy::new(config.clone()).unwrap();let running=proxy.spawn();
   let handle=ProxyHandle::new(zero_engine::EngineHandle::new(proxy.engine().clone()),proxy.clone());
   handle.apply_runtime_config_and_wait(config,Duration::from_secs(5)).await.unwrap();
-  let command=zero_api::CommandRequest::DiagnosticsDnsLookup(zero_api::DiagnosticsDnsLookupCommand{hostname:"lookup.actual.example".into()});
+  let command=zero_api::CommandRequest::DiagnosticsDnsLookup(zero_api::DiagnosticsDnsLookupCommand{hostname:"lookup.actual.example".into(),record_type:None});
   let request=tokio::spawn(async move {handle.execute_acknowledged(command).await});
   let mut types=Vec::new();
   for _ in 0..2{let mut bytes=[0;512];let(size,_)=wire.recv_from(&mut bytes).await.unwrap();let question=zero_dns::udp::parse_dns_question(&bytes[..size]).unwrap();

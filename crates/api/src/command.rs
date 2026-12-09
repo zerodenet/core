@@ -182,10 +182,21 @@ pub struct ModeSetCommand {
     pub outbound: Option<String>,
 }
 
+/// Record type filter for `diagnostics.dns_lookup`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum DnsLookupRecordType {
+    A,
+    Aaaa,
+    Both,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiagnosticsDnsLookupCommand {
     #[serde(default)]
     pub hostname: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_type: Option<DnsLookupRecordType>,
 }
 
 /// Inspect the DNS resolver cache (`diagnostics.dns_cache`).

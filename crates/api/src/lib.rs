@@ -28,8 +28,8 @@ pub use command::{
     CommandRequest, CommandResponse, ConfigApplyCommand, ConfigValidateCommand,
     DiagnosticsDnsCacheCommand, DiagnosticsDnsLookupCommand, DiagnosticsFakeipLookupCommand,
     DiagnosticsProbeOutboundCommand, DiagnosticsProbeTargetCommand, DiagnosticsTraceRouteCommand,
-    FakeIpClearCommand, FlowCloseCommand, ModeSetCommand, PolicyProbeCommand, PolicySelectCommand,
-    TunRecoverCommand, TunStartCommand, TunStopCommand,
+    DnsLookupRecordType, FakeIpClearCommand, FlowCloseCommand, ModeSetCommand, PolicyProbeCommand,
+    PolicySelectCommand, TunRecoverCommand, TunStartCommand, TunStopCommand,
 };
 pub use endpoint::{
     EndpointCapabilities, EndpointConfiguration, EndpointConfigurationOrigin, EndpointCounters,
