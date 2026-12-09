@@ -309,6 +309,15 @@ impl PeerTunnel {
             .unwrap_or_else(|| Ok(Vec::new()))
     }
 
+    /// Force an immediate handshake initiation (bypassing the 5s rate limit),
+    /// used right after an outer UDP socket rebind on physical network roam.
+    pub fn reinitiate_handshake(&mut self) -> Result<Vec<TunnelAction>, TunnelError> {
+        self.engine
+            .format_handshake_initiation(true)
+            .map(|packet| self.collect_result(TunnResult::WriteToNetwork(packet.into())))
+            .unwrap_or_else(|| Ok(Vec::new()))
+    }
+
     /// Encrypt one complete inner IP packet. Transport packets are padded to a
     /// 16-byte plaintext boundary before the protocol engine encrypts them.
     pub fn send_ip_packet(&mut self, packet: &[u8]) -> Result<Vec<TunnelAction>, TunnelError> {

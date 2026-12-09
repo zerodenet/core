@@ -109,7 +109,7 @@ impl DatagramBindingAuthorization for Source {
         if self.cancel.is_cancelled() {
             return Err(self.error(Reason::Revoked, "actual host UDP owner stopped"));
         }
-        if expected != self.binding.generation || expected.0 != self.binding.egress.generation() {
+        if expected.0 != self.binding.egress.generation() {
             return Err(self.error(Reason::StalePlan, "actual bound UDP network changed"));
         }
         Ok(())

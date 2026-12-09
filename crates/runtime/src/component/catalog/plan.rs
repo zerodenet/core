@@ -162,6 +162,18 @@ impl ComponentPlan {
     pub(super) fn can_reuse(&self) -> bool {
         self.order.iter().all(|slot| slot.can_reuse())
     }
+    pub fn has_retired_components(&self) -> bool {
+        !self.can_reuse()
+    }
+    pub fn has_retired_non_deferred_components(&self) -> bool {
+        self.order
+            .iter()
+            .any(|slot| !self.deferred_devices.contains(&slot.id) && !slot.can_reuse())
+    }
+    pub fn slot_retired(&self, instance: zero_core::component::ComponentInstanceId) -> bool {
+        self.component(instance.component)
+            .is_some_and(|slot| slot.instance_id() == instance && !slot.can_reuse())
+    }
 
     pub async fn start(&self, deadline: tokio::time::Instant) -> Result<(), ChannelError> {
         for slot in self.startable_for_initial_activation() {

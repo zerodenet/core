@@ -635,6 +635,22 @@ pub trait ResourceAccess: Send + Sync {
         ))
     }
 
+    /// Deterministically close the previously bound UDP descriptor for this
+    /// live driver (after its view has been returned) and open a fresh UDP
+    /// descriptor bound to `expected_network_generation`.
+    fn rebind_bound_datagram(
+        &self,
+        _ordinal: usize,
+        _peer: std::net::SocketAddr,
+        _expected_network_generation: zero_core::component::NetworkGeneration,
+    ) -> Result<GrantedBoundDatagram, BuildError> {
+        Err(super::ChannelError::new(
+            super::Stage::Prepare,
+            super::Reason::Unsupported,
+            super::Impact::Component,
+        ))
+    }
+
     /// Reserve the same Host total before the actual software source can
     /// construct/acquire its physical ancestor. No provider is published here.
     /// Specific actual inbound Source startup; never reopens a bounded Slot's

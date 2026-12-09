@@ -49,6 +49,20 @@ impl InboundDevice {
         }
         output
     }
+    pub fn initiate_handshake_peer_owned(
+        &mut self,
+        peer: usize,
+        control: PacketBuffer,
+    ) -> OwnedTunnelResult<Vec<TunnelAction>> {
+        let Some(tunnel) = self.peers.get_mut(peer) else {
+            return failed(TunnelError::UnknownPeer, None, None, control);
+        };
+        let output = tunnel.reinitiate_handshake_owned(control);
+        if let Ok(actions) = &output.result {
+            self.register_indices(peer, actions);
+        }
+        output
+    }
     pub fn receive_datagram_owned(
         &mut self,
         source: Option<SocketAddr>,
