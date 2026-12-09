@@ -31,29 +31,42 @@ impl EndpointStackOwner {
     }
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn assert_worker_join_timeout(error: &(dyn std::error::Error + 'static)) {
-        fn has(error: &(dyn std::error::Error + 'static)) -> bool {
+        Self::assert_worker_join_timeout_contains(error, None);
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn assert_worker_join_timeout_contains(
+        error: &(dyn std::error::Error + 'static),
+        worker_role: Option<&str>,
+    ) {
+        fn has(error: &(dyn std::error::Error + 'static), worker_role: Option<&str>) -> bool {
             if let Some(timeout) = error.downcast_ref::<StackStopTimeout>() {
                 return timeout.stage == "raw_ip_stack_worker_join"
                     && std::error::Error::source(timeout)
-                        .is_some_and(|e| e.is::<tokio::time::error::Elapsed>());
+                        .is_some_and(|e| e.is::<tokio::time::error::Elapsed>())
+                    && worker_role.is_none_or(|role| {
+                        timeout
+                            .workers
+                            .as_deref()
+                            .is_some_and(|workers| workers.contains(role))
+                    });
             }
             if let Some(EngineError::Io(io)) = error.downcast_ref::<EngineError>() {
-                if has(io) {
+                if has(io, worker_role) {
                     return true;
                 }
             }
             if let Some(io) = error.downcast_ref::<std::io::Error>() {
                 if io.kind() == std::io::ErrorKind::TimedOut
-                    && io.get_ref().is_some_and(|inner| has(inner))
+                    && io.get_ref().is_some_and(|inner| has(inner, worker_role))
                 {
                     return true;
                 }
             }
-            error.source().is_some_and(has)
+            error.source().is_some_and(|next| has(next, worker_role))
         }
         assert!(
-            has(error),
-            "expected actual original worker-join timeout cause: {error:?}"
+            has(error, worker_role),
+            "expected actual original worker-join timeout cause (role={worker_role:?}): {error:?}"
         );
     }
     pub(crate) fn driver_witness(
@@ -309,15 +322,26 @@ impl EndpointStackOwner {
                     1 => "raw_ip_stack_tcp_stop",
                     _ => "raw_ip_stack_worker_join",
                 };
+                let workers = self.workers.diagnostics();
+                let worker_summary = workers.as_ref().map(ToString::to_string);
                 tracing::warn!(
                     stage,
                     outcome = "deadline",
                     elapsed_ms = started.elapsed().as_millis() as u64,
+                    total_records = workers.as_ref().map(|d| d.total_records),
+                    pending_registration = workers.as_ref().map(|d| d.pending_registration),
+                    unjoined = workers.as_ref().map(|d| d.unjoined),
+                    awaiting_host_ack = workers.as_ref().map(|d| d.awaiting_host_ack),
+                    workers = worker_summary.as_deref(),
                     "original stack cleanup deadline elapsed; no native close proof"
                 );
                 EngineError::Io(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
-                    StackStopTimeout { stage, source },
+                    StackStopTimeout {
+                        stage,
+                        workers: worker_summary,
+                        source,
+                    },
                 ))
             })?
     }
@@ -325,15 +349,23 @@ impl EndpointStackOwner {
 #[derive(Debug)]
 struct StackStopTimeout {
     stage: &'static str,
+    workers: Option<String>,
     source: tokio::time::error::Elapsed,
 }
 impl std::fmt::Display for StackStopTimeout {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "original stack cleanup deadline at {}: {}",
-            self.stage, self.source
-        )
+        match &self.workers {
+            Some(workers) => write!(
+                f,
+                "original stack cleanup deadline at {} ({}): {}",
+                self.stage, workers, self.source
+            ),
+            None => write!(
+                f,
+                "original stack cleanup deadline at {}: {}",
+                self.stage, self.source
+            ),
+        }
     }
 }
 impl std::error::Error for StackStopTimeout {

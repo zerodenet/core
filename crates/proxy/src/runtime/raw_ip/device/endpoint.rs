@@ -138,7 +138,7 @@ impl SharedRawIpDevice {
             closed: closed.clone(),
             returns: returns.clone(),
         };
-        task.spawn_driver(readiness::run(stack, ready_tx))?;
+        task.spawn_driver_named("endpoint_driver", readiness::run(stack, ready_tx))?;
         Ok(Arc::new(Self {
             incarnation: super::super::next_incarnation(),
             udp,

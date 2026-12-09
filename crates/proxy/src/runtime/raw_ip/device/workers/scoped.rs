@@ -1,10 +1,47 @@
 //! Each original future enters the actual host Scope exactly once.
 mod record;
-use record::Record;
+use record::{Record, RecordState};
 use std::{
+    fmt,
     future::Future,
     sync::{Arc, Mutex},
 };
+
+#[derive(Debug, Clone, Default)]
+pub(in crate::runtime::raw_ip::device) struct WorkerJoinDiagnostics {
+    pub(in crate::runtime::raw_ip::device) total_records: usize,
+    pub(in crate::runtime::raw_ip::device) pending_registration: usize,
+    pub(in crate::runtime::raw_ip::device) unjoined: usize,
+    pub(in crate::runtime::raw_ip::device) awaiting_host_ack: usize,
+    pub(in crate::runtime::raw_ip::device) pending_workers: Vec<(&'static str, Option<TaskId>)>,
+}
+
+impl fmt::Display for WorkerJoinDiagnostics {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "total={} pending_reg={} unjoined={} awaiting_ack={}",
+            self.total_records, self.pending_registration, self.unjoined, self.awaiting_host_ack
+        )?;
+        if !self.pending_workers.is_empty() {
+            f.write_str(" workers=[")?;
+            for (index, (role, id)) in self.pending_workers.iter().take(8).enumerate() {
+                if index > 0 {
+                    f.write_str(",")?;
+                }
+                match id {
+                    Some(id) => write!(f, "{role}:{}", id.0)?,
+                    None => write!(f, "{role}:pending")?,
+                }
+            }
+            if self.pending_workers.len() > 8 {
+                write!(f, ",+{}", self.pending_workers.len() - 8)?;
+            }
+            f.write_str("]")?;
+        }
+        Ok(())
+    }
+}
 use zero_core::component::TaskId;
 use zero_platform_tokio::contract::CancellationToken;
 use zero_platform_tokio::contract::{
@@ -50,18 +87,27 @@ impl ScopedWorkers {
             return_fence: Arc::default(),
         }
     }
+    #[cfg(test)]
     pub(super) fn spawn(
         &self,
         future: impl Future<Output = Result<(), ComponentError>> + Send + 'static,
     ) -> Result<(), ChannelError> {
-        self.spawn_tracked(future).map(|_| ())
+        self.spawn_named("worker", future)
     }
-    pub(super) fn spawn_tracked(
+    pub(super) fn spawn_named(
         &self,
+        role: &'static str,
+        future: impl Future<Output = Result<(), ComponentError>> + Send + 'static,
+    ) -> Result<(), ChannelError> {
+        self.spawn_tracked_named(role, future).map(|_| ())
+    }
+    pub(super) fn spawn_tracked_named(
+        &self,
+        role: &'static str,
         future: impl Future<Output = Result<(), ComponentError>> + Send + 'static,
     ) -> Result<TaskJoinWitness, ChannelError> {
         self.reap();
-        let record = Record::new();
+        let record = Record::new(role);
         {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             if state.closing {
@@ -155,6 +201,36 @@ impl ScopedWorkers {
             .replace(fence.clone())
             .is_none());
         fence
+    }
+    pub(super) fn diagnostics(&self) -> WorkerJoinDiagnostics {
+        let records = self
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .records
+            .clone();
+        let mut snapshot = WorkerJoinDiagnostics {
+            total_records: records.len(),
+            ..Default::default()
+        };
+        for record in records {
+            match record.snapshot_state() {
+                RecordState::Pending => {
+                    snapshot.pending_registration += 1;
+                    snapshot.pending_workers.push((record.role(), None));
+                }
+                RecordState::Unjoined(id) => {
+                    snapshot.unjoined += 1;
+                    snapshot.pending_workers.push((record.role(), Some(id)));
+                }
+                RecordState::AwaitingHostAck(id) => {
+                    snapshot.awaiting_host_ack += 1;
+                    snapshot.pending_workers.push((record.role(), Some(id)));
+                }
+                RecordState::Released | RecordState::Rejected => {}
+            }
+        }
+        snapshot
     }
     pub(super) fn first_failure(&self) -> Option<ChannelError> {
         failure(&self.state.lock().unwrap_or_else(|error| error.into_inner()))

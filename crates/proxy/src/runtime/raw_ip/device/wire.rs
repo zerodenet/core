@@ -242,7 +242,7 @@ impl SharedRawIpDevice {
             health: health.clone(),
             stale_send_logged: false,
         };
-        task.spawn_driver(run_device(driver, ready_tx))?;
+        task.spawn_driver_named("wire_driver", run_device(driver, ready_tx))?;
         Ok(Arc::new(Self {
             incarnation: super::super::next_incarnation(),
             udp,
