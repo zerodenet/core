@@ -15,6 +15,8 @@ mod fake_ip;
 mod fake_ip_journal;
 mod family;
 mod localhost;
+mod lookup_trace;
+pub use lookup_trace::{DnsLookupRecordType, DnsLookupTrace, DnsSelectionSource};
 mod message;
 pub mod native;
 mod observation;
@@ -59,7 +61,7 @@ use zero_config::{DnsAddressFamilyPolicy, DnsConfig, DnsPolicyConfig};
 use zero_traits::{AddressFamily, DnsResolver, IpAddress};
 
 use backends::ResolverBackend;
-use cache::{DnsCache, DnsWireCacheValue};
+use cache::{CacheOrigin, DnsCache, DnsWireCacheValue};
 use coordinator::{QueryCoordinator, QueryKey, QueryScope};
 pub use ech::{EchDnsEndpoint, EchDnsRecord, EchRefresh};
 use fake_ip::FakeIpAllocator;
@@ -67,6 +69,7 @@ pub use fake_ip::{
     default_fake_ip_state_path, FakeIpClearResult, FakeIpClearTarget, FakeIpStateOpenFailure,
     FakeIpStats, JournalGenerationExhausted,
 };
+use lookup_trace::{DnsExchangeFailure, ResolvedRecordSet};
 use reverse::RealIpReverseIndex;
 pub use reverse::RealIpReverseLookup;
 use router::{DnsDispatchAction, DnsDispatcher};
@@ -79,6 +82,7 @@ pub use zero_platform_tokio::contract::dns::DnsQueryRole;
 pub struct DnsQueryAttempt {
     pub domain: String,
     pub role: DnsQueryRole,
+    pub query_type: Option<&'static str>,
     pub server_tag: String,
     pub transport: &'static str,
     pub server_endpoints: Vec<String>,
@@ -118,7 +122,7 @@ pub struct DnsSystem {
     hosted_fake_ip_journal: bool,
     fake_ip_state_lease: std::sync::Mutex<Option<Arc<fake_ip::StateLease>>>,
     query_attempts: Arc<std::sync::Mutex<VecDeque<DnsQueryAttempt>>>,
-    query_coordinator: QueryCoordinator<Vec<IpAddress>>,
+    query_coordinator: QueryCoordinator<ResolvedRecordSet>,
     wire_query_coordinator: QueryCoordinator<DnsWireResponse>,
     outbound_connector: std::sync::RwLock<Option<Arc<dyn DnsOutboundConnector>>>,
     query_observer: std::sync::RwLock<Option<DnsQueryObserver>>,
@@ -177,7 +181,7 @@ struct ResolveSnapshot {
     policy: DnsPolicyConfig,
     query_attempts: Arc<std::sync::Mutex<VecDeque<DnsQueryAttempt>>>,
     outbound_connector: Option<Arc<dyn DnsOutboundConnector>>,
-    query_coordinator: QueryCoordinator<Vec<IpAddress>>,
+    query_coordinator: QueryCoordinator<ResolvedRecordSet>,
     wire_query_coordinator: QueryCoordinator<DnsWireResponse>,
     egress_interface: zero_platform_tokio::EgressInterfaceControl,
     egress_generation: u64,
@@ -1261,15 +1265,21 @@ impl DnsSystem {
                 let worker_memory = memory.clone();
                 coordinator
                     .resolve(key, async move {
-                        exchange_snapshot(&query, &domain, DnsQueryRole::Default, &snapshot)
-                            .await
-                            .and_then(|(response, _)| {
-                                response.apply_policy(
-                                    &query,
-                                    address_policy,
-                                    worker_memory.as_ref(),
-                                )
-                            })
+                        exchange_snapshot(
+                            &query,
+                            &domain,
+                            question.query_type,
+                            DnsQueryRole::Default,
+                            &snapshot,
+                        )
+                        .await
+                        .and_then(|exchange| {
+                            exchange.response.apply_policy(
+                                &query,
+                                address_policy,
+                                worker_memory.as_ref(),
+                            )
+                        })
                     })
                     .await
                     .and_then(|response| response.with_id(query_id, memory.as_ref()))
@@ -1343,16 +1353,17 @@ impl DnsSystem {
                             .as_ref()
                             .and_then(|snapshot| snapshot.cache.as_ref())
                         {
+                            let snapshot_ref = snapshot.as_ref().expect("configured cache");
+                            let primary_tag = snapshot_ref
+                                .selected_server_tag(&question.domain, DnsQueryRole::Default);
                             cache
                                 .put_response(
-                                    snapshot
-                                        .as_ref()
-                                        .expect("configured cache")
-                                        .query_scope(DnsQueryRole::Default),
+                                    snapshot_ref.query_scope(DnsQueryRole::Default),
                                     &question.domain,
                                     question.query_type,
                                     DnsWireCacheValue {
                                         addresses: parsed.addresses.clone(),
+                                        origin: snapshot_ref.origin_for_tag(&primary_tag, false),
                                         query: DnsWireResponse::copy(query, memory.as_ref())?,
                                         response: response.clone(),
                                         ttl_seconds,
@@ -1645,6 +1656,18 @@ impl ResolveSnapshot {
                 .to_owned(),
         }
     }
+
+    pub(crate) fn origin_for_tag(&self, tag: &str, fallback_used: bool) -> CacheOrigin {
+        let outbound = self
+            .servers
+            .get(tag)
+            .map(|server| server.detour.as_deref().unwrap_or("direct").to_owned());
+        CacheOrigin {
+            server_tag: Some(tag.to_owned()),
+            outbound,
+            fallback_used,
+        }
+    }
 }
 
 fn rcode_to_address_result(
@@ -1806,6 +1829,7 @@ async fn resolve_snapshot_type(
             resolve_snapshot_type_uncached(&domain, query_type, role, snapshot).await
         })
         .await
+        .map(|resolved| resolved.addresses)
 }
 
 async fn resolve_snapshot_type_uncached(
@@ -1813,7 +1837,7 @@ async fn resolve_snapshot_type_uncached(
     query_type: u16,
     role: DnsQueryRole,
     snapshot: ResolveSnapshot,
-) -> io::Result<Vec<IpAddress>> {
+) -> io::Result<ResolvedRecordSet> {
     // 2. Dispatch to the selected backend, then walk the explicit fallback
     // chain on transport failure, timeout, malformed data, or retryable RCODE.
     let memory = snapshot_wire_memory(&snapshot)?;
@@ -1823,106 +1847,132 @@ async fn resolve_snapshot_type_uncached(
         snapshot.policy.client_subnet,
         memory.as_ref(),
     )?;
-    let result = exchange_snapshot(&query, domain, role, &snapshot)
-        .await
-        .and_then(|(_, mut parsed)| {
-            if parsed.response_code == message::RCODE_NOERROR {
-                parsed.addresses =
-                    family::filter_addresses(domain, parsed.addresses, snapshot.family)?;
-            }
-            match parsed.response_code {
-                message::RCODE_NOERROR if parsed.addresses.is_empty() => Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!(
-                        "DNS name `{domain}` has no {} records",
-                        if query_type == message::TYPE_A {
-                            "A"
-                        } else {
-                            "AAAA"
-                        }
-                    ),
-                )),
-                message::RCODE_NOERROR => Ok(backends::ResolvedAddresses {
-                    addresses: parsed.addresses,
-                    ttl_seconds: parsed
-                        .min_ttl_seconds
-                        .unwrap_or(message::DEFAULT_NEGATIVE_TTL_SECONDS),
-                }),
-                message::RCODE_NXDOMAIN => Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("DNS name `{domain}` does not exist"),
-                )),
-                code => Err(io::Error::other(format!(
-                    "DNS server returned response code {code} for `{domain}`"
-                ))),
-            }
-        });
+    let exchange = exchange_snapshot(&query, domain, query_type, role, &snapshot).await?;
+    let ExchangeSuccess {
+        mut parsed,
+        origin,
+        attempts,
+        ..
+    } = exchange;
+    let parsed_result = (|| {
+        if parsed.response_code == message::RCODE_NOERROR {
+            parsed.addresses = family::filter_addresses(domain, parsed.addresses, snapshot.family)?;
+        }
+        match parsed.response_code {
+            message::RCODE_NOERROR if parsed.addresses.is_empty() => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "DNS name `{domain}` has no {} records",
+                    if query_type == message::TYPE_A {
+                        "A"
+                    } else {
+                        "AAAA"
+                    }
+                ),
+            )),
+            message::RCODE_NOERROR => Ok(backends::ResolvedAddresses {
+                addresses: parsed.addresses,
+                ttl_seconds: parsed
+                    .min_ttl_seconds
+                    .unwrap_or(message::DEFAULT_NEGATIVE_TTL_SECONDS),
+            }),
+            message::RCODE_NXDOMAIN => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("DNS name `{domain}` does not exist"),
+            )),
+            code => Err(io::Error::other(format!(
+                "DNS server returned response code {code} for `{domain}`"
+            ))),
+        }
+    })();
+
+    let resolved = match parsed_result {
+        Ok(resolved) => resolved,
+        Err(error) => return Err(DnsExchangeFailure::wrap(error, origin, attempts)),
+    };
 
     // 3. Cache on success using the upstream record TTL.
-    if let Ok(resolved) = &result {
-        let topology_is_current = snapshot.is_current();
-        if !topology_is_current {
-            tracing::debug!(
-                domain,
-                role = role.as_str(),
-                query_type,
-                query_egress_generation = snapshot.egress_generation,
-                current_egress_generation = snapshot.egress_interface.generation(),
-                "discarding DNS cache side effects from an obsolete egress generation"
-            );
+    let topology_is_current = snapshot.is_current();
+    if !topology_is_current {
+        tracing::debug!(
+            domain,
+            role = role.as_str(),
+            query_type,
+            query_egress_generation = snapshot.egress_generation,
+            current_egress_generation = snapshot.egress_interface.generation(),
+            "discarding DNS cache side effects from an obsolete egress generation"
+        );
+    }
+    if topology_is_current && role == DnsQueryRole::Default {
+        if let Some(reverse_mapping) = &snapshot.reverse_mapping {
+            reverse_mapping
+                .record_if(domain, &resolved.addresses, resolved.ttl_seconds, || {
+                    snapshot.is_current()
+                })
+                .await;
         }
-        if topology_is_current && role == DnsQueryRole::Default {
-            if let Some(reverse_mapping) = &snapshot.reverse_mapping {
-                reverse_mapping
-                    .record_if(domain, &resolved.addresses, resolved.ttl_seconds, || {
-                        snapshot.is_current()
-                    })
-                    .await;
-            }
-        }
-        if topology_is_current {
-            if let Some(cache) = &snapshot.cache {
-                cache
-                    .put(
-                        snapshot.query_scope(role),
-                        domain,
-                        query_type,
-                        resolved.addresses.clone(),
-                        resolved.ttl_seconds,
-                    )
-                    .await;
-            }
+    }
+    if topology_is_current {
+        if let Some(cache) = &snapshot.cache {
+            cache
+                .put_with_origin(
+                    snapshot.query_scope(role),
+                    domain,
+                    query_type,
+                    resolved.addresses.clone(),
+                    origin.clone(),
+                    resolved.ttl_seconds,
+                )
+                .await;
         }
     }
 
-    result.map(|resolved| resolved.addresses)
+    Ok(ResolvedRecordSet {
+        addresses: resolved.addresses,
+        origin,
+        attempts,
+    })
+}
+
+struct ExchangeSuccess {
+    response: DnsWireResponse,
+    parsed: message::ParsedDnsResponse,
+    origin: CacheOrigin,
+    attempts: Arc<[DnsQueryAttempt]>,
 }
 
 async fn exchange_snapshot(
     query: &[u8],
     domain: &str,
+    query_type: u16,
     role: DnsQueryRole,
     snapshot: &ResolveSnapshot,
-) -> io::Result<(DnsWireResponse, message::ParsedDnsResponse)> {
+) -> io::Result<ExchangeSuccess> {
+    let select_from_dispatcher = || {
+        let decision = snapshot.dispatcher.select_action_trace(domain);
+        let server = match decision.action {
+            DnsDispatchAction::Server(server) => server,
+            DnsDispatchAction::Rcode(_) => "rcode",
+        };
+        // Explicit `dispatch[i]` rules stay isolated from global `fallback_servers`
+        // so split-DNS / intranet rules never leak to unrelated public fallbacks.
+        let fallbacks = if decision.matched_dispatch_index.is_some() {
+            &[][..]
+        } else {
+            snapshot.policy.fallback_servers.as_slice()
+        };
+        (server, fallbacks)
+    };
     let (selected, fallbacks) = match role {
-        DnsQueryRole::Default => (
-            snapshot.dispatcher.select(domain),
-            snapshot.policy.fallback_servers.as_slice(),
-        ),
+        DnsQueryRole::Default => select_from_dispatcher(),
         DnsQueryRole::Direct => match snapshot.policy.direct_server.as_deref() {
             Some(server) => (server, snapshot.policy.direct_fallback_servers.as_slice()),
-            None => (
-                snapshot.dispatcher.select(domain),
-                snapshot.policy.fallback_servers.as_slice(),
-            ),
+            None => select_from_dispatcher(),
         },
         DnsQueryRole::Node | DnsQueryRole::Bootstrap => {
             match snapshot.policy.node_server.as_deref() {
                 Some(server) => (server, snapshot.policy.node_fallback_servers.as_slice()),
-                None => (
-                    snapshot.dispatcher.select(domain),
-                    snapshot.policy.fallback_servers.as_slice(),
-                ),
+                None => select_from_dispatcher(),
             }
         }
     };
@@ -1935,13 +1985,30 @@ async fn exchange_snapshot(
     }
 
     let mut last_error = None;
+    let mut last_origin = snapshot.origin_for_tag(selected, false);
+    let mut flight_attempts = Vec::with_capacity(tags.len());
     for (index, tag) in tags.iter().copied().enumerate() {
+        let fallback_used = index > 0;
         let server = snapshot.servers.get(tag).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("DNS policy selected undefined backend `{tag}`"),
+            DnsExchangeFailure::wrap(
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("DNS policy selected undefined backend `{tag}`"),
+                ),
+                CacheOrigin {
+                    server_tag: Some(tag.to_owned()),
+                    outbound: None,
+                    fallback_used,
+                },
+                Arc::from(flight_attempts.clone()),
             )
         })?;
+        let origin = CacheOrigin {
+            server_tag: Some(tag.to_owned()),
+            outbound: Some(server.detour.as_deref().unwrap_or("direct").to_owned()),
+            fallback_used,
+        };
+        last_origin = origin.clone();
         let next = tags
             .get(index + 1)
             .and_then(|next| snapshot.servers.get(*next))
@@ -1988,9 +2055,16 @@ async fn exchange_snapshot(
                 ))
             }
         }) {
-            Ok(response) => {
-                record_query_attempt(snapshot, domain, role, tag, server, None);
-                return Ok(response);
+            Ok((response, parsed)) => {
+                let record =
+                    record_query_attempt(snapshot, domain, role, query_type, tag, server, None);
+                flight_attempts.push(record);
+                return Ok(ExchangeSuccess {
+                    response,
+                    parsed,
+                    origin,
+                    attempts: Arc::from(flight_attempts),
+                });
             }
             Err(error) => {
                 tracing::warn!(
@@ -2000,28 +2074,58 @@ async fn exchange_snapshot(
                     backend = %tag,
                     "DNS backend attempt failed"
                 );
-                record_query_attempt(snapshot, domain, role, tag, server, Some(error.to_string()));
+                let record = record_query_attempt(
+                    snapshot,
+                    domain,
+                    role,
+                    query_type,
+                    tag,
+                    server,
+                    Some(error.to_string()),
+                );
+                flight_attempts.push(record);
                 if !permits_fallback {
-                    return Err(error);
+                    return Err(DnsExchangeFailure::wrap(
+                        error,
+                        origin,
+                        Arc::from(flight_attempts),
+                    ));
                 }
                 last_error = Some(error);
             }
         }
     }
-    Err(last_error.unwrap_or_else(|| {
+    let error = last_error.unwrap_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "DNS policy has no backend")
-    }))
+    });
+    Err(DnsExchangeFailure::wrap(
+        error,
+        last_origin,
+        Arc::from(flight_attempts),
+    ))
 }
 
 fn record_query_attempt(
     snapshot: &ResolveSnapshot,
     domain: &str,
     role: DnsQueryRole,
+    query_type: u16,
     server_tag: &str,
     server: &ResolverServer,
     failure_reason: Option<String>,
-) {
+) -> DnsQueryAttempt {
     const QUERY_ATTEMPT_CAPACITY: usize = 256;
+    let record = DnsQueryAttempt {
+        domain: domain.to_owned(),
+        role,
+        query_type: lookup_trace::query_type_label(query_type),
+        server_tag: server_tag.to_owned(),
+        transport: server.backend.transport_name(),
+        server_endpoints: server.backend.endpoint_labels(),
+        outbound: server.detour.as_deref().unwrap_or("direct").to_owned(),
+        success: failure_reason.is_none(),
+        failure_reason,
+    };
     let mut attempts = snapshot
         .query_attempts
         .lock()
@@ -2029,16 +2133,8 @@ fn record_query_attempt(
     if attempts.len() >= QUERY_ATTEMPT_CAPACITY {
         attempts.pop_front();
     }
-    attempts.push_back(DnsQueryAttempt {
-        domain: domain.to_owned(),
-        role,
-        server_tag: server_tag.to_owned(),
-        transport: server.backend.transport_name(),
-        server_endpoints: server.backend.endpoint_labels(),
-        outbound: server.detour.as_deref().unwrap_or("direct").to_owned(),
-        success: failure_reason.is_none(),
-        failure_reason,
-    });
+    attempts.push_back(record.clone());
+    record
 }
 
 fn compile_standalone_dispatch(

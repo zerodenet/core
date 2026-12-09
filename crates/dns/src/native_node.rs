@@ -16,7 +16,7 @@ pub(crate) async fn during_detour<T>(work: impl core::future::Future<Output = T>
 }
 pub(super) struct NodeQueries {
     pub(super) source: Arc<native::NativeDnsSource>,
-    pub(super) coordinator: QueryCoordinator<Vec<IpAddress>>,
+    pub(super) coordinator: QueryCoordinator<crate::lookup_trace::ResolvedRecordSet>,
     pub(super) wire: QueryCoordinator<crate::DnsWireResponse>,
 }
 impl DnsSystem {

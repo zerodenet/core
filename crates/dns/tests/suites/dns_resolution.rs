@@ -12,6 +12,8 @@ mod ech;
 mod ech_disabled;
 #[path = "../localhost.rs"]
 mod localhost;
+#[path = "../lookup_trace.rs"]
+mod lookup_trace;
 #[path = "../resolution.rs"]
 mod resolution;
 

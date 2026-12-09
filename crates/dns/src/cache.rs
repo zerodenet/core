@@ -22,8 +22,16 @@ struct CacheKey {
     query_type: u16,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct CacheOrigin {
+    pub(crate) server_tag: Option<String>,
+    pub(crate) outbound: Option<String>,
+    pub(crate) fallback_used: bool,
+}
+
 struct CacheEntry {
     addresses: Vec<IpAddress>,
+    origin: CacheOrigin,
     raw_query: Option<crate::DnsWireResponse>,
     raw_response: Option<crate::DnsWireResponse>,
     stored_at: Instant,
@@ -33,6 +41,7 @@ struct CacheEntry {
 
 pub(crate) struct DnsWireCacheValue {
     pub(crate) addresses: Vec<IpAddress>,
+    pub(crate) origin: CacheOrigin,
     pub(crate) query: crate::DnsWireResponse,
     pub(crate) response: crate::DnsWireResponse,
     pub(crate) ttl_seconds: u32,
@@ -78,12 +87,24 @@ impl DnsCache {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn get(
         &self,
         scope: QueryScope,
         domain: &str,
         query_type: u16,
     ) -> Option<Vec<IpAddress>> {
+        self.get_with_origin(scope, domain, query_type)
+            .await
+            .map(|(addresses, _)| addresses)
+    }
+
+    pub(crate) async fn get_with_origin(
+        &self,
+        scope: QueryScope,
+        domain: &str,
+        query_type: u16,
+    ) -> Option<(Vec<IpAddress>, CacheOrigin)> {
         let domain = normalize_domain(domain).ok()?;
         let key = CacheKey {
             native_node: self.native_node,
@@ -111,7 +132,7 @@ impl DnsCache {
         let clock = state.clock;
         let entry = state.entries.get_mut(&key)?;
         entry.last_used = clock;
-        Some(entry.addresses.clone())
+        Some((entry.addresses.clone(), entry.origin.clone()))
     }
 
     pub(crate) async fn get_response_with_memory(
@@ -285,12 +306,33 @@ impl DnsCache {
             .collect()
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn put(
         &self,
         scope: QueryScope,
         domain: &str,
         query_type: u16,
         addresses: Vec<IpAddress>,
+        ttl_seconds: u32,
+    ) {
+        self.put_with_origin(
+            scope,
+            domain,
+            query_type,
+            addresses,
+            CacheOrigin::default(),
+            ttl_seconds,
+        )
+        .await;
+    }
+
+    pub(crate) async fn put_with_origin(
+        &self,
+        scope: QueryScope,
+        domain: &str,
+        query_type: u16,
+        addresses: Vec<IpAddress>,
+        origin: CacheOrigin,
         ttl_seconds: u32,
     ) {
         let Ok(domain) = normalize_domain(domain) else {
@@ -312,6 +354,7 @@ impl DnsCache {
                 query_type,
             },
             addresses,
+            origin,
             None,
             None,
             effective_ttl,
@@ -345,6 +388,7 @@ impl DnsCache {
                 query_type,
             },
             value.addresses,
+            value.origin,
             Some(value.query),
             Some(value.response),
             effective_ttl,
@@ -356,6 +400,7 @@ impl DnsCache {
         &self,
         key: CacheKey,
         addresses: Vec<IpAddress>,
+        origin: CacheOrigin,
         raw_query: Option<crate::DnsWireResponse>,
         raw_response: Option<crate::DnsWireResponse>,
         effective_ttl: Duration,
@@ -391,6 +436,7 @@ impl DnsCache {
             key,
             CacheEntry {
                 addresses,
+                origin,
                 raw_query,
                 raw_response,
                 stored_at: now,
