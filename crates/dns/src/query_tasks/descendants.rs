@@ -112,6 +112,23 @@ impl OwnedDnsQueryTasks {
         }
         self.close_descendants_inner(caller, end).await
     }
+    /// True only when this query owner has no recorded worker/identity failure
+    /// and `caller` still has at least one live registered descendant task
+    /// (such as a non-cancellable blocking OS lookup) owned by this Scope.
+    pub(crate) fn has_only_pending_descendants(&self, caller: &TaskJoinWitness) -> bool {
+        self.reap();
+        let state = self.0.state.lock().expect("DNS query tasks poisoned");
+        if state.first_failure.is_some() || state.identity_fault {
+            return false;
+        }
+        state.records.iter().any(|record| {
+            record
+                .ancestors
+                .iter()
+                .any(|parent| parent.same_registration(caller))
+        })
+    }
+
     pub(crate) async fn close_bootstrap_descendants(
         &self,
         caller: &TaskJoinWitness,
@@ -165,11 +182,21 @@ impl OwnedDnsQueryTasks {
                 };
                 if let Some(registration) = tokio::time::timeout_at(end, registration)
                     .await
-                    .map_err(|source| io::Error::new(io::ErrorKind::TimedOut, source))?
+                    .map_err(|source| {
+                        crate::retirement_observation::deadline(
+                            source,
+                            "DNS descendant original registration remains pending",
+                        )
+                    })?
                 {
                     let joined = tokio::time::timeout_at(end, registration.witness.wait())
                         .await
-                        .map_err(|source| io::Error::new(io::ErrorKind::TimedOut, source))?;
+                        .map_err(|source| {
+                            crate::retirement_observation::deadline(
+                                source,
+                                "DNS descendant original task join remains pending",
+                            )
+                        })?;
                     if !registration.witness.matches_joined(&joined) {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,

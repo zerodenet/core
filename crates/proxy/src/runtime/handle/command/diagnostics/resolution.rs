@@ -41,7 +41,24 @@ pub(super) async fn settled<T>(
         Err(source) => Err(source),
     };
     if let Err(source) = cleanup {
+        let pending_only = zero_dns::DnsResolutionUnsettled::is_pending_only_error(&source);
         let source = Arc::new(source);
+        if pending_only {
+            if zero_runtime::ApplyObservation::retain_pending_cleanup(
+                zero_runtime::CommandCleanupKind::Resolution,
+                source.clone(),
+            )
+            .is_ok()
+            {
+                tracing::warn!(
+                    kind = "cleanup_pending",
+                    error = %source,
+                    "DNS diagnostic resolution cleanup remains pending past observation window; continuing bounded settlement without escalating to Host fault"
+                );
+                return work;
+            }
+            return Err(io::Error::new(source.kind(), source));
+        }
         // Actual Query faults also remain in their canonical QueryFaults/Slot owner.
         // The same request record separately receives the exact cleanup source;
         // missing CURRENT never fabricates a receiver or a successful close receipt.
