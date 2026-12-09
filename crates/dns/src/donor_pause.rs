@@ -23,6 +23,15 @@ impl DnsDonorPause {
     pub(crate) fn has_fake_ip_journal(&self) -> bool {
         self._fake_ip.is_some()
     }
+    pub(crate) fn paused_provider_instances(&self) -> Vec<ComponentInstanceId> {
+        let mut instances = BTreeSet::new();
+        for provider in &self._providers {
+            if let Some((instance, _)) = provider.host_scope() {
+                instances.insert(instance);
+            }
+        }
+        instances.into_iter().collect()
+    }
     pub(crate) fn matches_replacement(&self, replaced: &[ComponentInstanceId]) -> bool {
         self.replaced
             == replaced
@@ -132,6 +141,16 @@ impl DnsSystem {
         }
         providers
     }
+    /// Currently installed native DNS query provider component instances.
+    pub fn native_provider_instances(&self) -> Vec<ComponentInstanceId> {
+        let mut instances = BTreeSet::new();
+        for provider in self.donor_providers() {
+            if let Some((instance, _)) = provider.host_scope() {
+                instances.insert(instance);
+            }
+        }
+        instances.into_iter().collect()
+    }
     /// Actual installed query owners and retained LoanOwner ancestor instances.
     /// Cold configured tags are not evidence and this grants no IO authority.
     pub fn native_donor_instances(&self) -> io::Result<Vec<ComponentInstanceId>> {
@@ -177,6 +196,14 @@ impl DnsSystem {
         replaced: &[ComponentInstanceId],
         cancel_queries: bool,
     ) -> io::Result<DnsDonorPause> {
+        self.pause_donor_replacement_with_providers(replaced, &[], cancel_queries)
+    }
+    pub(crate) fn pause_donor_replacement_with_providers(
+        &self,
+        replaced: &[ComponentInstanceId],
+        extra_providers: &[ComponentInstanceId],
+        cancel_queries: bool,
+    ) -> io::Result<DnsDonorPause> {
         let mut guard = DnsDonorPause {
             _queries: Vec::new(),
             _providers: Vec::new(),
@@ -192,11 +219,17 @@ impl DnsSystem {
                 .into_iter()
                 .collect(),
         };
-        if replaced.is_empty()
+        let has_extra = !extra_providers.is_empty()
+            && self
+                .native_provider_instances()
+                .iter()
+                .any(|actual| extra_providers.contains(actual));
+        if (replaced.is_empty()
             || !self
                 .native_donor_instances()?
                 .iter()
-                .any(|actual| replaced.contains(actual))
+                .any(|actual| replaced.contains(actual)))
+            && !has_extra
         {
             return Ok(guard);
         }
@@ -224,12 +257,11 @@ impl DnsSystem {
         }
         for provider in self.donor_providers() {
             let tasks = provider.tasks();
-            if provider
-                .host_scope()
-                .is_some_and(|(instance, _)| replaced.contains(&instance))
-                || selected_tasks
-                    .iter()
-                    .any(|actual| actual.same_owner(&tasks))
+            if provider.host_scope().is_some_and(|(instance, _)| {
+                replaced.contains(&instance) || extra_providers.contains(&instance)
+            }) || selected_tasks
+                .iter()
+                .any(|actual| actual.same_owner(&tasks))
             {
                 if !selected_tasks
                     .iter()

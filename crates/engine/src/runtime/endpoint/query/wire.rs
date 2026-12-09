@@ -83,6 +83,21 @@ impl Serialize for Observed<'_> {
                 };
             }
         }
+        if row.intent.enabled()
+            && state != EndpointRuntimeState::Failed
+            && row
+                .fact
+                .and_then(|fact| fact.recovery.as_ref())
+                .is_some_and(|recovery| {
+                    matches!(
+                        recovery.phase,
+                        zero_api::EndpointRecoveryPhase::Preparing
+                            | zero_api::EndpointRecoveryPhase::Retrying
+                    )
+                })
+        {
+            health = EndpointHealthState::Degraded;
+        }
         let mut out = s.serialize_map(None)?;
         out.serialize_entry("endpoint_id", &binding.endpoint_id)?;
         out.serialize_entry("tag", &binding.tag)?;

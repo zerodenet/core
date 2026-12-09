@@ -18,6 +18,7 @@ impl WireguardAdapter {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .iter()
+            .filter(|(_, candidate)| candidate.owns_candidate_originals())
             .map(|(tag, candidate)| (tag.clone(), candidate.root.clone()))
             .collect::<Vec<_>>();
         let mut standalone_tasks = Vec::with_capacity(roots.len());
@@ -113,6 +114,7 @@ impl WireguardAdapter {
             match setup {
                 Ok((graph, prepared, meters, dial)) => {
                     let cancel = cancel.clone();
+                    let installed_generation = invocation.installed_generation();
                     linked_tasks.push(async move {
                         let outcome = invocation
                             .resolve(
@@ -123,16 +125,20 @@ impl WireguardAdapter {
                                     binding: UpstreamBinding {
                                         prefix: Vec::new(),
                                         dial,
-                                        network_generation: NetworkGeneration(
-                                            upstream.egress_generation(),
+                                        network_generation: installed_generation.unwrap_or_else(
+                                            || NetworkGeneration(upstream.egress_generation()),
                                         ),
                                     },
                                 },
                             )
                             .await
                             .and_then(|()| {
-                                graph.apply_traffic(meters)?;
-                                Ok(prepared)
+                                if installed_generation.is_none() {
+                                    graph.apply_traffic(meters)?;
+                                    Ok(prepared)
+                                } else {
+                                    Ok(None)
+                                }
                             });
                         (tag, invocation, outcome)
                     });

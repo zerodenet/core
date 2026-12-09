@@ -233,6 +233,46 @@ impl ComponentPlan {
     pub fn configured(&self, tag: &str) -> Option<Arc<ComponentSlot>> {
         self.outbounds.get(tag).cloned()
     }
+    /// Collect the exact active component instances belonging to a set of
+    /// configured outbound tags, including their lifecycle groups and direct
+    /// deferred-device resource owners, without pulling in shared DNS owners.
+    pub fn deferred_cluster_instances(
+        &self,
+        tags: &std::collections::BTreeSet<String>,
+    ) -> Vec<zero_core::component::ComponentInstanceId> {
+        let mut instances = std::collections::BTreeSet::new();
+        let mut pending = Vec::new();
+        for tag in tags {
+            if let Some(slot) = self.outbounds.get(tag) {
+                if instances.insert(slot.instance_id()) {
+                    pending.push(slot.clone());
+                }
+            }
+        }
+        while let Some(slot) = pending.pop() {
+            if let Some(group) = slot.lifecycle_group() {
+                for &member in group {
+                    if instances.insert(member) {
+                        if let Some(member_slot) = self.component(member.component) {
+                            if member_slot.instance_id() == member {
+                                pending.push(member_slot);
+                            }
+                        }
+                    }
+                }
+            }
+            for &dep in slot.dependency_instances() {
+                if self.deferred_devices.contains(&dep.component) && instances.insert(dep) {
+                    if let Some(dep_slot) = self.component(dep.component) {
+                        if dep_slot.instance_id() == dep {
+                            pending.push(dep_slot);
+                        }
+                    }
+                }
+            }
+        }
+        instances.into_iter().collect()
+    }
     pub fn direct(&self, tag: Option<&str>) -> Result<Arc<ComponentSlot>, ChannelError> {
         match tag {
             None => Ok(self.builtin.clone()),

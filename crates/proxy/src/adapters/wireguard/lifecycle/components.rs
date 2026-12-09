@@ -15,6 +15,119 @@ use std::collections::BTreeSet;
 use zero_core::component::{ComponentId, NetworkGeneration};
 
 impl WireguardAdapter {
+    pub(crate) fn active_network_generation(&self, outbound: &OutboundConfig) -> Option<u64> {
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        match &outbound.protocol {
+            OutboundProtocolConfig::Wireguard {
+                inbound_tag: Some(inbound_tag),
+                ..
+            } => active.linked_endpoints.get(inbound_tag).map(|link| {
+                link.state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .generation
+            }),
+            OutboundProtocolConfig::Wireguard {
+                inbound_tag: None, ..
+            } => active
+                .profiles
+                .get(&outbound.tag)
+                .and_then(|profile| profile.graph.as_ref())
+                .and_then(super::WeakStandaloneGraph::upgrade)
+                .map(|root| root.binding.network_generation.0),
+            _ => None,
+        }
+    }
+
+    /// Partition enabled WireGuard outbounds into independent connected clusters
+    /// under `outer_udp_proxy` links, returning only clusters that have not yet
+    /// reconciled to `target_generation`.
+    pub(crate) fn network_reconcile_clusters(
+        &self,
+        config: &zero_config::RuntimeConfig,
+        target_generation: u64,
+    ) -> Vec<Vec<String>> {
+        let admission = zero_engine::EndpointAdmission::from_config(config);
+        let wg_outbounds: Vec<&OutboundConfig> = config
+            .outbounds
+            .iter()
+            .filter(|outbound| {
+                matches!(outbound.protocol, OutboundProtocolConfig::Wireguard { .. })
+                    && admission.device_enabled(&outbound.tag)
+            })
+            .collect();
+        if wg_outbounds.is_empty() {
+            return Vec::new();
+        }
+        let tags: BTreeSet<&str> = wg_outbounds.iter().map(|o| o.tag()).collect();
+        let mut neighbors: HashMap<&str, BTreeSet<&str>> =
+            tags.iter().map(|&tag| (tag, BTreeSet::new())).collect();
+        for outbound in &wg_outbounds {
+            if let OutboundProtocolConfig::Wireguard {
+                outer_udp_proxy: Some(outer),
+                ..
+            } = &outbound.protocol
+            {
+                let mut linked = Vec::new();
+                if tags.contains(outer.as_str()) {
+                    linked.push(outer.as_str());
+                } else if let Some(group) = config
+                    .outbound_groups
+                    .iter()
+                    .find(|group| group.tag == *outer)
+                    .filter(|group| {
+                        matches!(group.group, zero_config::OutboundGroupKind::Relay { .. })
+                    })
+                {
+                    for member in group.group.members() {
+                        if tags.contains(member.as_str()) {
+                            linked.push(member.as_str());
+                        }
+                    }
+                }
+                for dep in linked {
+                    if dep != outbound.tag() {
+                        neighbors.entry(outbound.tag()).or_default().insert(dep);
+                        neighbors.entry(dep).or_default().insert(outbound.tag());
+                    }
+                }
+            }
+        }
+        let by_tag: HashMap<&str, &OutboundConfig> =
+            wg_outbounds.iter().map(|o| (o.tag(), *o)).collect();
+        let mut visited: BTreeSet<&str> = BTreeSet::new();
+        let mut clusters = Vec::new();
+        for outbound in &wg_outbounds {
+            let start = outbound.tag();
+            if !visited.insert(start) {
+                continue;
+            }
+            let mut stack = vec![start];
+            let mut cluster = Vec::new();
+            while let Some(node) = stack.pop() {
+                cluster.push(node.to_owned());
+                if let Some(adj) = neighbors.get(node) {
+                    for &next in adj {
+                        if visited.insert(next) {
+                            stack.push(next);
+                        }
+                    }
+                }
+            }
+            cluster.sort();
+            let needs_reconcile = cluster.iter().any(|tag| {
+                by_tag
+                    .get(tag.as_str())
+                    .and_then(|o| self.active_network_generation(o))
+                    != Some(target_generation)
+            });
+            if needs_reconcile {
+                clusters.push(cluster);
+            }
+        }
+        clusters
+    }
+
     pub(crate) async fn close_discarded_devices(&self) -> Result<(), EngineError> {
         self.pool.close_discarded().await
     }
@@ -48,16 +161,22 @@ impl WireguardAdapter {
         generation: Option<u64>,
         network: Option<Arc<crate::component::background::BackgroundNetwork>>,
     ) -> Result<BTreeSet<ComponentId>, EngineError> {
-        self.prepare_component_resources_with_materials(
+        self.prepare_component_resources_for_tags(
             config,
             resources,
             registry,
             generation,
             network,
             Default::default(),
+            None,
         )
     }
-    pub(crate) fn prepare_component_resources_with_materials(
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "original generation, caller, native, material and cluster inputs remain explicit"
+    )]
+    pub(crate) fn prepare_component_resources_for_tags(
         &self,
         config: &Arc<zero_config::RuntimeConfig>,
         resources: &mut crate::component::ResourcePreparation<'_>,
@@ -65,6 +184,7 @@ impl WireguardAdapter {
         generation: Option<u64>,
         network: Option<Arc<crate::component::background::BackgroundNetwork>>,
         inherited: super::recipe::outer::OuterMaterials,
+        target_tags: Option<&BTreeSet<String>>,
     ) -> Result<BTreeSet<ComponentId>, EngineError> {
         let admission = zero_engine::EndpointAdmission::from_config(config);
         let outbounds = config
@@ -168,8 +288,16 @@ impl WireguardAdapter {
         let mut deferred = BTreeSet::new();
         let mut entries = HashMap::new();
         let mut invocations = Vec::new();
+        let mut prepared_generations = HashMap::new();
         let mut declared_peers = 0usize;
         for outbound in ordered {
+            let effective_generation = match target_tags {
+                Some(targets) if !targets.contains(outbound.tag()) => self
+                    .active_network_generation(outbound)
+                    .unwrap_or(generation),
+                _ => generation,
+            };
+            prepared_generations.insert(outbound.tag.clone(), effective_generation);
             if matches!(
                 outbound.protocol,
                 OutboundProtocolConfig::Wireguard {
@@ -180,7 +308,7 @@ impl WireguardAdapter {
                 let (roots, ids) = self.prepare_standalone_resources(
                     config,
                     resources,
-                    NetworkGeneration(generation),
+                    NetworkGeneration(effective_generation),
                     network.as_ref().ok_or_else(|| {
                         invalid("plain WireGuard requires its actual host network")
                     })?,
@@ -206,7 +334,7 @@ impl WireguardAdapter {
                     config,
                     resources,
                     registry,
-                    generation,
+                    effective_generation,
                     &network,
                     &options,
                     &mut outer_materials,
@@ -297,6 +425,9 @@ impl WireguardAdapter {
                 .map_err(std::io::Error::other)?
                 .entry(tag)
                 .or_insert(invocation);
+        }
+        for (tag, outbound_generation) in prepared_generations {
+            candidate.record_generation(tag, outbound_generation);
         }
         Ok(deferred)
     }

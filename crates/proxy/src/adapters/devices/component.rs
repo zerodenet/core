@@ -117,17 +117,46 @@ impl Devices {
         let _ = config;
         Ok(())
     }
+    pub(crate) fn network_reconcile_clusters(
+        &self,
+        config: &RuntimeConfig,
+        target_generation: u64,
+    ) -> Vec<Vec<String>> {
+        #[cfg(feature = "wireguard")]
+        if let Some(owner) = &self.wireguard {
+            return owner.network_reconcile_clusters(config, target_generation);
+        }
+        let _ = (config, target_generation);
+        Vec::new()
+    }
+    pub(crate) fn active_network_generation(
+        &self,
+        config: &RuntimeConfig,
+        outbound_tag: &str,
+    ) -> Option<u64> {
+        #[cfg(feature = "wireguard")]
+        if let Some(owner) = &self.wireguard {
+            return config
+                .outbounds
+                .iter()
+                .find(|outbound| outbound.tag == outbound_tag)
+                .and_then(|outbound| owner.active_network_generation(outbound));
+        }
+        let _ = (config, outbound_tag);
+        None
+    }
     pub(crate) fn prepare_component_resources(
         &self,
         config: &Arc<RuntimeConfig>,
         resources: &mut crate::component::ResourcePreparation<'_>,
         _registry: &crate::protocol_registry::ProtocolRegistry,
     ) -> Result<BTreeSet<ComponentId>, ChannelError> {
-        self.prepare_component_resources_with_materials(
+        self.prepare_component_resources_for_tags(
             config,
             resources,
             _registry,
             DeviceColdMaterials::default(),
+            None,
         )
     }
     pub(crate) fn prepare_component_resources_with_materials(
@@ -136,6 +165,16 @@ impl Devices {
         resources: &mut crate::component::ResourcePreparation<'_>,
         _registry: &crate::protocol_registry::ProtocolRegistry,
         _material: DeviceColdMaterials,
+    ) -> Result<BTreeSet<ComponentId>, ChannelError> {
+        self.prepare_component_resources_for_tags(config, resources, _registry, _material, None)
+    }
+    pub(crate) fn prepare_component_resources_for_tags(
+        &self,
+        config: &Arc<RuntimeConfig>,
+        resources: &mut crate::component::ResourcePreparation<'_>,
+        _registry: &crate::protocol_registry::ProtocolRegistry,
+        _material: DeviceColdMaterials,
+        target_tags: Option<&BTreeSet<String>>,
     ) -> Result<BTreeSet<ComponentId>, ChannelError> {
         let mut deferred = BTreeSet::new();
         if let Some(direct) = &self.direct {
@@ -155,13 +194,14 @@ impl Devices {
             let generation = network.as_ref().map(|network| network.egress.generation());
             deferred.extend(
                 owner
-                    .prepare_component_resources_with_materials(
+                    .prepare_component_resources_for_tags(
                         config,
                         resources,
                         _registry,
                         generation,
                         network,
                         _material.wireguard,
+                        target_tags,
                     )
                     .map_err(|source| {
                         ChannelError::new(Stage::Prepare, Reason::InvalidConfig, Impact::Component)
@@ -169,6 +209,8 @@ impl Devices {
                     })?,
             );
         }
+        #[cfg(not(feature = "wireguard"))]
+        let _ = target_tags;
         Ok(deferred)
     }
     pub(crate) async fn resolve_component_resources(

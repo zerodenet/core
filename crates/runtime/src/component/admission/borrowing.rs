@@ -36,6 +36,37 @@ impl HostAdmission {
         let view = self.0.read().expect("host admission poisoned");
         (view.loan_revision, view.loans.clone())
     }
+    pub(in crate::component) fn loan_consumers_of(
+        &self,
+        donors: &[ComponentInstanceId],
+    ) -> BTreeSet<ComponentInstanceId> {
+        let view = self.0.read().expect("host admission poisoned");
+        view.loans
+            .iter()
+            .filter(|(_, donor)| donors.contains(donor))
+            .map(|(consumer, _)| *consumer)
+            .collect()
+    }
+    /// Release loan edges only after the consumer has genuinely paused admission
+    /// and confirmed retirement of every task/pool borrowing from `donors`.
+    pub(in crate::component) fn release_confirmed_loans(
+        &self,
+        consumers: &[ComponentInstanceId],
+        donors: &[ComponentInstanceId],
+    ) -> usize {
+        if consumers.is_empty() || donors.is_empty() {
+            return 0;
+        }
+        let mut view = self.0.write().expect("host admission poisoned");
+        let before = view.loans.len();
+        view.loans
+            .retain(|(consumer, donor)| !(consumers.contains(consumer) && donors.contains(donor)));
+        let removed = before.saturating_sub(view.loans.len());
+        if removed > 0 {
+            view.loan_revision = view.loan_revision.saturating_add(1);
+        }
+        removed
+    }
     pub(in crate::component) fn finish_shutdown(&self) {
         let mut view = self.0.write().expect("host admission poisoned");
         if !view.loans.is_empty() {

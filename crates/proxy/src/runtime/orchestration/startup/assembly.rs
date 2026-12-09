@@ -38,7 +38,7 @@ impl OrchestrationState {
             #[cfg(feature = "raw-ip-runtime")]
             device_retry_at: None,
             #[cfg(feature = "raw-ip-runtime")]
-            device_retry_delay: std::time::Duration::from_secs(1),
+            device_retry_delay: std::time::Duration::from_millis(500),
             #[cfg(feature = "raw-ip-runtime")]
             outbound_devices: proxy.protocols.clone(),
             #[cfg(feature = "raw-ip-runtime")]
