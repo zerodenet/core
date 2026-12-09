@@ -409,3 +409,44 @@ async fn discard_device_candidate_clears_released_replacement_with_reported_faul
     catalog.commit(&fresh, || Ok(())).unwrap();
     catalog.shutdown(deadline()).await.unwrap();
 }
+
+#[tokio::test]
+async fn independent_retirement_groups_close_concurrently_without_starving_siblings() {
+    let catalog = Arc::new(ComponentCatalog::default());
+    let (blocked, gate) = native::task_slot(&catalog, false).await;
+    let (sibling, sibling_gate) = native::task_slot(&catalog, false).await;
+    // Order the blocked slot FIRST so a serial loop would burn the entire
+    // deadline on `blocked` and starve `sibling` with remaining_ms=0.
+    let old = plan(vec![blocked.clone(), sibling.clone()]);
+    TestContext::new(old.order.iter().map(AsRef::as_ref))
+        .drive(old.start(deadline()))
+        .await
+        .unwrap();
+    // Release sibling immediately so it closes cleanly as soon as its shutdown starts.
+    drop(sibling_gate.peer.lock().unwrap().take());
+
+    let target = catalog.prepare(config()).unwrap();
+    let batch = Replacement::new(target, None, [old.clone()]).unwrap();
+    let short_deadline = Instant::now() + Duration::from_millis(120);
+    let Err(err) = batch.confirm(short_deadline).await else {
+        panic!("blocked slot must keep replacement confirm pending until deadline");
+    };
+    assert_eq!(err.reason, Reason::Timeout);
+    assert!(
+        old.confirmed(&BTreeSet::from([sibling.instance_id()])),
+        "independent healthy sibling must close concurrently without being starved by blocked slot"
+    );
+    assert!(
+        !old.confirmed(&BTreeSet::from([blocked.instance_id()])),
+        "blocked slot remains unconfirmed until released"
+    );
+
+    drop(gate.peer.lock().unwrap().take());
+    let receipt = batch.confirm(deadline()).await.unwrap();
+    assert!(old.confirmed(&BTreeSet::from([
+        blocked.instance_id(),
+        sibling.instance_id(),
+    ])));
+    drop(receipt);
+    catalog.shutdown(deadline()).await.unwrap();
+}

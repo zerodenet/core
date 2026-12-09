@@ -1,9 +1,12 @@
 //! Groups retain exact member instances and every external dependency edge.
+//! Waves place independent top-level consumers together so unrelated
+//! components retire concurrently without starving each other's shutdown budget.
 use super::*;
-pub(in crate::component::catalog) fn close_order(
+
+pub(in crate::component::catalog) fn close_waves(
     nodes: &BTreeMap<ComponentInstanceId, Arc<ComponentSlot>>,
     loans: &crate::component::admission::borrowing::LoanEdges,
-) -> Result<Vec<Vec<ComponentInstanceId>>, ChannelError> {
+) -> Result<Vec<Vec<Vec<ComponentInstanceId>>>, ChannelError> {
     let mut membership = BTreeMap::new();
     let mut groups = BTreeMap::<ComponentInstanceId, Vec<ComponentInstanceId>>::new();
     for (&identity, slot) in nodes {
@@ -27,10 +30,14 @@ pub(in crate::component::catalog) fn close_order(
         }
         membership.insert(identity, owner);
     }
-    let mut dependencies = BTreeMap::<_, BTreeSet<_>>::new();
+    // Track consumers that depend on each donor group so Kahn's algorithm
+    // emits consumer-first waves without reversing.
+    let mut dependents = BTreeMap::<ComponentInstanceId, BTreeSet<ComponentInstanceId>>::new();
+    for &owner in groups.keys() {
+        dependents.entry(owner).or_default();
+    }
     for (&identity, slot) in nodes {
-        let owner = membership[&identity];
-        let required = dependencies.entry(owner).or_default();
+        let consumer = membership[&identity];
         for dependency in slot.dependency_instances().iter().copied().chain(
             loans
                 .iter()
@@ -38,17 +45,17 @@ pub(in crate::component::catalog) fn close_order(
                 .map(|(_, to)| *to),
         ) {
             if let Some(&donor) = membership.get(&dependency) {
-                if donor != owner {
-                    required.insert(donor);
+                if donor != consumer {
+                    dependents.entry(donor).or_default().insert(consumer);
                 }
             }
         }
     }
-    let mut ordered = Vec::new();
-    while !dependencies.is_empty() {
-        let ready: Vec<_> = dependencies
+    let mut waves = Vec::new();
+    while !dependents.is_empty() {
+        let ready: Vec<_> = dependents
             .iter()
-            .filter_map(|(id, deps)| deps.is_empty().then_some(*id))
+            .filter_map(|(owner, consumers)| consumers.is_empty().then_some(*owner))
             .collect();
         if ready.is_empty() {
             return Err(invalid(
@@ -56,16 +63,17 @@ pub(in crate::component::catalog) fn close_order(
                 "retiring lifecycle groups contain an external dependency cycle",
             ));
         }
-        for id in &ready {
-            dependencies.remove(id);
-            ordered.push(groups.remove(id).unwrap());
+        let mut wave = Vec::with_capacity(ready.len());
+        for owner in &ready {
+            dependents.remove(owner);
+            wave.push(groups.remove(owner).unwrap());
         }
-        for dependencies in dependencies.values_mut() {
-            for id in &ready {
-                dependencies.remove(id);
+        for consumers in dependents.values_mut() {
+            for owner in &ready {
+                consumers.remove(owner);
             }
         }
+        waves.push(wave);
     }
-    ordered.reverse();
-    Ok(ordered)
+    Ok(waves)
 }

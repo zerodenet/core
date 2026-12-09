@@ -256,6 +256,7 @@ impl EndpointStackOwner {
         self.revoke();
         let phase = std::sync::atomic::AtomicU8::new(0);
         let started = tokio::time::Instant::now();
+        let remaining_at_start_ms = deadline.saturating_duration_since(started).as_millis() as u64;
         let joining = async {
             // A late registration admitted before revoke remains part of the
             // original attempt. Never acknowledge an empty owner ahead of it.
@@ -327,6 +328,7 @@ impl EndpointStackOwner {
                 tracing::warn!(
                     stage,
                     outcome = "deadline",
+                    remaining_at_start_ms,
                     elapsed_ms = started.elapsed().as_millis() as u64,
                     total_records = workers.as_ref().map(|d| d.total_records),
                     pending_registration = workers.as_ref().map(|d| d.pending_registration),
@@ -339,6 +341,7 @@ impl EndpointStackOwner {
                     std::io::ErrorKind::TimedOut,
                     StackStopTimeout {
                         stage,
+                        remaining_at_start_ms,
                         workers: worker_summary,
                         source,
                     },
@@ -349,6 +352,7 @@ impl EndpointStackOwner {
 #[derive(Debug)]
 struct StackStopTimeout {
     stage: &'static str,
+    remaining_at_start_ms: u64,
     workers: Option<String>,
     source: tokio::time::error::Elapsed,
 }
@@ -357,13 +361,13 @@ impl std::fmt::Display for StackStopTimeout {
         match &self.workers {
             Some(workers) => write!(
                 f,
-                "original stack cleanup deadline at {} ({}): {}",
-                self.stage, workers, self.source
+                "original stack cleanup deadline at {} (remaining_at_start_ms={}, {}): {}",
+                self.stage, self.remaining_at_start_ms, workers, self.source
             ),
             None => write!(
                 f,
-                "original stack cleanup deadline at {}: {}",
-                self.stage, self.source
+                "original stack cleanup deadline at {} (remaining_at_start_ms={}): {}",
+                self.stage, self.remaining_at_start_ms, self.source
             ),
         }
     }
