@@ -6,7 +6,7 @@ use crate::runtime_query::{
 };
 use std::{cmp::Ordering as Compare, collections::BinaryHeap, sync::MutexGuard};
 use zero_runtime::configuration::ControlBudgetPermit;
-pub(crate) struct SessionQueryGuard<'a>(MutexGuard<'a, SessionRegistryState>);
+pub(crate) struct SessionQueryGuard<'a>(pub(super) MutexGuard<'a, SessionRegistryState>);
 pub(crate) struct ActiveQueryRows<'a>(Vec<Frozen<'a>>);
 struct Frozen<'a> {
     original: &'a ActiveSessionEntry,

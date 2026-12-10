@@ -259,12 +259,25 @@ pub enum ResourceDeclaration {
         /// listener per declaration; Unknown originals never grant replacement.
         max_bind_attempts: NonZeroUsize,
     },
+    /// Linux `TPROXY` transparent TCP listener (`IP_TRANSPARENT` / `IPV6_TRANSPARENT`).
+    TransparentTcpListener {
+        destination: Destination,
+        accepted: Option<AcceptedTcpLimits>,
+        max_bind_attempts: NonZeroUsize,
+    },
     DatagramListener {
         accepted: Option<DatagramPeerLimits>,
         destination: Destination,
         max_bind_attempts: NonZeroUsize,
         /// Waiting plus in-flight sends over the same original listener. No
         /// payload storage or worker task is implicitly allocated by this bound.
+        max_pending_sends: NonZeroUsize,
+    },
+    /// Linux `TPROXY` transparent UDP listener (`IP_TRANSPARENT` + `IP_RECVORIGDSTADDR`).
+    TransparentDatagramListener {
+        accepted: Option<DatagramPeerLimits>,
+        destination: Destination,
+        max_bind_attempts: NonZeroUsize,
         max_pending_sends: NonZeroUsize,
     },
     /// Pure same-Host software Packet workspaces. No UDP/provider/native right.

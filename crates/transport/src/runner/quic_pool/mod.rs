@@ -18,7 +18,7 @@ mod setup;
 pub use protocol::{default_metadata_limits, QuicPoolLimits, QuicPoolProtocol};
 pub use role::{
     NoQuicPoolDatagram, QuicPoolDatagramProtocol, QuicPoolRoleFactory, QuicPoolRoleOptions,
-    QuicPoolRoleProtocol, QuicPooledStream,
+    QuicPoolRoleProtocol, QuicPooledIo, QuicPooledStream,
 };
 
 use entry::{error, Entry, EntryState, Key, OriginalChannel};
@@ -48,7 +48,7 @@ use zero_platform_tokio::{
 
 use crate::quic::owned::{
     packet::{PacketSegment, PacketSocket},
-    DriverDelivery, OwnedConnection, OwnedEndpointLimits, OwnedEndpointOwner,
+    DriverDelivery, OwnedConnection, OwnedEndpointLimits, OwnedEndpointOwner, OwnedZeroRttAccepted,
 };
 
 pub struct QuicPool<P: QuicPoolProtocol> {

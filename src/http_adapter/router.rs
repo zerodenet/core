@@ -87,6 +87,20 @@ async fn route_inner(
             ("POST", "/commands") => {
                 command_permission(handlers::commands(handle, &request.body, auth_ctx).await)
             }
+            ("POST", path)
+                if path
+                    .strip_prefix("/principals/")
+                    .and_then(|rest| rest.strip_suffix("/revoke"))
+                    .is_some() =>
+            {
+                let encoded_key = path
+                    .strip_prefix("/principals/")
+                    .and_then(|rest| rest.strip_suffix("/revoke"))
+                    .expect("matched principal revoke path");
+                command_permission(
+                    handlers::revoke_principal(handle, encoded_key, &request.body, auth_ctx).await,
+                )
+            }
             ("GET", "/events/stream") => {
                 if let Some(denied) = require_permission(auth_ctx, Permission::Read) {
                     return denied;

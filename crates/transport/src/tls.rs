@@ -16,6 +16,7 @@ use zero_platform_tokio::TcpRelayStream;
 
 mod authority;
 mod certificates;
+pub mod client_auth;
 mod client_hello;
 mod inbound_stream;
 

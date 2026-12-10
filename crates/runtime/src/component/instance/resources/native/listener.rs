@@ -25,18 +25,26 @@ impl HostDatagramListenerOwner {
         declaration: &ResourceDeclaration,
         actual_attempts: NonZeroUsize,
     ) -> Result<Self, ChannelError> {
-        let ResourceDeclaration::DatagramListener {
-            destination,
-            max_bind_attempts,
-            max_pending_sends,
-            ..
-        } = declaration
-        else {
-            return Err(error(
-                component,
-                Reason::InvalidConfig,
-                "not a datagram listener declaration",
-            ));
+        let (destination, max_bind_attempts, max_pending_sends, transparent) = match declaration {
+            ResourceDeclaration::DatagramListener {
+                destination,
+                max_bind_attempts,
+                max_pending_sends,
+                ..
+            } => (destination, max_bind_attempts, max_pending_sends, false),
+            ResourceDeclaration::TransparentDatagramListener {
+                destination,
+                max_bind_attempts,
+                max_pending_sends,
+                ..
+            } => (destination, max_bind_attempts, max_pending_sends, true),
+            _ => {
+                return Err(error(
+                    component,
+                    Reason::InvalidConfig,
+                    "not a datagram listener declaration",
+                ));
+            }
         };
         if actual_attempts > *max_bind_attempts {
             return Err(error(
@@ -51,7 +59,12 @@ impl HostDatagramListenerOwner {
             originals: None,
             address,
             addresses: Arc::from([address]),
-            native: sockets::DatagramGrant::new(component, actual_attempts, *max_pending_sends)?,
+            native: sockets::DatagramGrant::new_with_transparent(
+                component,
+                actual_attempts,
+                *max_pending_sends,
+                transparent,
+            )?,
             revoked: false,
             first_fault: None,
         })
@@ -136,17 +149,24 @@ impl HostDatagramListenerOwner {
         attempts: NonZeroUsize,
         addresses: Arc<[SocketAddr]>,
     ) -> Result<Self, ChannelError> {
-        let ResourceDeclaration::DatagramListener {
-            destination,
-            max_bind_attempts,
-            ..
-        } = declaration
-        else {
-            return Err(error(
-                component,
-                Reason::InvalidConfig,
-                "not a datagram declaration",
-            ));
+        let (destination, max_bind_attempts) = match declaration {
+            ResourceDeclaration::DatagramListener {
+                destination,
+                max_bind_attempts,
+                ..
+            }
+            | ResourceDeclaration::TransparentDatagramListener {
+                destination,
+                max_bind_attempts,
+                ..
+            } => (destination, max_bind_attempts),
+            _ => {
+                return Err(error(
+                    component,
+                    Reason::InvalidConfig,
+                    "not a datagram declaration",
+                ));
+            }
         };
         if !matches!(destination.address, zero_core::Address::Domain(_))
             || addresses.is_empty()
@@ -160,7 +180,9 @@ impl HostDatagramListenerOwner {
             ));
         }
         let mut literal = declaration.clone();
-        if let ResourceDeclaration::DatagramListener { destination, .. } = &mut literal {
+        if let ResourceDeclaration::DatagramListener { destination, .. }
+        | ResourceDeclaration::TransparentDatagramListener { destination, .. } = &mut literal
+        {
             destination.address = match addresses[0].ip() {
                 std::net::IpAddr::V4(ip) => zero_core::Address::Ipv4(ip.octets()),
                 std::net::IpAddr::V6(ip) => zero_core::Address::Ipv6(ip.octets()),

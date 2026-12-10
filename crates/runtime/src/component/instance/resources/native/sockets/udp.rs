@@ -18,16 +18,18 @@ pub(in crate::component) struct DatagramGrant {
     remaining: usize,
     attempted: bool,
     max_pending_sends: NonZeroUsize,
+    transparent: bool,
     acquired: bool,
     confirmed: u64,
     reported: bool,
     acquisition_source: Option<Arc<io::Error>>,
 }
 impl DatagramGrant {
-    pub(in crate::component) fn new(
+    pub(in crate::component) fn new_with_transparent(
         component: ComponentId,
         attempts: NonZeroUsize,
         sends: NonZeroUsize,
+        transparent: bool,
     ) -> Result<Self, ChannelError> {
         if sends.get() > tokio::sync::Semaphore::MAX_PERMITS {
             return Err(error(
@@ -44,6 +46,7 @@ impl DatagramGrant {
             remaining: attempts.get(),
             attempted: false,
             max_pending_sends: sends,
+            transparent,
             acquired: false,
             confirmed: 0,
             reported: false,
@@ -102,7 +105,13 @@ impl DatagramGrant {
         })?;
         self.attempted = true;
         self.remaining -= 1;
-        match self.owner.bind_listener(address, self.max_pending_sends) {
+        let bound = if self.transparent {
+            self.owner
+                .bind_transparent_listener(address, self.max_pending_sends)
+        } else {
+            self.owner.bind_listener(address, self.max_pending_sends)
+        };
+        match bound {
             Ok((rx, tx, control)) => {
                 // Owner was installed before create. Install the sole control
                 // before either view escapes, with no callback or await.

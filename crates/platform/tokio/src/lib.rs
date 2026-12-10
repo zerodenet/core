@@ -1,6 +1,8 @@
 pub mod owned_process;
 #[cfg(any(unix, windows))]
 pub mod parent_input;
+#[cfg(target_os = "linux")]
+pub mod splice;
 #[cfg(feature = "native-packet-origin")]
 pub use zero_tun::packet_memory;
 pub mod contract;
@@ -67,7 +69,7 @@ pub use controlled_tcp::{ControlledTcpControl, ControlledTcpStream, TcpCloseSour
 pub use controlled_unix::{
     ControlledUnixListener, ControlledUnixListenerOwner, UnixListenerClosed,
 };
-mod dial;
+pub mod dial;
 mod network_service;
 pub use dial::validate_dial_policy;
 
@@ -150,6 +152,97 @@ impl TokioSocket {
         self
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn zero_copy_tcp_handle(&self) -> Option<crate::splice::SpliceTcpHandle> {
+        self.inner.zero_copy_tcp_handle()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn poll_splice_to_pipe(
+        &self,
+        cx: &mut Context<'_>,
+        pipe_wr: std::os::fd::RawFd,
+        len: usize,
+    ) -> Poll<io::Result<usize>> {
+        use std::os::fd::AsRawFd;
+        let stream = match self.inner.native() {
+            Ok(stream) => stream,
+            Err(error) => return Poll::Ready(Err(error)),
+        };
+        loop {
+            match stream.poll_read_ready(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(error)) => {
+                    if let Some(observer) = &self.observer {
+                        observer.error();
+                    }
+                    return Poll::Ready(Err(error));
+                }
+                Poll::Ready(Ok(())) => {}
+            }
+            match stream.try_io(tokio::io::Interest::READABLE, || {
+                crate::splice::splice_nonblocking(stream.as_raw_fd(), pipe_wr, len)
+            }) {
+                Ok(n) => {
+                    if let Some(observer) = &self.observer {
+                        observer.received(n);
+                    }
+                    return Poll::Ready(Ok(n));
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(error) => {
+                    if let Some(observer) = &self.observer {
+                        observer.error();
+                    }
+                    return Poll::Ready(Err(error));
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn poll_splice_from_pipe(
+        &self,
+        cx: &mut Context<'_>,
+        pipe_rd: std::os::fd::RawFd,
+        len: usize,
+    ) -> Poll<io::Result<usize>> {
+        use std::os::fd::AsRawFd;
+        let stream = match self.inner.native() {
+            Ok(stream) => stream,
+            Err(error) => return Poll::Ready(Err(error)),
+        };
+        loop {
+            match stream.poll_write_ready(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(error)) => {
+                    if let Some(observer) = &self.observer {
+                        observer.error();
+                    }
+                    return Poll::Ready(Err(error));
+                }
+                Poll::Ready(Ok(())) => {}
+            }
+            match stream.try_io(tokio::io::Interest::WRITABLE, || {
+                crate::splice::splice_nonblocking(pipe_rd, stream.as_raw_fd(), len)
+            }) {
+                Ok(n) => {
+                    if let Some(observer) = &self.observer {
+                        observer.sent(n);
+                    }
+                    return Poll::Ready(Ok(n));
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(error) => {
+                    if let Some(observer) = &self.observer {
+                        observer.error();
+                    }
+                    return Poll::Ready(Err(error));
+                }
+            }
+        }
+    }
+
     pub fn new(inner: TcpStream) -> Self {
         Self {
             inner: TcpStorage::Native(inner),
@@ -162,6 +255,12 @@ impl TokioSocket {
     /// Observe control-channel closure without consuming protocol bytes.
     pub async fn peek(&self, buf: &mut [u8]) -> io::Result<usize> {
         self.inner.peek(buf).await
+    }
+
+    /// Query netfilter `SO_ORIGINAL_DST` / `IP6T_SO_ORIGINAL_DST` for Linux `REDIRECT`
+    /// sockets. Returns `io::ErrorKind::Unsupported` on non-Linux platforms.
+    pub fn original_dst(&self) -> io::Result<SocketAddr> {
+        self.inner.original_dst()
     }
 
     pub async fn connect(addr: &str) -> io::Result<Self> {
@@ -714,11 +813,26 @@ pub struct TcpRelayStream {
     _boxing: Option<zero_traits::packet_metadata::PacketMetadataCredit>,
 }
 
-trait RelayIo: AsyncRead + AsyncWrite + Send + Sync + Unpin {}
+trait RelayIo: AsyncRead + AsyncWrite + Send + Sync + Unpin {
+    #[cfg(target_os = "linux")]
+    fn zero_copy_tcp_handle(&self) -> Option<crate::splice::SpliceTcpHandle>;
+}
 
-impl<T> RelayIo for T where T: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static {}
+impl<T> RelayIo for T
+where
+    T: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static,
+{
+    #[cfg(target_os = "linux")]
+    fn zero_copy_tcp_handle(&self) -> Option<crate::splice::SpliceTcpHandle> {
+        crate::splice::resolve_from_any(self)
+    }
+}
 
 impl TcpRelayStream {
+    #[cfg(target_os = "linux")]
+    pub fn zero_copy_tcp_handle(&self) -> Option<crate::splice::SpliceTcpHandle> {
+        self.inner.zero_copy_tcp_handle()
+    }
     pub fn with_application_settings(mut self, settings: Option<ApplicationSettings>) -> Self {
         self.application_settings = settings;
         self

@@ -16,6 +16,10 @@ impl Engine {
         (&self.traffic, &self.session_registry)
     }
 
+    pub(crate) fn principal_policy_registry(&self) -> &crate::principal::PrincipalPolicyRegistry {
+        &self.principal_policies
+    }
+
     pub(crate) fn query_data_roots(
         &self,
     ) -> (
@@ -93,6 +97,17 @@ impl Engine {
     pub fn principal_flows_snapshot(&self) -> zero_api::PrincipalFlowsSnapshot {
         let (session_registry_revision, principals) = self.session_registry.principal_snapshot();
         zero_api::PrincipalFlowsSnapshot {
+            core_instance_id: self.core_instance_id().to_owned(),
+            session_registry_revision,
+            principals,
+        }
+    }
+
+    pub fn principals_snapshot(&self) -> zero_api::PrincipalsSnapshot {
+        let policy_states = self.principal_policies.all_states();
+        let (session_registry_revision, principals) =
+            self.session_registry.principals_snapshot(&policy_states);
+        zero_api::PrincipalsSnapshot {
             core_instance_id: self.core_instance_id().to_owned(),
             session_registry_revision,
             principals,

@@ -186,7 +186,30 @@ pub fn server(
         .collect::<Result<Vec<_>, _>>()?;
     let authorities =
         super::refresh::Authorities::new(authorities, authority_files, provider.clone(), &options);
-    assemble(profile, quic, provider, certificates, authorities)
+    let client_verifier = if options.client_ca_paths.is_empty() {
+        None
+    } else {
+        let mut roots = rustls::RootCertStore::empty();
+        for path in &options.client_ca_paths {
+            let resolved = resolve_path(base_dir, path);
+            let certs = load_certs(&resolved).map_err(invalid)?;
+            for cert in certs {
+                roots.add(cert).map_err(invalid)?;
+            }
+        }
+        let verifier =
+            super::client_auth::DynamicClientCertVerifier::new(provider.clone(), &options);
+        verifier.publish_roots(roots)?;
+        Some(verifier)
+    };
+    assemble(
+        profile,
+        quic,
+        provider,
+        certificates,
+        authorities,
+        client_verifier,
+    )
 }
 pub(super) fn assemble(
     profile: &(impl ServerTlsProfile + ?Sized),
@@ -194,19 +217,25 @@ pub(super) fn assemble(
     provider: Arc<rustls::crypto::CryptoProvider>,
     certificates: super::refresh::Certificates,
     authorities: super::refresh::Authorities,
+    client_verifier: Option<super::client_auth::DynamicClientCertVerifier>,
 ) -> io::Result<rustls::ServerConfig> {
     let options = profile.tls_options();
-    let mut config = rustls::ServerConfig::builder_with_provider(provider.clone())
+    let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&versions(&options.parameters, quic)?)
-        .map_err(invalid)?
-        .with_no_client_auth()
-        .with_cert_resolver(Arc::new(Resolver {
-            certificates,
-            authorities,
-            issued: Mutex::new(IssuedCertificateCache::default()),
-            provider: provider.clone(),
-            reject_unknown_sni: options.reject_unknown_sni,
-        }));
+        .map_err(invalid)?;
+    let resolver = Arc::new(Resolver {
+        certificates,
+        authorities,
+        issued: Mutex::new(IssuedCertificateCache::default()),
+        provider: provider.clone(),
+        reject_unknown_sni: options.reject_unknown_sni,
+    });
+    let mut config = match client_verifier {
+        Some(verifier) => builder
+            .with_client_cert_verifier(Arc::new(verifier))
+            .with_cert_resolver(resolver),
+        None => builder.with_no_client_auth().with_cert_resolver(resolver),
+    };
     config.alpn_protocols = profile
         .alpn()
         .iter()

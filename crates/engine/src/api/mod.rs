@@ -113,6 +113,7 @@ fn query_engine(engine: &Engine, request: QueryRequest) -> zero_api::ApiResult<Q
         QueryRequest::PrincipalFlows(_) => Ok(QueryResponse::PrincipalFlows(
             engine.principal_flows_snapshot(),
         )),
+        QueryRequest::Principals(_) => Ok(QueryResponse::Principals(engine.principals_snapshot())),
         QueryRequest::ActiveFlows(query) => {
             let flows = engine
                 .active_sessions()
@@ -286,6 +287,33 @@ fn execute_engine_command(
             }
             Err(error) => Err(engine_error_to_api(error)),
         },
+        CommandRequest::PrincipalRevoke(command) => {
+            if command.principal_key.trim().is_empty() {
+                return Err(ApiError {
+                    code: ApiErrorCode::InvalidArgument,
+                    message: "principal_key must not be empty".to_owned(),
+                    field_path: Some("principal_key".to_owned()),
+                    cause: None,
+                    details: Vec::new(),
+                });
+            }
+            let report = engine.revoke_principal(
+                &command.principal_key,
+                command.reason.as_deref(),
+                command.block_reconnect,
+            );
+            Ok(CommandResponse {
+                accepted: true,
+                result: Some(json!({
+                    "principal_key": report.principal_key,
+                    "reason": report.reason,
+                    "revoked_sessions": report.revoked_sessions,
+                    "revoked_session_ids": report.revoked_session_ids,
+                    "revoked_carriers": report.revoked_carriers,
+                    "block_reconnect": report.block_reconnect,
+                })),
+            })
+        }
         CommandRequest::PolicyProbe(command) => {
             match engine.trigger_urltest_probe(&command.policy_tag, command.operation_id.as_deref())
             {

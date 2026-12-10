@@ -6,6 +6,10 @@ mod requests;
 pub use requests::Requests;
 mod listener;
 pub use listener::{InboundFactory, InboundOptions};
+pub mod outbound;
+pub use outbound::{
+    connect_stream, BasicAuth, OutboundFactory, OutboundHandshakeError, OutboundOptions,
+};
 mod socket;
 use alloc::boxed::Box;
 use zero_core::request::RequestFacts;

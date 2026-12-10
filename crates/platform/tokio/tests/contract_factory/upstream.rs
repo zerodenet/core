@@ -44,6 +44,7 @@ async fn bound_upstream_retains_prefix_policy_and_generation_without_fallback() 
             address_family: zero_traits::AddressFamily::OnlyIpv6,
             interface: Some("contract-interface".into()),
             source_ip: Some("::1".parse().unwrap()),
+            routing_mark: None,
         },
         network_generation: NetworkGeneration(7),
     };

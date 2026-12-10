@@ -123,7 +123,8 @@ impl NativeBindGrant {
                 }
                 Ok(Self::Metadata { resources, tcp })
             }
-            ResourceDeclaration::TcpListener { .. } => grant::NativeTcpGrant::new(
+            ResourceDeclaration::TcpListener { .. }
+            | ResourceDeclaration::TransparentTcpListener { .. } => grant::NativeTcpGrant::new(
                 identity,
                 declaration,
                 address,
@@ -137,22 +138,25 @@ impl NativeBindGrant {
             })
             .map(Self::Tcp),
             #[cfg(feature = "datagram-route-runtime")]
-            ResourceDeclaration::DatagramListener { .. } => udp::NativeDatagramGrant::new_scoped(
-                identity,
-                declaration,
-                address,
-                attempts,
-                cancel,
-                registrar.clone(),
-            )
-            .and_then(|grant| {
-                grant
-                    .with_source_stop(&source)
-                    .with_original_budgets(originals)
-                    .with_packet_reads(declarations)
-            })
-            .map(Arc::new)
-            .map(Self::Datagram),
+            ResourceDeclaration::DatagramListener { .. }
+            | ResourceDeclaration::TransparentDatagramListener { .. } => {
+                udp::NativeDatagramGrant::new_scoped(
+                    identity,
+                    declaration,
+                    address,
+                    attempts,
+                    cancel,
+                    registrar.clone(),
+                )
+                .and_then(|grant| {
+                    grant
+                        .with_source_stop(&source)
+                        .with_original_budgets(originals)
+                        .with_packet_reads(declarations)
+                })
+                .map(Arc::new)
+                .map(Self::Datagram)
+            }
             _ => Err(ChannelError::new(
                 zero_platform_tokio::contract::Stage::Prepare,
                 zero_platform_tokio::contract::Reason::Unsupported,

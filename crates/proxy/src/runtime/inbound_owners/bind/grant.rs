@@ -51,20 +51,31 @@ impl NativeTcpGrant {
         cancel: CancellationToken,
         registrar: &zero_platform_tokio::contract::scope::TaskRegistrar,
     ) -> Result<Self, ChannelError> {
-        let ResourceDeclaration::TcpListener {
-            destination,
-            max_bind_attempts: ceiling,
-            ..
-        } = declaration
-        else {
-            return Err(ChannelError::new(
-                Stage::Prepare,
-                Reason::InvalidConfig,
-                Impact::Component,
-            ));
+        let (destination, ceiling) = match declaration {
+            ResourceDeclaration::TcpListener {
+                destination,
+                max_bind_attempts: ceiling,
+                ..
+            }
+            | ResourceDeclaration::TransparentTcpListener {
+                destination,
+                max_bind_attempts: ceiling,
+                ..
+            } => (destination, ceiling),
+            _ => {
+                return Err(ChannelError::new(
+                    Stage::Prepare,
+                    Reason::InvalidConfig,
+                    Impact::Component,
+                ));
+            }
         };
         let mut native = match declaration {
             ResourceDeclaration::TcpListener {
+                accepted: Some(limits),
+                ..
+            }
+            | ResourceDeclaration::TransparentTcpListener {
                 accepted: Some(limits),
                 ..
             } if address.is_none() => {
@@ -78,6 +89,10 @@ impl NativeTcpGrant {
                 )?
             }
             ResourceDeclaration::TcpListener {
+                accepted: Some(limits),
+                ..
+            }
+            | ResourceDeclaration::TransparentTcpListener {
                 accepted: Some(limits),
                 ..
             } => ControlledTcpListenerOwner::new_with_accepted_graph(

@@ -49,18 +49,21 @@ impl PrincipalCancellationRegistry {
         }
     }
 
-    pub(crate) fn cancel(&self, principal_key: &str, reason: &str) {
+    pub(crate) fn cancel(&self, principal_key: &str, reason: &str) -> usize {
         let callbacks = self
             .inner
             .callbacks
             .lock()
             .expect("principal cancellation registry lock poisoned")
             .remove(principal_key);
-        if let Some(callbacks) = callbacks {
-            for callback in callbacks.into_values() {
-                callback(reason.to_owned());
-            }
+        let Some(callbacks) = callbacks else {
+            return 0;
+        };
+        let count = callbacks.len();
+        for callback in callbacks.into_values() {
+            callback(reason.to_owned());
         }
+        count
     }
 }
 

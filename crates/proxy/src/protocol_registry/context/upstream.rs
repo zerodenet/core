@@ -134,12 +134,13 @@ impl UpstreamConnectServices {
         opener: &D,
     ) -> Result<D::Socket, zero_transport::RuntimeError> {
         self.connector
-            .connect_host_using(
+            .connect_host_using_with_delay(
                 server,
                 port,
                 self.resolver.as_ref(),
                 &self.egress_interface,
                 None,
+                self.happy_eyeballs_delay,
                 opener,
             )
             .await

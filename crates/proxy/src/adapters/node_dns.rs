@@ -42,12 +42,17 @@ fn bootstrap_path(
                     "Node DNS detour itself requires Node resolution",
                 ));
             }
-            let tls = match &node.protocol {
-                P::Vless { tls, .. } | P::Vmess { tls, .. } => tls.as_ref(),
+            let tls_options = match &node.protocol {
+                P::Vless { tls, .. }
+                | P::Vmess { tls, .. }
+                | P::Http { tls, .. }
+                | P::Anytls { tls, .. } => tls.as_ref().map(|tls| tls.options.to_options()),
+                P::Tuic { tls_options, .. }
+                | P::Hysteria2 { tls_options, .. }
+                | P::Masque { tls_options, .. } => Some(tls_options.to_options()),
                 _ => None,
             };
-            if let Some(tls) = tls {
-                let options = tls.options.to_options();
+            if let Some(options) = tls_options {
                 if let Some(zero_traits::EchConfigSource::Dns { server, .. }) =
                     options.ech.source().map_err(|source| {
                         io::Error::new(io::ErrorKind::InvalidInput, source.to_string())

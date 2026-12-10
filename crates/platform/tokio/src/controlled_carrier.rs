@@ -41,7 +41,7 @@ mod prepared;
 mod registration;
 mod resolution;
 mod service;
-mod slot;
+pub(crate) mod slot;
 mod users;
 pub use preparation::{
     CarrierPreparation, CarrierPreparationClosed, CarrierPreparationJob,

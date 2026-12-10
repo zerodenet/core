@@ -205,3 +205,93 @@ async fn statistics_http_query_and_reset_enforce_permissions_and_epoch_precondit
         "params.targets[0].expected_stats_epoch"
     );
 }
+
+#[tokio::test]
+async fn principal_http_query_and_percent_encoded_revoke_enforce_permissions() {
+    let handle = handle();
+    let encoded_path =
+        "/api/v1/principals/spiffe%3A%2F%2Fexample.org%2Fns%2Fdefault%2Fsa%2Fweb/revoke";
+    let expected_key = "spiffe://example.org/ns/default/sa/web";
+
+    let (status, denied) = route(
+        &HttpRequest {
+            method: "POST".into(),
+            path: encoded_path.into(),
+            headers: vec![],
+            body: serde_json::to_vec(&json!({"reason":"compromised","block_reconnect":true}))
+                .unwrap(),
+        },
+        &handle,
+        &AuthContext {
+            subject: None,
+            permissions: vec![Permission::Read],
+        },
+    )
+    .await
+    .into_respond();
+    assert!(status.contains("403"));
+    assert_eq!(denied["error"]["code"], "permission_denied");
+
+    let (status, revoked) = route(
+        &HttpRequest {
+            method: "POST".into(),
+            path: encoded_path.into(),
+            headers: vec![],
+            body: serde_json::to_vec(&json!({"reason":"compromised","block_reconnect":true}))
+                .unwrap(),
+        },
+        &handle,
+        &AuthContext {
+            subject: None,
+            permissions: vec![Permission::Control],
+        },
+    )
+    .await
+    .into_respond();
+    assert!(status.contains("200"));
+    assert_eq!(revoked["ok"], true);
+    assert_eq!(revoked["result"]["result"]["principal_key"], expected_key);
+    assert_eq!(revoked["result"]["result"]["reason"], "compromised");
+    assert_eq!(revoked["result"]["result"]["block_reconnect"], true);
+
+    let (status, snapshot) = get(&handle, "/api/v1/principals", vec![Permission::Read]).await;
+    assert!(status.contains("200"));
+    assert_eq!(snapshot["ok"], true);
+    assert_eq!(
+        snapshot["result"]["principals"][0]["principal_key"],
+        expected_key
+    );
+    assert_eq!(snapshot["result"]["principals"][0]["disabled"], true);
+
+    let (status, empty_body) = route(
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/principals/user%3A1/revoke".into(),
+            headers: vec![],
+            body: Vec::new(),
+        },
+        &handle,
+        &AuthContext {
+            subject: None,
+            permissions: vec![Permission::Control],
+        },
+    )
+    .await
+    .into_respond();
+    assert!(status.contains("200"));
+    assert_eq!(empty_body["result"]["result"]["principal_key"], "user:1");
+    assert_eq!(empty_body["result"]["result"]["reason"], "revoked");
+    assert_eq!(empty_body["result"]["result"]["block_reconnect"], false);
+}
+
+impl RouteResult {
+    fn into_respond(self) -> (String, Value) {
+        let RouteResult::Respond(status, body) = self else {
+            panic!("expected JSON response");
+        };
+        (
+            status,
+            serde_json::from_slice(&body.bytes_for_test()).unwrap(),
+        )
+    }
+}

@@ -42,7 +42,7 @@ pub use pooled_role::{
 pub use quic_pool::{
     default_metadata_limits, NoQuicPoolDatagram, QuicPool, QuicPoolDatagramProtocol,
     QuicPoolFactory, QuicPoolGeneration, QuicPoolLimits, QuicPoolOptions, QuicPoolProtocol,
-    QuicPoolRoleFactory, QuicPoolRoleOptions, QuicPoolRoleProtocol, QuicPooledStream,
+    QuicPoolRoleFactory, QuicPoolRoleOptions, QuicPoolRoleProtocol, QuicPooledIo, QuicPooledStream,
 };
 pub use stateless::{
     DatagramProtocolHandshake, HandshakeError, NoDatagram, StatelessOutboundFactory,

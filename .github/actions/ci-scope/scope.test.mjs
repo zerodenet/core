@@ -102,6 +102,16 @@ test('Tailscale endpoint changes keep the cross-platform build gate', () => {
   ]) assert.equal(selectScope([path]).compatibility, true, path);
 });
 
+test('transparent proxy and splice relay changes keep the cross-platform build gate', () => {
+  for (const path of [
+    'crates/proxy/src/adapters/transparent.rs',
+    'crates/proxy/src/adapters/transparent/udp.rs',
+    'crates/proxy/src/component/direct_bridge/controlled/io.rs',
+    'crates/proxy/src/runtime/tcp_ingress/runtime/standard/io.rs',
+    'crates/proxy/src/transport/tcp_relay.rs',
+  ]) assert.equal(selectScope([path]).compatibility, true, path);
+});
+
 test('manual and scheduled qualification always run everything', () => {
   const noGit = () => assert.fail('full qualification must not depend on a diff');
   assert.deepEqual(scopeForEvent('workflow_dispatch', {}, noGit), full);
@@ -302,8 +312,8 @@ test('minimal feature checks report every result after an earlier failure', () =
     });
     assert.equal(child.status, failedFeature ? 1 : 0, child.stderr || child.stdout);
     const checks = child.stdout.replaceAll('\r\n', '\n').split('\n').filter(line => line.startsWith('MOCK_CHECK '));
-    assert.equal(checks.length, 13);
-    for (const feature of ['hysteria2', 'trojan', 'vless', 'vmess', 'mieru', 'wireguard', 'tailscale', 'dns']) {
+    assert.equal(checks.length, 17);
+    for (const feature of ['hysteria2', 'trojan', 'vless', 'vmess', 'mieru', 'wireguard', 'tailscale', 'anytls', 'tuic', 'masque', 'shadowtls', 'dns']) {
       assert.ok(checks.some(line => line.endsWith(`--features ${feature}`)), feature);
     }
   }

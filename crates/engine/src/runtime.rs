@@ -35,7 +35,7 @@ pub use packet_route::{PacketRouteControl, PacketRouteLease};
 pub use policy::OutboundHealthObservation;
 mod route;
 mod session;
-pub use session::SessionIdentity;
+pub use session::{PrincipalRevokeReport, SessionIdentity};
 mod snapshot;
 mod traffic;
 

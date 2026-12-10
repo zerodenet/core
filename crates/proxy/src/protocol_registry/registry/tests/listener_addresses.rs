@@ -155,7 +155,7 @@ async fn registered_tcp_adapters_bind_ipv6_literals() {
     if !ipv6_available() {
         return;
     }
-    #[cfg(any(feature = "trojan", feature = "vmess"))]
+    #[cfg(any(feature = "trojan", feature = "vmess", feature = "anytls"))]
     let material = {
         let material = tempfile::tempdir().unwrap();
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
@@ -169,11 +169,12 @@ async fn registered_tcp_adapters_bind_ipv6_literals() {
     };
     let registry = crate::register::protocol_registry();
     for mut protocol in super::fixtures::compiled_in_inbound_configs() {
-        #[cfg(any(feature = "trojan", feature = "vmess"))]
+        #[cfg(any(feature = "trojan", feature = "vmess", feature = "anytls"))]
         if matches!(
             &protocol,
             zero_config::InboundProtocolConfig::Trojan { .. }
                 | zero_config::InboundProtocolConfig::Vmess { .. }
+                | zero_config::InboundProtocolConfig::Anytls { .. }
         ) {
             let mut value = serde_json::to_value(&protocol).unwrap();
             value["tls"] = serde_json::json!({"cert_path":material.path().join("ca.pem"),
@@ -183,8 +184,15 @@ async fn registered_tcp_adapters_bind_ipv6_literals() {
         if matches!(
             protocol,
             zero_config::InboundProtocolConfig::Hysteria2 { .. }
+                | zero_config::InboundProtocolConfig::Tuic { .. }
+                | zero_config::InboundProtocolConfig::Masque { .. }
                 | zero_config::InboundProtocolConfig::Wireguard { .. }
+                | zero_config::InboundProtocolConfig::Tproxy { .. }
         ) {
+            continue;
+        }
+        #[cfg(not(target_os = "linux"))]
+        if matches!(protocol, zero_config::InboundProtocolConfig::Redirect) {
             continue;
         }
         for address in ["::1", "[::1]", "::", "[::]"] {

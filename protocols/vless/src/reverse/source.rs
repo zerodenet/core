@@ -155,6 +155,7 @@ impl InboundSource for Source {
                     effective_source: endpoints.as_ref().map(|facts| facts.peer()),
                     local_endpoint: endpoints.as_ref().and_then(|facts| facts.local()),
                     sni: None,
+                    verified_client_identity: None,
                 };
                 Ok(Handshake {
                     attempt,

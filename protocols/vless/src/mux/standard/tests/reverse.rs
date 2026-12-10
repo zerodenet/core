@@ -41,6 +41,7 @@ async fn reverse_control_never_routes_and_metadata_reaches_the_same_standard_req
             effective_source: None,
             local_endpoint: None,
             sni: None,
+            verified_client_identity: None,
         };
         scope
             .registrar()

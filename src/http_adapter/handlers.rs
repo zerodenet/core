@@ -38,6 +38,76 @@ pub async fn commands(
         (status, body)
     })?;
 
+    execute_command(handle, command, auth_ctx).await
+}
+
+#[derive(Default, serde::Deserialize)]
+struct RevokePrincipalBody {
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    block_reconnect: bool,
+}
+
+/// Handle POST /api/v1/principals/{key}/revoke.
+#[expect(
+    clippy::result_large_err,
+    reason = "retain the prepaid HTTP error body without another unbudgeted Box"
+)]
+pub async fn revoke_principal(
+    handle: &ProxyHandle,
+    encoded_key: &str,
+    body: &[u8],
+    auth_ctx: &AuthContext,
+) -> Result<HttpBody, (&'static str, HttpBody)> {
+    let principal_key = percent_encoding::percent_decode_str(encoded_key)
+        .decode_utf8()
+        .map_err(|error| {
+            let api_error = ApiError {
+                code: ApiErrorCode::InvalidArgument,
+                message: "principal key is not valid UTF-8".to_owned(),
+                field_path: Some("principal_key".to_owned()),
+                cause: Some(error.to_string()),
+                details: Vec::new(),
+            };
+            let status = api_error_status(&api_error);
+            (status, HttpBody::Error(api_error))
+        })?
+        .into_owned();
+
+    let parsed = if body.iter().all(u8::is_ascii_whitespace) {
+        RevokePrincipalBody::default()
+    } else {
+        serde_json::from_slice::<RevokePrincipalBody>(body).map_err(|error| {
+            let api_error = ApiError {
+                code: ApiErrorCode::InvalidArgument,
+                message: "invalid principal revoke request body".to_owned(),
+                field_path: None,
+                cause: Some(error.to_string()),
+                details: Vec::new(),
+            };
+            let status = api_error_status(&api_error);
+            (status, HttpBody::Error(api_error))
+        })?
+    };
+
+    let command = CommandRequest::PrincipalRevoke(zero_api::PrincipalRevokeCommand {
+        principal_key,
+        reason: parsed.reason,
+        block_reconnect: parsed.block_reconnect,
+    });
+    execute_command(handle, command, auth_ctx).await
+}
+
+#[expect(
+    clippy::result_large_err,
+    reason = "retain the prepaid HTTP error body without another unbudgeted Box"
+)]
+async fn execute_command(
+    handle: &ProxyHandle,
+    command: CommandRequest,
+    auth_ctx: &AuthContext,
+) -> Result<HttpBody, (&'static str, HttpBody)> {
     // Enforce permission check.
     let required = command.required_permission();
     if !auth_ctx.allows(required) {

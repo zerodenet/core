@@ -16,6 +16,8 @@ pub struct OutboundDialConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub source_ip: Option<IpAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_mark: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +45,7 @@ impl OutboundDialConfig {
             },
             interface: self.interface.clone(),
             source_ip: self.source_ip.map(zero_traits::canonicalize_ip),
+            routing_mark: self.routing_mark,
         }
     }
 }

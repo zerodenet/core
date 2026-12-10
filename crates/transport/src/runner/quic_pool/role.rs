@@ -17,7 +17,9 @@ use zero_platform_tokio::{
         admission::{SessionAdmission, SessionOwner},
         context::{with_deadline, ConnectFact, ConnectObserver, OpenContext},
         datagram::erase_datagram,
-        stream::{erase_stream, ConnectRequest, Connected, PeerConfirmation, StreamOutbound},
+        stream::{
+            erase_stream, BoxStream, ConnectRequest, Connected, PeerConfirmation, StreamOutbound,
+        },
         DeliveryState,
     },
     controlled_carrier::{loan::StreamLoan, CarrierOrigin},
@@ -35,6 +37,21 @@ pub trait QuicPoolRoleProtocol: QuicPoolProtocol {
         observer: Option<Arc<dyn ConnectObserver>>,
         session_id: Option<zero_core::component::SessionId>,
     ) -> BoxFuture<'a, Result<OwnedBiStream, ChannelError>>;
+
+    /// Optional custom stream opener for pooled roles that carry logical streams
+    /// over a user-space stack or non-bidirectional carrier. Defaults to
+    /// [`Self::open_stream`].
+    fn open_pooled_io<'a>(
+        session: &'a Arc<Self::Session>,
+        destination: &'a Destination,
+        observer: Option<Arc<dyn ConnectObserver>>,
+        session_id: Option<zero_core::component::SessionId>,
+    ) -> BoxFuture<'a, Result<QuicPooledIo, ChannelError>> {
+        Box::pin(async move {
+            let io = Self::open_stream(session, destination, observer, session_id).await?;
+            Ok(QuicPooledIo::Bi(io))
+        })
+    }
 }
 
 pub struct QuicPoolRoleOptions<P: QuicPoolProtocol> {
@@ -227,8 +244,22 @@ impl<P: QuicPoolRoleProtocol, D> Role<P, D> {
     }
 }
 
+/// Backing logical stream carried by [`QuicPooledStream`].
+pub enum QuicPooledIo {
+    Bi(OwnedBiStream),
+    Custom(BoxStream),
+}
+
+impl QuicPooledIo {
+    pub(super) fn retire_logical(&mut self) {
+        if let Self::Bi(stream) = self {
+            stream.retire_logical();
+        }
+    }
+}
+
 pub struct QuicPooledStream<P: QuicPoolProtocol> {
-    pub(super) io: OwnedBiStream,
+    pub(super) io: QuicPooledIo,
     pub(super) _session: Arc<P::Session>,
     pub(super) original: CarrierOrigin,
 }
@@ -239,7 +270,10 @@ impl<P: QuicPoolProtocol> AsyncRead for QuicPooledStream<P> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.io).poll_read(cx, buf)
+        match &mut self.io {
+            QuicPooledIo::Bi(io) => Pin::new(io).poll_read(cx, buf),
+            QuicPooledIo::Custom(io) => io.as_mut().poll_read(cx, buf),
+        }
     }
 }
 
@@ -249,13 +283,22 @@ impl<P: QuicPoolProtocol> AsyncWrite for QuicPooledStream<P> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.io).poll_write(cx, buf)
+        match &mut self.io {
+            QuicPooledIo::Bi(io) => Pin::new(io).poll_write(cx, buf),
+            QuicPooledIo::Custom(io) => io.as_mut().poll_write(cx, buf),
+        }
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.io).poll_flush(cx)
+        match &mut self.io {
+            QuicPooledIo::Bi(io) => Pin::new(io).poll_flush(cx),
+            QuicPooledIo::Custom(io) => io.as_mut().poll_flush(cx),
+        }
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.io).poll_shutdown(cx)
+        match &mut self.io {
+            QuicPooledIo::Bi(io) => Pin::new(io).poll_shutdown(cx),
+            QuicPooledIo::Custom(io) => io.as_mut().poll_shutdown(cx),
+        }
     }
 }
 
@@ -297,7 +340,7 @@ where
             _ = context.cancel.cancelled() => return Err(error(Stage::Handshake, Reason::Cancelled)),
             result = with_deadline(
                 context.deadline,
-                P::open_stream(&session, &request.destination, context.observer.clone(), session_id),
+                P::open_pooled_io(&session, &request.destination, context.observer.clone(), session_id),
             ) => result.map_err(|source| error(Stage::Handshake, Reason::Timeout).with_source(source))??,
         };
         Ok(Connected {

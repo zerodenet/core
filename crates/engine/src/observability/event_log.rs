@@ -24,7 +24,7 @@ use zero_api::{
     FlowSocketBinding, FlowSource, FlowState, FlowTarget, FlowThroughput, FlowTiming,
     MatchedRuleInfo, Network as ApiNetwork, PassiveRelayHealthChangedPayload,
     PassiveRelayHealthState, PolicyDecision, PolicyProbeCompletedPayload, PolicySelectedPayload,
-    RawApiEvent, RouteDecision, TargetAddress, TrafficStats,
+    PrincipalRevokedPayload, RawApiEvent, RouteDecision, TargetAddress, TrafficStats,
 };
 use zero_core::{Address, Network, ProtocolType, SessionAuth};
 
@@ -142,6 +142,37 @@ impl EngineEventLog {
             now_ms,
             payload,
         );
+        self.push_generated(event);
+    }
+
+    pub(crate) fn push_principal_revoked(
+        &self,
+        principal_key: &str,
+        reason: &str,
+        revoked_session_ids: &[u64],
+        revoked_carrier_count: usize,
+        block_reconnect: bool,
+    ) {
+        let now_ms = unix_timestamp_ms();
+        let payload = PrincipalRevokedPayload {
+            principal_key: principal_key.to_owned(),
+            reason: reason.to_owned(),
+            revoked_session_count: revoked_session_ids.len(),
+            revoked_session_ids: revoked_session_ids.to_vec(),
+            revoked_carrier_count,
+            block_reconnect,
+        };
+        let payload = serde_json::to_value(payload)
+            .expect("principal revoked event payload should be serializable");
+        static REVOCATION_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = REVOCATION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut event = ApiEvent::new(
+            format!("principal-revoked-{now_ms}-{seq}"),
+            event_type::PRINCIPAL_REVOKED,
+            now_ms,
+            payload,
+        );
+        event.principal_key = Some(principal_key.to_owned());
         self.push_generated(event);
     }
 

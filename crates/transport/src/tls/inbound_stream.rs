@@ -38,6 +38,23 @@ impl<IO> InboundTlsStream<IO> {
         }
     }
 
+    pub fn peer_leaf_cert_der(&self) -> Option<std::borrow::Cow<'_, [u8]>> {
+        match &self.inner {
+            Inner::Rustls(inner) => inner
+                .peer_certificates()
+                .and_then(|certs| certs.first())
+                .map(|cert| std::borrow::Cow::Borrowed(cert.as_ref())),
+            Inner::OpenSsl(inner) => inner.peer_certificate_der().map(std::borrow::Cow::Owned),
+        }
+    }
+
+    pub fn verified_client_identity(&self) -> Option<String> {
+        let leaf = self.peer_leaf_cert_der()?;
+        super::client_auth::extract_client_identity(leaf.as_ref())
+            .ok()
+            .flatten()
+    }
+
     pub fn new_generic(inner: TlsStream<super::TlsRecordBoundary<IO>>) -> Self {
         Self {
             inner: Inner::Rustls(Box::new(super::switchable::SwitchableTlsStream::server(

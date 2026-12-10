@@ -4,8 +4,21 @@ use zero_core::request::Destination;
 
 use super::{context::OpenContext, BoxFuture, ChannelError};
 
-pub trait StreamIo: AsyncRead + AsyncWrite + Send {}
-impl<T: AsyncRead + AsyncWrite + Send + ?Sized> StreamIo for T {}
+pub trait StreamIo: AsyncRead + AsyncWrite + Send + 'static {
+    #[cfg(target_os = "linux")]
+    fn as_any(&self) -> &dyn std::any::Any;
+
+    #[cfg(target_os = "linux")]
+    fn zero_copy_tcp_handle(&self) -> Option<crate::splice::SpliceTcpHandle> {
+        crate::splice::resolve_from_any(self.as_any())
+    }
+}
+impl<T: AsyncRead + AsyncWrite + Send + 'static> StreamIo for T {
+    #[cfg(target_os = "linux")]
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
 pub type BoxStream = Pin<Box<dyn StreamIo>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

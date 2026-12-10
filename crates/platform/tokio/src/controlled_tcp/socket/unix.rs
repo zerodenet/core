@@ -74,6 +74,17 @@ impl NativeSocket {
             .expect("owned descriptor")
             .peer_addr()
     }
+    #[cfg(target_os = "linux")]
+    pub(in crate::controlled_tcp) fn original_dst(&self) -> io::Result<SocketAddr> {
+        let guard = self
+            .original
+            .0
+            .lock()
+            .expect("TCP descriptor owner poisoned");
+        let socket = guard.as_ref().expect("owned descriptor");
+        let local = socket.local_addr()?;
+        crate::dial::transparent::original_dst_from_sockref(&socket2::SockRef::from(socket), local)
+    }
     pub(in crate::controlled_tcp) fn begin_connect(
         &mut self,
         peer: SocketAddr,
@@ -261,6 +272,94 @@ impl NativeSocket {
                         }
                     }
                     return Poll::Ready(result);
+                }
+                Err(_would_block) => {}
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    pub(in crate::controlled_tcp) fn poll_splice_to_pipe(
+        &self,
+        cx: &mut Context<'_>,
+        pipe_wr: RawFd,
+        len: usize,
+    ) -> Poll<io::Result<usize>> {
+        let registration = self.registration.as_ref().expect("connected registration");
+        loop {
+            let mut ready = match registration.poll_read_ready(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(source)) => {
+                    if let Some(observer) = &self.observer {
+                        observer.error();
+                    }
+                    return Poll::Ready(Err(source));
+                }
+                Poll::Ready(Ok(ready)) => ready,
+            };
+            match ready.try_io(|_| {
+                let guard = self
+                    .original
+                    .0
+                    .lock()
+                    .expect("TCP descriptor owner poisoned");
+                let fd = guard.as_ref().expect("owned descriptor").as_raw_fd();
+                crate::splice::splice_nonblocking(fd, pipe_wr, len)
+            }) {
+                Ok(Ok(size)) => {
+                    if let Some(observer) = &self.observer {
+                        observer.received(size);
+                    }
+                    return Poll::Ready(Ok(size));
+                }
+                Ok(Err(source)) => {
+                    if let Some(observer) = &self.observer {
+                        observer.error();
+                    }
+                    return Poll::Ready(Err(source));
+                }
+                Err(_would_block) => {}
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    pub(in crate::controlled_tcp) fn poll_splice_from_pipe(
+        &self,
+        cx: &mut Context<'_>,
+        pipe_rd: RawFd,
+        len: usize,
+    ) -> Poll<io::Result<usize>> {
+        let registration = self.registration.as_ref().expect("connected registration");
+        loop {
+            let mut ready = match registration.poll_write_ready(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(source)) => {
+                    if let Some(observer) = &self.observer {
+                        observer.error();
+                    }
+                    return Poll::Ready(Err(source));
+                }
+                Poll::Ready(Ok(ready)) => ready,
+            };
+            match ready.try_io(|_| {
+                let guard = self
+                    .original
+                    .0
+                    .lock()
+                    .expect("TCP descriptor owner poisoned");
+                let fd = guard.as_ref().expect("owned descriptor").as_raw_fd();
+                crate::splice::splice_nonblocking(pipe_rd, fd, len)
+            }) {
+                Ok(Ok(size)) => {
+                    if let Some(observer) = &self.observer {
+                        observer.sent(size);
+                    }
+                    return Poll::Ready(Ok(size));
+                }
+                Ok(Err(source)) => {
+                    if let Some(observer) = &self.observer {
+                        observer.error();
+                    }
+                    return Poll::Ready(Err(source));
                 }
                 Err(_would_block) => {}
             }

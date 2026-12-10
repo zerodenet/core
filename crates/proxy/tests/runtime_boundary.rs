@@ -614,6 +614,7 @@ fn production_protocol_registry_is_assembled_only_in_register() {
     for path in rust_sources(&proxy) {
         let relative = path.strip_prefix(&proxy).expect("proxy-relative path");
         if relative == Path::new("register.rs")
+            || relative.starts_with("register")
             || relative == Path::new("protocol_registry/registry/build.rs")
             || relative
                 .components()

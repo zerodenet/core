@@ -14,6 +14,8 @@ mod tcp_nodelay;
 
 #[path = "../dial_policy.rs"]
 mod dial_policy;
+#[path = "../happy_eyeballs.rs"]
+mod happy_eyeballs;
 
 #[path = "../controlled_tcp.rs"]
 mod controlled_tcp;

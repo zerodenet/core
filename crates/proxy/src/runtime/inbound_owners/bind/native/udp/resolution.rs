@@ -5,7 +5,12 @@ use std::net::ToSocketAddrs;
 use zero_platform_tokio::contract::scope::{TaskClass, TaskJoinWitness, TaskRegistrar};
 impl NativeDatagramGrant {
     pub(in crate::runtime::inbound_owners::bind) fn needs_resolution(&self) -> bool {
-        matches!(&self.declaration, ResourceDeclaration::DatagramListener { destination, .. } if matches!(destination.address, zero_core::Address::Domain(_)))
+        matches!(
+            &self.declaration,
+            ResourceDeclaration::DatagramListener { destination, .. }
+                | ResourceDeclaration::TransparentDatagramListener { destination, .. }
+                if matches!(destination.address, zero_core::Address::Domain(_))
+        )
     }
     pub(in crate::runtime::inbound_owners::bind) fn start_resolution(
         self: &Arc<Self>,
@@ -17,13 +22,18 @@ impl NativeDatagramGrant {
         if self.admission_stopped() {
             return Err(super::super::super::super::preparing::stopped_preparation());
         }
-        let ResourceDeclaration::DatagramListener {
-            destination,
-            max_bind_attempts,
-            ..
-        } = &self.declaration
-        else {
-            unreachable!()
+        let (destination, max_bind_attempts) = match &self.declaration {
+            ResourceDeclaration::DatagramListener {
+                destination,
+                max_bind_attempts,
+                ..
+            }
+            | ResourceDeclaration::TransparentDatagramListener {
+                destination,
+                max_bind_attempts,
+                ..
+            } => (destination, max_bind_attempts),
+            _ => unreachable!(),
         };
         let zero_core::Address::Domain(host) = &destination.address else {
             unreachable!()
