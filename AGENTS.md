@@ -73,8 +73,8 @@ To keep protocol crates focused on wire handshakes, framing, and cryptography �
 
 ## Features & Build
 
-Default build is `--features full,status-api`. Optional features:
-- `socks5`, `http`, `mixed`, `vless`, `hysteria2`, `shadowsocks`, `trojan`, `vmess`, `mieru`, `dns`
+Default build compiles all features (`full`, `status-api`, `connector`, `sink-jsonl`, `grpc-api`, `host-network-stats`). Use `--no-default-features --features ...` for custom minimal builds:
+- `full` — `socks5`, `http`, `mixed`, `vless`, `hysteria2`, `shadowsocks`, `trojan`, `vmess`, `mieru`, `wireguard`, `tailscale`, `dns`
 - `status-api` — runtime control endpoint and selector switching
 - `event-dispatcher`, `sink-jsonl`, `connector` — kernel event delivery (independent of `status-api` / `grpc-api`)
 - `grpc-api` — gRPC control plane adapter

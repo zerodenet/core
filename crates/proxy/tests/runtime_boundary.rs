@@ -578,17 +578,10 @@ fn runtime_protocol_crates_adapters_manifests_and_registration_share_one_feature
             root_forward.contains(&format!("zero-proxy/{feature}")),
             "root feature `{feature}` must forward to zero-proxy"
         );
-        if feature == "wireguard" || feature == "tailscale" {
-            assert!(
-                !full_feature.contains(&format!("\"{feature}\"")),
-                "experimental {feature} must remain opt-in until its audit closes"
-            );
-        } else {
-            assert!(
-                full_feature.contains(&format!("\"{feature}\"")),
-                "root `full` feature must include protocol `{feature}`"
-            );
-        }
+        assert!(
+            full_feature.contains(&format!("\"{feature}\"")),
+            "root `full` feature must include protocol `{feature}`"
+        );
         assert!(
             register.contains(&format!("feature = \"{feature}\"")),
             "registration module must own the compiled entry for `{feature}`"

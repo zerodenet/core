@@ -9,7 +9,14 @@ repository.workspace = true
 homepage.workspace = true
 
 [features]
-default = ["full", "status-api", "host-network-stats"]
+default = [
+    "full",
+    "status-api",
+    "connector",
+    "sink-jsonl",
+    "grpc-api",
+    "host-network-stats",
+]
 full = [
     "socks5",
     "http",
@@ -20,6 +27,8 @@ full = [
     "trojan",
     "vmess",
     "mieru",
+    "wireguard",
+    "tailscale",
     "dns",
 ]
 dns = ["zero-proxy/dns"]
@@ -93,8 +102,9 @@ repository = "https://github.com/zerodenet/zero"
 homepage = "https://zerodenet.org"
 
 # Keep hot data-plane and dependency crates at opt-level = 3 with unwind-based
-# hook isolation, while applying ThinLTO and size-aware inlining across
-# orchestration/control workspace crates to prevent monomorphization bloat.
+# hook isolation, while applying parallel ThinLTO and size-aware inlining across
+# orchestration/control workspace crates to prevent monomorphization bloat
+# without regressing release build latency.
 [profile.release]
 opt-level = "s"
 lto = "thin"

@@ -95,6 +95,21 @@ jobs:
           targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-${{ matrix.name }}
+          cache-on-failure: true
+
+      - name: Install protoc
+        uses: ./.github/actions/setup-protoc
+        with:
+          version: "35.0"
+
+      - name: Configure LLVM linker (Linux GNU)
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        run: |
+          sudo apt-get update && sudo apt-get install --yes lld
+          echo "RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
 
       - name: Install musl toolchain
         if: matrix.target == 'x86_64-unknown-linux-musl'
@@ -128,12 +143,7 @@ jobs:
 
       - name: Build release
         shell: bash
-        run: |
-          FEATURES=full,status-api,connector
-          if [[ "$RELEASE_TAG" == *-dev.* ]]; then
-            FEATURES+=,wireguard,host-network-stats
-          fi
-          cargo build --features "$FEATURES" --release --target ${{ matrix.target }}
+        run: cargo build --all-features --release --target ${{ matrix.target }}
 
       - name: Verify binary size and startup
         shell: bash
@@ -141,14 +151,18 @@ jobs:
           RELEASE_BINARY: target/${{ matrix.target }}/release/zero${{ runner.os == 'Windows' && '.exe' || '' }}
         run: bash .github/scripts/check-release-binary.sh "$RELEASE_BINARY"
 
-      - name: Verify dev artifact optional features
-        if: contains(env.RELEASE_TAG, '-dev.')
+      - name: Verify release artifact features
         shell: bash
         env:
           RELEASE_BINARY: target/${{ matrix.target }}/release/zero${{ runner.os == 'Windows' && '.exe' || '' }}
         run: |
-          for FEATURE in wireguard host-network-stats; do
-            "$RELEASE_BINARY" build-info | grep -E "^features: .*$FEATURE(,|$)"
+          BUILD_INFO=$("$RELEASE_BINARY" build-info | tr -d '\r')
+          for FEATURE in status-api event-dispatcher sink-jsonl connector grpc-api host-network-stats socks5 http mixed vless hysteria2 shadowsocks trojan vmess mieru wireguard tailscale dns; do
+            printf '%s\n' "$BUILD_INFO" | grep -E "^features: (.*,)?$FEATURE(,|$)" >/dev/null || {
+              echo "::error::Missing compiled feature '$FEATURE' in release binary"
+              printf '%s\n' "$BUILD_INFO"
+              exit 1
+            }
           done
 
       - name: Verify musl static linkage
