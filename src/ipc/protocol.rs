@@ -1,38 +1,16 @@
-use serde::{Deserialize, Serialize};
+#[cfg(test)]
+use serde::Deserialize;
+use serde::Serialize;
 
 use zero_api::ApiResponse;
 #[cfg(test)]
 use zero_api::RawResponse;
 
-/// A request frame sent by the client to the UDS server.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum IpcRequest {
-    /// Execute a query.
-    Query {
-        #[serde(default)]
-        id: Option<serde_json::Value>,
-        request: zero_api::QueryRequest,
-    },
-    /// Execute a command.
-    Command {
-        #[serde(default)]
-        id: Option<serde_json::Value>,
-        method: String,
-        params: serde_json::Value,
-    },
-    /// Subscribe to events (keeps the connection open).
-    Subscribe {
-        #[serde(default)]
-        id: Option<serde_json::Value>,
-        events: Option<Vec<String>>,
-    },
-    /// Ping to verify the connection is alive.
-    Ping {
-        #[serde(default)]
-        id: Option<serde_json::Value>,
-    },
-}
+/// A request frame sent by the client to the UDS/pipe control server.
+///
+/// Shared directly with `zero_api::ControlRequest` so local IPC and outbound
+/// reverse control links use the exact same request schema.
+pub use zero_api::ControlRequest as IpcRequest;
 
 /// An event frame pushed by the server to subscribed clients.
 ///

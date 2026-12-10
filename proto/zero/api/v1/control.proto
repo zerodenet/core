@@ -60,3 +60,18 @@ message Event {
   // JSON-encoded event payload.
   bytes payload = 4;
 }
+
+// ── Outbound reverse control-link service (`api.control.connect`) ───────
+//
+// Zero dials out as a gRPC client and opens one bidirectional stream carrying
+// the exact same JSON-encoded `ControlRequest` / `ApiResponse` / `ApiEvent`
+// frames used by local IPC and WebSocket reverse control links.
+
+service ReverseControl {
+  rpc Session(stream ControlEnvelope) returns (stream ControlEnvelope);
+}
+
+message ControlEnvelope {
+  // UTF-8 JSON control frame (`ControlRequest`, `ApiResponse`, or `ApiEvent`).
+  bytes payload = 1;
+}

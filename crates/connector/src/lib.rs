@@ -49,3 +49,15 @@ mod capacity;
 
 #[cfg(feature = "kernel-events")]
 pub use dispatcher::prepare_kernel_event_dispatcher_paused_with_network;
+
+#[cfg(feature = "control-link")]
+pub mod control_link;
+#[cfg(feature = "control-link-ws")]
+pub use control_link::WsControlLinkTransport;
+#[cfg(feature = "control-link")]
+pub use control_link::{
+    prepare_control_link, ControlConnectMetadata, ControlLinkConnectFuture, ControlLinkConnection,
+    ControlLinkDialer, ControlLinkFrame, ControlLinkHandle, ControlLinkOptions, ControlLinkReader,
+    ControlLinkStream, ControlLinkTransport, ControlLinkTransports, ControlLinkWriter,
+    PreparedControlLinkConfig, SystemControlLinkDialer,
+};

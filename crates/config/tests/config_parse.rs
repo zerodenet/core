@@ -4118,3 +4118,74 @@ fn top_level_hosts_supports_single_array_wildcards_merge_and_validation() {
         );
     }
 }
+
+#[test]
+fn api_control_connect_supports_multi_url_detour_mtls_and_validation() {
+    let valid = RuntimeConfig::parse(
+        r#"{
+            "outbounds": [{
+                "tag": "relay-b",
+                "protocol": { "type": "direct" }
+            }],
+            "api": {
+                "control": {
+                    "connect": {
+                        "urls": [
+                            "wss://relay-hk.example.com/zero/control",
+                            "grpcs://panel.example.com:8443",
+                            "ws://127.0.0.1:9090/control"
+                        ],
+                        "api_key_env": "ZERO_CONTROL_TOKEN",
+                        "source_id": "node-hk-01",
+                        "headers": { "X-Cluster": "edge-a" },
+                        "detour": "relay-b",
+                        "tls": {
+                            "ca_cert_path": "ca.pem",
+                            "client_cert_path": "client.pem",
+                            "client_key_path": "client.key",
+                            "server_name": "panel.example.com"
+                        }
+                    }
+                }
+            },
+            "route": { "final": { "type": "direct" } }
+        }"#,
+    )
+    .expect("api.control.connect must work independently of passive api.control.enabled");
+    assert!(!valid.api.control.enabled);
+    let connect = valid.api.control.connect.as_ref().expect("connect config");
+    assert_eq!(connect.urls.len(), 3);
+    assert_eq!(connect.detour.as_deref(), Some("relay-b"));
+    assert_eq!(connect.source_id.as_deref(), Some("node-hk-01"));
+
+    let exported = serde_json::to_value(&valid).expect("serialize config with control.connect");
+    let reparsed = RuntimeConfig::parse(&exported.to_string()).expect("round-trip control.connect");
+    assert_eq!(reparsed.api.control.connect, valid.api.control.connect);
+
+    let parsed_ipv6 = zero_config::parse_control_connect_url("ws://[::1]:8080/ws?token=1")
+        .expect("parse IPv6 loopback ws URL");
+    assert!(parsed_ipv6.is_loopback());
+    assert_eq!(parsed_ipv6.host, "::1");
+    assert_eq!(parsed_ipv6.port, 8080);
+    assert_eq!(parsed_ipv6.path_and_query, "/ws?token=1");
+
+    for invalid in [
+        r#"{"api":{"control":{"connect":{"urls":[]}}},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"api":{"control":{"connect":{"urls":["https://panel.example.com"]}}},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"api":{"control":{"connect":{"urls":["ws://panel.example.com/control"]}}},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"api":{"control":{"connect":{"urls":["grpc://panel.example.com:8080"]}}},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"api":{"control":{"connect":{"urls":["wss://a.example.com","wss://a.example.com"]}}},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"api":{"control":{"connect":{"urls":["wss://a.example.com"],"api_key":"k","api_key_env":"ENV"}}},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"api":{"control":{"connect":{"urls":["wss://a.example.com"],"headers":{"Authorization":"Bearer x"}}}},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"api":{"control":{"connect":{"urls":["wss://a.example.com"],"headers":{"x-zero-version":"1"}}}},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"api":{"control":{"connect":{"urls":["wss://a.example.com"],"detour":"missing-outbound"}}},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"api":{"control":{"connect":{"urls":["wss://a.example.com"],"tls":{"client_cert_path":"c.pem"}}}},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"api":{"control":{"connect":{"urls":["wss://a.example.com"],"heartbeat_interval_ms":0}}},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"api":{"control":{"connect":{"urls":["wss://a.example.com"],"reconnect_initial_delay_ms":5000,"reconnect_max_delay_ms":1000}}},"route":{"final":{"type":"direct"}}}"#,
+    ] {
+        assert!(
+            RuntimeConfig::parse(invalid).is_err(),
+            "expected invalid api.control.connect config to be rejected: {invalid}"
+        );
+    }
+}

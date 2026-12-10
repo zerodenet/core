@@ -193,6 +193,38 @@ async fn run_with_source(
             grpc.start_with_proxy(ipc_handle.clone(), ipc_handle.clone())
                 .await?;
         }
+        #[cfg(not(feature = "connector"))]
+        if engine.config().api.control.connect.is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "`api.control.connect` requires Cargo feature `connector`",
+            )
+            .into());
+        }
+        #[cfg(feature = "connector")]
+        {
+            let config_snapshot = engine.config();
+            let options = zero_connector::ControlLinkOptions::new(
+                engine.core_instance_id(),
+                super::services::control_link::build_control_link_transports(),
+            )
+            .with_source_dir(
+                config_snapshot
+                    .source_dir()
+                    .map(std::path::Path::to_path_buf),
+            );
+            let dialer = std::sync::Arc::new(
+                super::services::control_link::ProxyControlLinkDialer::new(ipc_handle.clone()),
+            );
+            let control_link = zero_connector::prepare_control_link(
+                config_snapshot.api.control.connect.as_ref(),
+                options,
+                dialer,
+                services.control_budget(),
+            )?;
+            services.install_control_link(control_link.clone())?;
+            control_link.start(ipc_handle.clone()).await?;
+        }
         Ok::<(), Box<dyn Error>>(())
     }
     .await;

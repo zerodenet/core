@@ -12,6 +12,7 @@ pub mod flow;
 pub mod packet_route;
 pub use packet_route::*;
 pub mod query;
+pub mod request;
 pub mod response;
 pub mod sink;
 pub mod snapshot;
@@ -61,6 +62,7 @@ pub use query::{
     TunFamilyEgressAvailability, TunFamilyEgressSnapshot, TunLifecyclePhase, TunStatusQuery,
     TunStatusSnapshot,
 };
+pub use request::ControlRequest;
 pub use response::{ApiResponse, EnvelopeError, RawResponse};
 pub use sink::{
     CallbackEventSink, DeadLetterSink, DeliveryBufferStatus, JsonLineEventSink, MemorySink,
@@ -84,8 +86,20 @@ pub const EVENT_SCHEMA_ID: &str = "zero.event.v2";
 pub const KERNEL_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// HTTP response header carrying the running kernel version on streaming endpoints (SSE).
 pub const VERSION_HTTP_HEADER: &str = "X-Zero-Version";
+/// HTTP header carrying the negotiated control API contract identifier.
+pub const API_ID_HTTP_HEADER: &str = "X-Zero-Api-Id";
+/// HTTP header carrying the running Zero core instance identifier.
+pub const CORE_INSTANCE_ID_HTTP_HEADER: &str = "X-Zero-Core-Instance-Id";
+/// HTTP header carrying optional caller-configured source identity metadata.
+pub const SOURCE_ID_HTTP_HEADER: &str = "X-Zero-Source-Id";
 /// gRPC initial response metadata key carrying the running kernel version.
 pub const VERSION_GRPC_METADATA: &str = "x-zero-version";
+/// gRPC metadata key carrying the negotiated control API contract identifier.
+pub const API_ID_GRPC_METADATA: &str = "x-zero-api-id";
+/// gRPC metadata key carrying the running Zero core instance identifier.
+pub const CORE_INSTANCE_ID_GRPC_METADATA: &str = "x-zero-core-instance-id";
+/// gRPC metadata key carrying optional caller-configured source identity metadata.
+pub const SOURCE_ID_GRPC_METADATA: &str = "x-zero-source-id";
 /// Schema version of the machine-readable capabilities manifest.
 pub const CAPABILITIES_CONTRACT_VERSION: u32 = 1;
 /// Version of query, command, response-envelope, and event control semantics.

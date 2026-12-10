@@ -51,7 +51,12 @@ event-dispatcher = [
     "zero-connector/kernel-events",
 ]
 sink-jsonl = ["event-dispatcher", "zero-connector/sink-jsonl"]
-connector = ["event-dispatcher", "zero-connector/webhook"]
+connector = [
+    "event-dispatcher",
+    "zero-connector/webhook",
+    "zero-connector/control-link-ws",
+    "zero-grpc?/reverse-control",
+]
 grpc-api = ["dep:zero-grpc", "zero-grpc/proxy-control"]
 
 [workspace]
@@ -177,9 +182,11 @@ zero-tun = { path = "crates/tun" }
 
 [dev-dependencies]
 zero-proxy = { path = "crates/proxy", default-features = false, features = ["test-support"] }
+futures-util = "0.3"
 rcgen = "0.14"
 socket2 = "0.6"
 tempfile.workspace = true
+tokio-tungstenite = "0.23"
 zero-platform-tokio = { path = "crates/platform/tokio" }
 
 [patch.crates-io]

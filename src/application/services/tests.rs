@@ -1,4 +1,6 @@
 mod control_budget;
+#[cfg(feature = "connector")]
+mod control_link;
 #[cfg(unix)]
 mod control_retirement;
 #[cfg(unix)]

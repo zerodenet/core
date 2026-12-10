@@ -4,6 +4,7 @@ use std::path::{Component, Path, PathBuf};
 use crate::{ConfigError, EventSinkConfig, ModeConfig, RuntimeConfig, RuntimeOptionsConfig};
 
 mod api;
+mod api_connect;
 mod control_messages;
 mod dial;
 mod dns;
@@ -199,7 +200,7 @@ impl RuntimeConfig {
             &route_target_tags,
         )?;
         validate_mode(&self.mode, &route_target_tags)?;
-        validate_api(&self.api)?;
+        validate_api(&self.api, &route_target_tags)?;
         validate_connector_state_paths(self)?;
         self.automatic_route_prefixes()?;
 

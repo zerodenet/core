@@ -263,6 +263,7 @@ impl ModeConfig {
 }
 
 mod api;
+mod api_connect;
 mod dial;
 mod dns;
 mod endpoint;
@@ -282,6 +283,10 @@ pub use udp_queue::UdpReceiveQueueConfig;
 mod tun;
 
 pub use api::*;
+pub use api_connect::{
+    parse_control_connect_url, ControlConnectConfig, ControlConnectEndpoint, ControlConnectScheme,
+    ControlConnectTlsConfig,
+};
 pub use dial::*;
 pub use dns::*;
 pub use endpoint::*;
