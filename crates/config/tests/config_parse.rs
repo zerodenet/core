@@ -4035,3 +4035,86 @@ fn inbound_sniff_options_default_to_disabled_and_omit_defaults_on_export() {
     assert!(custom_cfg.inbounds[0].sniff);
     assert!(!custom_cfg.inbounds[0].sniff_override_destination);
 }
+
+#[test]
+fn top_level_hosts_supports_single_array_wildcards_merge_and_validation() {
+    let minimal = RuntimeConfig::parse(
+        r#"{
+            "hosts": {
+                "api.internal": "10.0.0.5",
+                "dual.internal": ["10.0.0.6", "fd00::6"],
+                "*.corp.internal": "10.1.0.1",
+                "*.dev.corp.internal": ["10.2.0.1", "fd00:2::1"]
+            },
+            "route": { "final": { "type": "direct" } }
+        }"#,
+    )
+    .expect("top-level hosts must work without runtime.dns");
+    assert!(minimal.runtime.dns.is_none());
+    assert_eq!(
+        minimal.hosts.get("api.internal").unwrap(),
+        &vec!["10.0.0.5".parse::<std::net::IpAddr>().unwrap()]
+    );
+    assert_eq!(minimal.hosts.get("dual.internal").unwrap().len(), 2);
+    assert_eq!(minimal.effective_hosts().len(), 4);
+
+    let exported = serde_json::to_value(&minimal).expect("serialize RuntimeConfig with hosts");
+    assert!(exported.get("hosts").is_some());
+    let reparsed = RuntimeConfig::parse(&exported.to_string()).expect("round-trip hosts config");
+    assert_eq!(reparsed.hosts, minimal.hosts);
+
+    let empty = RuntimeConfig::parse(r#"{"route":{"final":{"type":"direct"}}}"#).unwrap();
+    assert!(serde_json::to_value(&empty).unwrap().get("hosts").is_none());
+
+    let merged = RuntimeConfig::parse(
+        r#"{
+            "hosts": {
+                "Shared.Local.": "10.0.0.99",
+                "top.local": "10.0.0.10"
+            },
+            "runtime": {
+                "dns": {
+                    "servers": { "sys": { "type": "system" } },
+                    "default_server": "sys",
+                    "hosts": {
+                        "shared.local": "10.0.0.1",
+                        "legacy.local": "10.0.0.2"
+                    }
+                }
+            },
+            "route": { "final": { "type": "direct" } }
+        }"#,
+    )
+    .expect("top-level and legacy dns.hosts merge cleanly");
+    let effective = merged.effective_hosts();
+    assert_eq!(
+        effective.get("shared.local").unwrap(),
+        &vec!["10.0.0.99".parse::<std::net::IpAddr>().unwrap()],
+        "top-level hosts must override legacy runtime.dns.hosts on the same pattern"
+    );
+    assert_eq!(
+        effective.get("legacy.local").unwrap(),
+        &vec!["10.0.0.2".parse::<std::net::IpAddr>().unwrap()]
+    );
+    assert_eq!(
+        effective.get("top.local").unwrap(),
+        &vec!["10.0.0.10".parse::<std::net::IpAddr>().unwrap()]
+    );
+
+    for invalid in [
+        r#"{"hosts":{"bad.local":[]},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"hosts":{"*":"10.0.0.1"},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"hosts":{"*.":"10.0.0.1"},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"hosts":{"a.*.local":"10.0.0.1"},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"hosts":{"*foo.local":"10.0.0.1"},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"hosts":{"**.local":"10.0.0.1"},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"hosts":{"a..local":"10.0.0.1"},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"hosts":{"App.Local":"10.0.0.1","app.local.":"10.0.0.2"},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"hosts":{"bad.local":"not-an-ip"},"route":{"final":{"type":"direct"}}}"#,
+    ] {
+        assert!(
+            RuntimeConfig::parse(invalid).is_err(),
+            "expected invalid hosts config to be rejected: {invalid}"
+        );
+    }
+}

@@ -25,8 +25,12 @@ impl Serialize for RuntimeConfig {
                     .any(|endpoint| endpoint.tag == outbound.tag)
             })
             .collect();
-        let mut state = serializer.serialize_struct("RuntimeConfig", 9)?;
+        let field_count = 9 + usize::from(!self.hosts.is_empty());
+        let mut state = serializer.serialize_struct("RuntimeConfig", field_count)?;
         state.serialize_field("schema_version", &self.schema_version)?;
+        if !self.hosts.is_empty() {
+            state.serialize_field("hosts", &self.hosts)?;
+        }
         state.serialize_field("endpoints", &self.endpoints)?;
         state.serialize_field("inbounds", &inbounds)?;
         state.serialize_field("outbounds", &outbounds)?;

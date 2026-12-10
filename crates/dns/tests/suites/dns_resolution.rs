@@ -19,3 +19,5 @@ mod resolution;
 
 #[path = "../family_policy.rs"]
 mod family_policy;
+#[path = "../hosts.rs"]
+mod hosts;

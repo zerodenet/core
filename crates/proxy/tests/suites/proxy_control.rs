@@ -27,3 +27,5 @@ mod stats;
 
 #[path = "../host_traffic.rs"]
 mod host_traffic;
+#[path = "../hosts.rs"]
+mod hosts;

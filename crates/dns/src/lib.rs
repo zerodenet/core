@@ -14,6 +14,7 @@ mod ech;
 mod fake_ip;
 mod fake_ip_journal;
 mod family;
+mod hosts;
 mod localhost;
 mod lookup_trace;
 pub use lookup_trace::{DnsLookupRecordType, DnsLookupTrace, DnsSelectionSource};
@@ -132,7 +133,7 @@ pub struct DnsSystem {
 impl fmt::Debug for DnsSystem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &*self.inner.read().expect("dns system lock poisoned") {
-            DnsSystemInner::System(_) => f.debug_tuple("System").finish(),
+            DnsSystemInner::System { .. } => f.debug_tuple("System").finish(),
             DnsSystemInner::Configured { servers, .. } => f
                 .debug_struct("Configured")
                 .field("servers", &servers.len())
@@ -142,14 +143,18 @@ impl fmt::Debug for DnsSystem {
 }
 
 enum DnsSystemInner {
-    /// No DNS config supplied — passthrough to the system resolver.
-    System(Arc<ResolverBackend>),
+    /// No DNS config supplied — passthrough to the system resolver,
+    /// optionally overlaid with top-level static `hosts`.
+    System {
+        backend: Arc<ResolverBackend>,
+        hosts: Arc<hosts::StaticHosts>,
+    },
     /// Fully configured with servers, routing, cache, and optional fake IP.
     Configured {
         source_config: Box<DnsConfig>,
         servers: BTreeMap<String, ResolverServer>,
         dispatcher: DnsDispatcher,
-        hosts: BTreeMap<String, Vec<IpAddress>>,
+        hosts: Arc<hosts::StaticHosts>,
         cache: Option<DnsCache>,
         fake_ip: Option<Arc<FakeIpAllocator>>,
         reverse_mapping: Option<RealIpReverseIndex>,
@@ -174,7 +179,7 @@ struct ResolveSnapshot {
     native_source: Option<Arc<native::NativeDnsSource>>,
     servers: BTreeMap<String, ResolverServer>,
     dispatcher: DnsDispatcher,
-    hosts: BTreeMap<String, Vec<IpAddress>>,
+    hosts: Arc<hosts::StaticHosts>,
     cache: Option<DnsCache>,
     fake_ip: Option<Arc<FakeIpAllocator>>,
     reverse_mapping: Option<RealIpReverseIndex>,
@@ -196,6 +201,24 @@ impl DnsSystem {
         Self::build_with_egress(
             config,
             zero_platform_tokio::EgressInterfaceControl::default(),
+        )
+    }
+
+    /// Build a `DnsSystem` from optional DNS config and an explicit effective
+    /// static `hosts` map (works even when `config` is `None`).
+    pub fn build_with_hosts(
+        config: Option<&DnsConfig>,
+        hosts: &BTreeMap<String, Vec<std::net::IpAddr>>,
+    ) -> io::Result<Self> {
+        let dispatch = compile_standalone_dispatch(config)?;
+        Self::build_internal_mode(
+            config,
+            Some(hosts),
+            dispatch,
+            zero_platform_tokio::EgressInterfaceControl::default(),
+            None,
+            None,
+            false,
         )
     }
 
@@ -241,7 +264,39 @@ impl DnsSystem {
         state: Option<PathBuf>,
         source: Arc<native::NativeDnsSource>,
     ) -> io::Result<Self> {
-        let mut dns = Self::build_internal_mode(config, dispatch, egress, state, None, true)?;
+        Self::build_with_native_queries_and_hosts_opt(config, None, dispatch, egress, state, source)
+    }
+
+    /// Hosted native-query build with an explicit effective static `hosts` map
+    /// (such as top-level `RuntimeConfig::effective_hosts`).
+    pub fn build_with_native_queries_and_hosts(
+        config: Option<&DnsConfig>,
+        hosts: &BTreeMap<String, Vec<std::net::IpAddr>>,
+        dispatch: Option<zero_router::DomainDispatcher<String>>,
+        egress: zero_platform_tokio::EgressInterfaceControl,
+        state: Option<PathBuf>,
+        source: Arc<native::NativeDnsSource>,
+    ) -> io::Result<Self> {
+        Self::build_with_native_queries_and_hosts_opt(
+            config,
+            Some(hosts),
+            dispatch,
+            egress,
+            state,
+            source,
+        )
+    }
+
+    fn build_with_native_queries_and_hosts_opt(
+        config: Option<&DnsConfig>,
+        hosts: Option<&BTreeMap<String, Vec<std::net::IpAddr>>>,
+        dispatch: Option<zero_router::DomainDispatcher<String>>,
+        egress: zero_platform_tokio::EgressInterfaceControl,
+        state: Option<PathBuf>,
+        source: Arc<native::NativeDnsSource>,
+    ) -> io::Result<Self> {
+        let mut dns =
+            Self::build_internal_mode(config, hosts, dispatch, egress, state, None, true)?;
         dns.query_coordinator.set_native_source(source.clone());
         dns.wire_query_coordinator.set_native_source(source.clone());
         dns.native_source = Some(source);
@@ -287,6 +342,7 @@ impl DnsSystem {
     ) -> io::Result<Self> {
         Self::build_internal_mode(
             config,
+            None,
             dispatch,
             egress_interface,
             fake_ip_state_path,
@@ -296,6 +352,7 @@ impl DnsSystem {
     }
     fn build_internal_mode(
         config: Option<&DnsConfig>,
+        hosts: Option<&BTreeMap<String, Vec<std::net::IpAddr>>>,
         dispatch: Option<zero_router::DomainDispatcher<String>>,
         egress_interface: zero_platform_tokio::EgressInterfaceControl,
         fake_ip_state_path: Option<PathBuf>,
@@ -335,16 +392,26 @@ impl DnsSystem {
             .transpose()
             .map_err(&retain_failure)?
             .unwrap_or_default();
+        let static_hosts = Arc::new(
+            hosts
+                .or_else(|| config.map(|cfg| &cfg.hosts))
+                .map(hosts::StaticHosts::from_map)
+                .transpose()
+                .map_err(&retain_failure)?
+                .unwrap_or_default(),
+        );
         let inner = Self::build_inner(
             config,
+            static_hosts,
             dispatch,
             None,
             None,
             fake_ip_state_lease.clone(),
             servers,
+            None,
         )
         .map_err(&retain_failure)?;
-        if let DnsSystemInner::System(backend) = &inner {
+        if let DnsSystemInner::System { backend, .. } = &inner {
             backend
                 .register_owners(&transport_owners)
                 .map_err(&retain_failure)?;
@@ -380,18 +447,22 @@ impl DnsSystem {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_inner(
         config: Option<&DnsConfig>,
+        hosts: Arc<hosts::StaticHosts>,
         dispatch: Option<zero_router::DomainDispatcher<String>>,
         previous_fake_ip: Option<Arc<FakeIpAllocator>>,
         previous_reverse_mapping: Option<RealIpReverseIndex>,
         fake_ip_state_lease: Option<Arc<fake_ip::StateLease>>,
         servers: BTreeMap<String, ResolverServer>,
+        reused_system: Option<Arc<ResolverBackend>>,
     ) -> io::Result<DnsSystemInner> {
         let Some(cfg) = config else {
-            return Ok(DnsSystemInner::System(Arc::new(ResolverBackend::System(
-                TokioSystemResolver::default(),
-            ))));
+            let backend = reused_system.unwrap_or_else(|| {
+                Arc::new(ResolverBackend::System(TokioSystemResolver::default()))
+            });
+            return Ok(DnsSystemInner::System { backend, hosts });
         };
 
         let dispatcher = DnsDispatcher::new(dispatch.ok_or_else(|| {
@@ -426,19 +497,6 @@ impl DnsSystem {
             )?)),
             None => None,
         };
-
-        let mut hosts = BTreeMap::new();
-        for (domain, addresses) in &cfg.hosts {
-            let normalized = message::normalize_domain(domain)?;
-            let mapped = addresses
-                .iter()
-                .map(|address| match *address {
-                    std::net::IpAddr::V4(v4) => IpAddress::V4(v4.octets()),
-                    std::net::IpAddr::V6(v6) => IpAddress::V6(v6.octets()),
-                })
-                .collect();
-            hosts.insert(normalized, mapped);
-        }
 
         Ok(DnsSystemInner::Configured {
             source_config: Box::new(cfg.clone()),
@@ -609,10 +667,17 @@ impl DnsSystem {
     }
 
     fn snapshot_with_generation(&self) -> (Option<ResolveSnapshot>, u64) {
+        let (snapshot, _, config_generation) = self.snapshot_with_hosts_and_generation();
+        (snapshot, config_generation)
+    }
+
+    pub(crate) fn snapshot_with_hosts_and_generation(
+        &self,
+    ) -> (Option<ResolveSnapshot>, Arc<hosts::StaticHosts>, u64) {
         let guard = self.inner.read().expect("dns system lock poisoned");
         let config_generation = self.config_generation.load(Ordering::Acquire);
-        let snapshot = match &*guard {
-            DnsSystemInner::System(_) => None,
+        let (snapshot, hosts) = match &*guard {
+            DnsSystemInner::System { hosts, .. } => (None, Arc::clone(hosts)),
             DnsSystemInner::Configured {
                 servers,
                 dispatcher,
@@ -622,31 +687,34 @@ impl DnsSystem {
                 reverse_mapping,
                 policy,
                 ..
-            } => Some(ResolveSnapshot {
-                native_source: self.native_source.clone(),
-                servers: servers.clone(),
-                dispatcher: dispatcher.clone(),
-                hosts: hosts.clone(),
-                cache: cache.clone(),
-                fake_ip: fake_ip.clone(),
-                reverse_mapping: reverse_mapping.clone(),
-                policy: policy.as_ref().clone(),
-                query_attempts: self.query_attempts.clone(),
-                query_coordinator: self.query_coordinator.clone(),
-                wire_query_coordinator: self.wire_query_coordinator.clone(),
-                egress_interface: self.egress_interface.clone(),
-                egress_generation: self.egress_interface.generation(),
-                config_generation,
-                current_config_generation: self.config_generation.clone(),
-                family: AddressFamily::Auto,
-                outbound_connector: self
-                    .outbound_connector
-                    .read()
-                    .expect("DNS outbound connector lock poisoned")
-                    .clone(),
-            }),
+            } => (
+                Some(ResolveSnapshot {
+                    native_source: self.native_source.clone(),
+                    servers: servers.clone(),
+                    dispatcher: dispatcher.clone(),
+                    hosts: Arc::clone(hosts),
+                    cache: cache.clone(),
+                    fake_ip: fake_ip.clone(),
+                    reverse_mapping: reverse_mapping.clone(),
+                    policy: policy.as_ref().clone(),
+                    query_attempts: self.query_attempts.clone(),
+                    query_coordinator: self.query_coordinator.clone(),
+                    wire_query_coordinator: self.wire_query_coordinator.clone(),
+                    egress_interface: self.egress_interface.clone(),
+                    egress_generation: self.egress_interface.generation(),
+                    config_generation,
+                    current_config_generation: self.config_generation.clone(),
+                    family: AddressFamily::Auto,
+                    outbound_connector: self
+                        .outbound_connector
+                        .read()
+                        .expect("DNS outbound connector lock poisoned")
+                        .clone(),
+                }),
+                Arc::clone(hosts),
+            ),
         };
-        (snapshot, config_generation)
+        (snapshot, hosts, config_generation)
     }
 
     /// Return the newest backend attempts for one normalized query role.
@@ -693,23 +761,51 @@ impl DnsSystem {
     pub async fn resolve_direct_ipv4(&self, domain: &str) -> io::Result<Vec<IpAddress>> {
         let started = std::time::Instant::now();
         let domain = message::normalize_domain(domain)?;
-        let (snapshot, config_generation) = self.snapshot_with_generation();
-        let server_tag = snapshot
-            .as_ref()
-            .map(|s| s.selected_server_tag(&domain, DnsQueryRole::Direct));
-        let result = match snapshot {
+        let (snapshot, hosts, config_generation) = self.snapshot_with_hosts_and_generation();
+        let (server_tag, result) = match snapshot {
             Some(snapshot) => {
-                resolve_snapshot_type(&domain, message::TYPE_A, DnsQueryRole::Direct, snapshot)
-                    .await
+                let tag = if !localhost::is_localhost(&domain)
+                    && snapshot.lookup_host(&domain).is_some()
+                {
+                    Some("hosts".to_owned())
+                } else {
+                    Some(snapshot.selected_server_tag(&domain, DnsQueryRole::Direct))
+                };
+                (
+                    tag,
+                    resolve_snapshot_type(&domain, message::TYPE_A, DnsQueryRole::Direct, snapshot)
+                        .await,
+                )
             }
             None => {
-                self.resolve_system_type_coordinated(
-                    &domain,
-                    message::TYPE_A,
-                    DnsQueryRole::Direct,
-                    config_generation,
+                if !localhost::is_localhost(&domain) {
+                    if let Some(result) = hosts.resolve_addresses(
+                        &domain,
+                        Some(message::TYPE_A),
+                        DnsAddressFamilyPolicy::Ipv4Only,
+                        AddressFamily::OnlyIpv4,
+                    ) {
+                        self.emit_observation(observation::from_address_result(
+                            DnsObservedOrigin::Internal,
+                            domain,
+                            "A".to_owned(),
+                            Some("hosts".to_owned()),
+                            started,
+                            &result,
+                        ));
+                        return result;
+                    }
+                }
+                (
+                    None,
+                    self.resolve_system_type_coordinated(
+                        &domain,
+                        message::TYPE_A,
+                        DnsQueryRole::Direct,
+                        config_generation,
+                    )
+                    .await,
                 )
-                .await
             }
         };
         self.emit_observation(observation::from_address_result(
@@ -737,7 +833,7 @@ impl DnsSystem {
             DnsSystemInner::Configured {
                 policy, fake_ip, ..
             } => (policy.address_family, fake_ip.is_some()),
-            DnsSystemInner::System(_) => (Default::default(), false),
+            DnsSystemInner::System { .. } => (Default::default(), false),
         }
     }
 
@@ -754,23 +850,27 @@ impl DnsSystem {
     ) -> io::Result<Vec<IpAddress>> {
         let started = std::time::Instant::now();
         let domain = message::normalize_domain(domain)?;
-        let (snapshot, config_generation) = self.snapshot_with_generation();
-        let server_tag = snapshot
-            .as_ref()
-            .map(|s| s.selected_server_tag(&domain, role));
+        let (snapshot, hosts, config_generation) = self.snapshot_with_hosts_and_generation();
         let origin = if matches!(role, DnsQueryRole::Node | DnsQueryRole::Bootstrap) {
             DnsObservedOrigin::NodeBootstrap
         } else {
             DnsObservedOrigin::Internal
         };
-        let result = match snapshot {
+        let (server_tag, result) = match snapshot {
             Some(mut snapshot) => {
                 snapshot.ensure_query_role(role)?;
                 if matches!(role, DnsQueryRole::Node | DnsQueryRole::Bootstrap) {
                     self.use_node_source(&mut snapshot);
                 }
+                let tag = if !localhost::is_localhost(&domain)
+                    && snapshot.lookup_host(&domain).is_some()
+                {
+                    Some("hosts".to_owned())
+                } else {
+                    Some(snapshot.selected_server_tag(&domain, role))
+                };
                 let work = resolve_snapshot(&domain, role, snapshot);
-                if matches!(role, DnsQueryRole::Node | DnsQueryRole::Bootstrap)
+                let result = if matches!(role, DnsQueryRole::Node | DnsQueryRole::Bootstrap)
                     && !localhost::is_localhost(&domain)
                 {
                     if let Some(node) = &self.node_queries {
@@ -780,9 +880,28 @@ impl DnsSystem {
                     }
                 } else {
                     work.await
-                }
+                };
+                (tag, result)
             }
             None => {
+                if !localhost::is_localhost(&domain) {
+                    if let Some(result) = hosts.resolve_addresses(
+                        &domain,
+                        None,
+                        DnsAddressFamilyPolicy::default(),
+                        AddressFamily::Auto,
+                    ) {
+                        self.emit_observation(observation::from_address_result(
+                            origin,
+                            domain,
+                            "A/AAAA".to_owned(),
+                            Some("hosts".to_owned()),
+                            started,
+                            &result,
+                        ));
+                        return result;
+                    }
+                }
                 let (ipv4, ipv6) = tokio::join!(
                     self.resolve_system_type_coordinated(
                         &domain,
@@ -797,7 +916,7 @@ impl DnsSystem {
                         config_generation
                     ),
                 );
-                combine_address_families(ipv4, ipv6)
+                (None, combine_address_families(ipv4, ipv6))
             }
         };
         self.emit_observation(observation::from_address_result(
@@ -843,22 +962,51 @@ impl DnsSystem {
             ));
         }
         let domain = message::normalize_domain(domain)?;
-        let (snapshot, config_generation) = self.snapshot_with_generation();
-        let server_tag = snapshot
-            .as_ref()
-            .map(|s| s.selected_server_tag(&domain, DnsQueryRole::Default));
-        let result = match snapshot {
+        let (snapshot, hosts, config_generation) = self.snapshot_with_hosts_and_generation();
+        let (server_tag, result) = match snapshot {
             Some(snapshot) => {
-                resolve_snapshot_type(&domain, query_type, DnsQueryRole::Default, snapshot).await
+                let tag = if !localhost::is_localhost(&domain)
+                    && snapshot.lookup_host(&domain).is_some()
+                {
+                    Some("hosts".to_owned())
+                } else {
+                    Some(snapshot.selected_server_tag(&domain, DnsQueryRole::Default))
+                };
+                (
+                    tag,
+                    resolve_snapshot_type(&domain, query_type, DnsQueryRole::Default, snapshot)
+                        .await,
+                )
             }
             None => {
-                self.resolve_system_type_coordinated(
-                    &domain,
-                    query_type,
-                    DnsQueryRole::Default,
-                    config_generation,
+                if !localhost::is_localhost(&domain) {
+                    if let Some(result) = hosts.resolve_addresses(
+                        &domain,
+                        Some(query_type),
+                        DnsAddressFamilyPolicy::default(),
+                        AddressFamily::Auto,
+                    ) {
+                        self.emit_observation(observation::from_address_result(
+                            DnsObservedOrigin::Internal,
+                            domain,
+                            observation::qtype_name(query_type),
+                            Some("hosts".to_owned()),
+                            started,
+                            &result,
+                        ));
+                        return result;
+                    }
+                }
+                (
+                    None,
+                    self.resolve_system_type_coordinated(
+                        &domain,
+                        query_type,
+                        DnsQueryRole::Default,
+                        config_generation,
+                    )
+                    .await,
                 )
-                .await
             }
         };
         self.emit_observation(observation::from_address_result(
@@ -927,7 +1075,7 @@ impl DnsSystem {
             }
         };
         let qtype = observation::qtype_name(question.query_type);
-        let (snapshot, config_generation) = self.snapshot_with_generation();
+        let (snapshot, hosts, config_generation) = self.snapshot_with_hosts_and_generation();
         if localhost::is_localhost(&question.domain) {
             let policy = snapshot
                 .as_ref()
@@ -977,6 +1125,7 @@ impl DnsSystem {
         if let Some(host_ips) = snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.lookup_host(&question.domain))
+            .or_else(|| hosts.lookup(&question.domain))
         {
             let matching: Vec<IpAddress> = host_ips
                 .iter()
@@ -1437,10 +1586,30 @@ impl DnsResolver for DnsSystem {
     async fn resolve(&self, domain: &str) -> Result<Vec<IpAddress>, Self::Error> {
         let started = std::time::Instant::now();
         self.query_coordinator.ensure_local_open()?;
-        let (snapshot, config_generation) = self.snapshot_with_generation();
+        let (snapshot, hosts, config_generation) = self.snapshot_with_hosts_and_generation();
         let snapshot = match snapshot {
             Some(s) => s,
             None => {
+                if let Ok(normalized) = message::normalize_domain(domain) {
+                    if !localhost::is_localhost(&normalized) {
+                        if let Some(result) = hosts.resolve_addresses(
+                            &normalized,
+                            None,
+                            DnsAddressFamilyPolicy::default(),
+                            AddressFamily::Auto,
+                        ) {
+                            self.emit_observation(observation::from_address_result(
+                                DnsObservedOrigin::Internal,
+                                normalized,
+                                "A/AAAA".to_owned(),
+                                Some("hosts".to_owned()),
+                                started,
+                                &result,
+                            ));
+                            return result;
+                        }
+                    }
+                }
                 let result = self
                     .resolve_system_coordinated(domain, DnsQueryRole::Default, config_generation)
                     .await;
@@ -1545,7 +1714,7 @@ impl DnsResolver for DnsSystem {
 
 impl ResolveSnapshot {
     fn lookup_host(&self, domain: &str) -> Option<&[IpAddress]> {
-        self.hosts.get(domain).map(Vec::as_slice)
+        self.hosts.lookup(domain)
     }
 
     fn resolve_host_addresses(
@@ -1553,71 +1722,8 @@ impl ResolveSnapshot {
         domain: &str,
         query_type: Option<u16>,
     ) -> Option<io::Result<Vec<IpAddress>>> {
-        let host_ips = self.lookup_host(domain)?;
-        let selected: Vec<IpAddress> = match query_type {
-            Some(message::TYPE_A) => host_ips
-                .iter()
-                .copied()
-                .filter(|ip| matches!(ip, IpAddress::V4(_)))
-                .collect(),
-            Some(message::TYPE_AAAA) => host_ips
-                .iter()
-                .copied()
-                .filter(|ip| matches!(ip, IpAddress::V6(_)))
-                .collect(),
-            Some(_) => Vec::new(),
-            None => match self.policy.address_family {
-                DnsAddressFamilyPolicy::Ipv4Only => host_ips
-                    .iter()
-                    .copied()
-                    .filter(|ip| matches!(ip, IpAddress::V4(_)))
-                    .collect(),
-                DnsAddressFamilyPolicy::Ipv6Only => host_ips
-                    .iter()
-                    .copied()
-                    .filter(|ip| matches!(ip, IpAddress::V6(_)))
-                    .collect(),
-                DnsAddressFamilyPolicy::PreferIpv4 => {
-                    let mut ordered: Vec<IpAddress> = host_ips
-                        .iter()
-                        .copied()
-                        .filter(|ip| matches!(ip, IpAddress::V4(_)))
-                        .collect();
-                    ordered.extend(
-                        host_ips
-                            .iter()
-                            .copied()
-                            .filter(|ip| matches!(ip, IpAddress::V6(_))),
-                    );
-                    ordered
-                }
-                DnsAddressFamilyPolicy::PreferIpv6 => {
-                    let mut ordered: Vec<IpAddress> = host_ips
-                        .iter()
-                        .copied()
-                        .filter(|ip| matches!(ip, IpAddress::V6(_)))
-                        .collect();
-                    ordered.extend(
-                        host_ips
-                            .iter()
-                            .copied()
-                            .filter(|ip| matches!(ip, IpAddress::V4(_))),
-                    );
-                    ordered
-                }
-            },
-        };
-        let filtered = match family::filter_addresses(domain, selected, self.family) {
-            Ok(addresses) => addresses,
-            Err(error) => return Some(Err(error)),
-        };
-        if filtered.is_empty() {
-            return Some(Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("DNS host `{domain}` has no matching address records"),
-            )));
-        }
-        Some(Ok(filtered))
+        self.hosts
+            .resolve_addresses(domain, query_type, self.policy.address_family, self.family)
     }
 
     fn dispatch_rcode(

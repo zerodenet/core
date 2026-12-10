@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -13,6 +15,10 @@ pub struct RuntimeConfig {
     /// validation before any runtime state is constructed.
     #[serde(default = "default_config_schema_version")]
     pub schema_version: u32,
+    /// Static domain-to-IP overrides resolved locally inside the kernel before
+    /// Fake-IP, cache, DNS upstreams, or the system resolver.
+    #[serde(default, deserialize_with = "hosts::deserialize_hosts_map")]
+    pub hosts: BTreeMap<String, Vec<IpAddr>>,
     #[serde(default)]
     pub endpoints: Vec<EndpointConfig>,
     #[serde(default)]
@@ -49,6 +55,26 @@ impl RuntimeConfig {
 
     pub fn source_dir(&self) -> Option<&Path> {
         self.source_dir.as_deref()
+    }
+
+    /// Effective static hosts combining legacy `runtime.dns.hosts` with
+    /// top-level `hosts` (top-level entries take precedence on the same
+    /// normalized host pattern).
+    pub fn effective_hosts(&self) -> BTreeMap<String, Vec<IpAddr>> {
+        let mut merged = BTreeMap::new();
+        if let Some(dns) = &self.runtime.dns {
+            for (pattern, addresses) in &dns.hosts {
+                let key = normalize_host_pattern(pattern)
+                    .unwrap_or_else(|_| pattern.trim().trim_end_matches('.').to_ascii_lowercase());
+                merged.insert(key, addresses.clone());
+            }
+        }
+        for (pattern, addresses) in &self.hosts {
+            let key = normalize_host_pattern(pattern)
+                .unwrap_or_else(|_| pattern.trim().trim_end_matches('.').to_ascii_lowercase());
+            merged.insert(key, addresses.clone());
+        }
+        merged
     }
 
     /// Parse an in-memory configuration using the supplied directory as the
@@ -240,6 +266,7 @@ mod api;
 mod dial;
 mod dns;
 mod endpoint;
+mod hosts;
 mod inbound;
 mod log;
 mod mkcp;
@@ -258,6 +285,7 @@ pub use api::*;
 pub use dial::*;
 pub use dns::*;
 pub use endpoint::*;
+pub use hosts::normalize_host_pattern;
 pub use inbound::*;
 pub use log::*;
 pub use outbound::*;

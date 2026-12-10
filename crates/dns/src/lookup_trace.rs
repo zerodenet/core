@@ -188,7 +188,7 @@ impl DnsSystem {
             .map(DnsLookupRecordType::as_str)
             .unwrap_or("A/AAAA")
             .to_owned();
-        let (snapshot, config_generation) = self.snapshot_with_generation();
+        let (snapshot, hosts, config_generation) = self.snapshot_with_hosts_and_generation();
         let Some(mut snapshot) = snapshot else {
             return self
                 .resolve_traced_system(
@@ -196,6 +196,7 @@ impl DnsSystem {
                     normalized,
                     role,
                     record_type,
+                    hosts,
                     config_generation,
                     qtype_label,
                     started,
@@ -366,10 +367,37 @@ impl DnsSystem {
         normalized: String,
         role: DnsQueryRole,
         record_type: Option<DnsLookupRecordType>,
+        hosts: Arc<crate::hosts::StaticHosts>,
         config_generation: u64,
         qtype_label: String,
         started: std::time::Instant,
     ) -> io::Result<DnsLookupTrace> {
+        if !localhost::is_localhost(&normalized) {
+            if let Some(result) = resolve_host_records_from_table(
+                &normalized,
+                &hosts,
+                DnsAddressFamilyPolicy::default(),
+                zero_traits::AddressFamily::Auto,
+                record_type,
+            ) {
+                self.emit_observation(observation::from_address_result(
+                    DnsObservedOrigin::Internal,
+                    normalized,
+                    qtype_label,
+                    Some("hosts".to_owned()),
+                    started,
+                    &result,
+                ));
+                return Ok(trace_from_local(
+                    requested_hostname,
+                    role,
+                    record_type,
+                    DnsSelectionSource::Hosts,
+                    None,
+                    result,
+                ));
+            }
+        }
         let selection_source = if localhost::is_localhost(&normalized) {
             DnsSelectionSource::Localhost
         } else {
@@ -612,20 +640,36 @@ fn resolve_host_records(
     snapshot: &ResolveSnapshot,
     record_type: Option<DnsLookupRecordType>,
 ) -> Option<io::Result<Vec<IpAddress>>> {
+    resolve_host_records_from_table(
+        domain,
+        &snapshot.hosts,
+        snapshot.policy.address_family,
+        snapshot.family,
+        record_type,
+    )
+}
+
+fn resolve_host_records_from_table(
+    domain: &str,
+    hosts: &crate::hosts::StaticHosts,
+    policy: DnsAddressFamilyPolicy,
+    family: zero_traits::AddressFamily,
+    record_type: Option<DnsLookupRecordType>,
+) -> Option<io::Result<Vec<IpAddress>>> {
     match record_type {
         Some(DnsLookupRecordType::A) => {
-            snapshot.resolve_host_addresses(domain, Some(message::TYPE_A))
+            hosts.resolve_addresses(domain, Some(message::TYPE_A), policy, family)
         }
         Some(DnsLookupRecordType::Aaaa) => {
-            snapshot.resolve_host_addresses(domain, Some(message::TYPE_AAAA))
+            hosts.resolve_addresses(domain, Some(message::TYPE_AAAA), policy, family)
         }
         Some(DnsLookupRecordType::Both) => {
-            let order = query_types_for_lookup(snapshot.policy.address_family, record_type);
-            let first = snapshot.resolve_host_addresses(domain, Some(order[0]))?;
-            let second = snapshot.resolve_host_addresses(domain, Some(order[1]))?;
+            let order = query_types_for_lookup(policy, record_type);
+            let first = hosts.resolve_addresses(domain, Some(order[0]), policy, family)?;
+            let second = hosts.resolve_addresses(domain, Some(order[1]), policy, family)?;
             Some(crate::combine_address_families(first, second))
         }
-        None => snapshot.resolve_host_addresses(domain, None),
+        None => hosts.resolve_addresses(domain, None, policy, family),
     }
 }
 

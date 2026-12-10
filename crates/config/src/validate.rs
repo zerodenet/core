@@ -188,6 +188,7 @@ impl RuntimeConfig {
             }
         }
 
+        dns::validate_hosts_map("hosts", &self.hosts, ConfigError::InvalidHosts)?;
         let rule_set_tags = validate_rule_sets(&self.route.rule_sets)?;
         self.route
             .validate(&route_target_tags, &inbound_tags, &rule_set_tags)?;

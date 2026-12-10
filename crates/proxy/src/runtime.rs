@@ -204,8 +204,9 @@ impl Proxy {
         let fake_ip_state_path = config
             .source_dir()
             .map(zero_dns::default_fake_ip_state_path);
-        let dns = DnsSystem::build_with_native_queries(
+        let dns = DnsSystem::build_with_native_queries_and_hosts(
             config.runtime.dns.as_ref(),
+            &config.effective_hosts(),
             dns_dispatch,
             egress_interface.clone(),
             fake_ip_state_path,

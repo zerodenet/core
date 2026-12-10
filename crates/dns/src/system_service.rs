@@ -4,7 +4,7 @@ impl DnsSystem {
     fn system_resolver(&self, expected: u64) -> io::Result<TokioSystemResolver> {
         let inner = self.inner.read().expect("dns system lock poisoned");
         if self.config_generation.load(Ordering::Acquire) == expected {
-            if let DnsSystemInner::System(backend) = &*inner {
+            if let DnsSystemInner::System { backend, .. } = &*inner {
                 match backend.as_ref() {
                     ResolverBackend::System(resolver) => return Ok(resolver.clone()),
                     #[cfg(any(feature = "udp", feature = "doh", feature = "dot", feature = "doq"))]

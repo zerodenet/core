@@ -157,19 +157,22 @@ impl OrchestrationState {
             // preparing the candidate plan, then release their confirmed-retired
             // donor loans while QueryPause is still held so unrelated DNS and
             // ordinary proxy outbounds are never torn down if this endpoint stalls.
-            let dns_token = proxy.resolver.prepare_reload_resources_with_host_scopes(
-                config.runtime.dns.as_ref(),
-                snapshot.dns_dispatch(),
-                &affected_detours,
-                |instance, scope| {
-                    !cluster_instances.contains(&instance)
-                        && current_plan
-                            .component(instance.component)
-                            .is_some_and(|slot| {
-                                slot.instance_id() == instance && slot.matches_live_scope(scope)
-                            })
-                },
-            )?;
+            let dns_token = proxy
+                .resolver
+                .prepare_reload_resources_with_host_scopes_and_hosts(
+                    config.runtime.dns.as_ref(),
+                    &config.effective_hosts(),
+                    snapshot.dns_dispatch(),
+                    &affected_detours,
+                    |instance, scope| {
+                        !cluster_instances.contains(&instance)
+                            && current_plan
+                                .component(instance.component)
+                                .is_some_and(|slot| {
+                                    slot.instance_id() == instance && slot.matches_live_scope(scope)
+                                })
+                    },
+                )?;
             let dns_guard = PreparedDnsGuard::new(&proxy.resolver);
             proxy.resolver.prepare_fake_ip_journal_limit(
                 &dns_token,
@@ -205,18 +208,21 @@ impl OrchestrationState {
                 .any(|actual| !cluster_instances.contains(actual) && replaced.contains(actual));
             if needs_broader_dns_pause {
                 drop(dns_guard);
-                let broader_token = proxy.resolver.prepare_reload_resources_with_host_scopes(
-                    config.runtime.dns.as_ref(),
-                    snapshot.dns_dispatch(),
-                    &affected_detours,
-                    |instance, scope| {
-                        components
-                            .component(instance.component)
-                            .is_some_and(|slot| {
-                                slot.instance_id() == instance && slot.matches_live_scope(scope)
-                            })
-                    },
-                )?;
+                let broader_token = proxy
+                    .resolver
+                    .prepare_reload_resources_with_host_scopes_and_hosts(
+                        config.runtime.dns.as_ref(),
+                        &config.effective_hosts(),
+                        snapshot.dns_dispatch(),
+                        &affected_detours,
+                        |instance, scope| {
+                            components
+                                .component(instance.component)
+                                .is_some_and(|slot| {
+                                    slot.instance_id() == instance && slot.matches_live_scope(scope)
+                                })
+                        },
+                    )?;
                 let broader_guard = PreparedDnsGuard::new(&proxy.resolver);
                 proxy.resolver.prepare_fake_ip_journal_limit(
                     &broader_token,
@@ -242,18 +248,21 @@ impl OrchestrationState {
                 .protocols
                 .prepare_device_components_for_tags(config.clone(), Some(cluster_tags))
                 .map_err(|error| EngineError::Io(std::io::Error::other(error)))?;
-            let dns_token = proxy.resolver.prepare_reload_resources_with_host_scopes(
-                config.runtime.dns.as_ref(),
-                snapshot.dns_dispatch(),
-                &affected_detours,
-                |instance, scope| {
-                    components
-                        .component(instance.component)
-                        .is_some_and(|slot| {
-                            slot.instance_id() == instance && slot.matches_live_scope(scope)
-                        })
-                },
-            )?;
+            let dns_token = proxy
+                .resolver
+                .prepare_reload_resources_with_host_scopes_and_hosts(
+                    config.runtime.dns.as_ref(),
+                    &config.effective_hosts(),
+                    snapshot.dns_dispatch(),
+                    &affected_detours,
+                    |instance, scope| {
+                        components
+                            .component(instance.component)
+                            .is_some_and(|slot| {
+                                slot.instance_id() == instance && slot.matches_live_scope(scope)
+                            })
+                    },
+                )?;
             let dns_guard = PreparedDnsGuard::new(&proxy.resolver);
             proxy.resolver.prepare_fake_ip_journal_limit(
                 &dns_token,

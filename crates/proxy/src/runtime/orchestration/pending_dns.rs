@@ -49,18 +49,21 @@ impl OrchestrationState {
         }
         let config = snapshot.config();
         let dispatch = snapshot.dns_dispatch();
-        let resources = proxy.resolver.prepare_reload_resources_with_host_scopes(
-            config.runtime.dns.as_ref(),
-            dispatch,
-            affected,
-            |instance, scope| {
-                components
-                    .component(instance.component)
-                    .is_some_and(|slot| {
-                        slot.instance_id() == instance && slot.matches_live_scope(scope)
-                    })
-            },
-        )?;
+        let resources = proxy
+            .resolver
+            .prepare_reload_resources_with_host_scopes_and_hosts(
+                config.runtime.dns.as_ref(),
+                &config.effective_hosts(),
+                dispatch,
+                affected,
+                |instance, scope| {
+                    components
+                        .component(instance.component)
+                        .is_some_and(|slot| {
+                            slot.instance_id() == instance && slot.matches_live_scope(scope)
+                        })
+                },
+            )?;
         proxy.resolver.prepare_fake_ip_journal_limit(
             &resources,
             config.runtime.effective_file_read_max_bytes(),

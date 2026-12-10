@@ -149,6 +149,7 @@ impl DnsSystem {
             let inner = self.inner.read().expect("DNS system lock poisoned");
             if !inner.matches_reload(
                 token.0.config.as_ref(),
+                &token.0.hosts,
                 token.0.dispatch.as_ref(),
                 &token.0.servers,
             ) {
@@ -181,14 +182,18 @@ impl DnsSystem {
         };
         let new_inner = Self::build_inner(
             token.0.config.as_ref(),
+            Arc::clone(&token.0.hosts),
             token.0.dispatch.clone(),
             self.snapshot_fake_ip(),
             self.snapshot_reverse_mapping(),
             state_lease,
             token.0.servers.clone(),
+            token.0.reused_system.clone(),
         )?;
-        if let DnsSystemInner::System(backend) = &new_inner {
-            backend.register_owners(&self.transport_owners)?;
+        if token.0.reused_system.is_none() {
+            if let DnsSystemInner::System { backend, .. } = &new_inner {
+                backend.register_owners(&self.transport_owners)?;
+            }
         }
         commit.publish(Some(new_inner))
     }

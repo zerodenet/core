@@ -8,8 +8,10 @@ mod prepare;
 
 pub(super) struct PreparedDnsReload {
     config: Option<DnsConfig>,
+    hosts: Arc<hosts::StaticHosts>,
     dispatch: Option<zero_router::DomainDispatcher<String>>,
     servers: BTreeMap<String, ResolverServer>,
+    reused_system: Option<Arc<ResolverBackend>>,
     retiring: Vec<Arc<ResolverBackend>>,
     retired: AtomicBool,
     generation: u64,
@@ -73,20 +75,29 @@ impl DnsSystemInner {
     fn matches_reload(
         &self,
         config: Option<&DnsConfig>,
+        hosts: &hosts::StaticHosts,
         dispatch: Option<&zero_router::DomainDispatcher<String>>,
         candidate_servers: &BTreeMap<String, ResolverServer>,
     ) -> bool {
         match self {
-            Self::System(_) => {
-                config.is_none() && dispatch.is_none() && candidate_servers.is_empty()
+            Self::System {
+                hosts: current_hosts,
+                ..
+            } => {
+                config.is_none()
+                    && dispatch.is_none()
+                    && candidate_servers.is_empty()
+                    && current_hosts.as_ref() == hosts
             }
             Self::Configured {
                 source_config,
                 servers,
                 dispatcher,
+                hosts: current_hosts,
                 ..
             } => {
                 config == Some(source_config.as_ref())
+                    && current_hosts.as_ref() == hosts
                     && dispatch.is_some_and(|candidate| dispatcher.matches(candidate))
                     && servers.len() == candidate_servers.len()
                     && servers.iter().all(|(tag, original)| {
@@ -106,6 +117,19 @@ impl DnsSystem {
     pub fn reload(&self, config: Option<&DnsConfig>) -> io::Result<()> {
         self.reload_with_dispatch(config, compile_standalone_dispatch(config)?)
     }
+    pub fn reload_with_hosts(
+        &self,
+        config: Option<&DnsConfig>,
+        hosts: &BTreeMap<String, Vec<std::net::IpAddr>>,
+    ) -> io::Result<()> {
+        let dispatch = compile_standalone_dispatch(config)?;
+        self.prepare_reload_resources(config, Some(hosts), dispatch, &BTreeSet::new(), true, None)?;
+        let result = self.commit_prepared_reload();
+        if result.is_err() {
+            self.discard_prepared_reload();
+        }
+        result
+    }
     pub fn reload_with_dispatch(
         &self,
         config: Option<&DnsConfig>,
@@ -114,7 +138,7 @@ impl DnsSystem {
         // Explicit public reload invalidates query contexts and caches even
         // when its native backends are reusable. Host transactions use the
         // prepared-resource API to retain an unchanged DNS fact.
-        self.prepare_reload_resources(config, dispatch, &BTreeSet::new(), true, None)?;
+        self.prepare_reload_resources(config, None, dispatch, &BTreeSet::new(), true, None)?;
         let result = self.commit_prepared_reload();
         if result.is_err() {
             self.discard_prepared_reload();
@@ -139,7 +163,7 @@ impl DnsSystem {
         dispatch: Option<zero_router::DomainDispatcher<String>>,
         affected_detours: &BTreeSet<String>,
     ) -> io::Result<DnsReloadResources> {
-        self.prepare_reload_resources(config, dispatch, affected_detours, false, None)
+        self.prepare_reload_resources(config, None, dispatch, affected_detours, false, None)
     }
     /// The host supplies its actual cold candidate's exact instance/Scope
     /// preservation decision. URI/config equality cannot preserve a physical
@@ -154,7 +178,36 @@ impl DnsSystem {
             &zero_platform_tokio::contract::scope::TaskScopeIdentity,
         ) -> bool,
     ) -> io::Result<DnsReloadResources> {
-        self.prepare_reload_resources(config, dispatch, affected_detours, false, Some(&preserves))
+        self.prepare_reload_resources(
+            config,
+            None,
+            dispatch,
+            affected_detours,
+            false,
+            Some(&preserves),
+        )
+    }
+    /// Same as [`Self::prepare_reload_resources_with_host_scopes`], with an
+    /// explicit effective static `hosts` map (such as `RuntimeConfig::effective_hosts`).
+    pub fn prepare_reload_resources_with_host_scopes_and_hosts(
+        &self,
+        config: Option<&DnsConfig>,
+        hosts: &BTreeMap<String, Vec<std::net::IpAddr>>,
+        dispatch: Option<zero_router::DomainDispatcher<String>>,
+        affected_detours: &BTreeSet<String>,
+        preserves: impl Fn(
+            zero_core::component::ComponentInstanceId,
+            &zero_platform_tokio::contract::scope::TaskScopeIdentity,
+        ) -> bool,
+    ) -> io::Result<DnsReloadResources> {
+        self.prepare_reload_resources(
+            config,
+            Some(hosts),
+            dispatch,
+            affected_detours,
+            false,
+            Some(&preserves),
+        )
     }
     pub fn prepared_reload_resources(&self) -> io::Result<DnsReloadResources> {
         self.prepared_reload

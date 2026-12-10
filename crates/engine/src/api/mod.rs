@@ -675,6 +675,10 @@ pub fn config_error_to_api(error: zero_config::ConfigError) -> ApiError {
                 invalid_config_field_path(msg).unwrap_or_else(|| "runtime.dns".to_owned());
             detail(Some(&field), msg.clone())
         }
+        ConfigError::InvalidHosts(msg) => {
+            let field = invalid_config_field_path(msg).unwrap_or_else(|| "hosts".to_owned());
+            detail(Some(&field), msg.clone())
+        }
     };
     let mut api = ApiError {
         code: ApiErrorCode::InvalidArgument,
