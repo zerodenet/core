@@ -99,6 +99,11 @@ jobs:
           shared-key: release-${{ matrix.name }}
           cache-on-failure: true
 
+      - name: Cache vendored OpenSSL
+        uses: ./.github/actions/cache-openssl
+        with:
+          target: ${{ matrix.target }}
+
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
         with:
