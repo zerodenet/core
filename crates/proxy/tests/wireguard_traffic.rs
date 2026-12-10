@@ -1,6 +1,8 @@
 #![cfg(all(feature = "wireguard", feature = "socks5"))]
 #[path = "wireguard_traffic/inbound.rs"]
 mod inbound;
+#[path = "wireguard_traffic/outbound_endpoint.rs"]
+mod outbound_endpoint;
 #[path = "wireguard_traffic/peer.rs"]
 pub(super) mod peer;
 use crate::support;

@@ -157,6 +157,7 @@ impl PacketObserver for HostObserver {
             }
         }
         let guard = self.traffic.lock().unwrap();
+        guard.flush_published(&self.route);
         let meter = guard.peer(peer);
         match event {
             PacketEvent::Responded { bytes } => guard.respond_packet(bytes),

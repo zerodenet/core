@@ -33,7 +33,11 @@ impl WireguardAdapter {
                 .iter()
                 .find(|binding| binding.canonical && binding.outbound_tags.contains(&outbound.tag))
                 .and_then(|binding| {
-                    traffic.prepare_endpoint_traffic(binding, &root.plan.peer_ids())
+                    traffic.prepare_endpoint_traffic_for_config(
+                        config,
+                        binding,
+                        &root.plan.peer_ids(),
+                    )
                 });
             let meters = (0..root.peers.len())
                 .map(|peer| {
@@ -77,6 +81,7 @@ impl WireguardAdapter {
                 untouched.push((tag, invocation));
                 continue;
             }
+            let installed_generation = invocation.installed_generation();
             let setup = (|| -> Result<_, EngineError> {
                 let outbound = config.outbounds.iter().find(|outbound|matches!(&outbound.protocol, OutboundProtocolConfig::Wireguard {inbound_tag:Some(inbound),..} if inbound == &tag)).ok_or_else(||invalid("actual linked invocation has no candidate outbound"))?;
                 let pending = candidate
@@ -85,36 +90,44 @@ impl WireguardAdapter {
                 let graph = pending
                     .actual_graph()
                     .ok_or_else(|| invalid("actual linked factory owner was released"))?;
-                let plan = WireguardRawIpPlan::from_protocol(&outbound.protocol)?;
-                let prepared = config
-                    .endpoint_bindings()
-                    .iter()
-                    .find(|binding| {
-                        binding.canonical && binding.outbound_tags.contains(&outbound.tag)
-                    })
-                    .and_then(|binding| {
-                        traffic.prepare_endpoint_traffic(binding, &plan.peer_ids())
-                    });
-                let meters = (0..graph.peer_count())
-                    .map(|peer| {
-                        prepared
-                            .as_ref()
-                            .map(|prepared| {
-                                crate::runtime::raw_ip::RawIpTraffic::new(
-                                    prepared.endpoint().clone(),
-                                    prepared.peers().get(peer).cloned(),
-                                )
-                            })
-                            .unwrap_or_default()
-                            .with_global(traffic.traffic_meter(&zero_api::TrafficScope::Global))
-                    })
-                    .collect();
+                let (prepared, meters) = if installed_generation.is_none() {
+                    let plan = WireguardRawIpPlan::from_protocol(&outbound.protocol)?;
+                    let prepared = config
+                        .endpoint_bindings()
+                        .iter()
+                        .find(|binding| {
+                            binding.canonical && binding.outbound_tags.contains(&outbound.tag)
+                        })
+                        .and_then(|binding| {
+                            traffic.prepare_endpoint_traffic_for_config(
+                                config,
+                                binding,
+                                &plan.peer_ids(),
+                            )
+                        });
+                    let meters = (0..graph.peer_count())
+                        .map(|peer| {
+                            prepared
+                                .as_ref()
+                                .map(|prepared| {
+                                    crate::runtime::raw_ip::RawIpTraffic::new(
+                                        prepared.endpoint().clone(),
+                                        prepared.peers().get(peer).cloned(),
+                                    )
+                                })
+                                .unwrap_or_default()
+                                .with_global(traffic.traffic_meter(&zero_api::TrafficScope::Global))
+                        })
+                        .collect();
+                    (prepared, meters)
+                } else {
+                    (None, Vec::new())
+                };
                 Ok((graph, prepared, meters, outbound.dial.to_policy()))
             })();
             match setup {
                 Ok((graph, prepared, meters, dial)) => {
                     let cancel = cancel.clone();
-                    let installed_generation = invocation.installed_generation();
                     linked_tasks.push(async move {
                         let outcome = invocation
                             .resolve(

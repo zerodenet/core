@@ -36,7 +36,7 @@ pub(crate) struct TrafficRegistry {
     pending: source::PendingSources,
     transient: Mutex<BTreeMap<TrafficScope, usize>>,
     declared: Mutex<std::collections::BTreeSet<TrafficScope>>,
-    source_versions: Mutex<BTreeMap<String, u64>>,
+    source_versions: Mutex<BTreeMap<String, (u64, Vec<String>)>>,
     next_source_version: AtomicU64,
     pub(crate) sample_offset: AtomicU64,
     host_sources: Mutex<BTreeMap<String, HostInterfaceSample>>,
@@ -145,46 +145,85 @@ impl TrafficRegistry {
                 .keys()
                 .cloned(),
         );
-        for scope in &current {
-            let meter = self.ensure(scope.clone());
-            if matches!(
-                scope,
-                TrafficScope::Inbound { .. } | TrafficScope::Outbound { .. }
-            ) {
-                meter.enable(
-                    TrafficPlane::Flow,
-                    &[
-                        TrafficMetric::RxBytes,
-                        TrafficMetric::TxBytes,
-                        TrafficMetric::Errors,
-                    ],
-                );
+        let mut promoted_endpoints = std::collections::BTreeSet::new();
+        {
+            let mut entries = self.entries.write().unwrap_or_else(|e| e.into_inner());
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.retain(|_, counter| counter.strong_count() != 0);
+            for scope in &current {
+                let meter = if let Some(entry) = entries.get(scope) {
+                    TrafficMeter(entry.clone())
+                } else {
+                    let entry = if let Some(staged) =
+                        pending.get(scope).and_then(std::sync::Weak::upgrade)
+                    {
+                        if let TrafficScope::Endpoint { endpoint_id } = scope {
+                            promoted_endpoints.insert(endpoint_id.clone());
+                        }
+                        staged
+                    } else {
+                        Arc::new(CounterSet::new(None))
+                    };
+                    entries.insert(scope.clone(), entry.clone());
+                    self.revision.fetch_add(1, Ordering::Relaxed);
+                    TrafficMeter(entry)
+                };
+                if matches!(
+                    scope,
+                    TrafficScope::Inbound { .. } | TrafficScope::Outbound { .. }
+                ) {
+                    meter.enable(
+                        TrafficPlane::Flow,
+                        &[
+                            TrafficMetric::RxBytes,
+                            TrafficMetric::TxBytes,
+                            TrafficMetric::Errors,
+                        ],
+                    );
+                }
             }
-        }
-        let mut entries = self.entries.write().unwrap_or_else(|e| e.into_inner());
-        let before = entries.len();
-        entries.retain(|scope, _| current.contains(scope) || matches!(scope, TrafficScope::HostInterface { .. }) || matches!(scope, TrafficScope::Peer { endpoint_id, .. } if current.contains(&TrafficScope::Endpoint { endpoint_id: endpoint_id.clone() })));
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|scope, _| match scope {
+            if !promoted_endpoints.is_empty() {
+                let mut promoted_peers = Vec::new();
+                for (scope, weak) in pending.iter() {
+                    if let TrafficScope::Peer { endpoint_id, .. } = scope {
+                        if promoted_endpoints.contains(endpoint_id) {
+                            if let Some(counter) = weak.upgrade() {
+                                promoted_peers.push((scope.clone(), counter));
+                            }
+                        }
+                    }
+                }
+                for (scope, counter) in promoted_peers {
+                    entries.insert(scope, counter);
+                    self.revision.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            let before = entries.len();
+            entries.retain(|scope, _| {
+                current.contains(scope)
+                    || matches!(scope, TrafficScope::HostInterface { .. })
+                    || matches!(scope, TrafficScope::Peer { endpoint_id, .. } if current.contains(&TrafficScope::Endpoint { endpoint_id: endpoint_id.clone() }))
+            });
+            pending.retain(|scope, _| match scope {
                 TrafficScope::Endpoint { endpoint_id } | TrafficScope::Peer { endpoint_id, .. } => {
-                    current.contains(&TrafficScope::Endpoint {
-                        endpoint_id: endpoint_id.clone(),
-                    })
+                    !promoted_endpoints.contains(endpoint_id)
+                        && current.contains(&TrafficScope::Endpoint {
+                            endpoint_id: endpoint_id.clone(),
+                        })
                 }
                 _ => current.contains(scope),
             });
-        self.source_versions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|id, _| {
-                current.contains(&TrafficScope::Endpoint {
-                    endpoint_id: id.clone(),
-                })
-            });
-        if entries.len() != before {
-            self.revision.fetch_add(1, Ordering::Relaxed);
+            self.source_versions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|id, _| {
+                    current.contains(&TrafficScope::Endpoint {
+                        endpoint_id: id.clone(),
+                    })
+                });
+            if entries.len() != before {
+                self.revision.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }
