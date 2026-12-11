@@ -62,9 +62,8 @@ impl MapPollStream {
                 limit: self.max_wire_bytes,
             });
         }
-        self.buf.advance(FRAME_LEN_PREFIX);
-
-        while self.buf.len() < frame_len {
+        let total_len = FRAME_LEN_PREFIX + frame_len;
+        while self.buf.len() < total_len {
             match self.recv.data().await {
                 Some(Ok(chunk)) => {
                     let len = chunk.len();
@@ -78,6 +77,7 @@ impl MapPollStream {
             }
         }
 
+        self.buf.advance(FRAME_LEN_PREFIX);
         let payload = self.buf.split_to(frame_len);
         let decoded = if self.compressed {
             decompress_zstd_bounded(&payload, self.max_decompressed_bytes)?

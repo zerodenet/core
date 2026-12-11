@@ -1953,3 +1953,164 @@ async fn magic_dns_forwards_external_queries_over_udp_and_doh_and_falls_back_to_
     net.shutdown();
     let _ = udp_dns_task.await;
 }
+
+#[tokio::test]
+async fn udp_rx_survives_transient_connection_reset() {
+    struct FlakyUdpSocket {
+        inner: Arc<dyn NodeUdpSocket>,
+        injected_error: AtomicBool,
+        received_after_error: Arc<AtomicUsize>,
+    }
+
+    impl NodeUdpSocket for FlakyUdpSocket {
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            self.inner.local_addr()
+        }
+
+        fn send_to<'a>(
+            &'a self,
+            buf: &'a [u8],
+            target: SocketAddr,
+        ) -> BoxFuture<'a, io::Result<usize>> {
+            self.inner.send_to(buf, target)
+        }
+
+        fn recv_from<'a>(
+            &'a self,
+            buf: &'a mut [u8],
+        ) -> BoxFuture<'a, io::Result<(usize, SocketAddr)>> {
+            if !self.injected_error.swap(true, Ordering::SeqCst) {
+                return Box::pin(async {
+                    Err(io::Error::new(
+                        io::ErrorKind::ConnectionReset,
+                        "simulated WSAECONNRESET",
+                    ))
+                });
+            }
+            let received = Arc::clone(&self.received_after_error);
+            let inner = Arc::clone(&self.inner);
+            Box::pin(async move {
+                let res = inner.recv_from(buf).await;
+                if let Ok((n, _)) = &res {
+                    received.fetch_add(*n, Ordering::SeqCst);
+                }
+                res
+            })
+        }
+    }
+
+    struct FlakyUdpTransport {
+        inner: MockNodeTransport,
+        received_after_error: Arc<AtomicUsize>,
+    }
+
+    impl NodeTransport for FlakyUdpTransport {
+        fn dial_tcp<'a>(
+            &'a self,
+            host: &'a str,
+            port: u16,
+        ) -> BoxFuture<'a, io::Result<BoxNodeStream>> {
+            self.inner.dial_tcp(host, port)
+        }
+
+        fn dial_tls<'a>(
+            &'a self,
+            host: &'a str,
+            port: u16,
+            sni: &'a str,
+            verify_cert: bool,
+            cert_pin_sha256: Option<[u8; 32]>,
+        ) -> BoxFuture<'a, io::Result<BoxNodeStream>> {
+            self.inner
+                .dial_tls(host, port, sni, verify_cert, cert_pin_sha256)
+        }
+
+        fn open_udp<'a>(
+            &'a self,
+            bind_port: u16,
+        ) -> BoxFuture<'a, io::Result<Arc<dyn NodeUdpSocket>>> {
+            Box::pin(async move {
+                let inner = self.inner.open_udp(bind_port).await?;
+                Ok(Arc::new(FlakyUdpSocket {
+                    inner,
+                    injected_error: AtomicBool::new(false),
+                    received_after_error: Arc::clone(&self.received_after_error),
+                }) as Arc<dyn NodeUdpSocket>)
+            })
+        }
+
+        fn local_interface_ips(&self) -> Vec<IpAddr> {
+            self.inner.local_interface_ips()
+        }
+
+        fn resolve_host<'a>(
+            &'a self,
+            host: &'a str,
+            port: u16,
+        ) -> BoxFuture<'a, io::Result<Vec<SocketAddr>>> {
+            self.inner.resolve_host(host, port)
+        }
+    }
+
+    let net = MockControlAndDerpNetwork::new();
+    let spawner = TrackingSpawner::new();
+    let cancel = CancellationToken::new();
+    let udp_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 90)), 41690);
+    let received_after_error = Arc::new(AtomicUsize::new(0));
+    let transport = Arc::new(FlakyUdpTransport {
+        inner: MockNodeTransport {
+            net: Arc::clone(&net),
+            udp_addr,
+            primary_udp_bound: AtomicBool::new(false),
+        },
+        received_after_error: Arc::clone(&received_after_error),
+    });
+
+    let cfg = NodeConfig {
+        control_url: parse_control_url("https://control.example").unwrap(),
+        auth_key: Some("tskey-auth-udp-resilience".to_string()),
+        hostname: "udp-resilient".to_string(),
+        state_path: None,
+        ephemeral: true,
+        exit_node: None,
+        exit_node_allow_lan_access: false,
+        accept_routes: false,
+        advertise_routes: Vec::new(),
+        advertise_exit_node: false,
+        accept_dns: true,
+        mtu: DEFAULT_MTU,
+        udp_port: 0,
+    };
+
+    let (handle, _events) = TailscaleNode::start(
+        cfg,
+        transport,
+        Arc::clone(&spawner) as Arc<dyn NodeTaskSpawner>,
+        cancel.clone(),
+    )
+    .expect("start node");
+
+    wait_for("node Running", || {
+        handle.snapshot().phase == NodePhase::Running
+    })
+    .await;
+
+    // Inject a UDP datagram after the initial ConnectionReset error; if tailscale-udp-rx had
+    // exited on ConnectionReset, this datagram would never be received.
+    let probe_sender = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 91)), 41691);
+    let probe_sock = net.udp.bind(probe_sender);
+    let payload = b"tailscale-udp-rx-alive";
+    probe_sock
+        .send_to(payload, udp_addr)
+        .await
+        .expect("send UDP probe");
+
+    wait_for("UDP RX continues after ConnectionReset", || {
+        received_after_error.load(Ordering::SeqCst) >= payload.len()
+    })
+    .await;
+
+    handle.request_shutdown();
+    spawner.assert_all_finished(Duration::from_secs(2)).await;
+    net.shutdown();
+}

@@ -200,8 +200,10 @@ impl TailscaleAdapter {
         let endpoint_cfg = resources
             .candidate()
             .and_then(|cfg| cfg.endpoints.iter().find(|ep| ep.tag == input.tag));
-        let enabled = endpoint_cfg.is_none_or(|ep| ep.enabled);
+        let enabled = endpoint_cfg
+            .is_none_or(|ep| ep.enabled && (ep.directions.inbound || ep.directions.outbound));
         let inbound_enabled = endpoint_cfg.is_some_and(|ep| ep.directions.inbound);
+        let candidate = Mutex::new(resources.candidate().cloned());
 
         let resolved_state_path = validated.state_path.map(|raw| {
             let path = PathBuf::from(&raw);
@@ -249,6 +251,7 @@ impl TailscaleAdapter {
             stack_options,
             mtu: validated.mtu,
             network,
+            candidate,
         })
     }
 

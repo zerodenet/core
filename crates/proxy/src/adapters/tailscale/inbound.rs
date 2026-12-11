@@ -34,6 +34,7 @@ use crate::{
     runtime::{
         inbound_operation::raw_ip::native_obligations::{ChildKind, NativeObligations},
         inbound_owners::HostPeerBinding,
+        raw_ip::RawIpEndpointBoundary,
         tcp_ingress::{NoClientResponseStreamProtocol, TcpIngressRuntime},
     },
     transport::ReplayStream,
@@ -49,6 +50,7 @@ pub(super) struct InboundPumpStart {
     pub(super) instance: ComponentInstanceId,
     pub(super) scope: TaskScopeIdentity,
     pub(super) node: TailscaleNodeHandle,
+    pub(super) boundary: RawIpEndpointBoundary,
     pub(super) mtu: u16,
     pub(super) spawner: Arc<HostTaskSpawner>,
     pub(super) cancel: CancellationToken,
@@ -83,6 +85,7 @@ impl InboundPump {
             instance,
             scope,
             node,
+            boundary,
             mtu,
             spawner,
             cancel,
@@ -115,7 +118,11 @@ impl InboundPump {
                         _ = tx_cancel.cancelled() => break,
                         maybe_pkt = outbound_rx.recv() => {
                             let Some(pkt) = maybe_pkt else { break };
-                            if node.send_ip_async(pkt).await.is_err() {
+                            if boundary
+                                .submit_inbound_response(pkt, |pkt| node.send_ip_async(pkt))
+                                .await
+                                .is_err()
+                            {
                                 break;
                             }
                         }

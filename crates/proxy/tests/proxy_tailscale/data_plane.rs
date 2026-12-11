@@ -37,7 +37,10 @@ use wireguard::{
     runtime::{DynamicDevice, PeerConfig, TunnelAction},
     validation::IpNetwork,
 };
-use zero_api::{EndpointGetQuery, QueryRequest, QueryResponse, QueryService};
+use zero_api::{
+    EndpointGetQuery, QueryRequest, QueryResponse, QueryService, TrafficGetQuery, TrafficPlane,
+    TrafficScope,
+};
 use zero_config::RuntimeConfig;
 use zero_platform_tokio::contract::CancellationToken;
 use zero_proxy::Proxy;
@@ -806,6 +809,55 @@ async fn tailscale_outbound_tcp_via_magic_dns_and_derp_roundtrips_through_proxy(
     .await;
     roundtrip.expect("outbound tailscale TCP roundtrip completed within 8s");
 
+    // Verify endpoint and outbound traffic accounting on outbound-only Tailscale endpoint.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let ep_stat = traffic_snapshot(
+            &handle,
+            TrafficScope::Endpoint {
+                endpoint_id: "endpoint:ts0".into(),
+            },
+        );
+        let out_stat = traffic_snapshot(&handle, TrafficScope::Outbound { tag: "ts0".into() });
+        let ep_inner = plane_counters(&ep_stat, TrafficPlane::Inner);
+        let ep_outer = plane_counters(&ep_stat, TrafficPlane::Outer);
+        let out_inner = plane_counters(&out_stat, TrafficPlane::Inner);
+        let out_flow = plane_counters(&out_stat, TrafficPlane::Flow);
+        if ep_inner.rx_bytes.unwrap_or(0) > 0
+            && ep_inner.tx_bytes.unwrap_or(0) > 0
+            && ep_outer.rx_bytes.unwrap_or(0) > 0
+            && ep_outer.tx_bytes.unwrap_or(0) > 0
+            && out_inner.rx_bytes.unwrap_or(0) > 0
+            && out_inner.tx_bytes.unwrap_or(0) > 0
+            && out_flow.rx_bytes.unwrap_or(0) >= 18
+            && out_flow.tx_bytes.unwrap_or(0) >= 18
+        {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!(
+                "tailscale outbound traffic did not settle; ep_stat={ep_stat:?}, out_stat={out_stat:?}"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let ep_stat = traffic_snapshot(
+        &handle,
+        TrafficScope::Endpoint {
+            endpoint_id: "endpoint:ts0".into(),
+        },
+    );
+    let ep_snap = endpoint_snapshot_from_list(&handle, "endpoint:ts0");
+    let ep_inner = plane_counters(&ep_stat, TrafficPlane::Inner);
+    let ep_outer = plane_counters(&ep_stat, TrafficPlane::Outer);
+    assert_eq!(ep_snap.counters.inner_rx_bytes, ep_inner.rx_bytes);
+    assert_eq!(ep_snap.counters.inner_tx_bytes, ep_inner.tx_bytes);
+    assert_eq!(ep_snap.counters.outer_rx_bytes, ep_outer.rx_bytes);
+    assert_eq!(ep_snap.counters.outer_tx_bytes, ep_outer.tx_bytes);
+    assert!(ep_inner.rx_packets.unwrap_or(0) > 0);
+    assert!(ep_inner.tx_packets.unwrap_or(0) > 0);
+
     peer_cancel.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(3), pump_task).await;
     let _ = tokio::time::timeout(Duration::from_secs(3), feed_task).await;
@@ -946,11 +998,338 @@ async fn tailscale_inbound_tcp_from_peer_routes_through_engine_to_local_echo() {
     .await;
     roundtrip.expect("inbound tailscale TCP roundtrip completed within 8s");
 
+    let ep_stat = traffic_snapshot(
+        &handle,
+        TrafficScope::Endpoint {
+            endpoint_id: "endpoint:ts0".into(),
+        },
+    );
+    let ep_snap = endpoint_snapshot_from_list(&handle, "endpoint:ts0");
+    let ep_inner = plane_counters(&ep_stat, TrafficPlane::Inner);
+    let ep_outer = plane_counters(&ep_stat, TrafficPlane::Outer);
+    assert!(ep_inner.rx_bytes.unwrap_or(0) > 0);
+    assert!(ep_inner.tx_bytes.unwrap_or(0) > 0);
+    assert!(ep_outer.rx_bytes.unwrap_or(0) > 0);
+    assert!(ep_outer.tx_bytes.unwrap_or(0) > 0);
+    assert_eq!(ep_snap.counters.inner_rx_bytes, ep_inner.rx_bytes);
+    assert_eq!(ep_snap.counters.inner_tx_bytes, ep_inner.tx_bytes);
+    assert_eq!(ep_snap.counters.outer_rx_bytes, ep_outer.rx_bytes);
+    assert_eq!(ep_snap.counters.outer_tx_bytes, ep_outer.tx_bytes);
+
     peer_cancel.cancel();
     echo_cancel.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(3), pump_task).await;
     let _ = tokio::time::timeout(Duration::from_secs(3), feed_task).await;
     let _ = tokio::time::timeout(Duration::from_secs(3), local_echo_task).await;
+    tokio::time::timeout(Duration::from_secs(5), running.shutdown())
+        .await
+        .expect("proxy shutdown within 5s")
+        .expect("clean proxy shutdown");
+    control.shutdown().await;
+    derp.shutdown().await;
+}
+
+fn traffic_snapshot(
+    handle: &zero_proxy::ProxyHandle,
+    scope: TrafficScope,
+) -> zero_api::TrafficSnapshot {
+    match handle
+        .query(QueryRequest::TrafficStat(TrafficGetQuery { scope }))
+        .expect("traffic_stat query")
+    {
+        QueryResponse::TrafficStat(snapshot) => snapshot,
+        other => panic!("unexpected traffic_stat response: {other:?}"),
+    }
+}
+
+fn plane_counters(
+    snapshot: &zero_api::TrafficSnapshot,
+    plane: TrafficPlane,
+) -> &zero_api::TrafficCounters {
+    &snapshot
+        .planes
+        .iter()
+        .find(|entry| entry.plane == plane)
+        .expect("traffic plane present")
+        .counters
+}
+
+fn endpoint_snapshot_from_list(
+    handle: &zero_proxy::ProxyHandle,
+    endpoint_id: &str,
+) -> zero_api::EndpointSnapshot {
+    match handle
+        .query(QueryRequest::Endpoints(Default::default()))
+        .expect("endpoints query")
+    {
+        QueryResponse::Endpoints(list) => list
+            .endpoints
+            .into_iter()
+            .find(|ep| ep.endpoint_id == endpoint_id)
+            .expect("endpoint present in list"),
+        other => panic!("unexpected endpoints response: {other:?}"),
+    }
+}
+
+#[cfg(feature = "socks5")]
+#[tokio::test]
+async fn dynamically_applied_tailscale_endpoint_accounts_inner_and_outer_traffic_once() {
+    let peer_priv = NodePrivate::generate();
+    let peer_pub = peer_priv.public();
+
+    let derp = MockDerpServer::start().await;
+    let (control, ts_pub_rx) = DataPlaneControlServer::start(peer_pub, derp.addr.port()).await;
+    let socks_port = free_port();
+
+    // Start with only a SOCKS5 inbound and no Tailscale endpoint.
+    let initial = RuntimeConfig::parse(
+        &json!({
+            "inbounds": [
+                {
+                    "tag": "socks-in",
+                    "listen": { "address": "127.0.0.1", "port": socks_port },
+                    "protocol": { "type": "socks5" }
+                }
+            ],
+            "route": {
+                "rules": [],
+                "final": { "type": "direct" }
+            }
+        })
+        .to_string(),
+    )
+    .expect("valid initial config");
+    let proxy = Proxy::new(initial).expect("proxy builds");
+    let handle = make_handle(&proxy);
+    let running = spawn_engine(proxy.clone());
+    wait_for_listener(socks_port).await;
+
+    // Dynamically apply a config adding a bidirectional Tailscale endpoint `ts0`.
+    let applied = RuntimeConfig::parse(
+        &json!({
+            "inbounds": [
+                {
+                    "tag": "socks-in",
+                    "listen": { "address": "127.0.0.1", "port": socks_port },
+                    "protocol": { "type": "socks5" }
+                }
+            ],
+            "endpoints": [
+                {
+                    "tag": "ts0",
+                    "enabled": true,
+                    "directions": { "inbound": true, "outbound": true },
+                    "protocol": {
+                        "type": "tailscale",
+                        "control_url": control.url(),
+                        "auth_key": "tskey-auth-dynamic-apply",
+                        "hostname": "zero-test",
+                        "ephemeral": true,
+                        "accept_dns": true,
+                        "mtu": 1280,
+                        "udp_port": 0
+                    }
+                }
+            ],
+            "route": {
+                "rules": [
+                    {
+                        "condition": { "type": "inbound", "values": ["socks-in"] },
+                        "action": { "type": "route", "outbound": "ts0" }
+                    }
+                ],
+                "final": { "type": "direct" }
+            }
+        })
+        .to_string(),
+    )
+    .expect("valid applied tailscale config");
+
+    handle
+        .apply_config_and_wait(applied, Duration::from_secs(5))
+        .await
+        .expect("dynamic apply_config_and_wait succeeds");
+
+    let ts_pub = tokio::time::timeout(Duration::from_secs(5), ts_pub_rx)
+        .await
+        .expect("ts0 mapped within 5s")
+        .expect("ts0 node key");
+    wait_for_tailscale_derp_ready(&handle, &derp, &ts_pub).await;
+
+    // Baseline after DERP/control connect and before inner business traffic: inner must be 0.
+    let baseline = endpoint_snapshot_from_list(&handle, "endpoint:ts0");
+    assert_eq!(baseline.counters.inner_rx_bytes, Some(0));
+    assert_eq!(baseline.counters.inner_tx_bytes, Some(0));
+
+    let peer_cancel = CancellationToken::new();
+    let (stack_out_tx, mut stack_out_rx) = mpsc::channel::<Vec<u8>>(128);
+    let (counted_out_tx, counted_out_rx) = mpsc::channel::<Vec<u8>>(128);
+    let (to_stack_tx, mut to_stack_rx) = mpsc::channel::<Vec<u8>>(128);
+    let (peer_tcp, _peer_udp) =
+        UserNetworkStack::new(stack_out_tx, tcp_mss_for_mtu(1280)).into_parts();
+
+    // Count exact inner IP packets/bytes sent by the remote peer toward `ts0`.
+    let peer_tx_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let peer_tx_packets = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let count_bytes = Arc::clone(&peer_tx_bytes);
+    let count_packets = Arc::clone(&peer_tx_packets);
+    let count_cancel = peer_cancel.clone();
+    let count_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = count_cancel.cancelled() => break,
+                maybe = stack_out_rx.recv() => {
+                    let Some(pkt) = maybe else { break };
+                    count_bytes.fetch_add(pkt.len() as u64, std::sync::atomic::Ordering::SeqCst);
+                    count_packets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if counted_out_tx.send(pkt).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let pump_task = spawn_wg_derp_pump(
+        derp.addr,
+        peer_priv,
+        ts_pub,
+        counted_out_rx,
+        to_stack_tx,
+        peer_cancel.clone(),
+    )
+    .await;
+
+    let feed_tcp = peer_tcp.clone();
+    let feed_cancel = peer_cancel.clone();
+    let feed_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = feed_cancel.cancelled() => break,
+                maybe = to_stack_rx.recv() => {
+                    let Some(pkt) = maybe else { break };
+                    feed_tcp.feed(&pkt).await;
+                }
+            }
+        }
+    });
+
+    let echo_cancel = peer_cancel.clone();
+    let echo_task = tokio::spawn(async move {
+        loop {
+            let accepted = tokio::select! {
+                _ = echo_cancel.cancelled() => break,
+                res = peer_tcp.accept() => res,
+            };
+            let Some((mut stream, _src, _dst)) = accepted else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if stream.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                            let _ = stream.flush().await;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let payload = b"dynamic-tailscale-traffic-check";
+    let roundtrip = tokio::time::timeout(Duration::from_secs(8), async {
+        let mut socks = TcpStream::connect(("127.0.0.1", socks_port))
+            .await
+            .expect("connect socks5");
+        socks.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut method_resp = [0u8; 2];
+        socks.read_exact(&mut method_resp).await.unwrap();
+        assert_eq!(method_resp, [0x05, 0x00]);
+
+        let host = b"peer-echo.example.ts.net";
+        let mut req = Vec::with_capacity(7 + host.len());
+        req.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, host.len() as u8]);
+        req.extend_from_slice(host);
+        req.extend_from_slice(&8080u16.to_be_bytes());
+        socks.write_all(&req).await.unwrap();
+
+        let mut rep_head = [0u8; 4];
+        socks.read_exact(&mut rep_head).await.unwrap();
+        assert_eq!(rep_head[0], 0x05);
+        assert_eq!(rep_head[1], 0x00);
+        let mut tail = [0u8; 6];
+        socks.read_exact(&mut tail).await.unwrap();
+
+        socks.write_all(payload).await.unwrap();
+        socks.flush().await.unwrap();
+        let mut echoed = vec![0u8; payload.len()];
+        socks.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(echoed, payload);
+        drop(socks);
+    })
+    .await;
+    roundtrip.expect("dynamic tailscale roundtrip completed");
+
+    // Wait for the FIN/ACK exchange to settle so endpoint inner RX matches peer TX 1:1.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let ep_stat = traffic_snapshot(
+            &handle,
+            TrafficScope::Endpoint {
+                endpoint_id: "endpoint:ts0".into(),
+            },
+        );
+        let ep_inner = plane_counters(&ep_stat, TrafficPlane::Inner);
+        let expected_rx = peer_tx_bytes.load(std::sync::atomic::Ordering::SeqCst);
+        let expected_pkts = peer_tx_packets.load(std::sync::atomic::Ordering::SeqCst);
+        if expected_rx > 0
+            && ep_inner.rx_bytes == Some(expected_rx)
+            && ep_inner.rx_packets == Some(expected_pkts)
+            && ep_inner.tx_bytes.unwrap_or(0) > 0
+        {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!(
+                "endpoint:ts0 inner counters did not match peer TX ({expected_rx} B / {expected_pkts} pkts); ep_stat={ep_stat:?}"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let ep_stat = traffic_snapshot(
+        &handle,
+        TrafficScope::Endpoint {
+            endpoint_id: "endpoint:ts0".into(),
+        },
+    );
+    let out_stat = traffic_snapshot(&handle, TrafficScope::Outbound { tag: "ts0".into() });
+    let ep_snap = endpoint_snapshot_from_list(&handle, "endpoint:ts0");
+    let ep_inner = plane_counters(&ep_stat, TrafficPlane::Inner);
+    let ep_outer = plane_counters(&ep_stat, TrafficPlane::Outer);
+    let out_inner = plane_counters(&out_stat, TrafficPlane::Inner);
+
+    assert_eq!(ep_snap.counters.inner_rx_bytes, ep_inner.rx_bytes);
+    assert_eq!(ep_snap.counters.inner_tx_bytes, ep_inner.tx_bytes);
+    assert_eq!(ep_snap.counters.inner_rx_packets, ep_inner.rx_packets);
+    assert_eq!(ep_snap.counters.inner_tx_packets, ep_inner.tx_packets);
+    assert_eq!(ep_snap.counters.outer_rx_bytes, ep_outer.rx_bytes);
+    assert_eq!(ep_snap.counters.outer_tx_bytes, ep_outer.tx_bytes);
+    assert!(ep_outer.rx_bytes.unwrap_or(0) > ep_inner.rx_bytes.unwrap_or(0));
+    assert!(ep_outer.tx_bytes.unwrap_or(0) > ep_inner.tx_bytes.unwrap_or(0));
+    assert!(out_inner.rx_bytes.unwrap_or(0) > 0);
+    assert!(out_inner.tx_bytes.unwrap_or(0) > 0);
+
+    peer_cancel.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(3), count_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), pump_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), feed_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), echo_task).await;
     tokio::time::timeout(Duration::from_secs(5), running.shutdown())
         .await
         .expect("proxy shutdown within 5s")

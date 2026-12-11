@@ -36,6 +36,7 @@ const UDP_RECV_BUF_SIZE: usize = 65_536;
 const DEFAULT_IDLE_TICK: Duration = Duration::from_secs(30);
 const HOME_DERP_RETRY_DELAY: Duration = Duration::from_secs(1);
 const STUN_RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
+const UDP_RECV_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 
 pub(crate) struct DriverInit {
     pub config: NodeConfig,
@@ -259,8 +260,18 @@ impl NodeDriver {
                         }
                     }
                     Some(Err(err)) => {
-                        tracing::debug!(%err, "tailscale UDP receive error");
-                        break;
+                        if is_transient_udp_recv_error(&err) {
+                            tracing::trace!(%err, "ignoring transient tailscale UDP receive error");
+                            continue;
+                        }
+                        tracing::debug!(%err, "tailscale UDP receive error; backing off");
+                        if rx_cancel
+                            .run_until_cancelled(tokio::time::sleep(UDP_RECV_ERROR_BACKOFF))
+                            .await
+                            .is_none()
+                        {
+                            break;
+                        }
                     }
                 }
             }
@@ -571,4 +582,20 @@ impl NodeDriver {
             .run_until_cancelled(self.event_tx.send(event))
             .await;
     }
+}
+
+fn is_transient_udp_recv_error(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        err.kind(),
+        ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionRefused
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::Interrupted
+            | ErrorKind::WouldBlock
+            | ErrorKind::TimedOut
+            | ErrorKind::AddrNotAvailable
+            | ErrorKind::NetworkUnreachable
+            | ErrorKind::HostUnreachable
+    )
 }

@@ -728,3 +728,117 @@ async fn ts2021_custom_base_path_prefixes_key_upgrade_register_and_map() {
     server_task.await.expect("server task");
     let _ = driver_task.await;
 }
+
+#[tokio::test]
+async fn map_poll_stream_is_cancel_safe_mid_frame() {
+    let machine_priv = MachinePrivate::generate();
+    let control_priv = MachinePrivate::generate();
+    let control_pub = control_priv.public();
+    let node_pub = NodePrivate::generate().public();
+    let disco_pub = DiscoPrivate::generate().public();
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (release_tail_tx, release_tail_rx) = tokio::sync::oneshot::channel::<()>();
+    let (head_sent_tx, head_sent_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let server_task = tokio::spawn(async move {
+        let noise_srv = accept_ts2021_upgrade(server_io, &control_priv, b"{}").await;
+        let mut h2_conn = h2::server::handshake(noise_srv).await.expect("h2 srv");
+
+        let mut head_sent_tx = Some(head_sent_tx);
+        let mut release_tail_rx = Some(release_tail_rx);
+        let mut handlers = Vec::new();
+        while let Some(res) = h2_conn.accept().await {
+            let (request, mut respond) = res.expect("req");
+            let head_tx = head_sent_tx.take();
+            let release_rx = release_tail_rx.take();
+            handlers.push(tokio::spawn(async move {
+                let _ = read_h2_req_body(request.into_body()).await;
+                let mut send = respond
+                    .send_response(
+                        Response::builder().status(StatusCode::OK).body(()).unwrap(),
+                        false,
+                    )
+                    .expect("send map poll headers");
+
+                let frame = encode_map_frame(
+                    &MapResponse {
+                        node: Some(Node {
+                            id: 77,
+                            name: "cancel-safe.example.ts.net.".to_string(),
+                            key: node_pub,
+                            addresses: vec!["100.64.0.77/32".to_string()],
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    true,
+                )
+                .expect("encode frame");
+                assert!(frame.len() > 8, "frame must include header and body");
+                // Send the 4-byte length prefix plus 2 bytes of payload, then wait before the rest.
+                send.send_data(Bytes::copy_from_slice(&frame[..6]), false)
+                    .expect("send head chunk");
+                if let Some(tx) = head_tx {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_rx {
+                    let _ = rx.await;
+                }
+                send.send_data(Bytes::copy_from_slice(&frame[6..]), true)
+                    .expect("send tail chunk");
+            }));
+        }
+        for handler in handlers {
+            handler.await.expect("handler task");
+        }
+    });
+
+    let (noise_client, _) = NoiseInitiator::upgrade_and_handshake(
+        client_io,
+        "control.example",
+        CAPABILITY_VERSION,
+        &machine_priv,
+        control_pub,
+    )
+    .await
+    .expect("upgrade_and_handshake");
+    let (client, driver) = handshake_h2(noise_client, "control.example".to_string())
+        .await
+        .expect("handshake_h2");
+    let driver_task = tokio::spawn(driver.drive());
+
+    let map_req = MapRequest {
+        version: CAPABILITY_VERSION,
+        compress: "zstd".to_string(),
+        keep_alive: true,
+        node_key: node_pub,
+        disco_key: disco_pub,
+        stream: true,
+        ..Default::default()
+    };
+    let mut poll = client.start_map_poll(&map_req).await.expect("map poll");
+    head_sent_rx.await.expect("head chunk sent");
+
+    // Interrupt `next_response()` after it has read the 4-byte length header and partial payload.
+    let interrupted =
+        tokio::time::timeout(std::time::Duration::from_millis(50), poll.next_response()).await;
+    assert!(
+        interrupted.is_err(),
+        "expected next_response to be pending mid-frame"
+    );
+
+    release_tail_tx.send(()).expect("release tail chunk");
+    let decoded = poll
+        .next_response()
+        .await
+        .expect("resumed next_response must not corrupt framing")
+        .expect("expected MapResponse");
+    assert_eq!(decoded.node.expect("self node").id, 77);
+    assert!(poll.next_response().await.expect("eof").is_none());
+
+    drop(poll);
+    drop(client);
+    server_task.await.expect("server task");
+    let _ = driver_task.await;
+}

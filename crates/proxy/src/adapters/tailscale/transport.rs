@@ -1,9 +1,12 @@
-//! Host-owned network dialer, UDP socket, and tracked task spawner for TailscaleNode.
+//! Host-owned network dialer, UDP socket adapter, and tracked task spawner for TailscaleNode.
+//!
+//! Outer UDP resilience, dual-stack binding, and `TrafficPlane::Outer`
+//! accounting are delegated to the shared L3 endpoint runtime boundary.
 
 use std::{
     future::Future,
     io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{Arc, Mutex},
 };
@@ -17,22 +20,34 @@ use zero_platform_tokio::{
         scope::{TaskClass, TaskJoinWitness, WeakTaskRegistrar},
         CancellationToken,
     },
-    TokioDatagramSocket, TokioSocket,
+    TokioSocket,
 };
 use zero_traits::ClientTlsOptions;
 use zero_transport::profile::OwnedClientTlsProfile;
 
-use crate::component::background::BackgroundNetwork;
+use crate::{
+    component::background::BackgroundNetwork,
+    runtime::raw_ip::{RawIpEndpointBoundary, ResilientEndpointUdpSocket},
+};
 
 /// Host-owned TCP, TLS, UDP, and local-interface provider for `TailscaleNode`.
 pub(super) struct HostNodeTransport {
     network: Option<Arc<BackgroundNetwork>>,
     cancel: CancellationToken,
+    boundary: RawIpEndpointBoundary,
 }
 
 impl HostNodeTransport {
-    pub(super) fn new(network: Option<Arc<BackgroundNetwork>>, cancel: CancellationToken) -> Self {
-        Self { network, cancel }
+    pub(super) fn new(
+        network: Option<Arc<BackgroundNetwork>>,
+        cancel: CancellationToken,
+        boundary: RawIpEndpointBoundary,
+    ) -> Self {
+        Self {
+            network,
+            cancel,
+            boundary,
+        }
     }
 
     async fn resolve_host_addrs(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
@@ -97,7 +112,7 @@ impl NodeTransport for HostNodeTransport {
     ) -> BoxFuture<'a, io::Result<BoxNodeStream>> {
         Box::pin(async move {
             let socket = self.connect_tcp_socket(host, port).await?;
-            Ok(Box::pin(socket) as BoxNodeStream)
+            Ok(Box::pin(self.boundary.wrap_outer_stream(socket)) as BoxNodeStream)
         })
     }
 
@@ -124,6 +139,7 @@ impl NodeTransport for HostNodeTransport {
                 alpn: Vec::new(),
                 client_fingerprint: None,
             };
+            let observed = self.boundary.wrap_outer_stream(socket);
             let tls_stream = tokio::select! {
                 _ = self.cancel.cancelled() => {
                     return Err(io::Error::new(
@@ -131,7 +147,7 @@ impl NodeTransport for HostNodeTransport {
                         "tailscale TLS handshake cancelled",
                     ));
                 }
-                res = zero_transport::tls::connect_tls_stream(socket, &profile, None, sni) => {
+                res = zero_transport::tls::connect_tls_stream(observed, &profile, None, sni) => {
                     res.map_err(|err| io::Error::other(err.to_string()))?
                 }
             };
@@ -141,30 +157,11 @@ impl NodeTransport for HostNodeTransport {
 
     fn open_udp<'a>(&'a self, bind_port: u16) -> BoxFuture<'a, io::Result<Arc<dyn NodeUdpSocket>>> {
         Box::pin(async move {
-            let bind_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), bind_port);
-            let egress_v4 = self
-                .network
-                .as_ref()
-                .and_then(|net| net.egress.current_for(false));
-            let v4 = TokioDatagramSocket::bind_addr_on(bind_v4, egress_v4.as_ref()).await?;
-            let actual_port = v4.local_addr()?.port();
-
-            let egress_v6 = self
-                .network
-                .as_ref()
-                .and_then(|net| net.egress.current_for(true));
-            // Bind the IPv6 socket to the exact port owned by the IPv4 socket so
-            // advertised dual-stack local endpoints carry a single consistent port.
-            let bind_v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), actual_port);
-            let v6 = TokioDatagramSocket::bind_addr_on(bind_v6, egress_v6.as_ref())
-                .await
-                .ok();
-
-            Ok(Arc::new(HostUdpSocket {
-                v4,
-                v6,
-                v6_buf: tokio::sync::Mutex::new(Vec::new()),
-            }) as Arc<dyn NodeUdpSocket>)
+            let socket = self
+                .boundary
+                .bind_outer_udp(self.network.as_deref(), bind_port)
+                .await?;
+            Ok(Arc::new(HostUdpSocket(socket)) as Arc<dyn NodeUdpSocket>)
         })
     }
 
@@ -199,15 +196,11 @@ impl NodeTransport for HostNodeTransport {
     }
 }
 
-struct HostUdpSocket {
-    v4: TokioDatagramSocket,
-    v6: Option<TokioDatagramSocket>,
-    v6_buf: tokio::sync::Mutex<Vec<u8>>,
-}
+struct HostUdpSocket(ResilientEndpointUdpSocket);
 
 impl NodeUdpSocket for HostUdpSocket {
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.v4.local_addr()
+        self.0.local_addr()
     }
 
     fn send_to<'a>(
@@ -215,42 +208,14 @@ impl NodeUdpSocket for HostUdpSocket {
         buf: &'a [u8],
         target: SocketAddr,
     ) -> BoxFuture<'a, io::Result<usize>> {
-        Box::pin(async move {
-            match target {
-                SocketAddr::V4(_) => self.v4.send_to_addr(buf, target).await,
-                SocketAddr::V6(_) => match &self.v6 {
-                    Some(v6) => v6.send_to_addr(buf, target).await,
-                    None => Err(io::Error::new(
-                        io::ErrorKind::AddrNotAvailable,
-                        "IPv6 UDP socket unavailable",
-                    )),
-                },
-            }
-        })
+        Box::pin(async move { self.0.send_to(buf, target).await })
     }
 
     fn recv_from<'a>(
         &'a self,
         buf: &'a mut [u8],
     ) -> BoxFuture<'a, io::Result<(usize, SocketAddr)>> {
-        Box::pin(async move {
-            let Some(v6) = &self.v6 else {
-                return self.v4.recv_from_addr(buf).await;
-            };
-            let mut scratch = self.v6_buf.lock().await;
-            if scratch.len() < buf.len() {
-                scratch.resize(buf.len(), 0);
-            }
-            let len = buf.len();
-            tokio::select! {
-                res = self.v4.recv_from_addr(buf) => res,
-                res = v6.recv_from_addr(&mut scratch[..len]) => {
-                    let (n, addr) = res?;
-                    buf[..n].copy_from_slice(&scratch[..n]);
-                    Ok((n, addr))
-                }
-            }
-        })
+        Box::pin(async move { self.0.recv_from(buf).await })
     }
 }
 

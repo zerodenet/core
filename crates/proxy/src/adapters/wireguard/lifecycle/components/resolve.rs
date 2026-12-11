@@ -28,31 +28,15 @@ impl WireguardAdapter {
                 .iter()
                 .find(|outbound| outbound.tag == tag)
                 .ok_or_else(|| invalid("actual standalone root has no candidate outbound"))?;
-            let prepared = config
-                .endpoint_bindings()
-                .iter()
-                .find(|binding| binding.canonical && binding.outbound_tags.contains(&outbound.tag))
-                .and_then(|binding| {
-                    traffic.prepare_endpoint_traffic_for_config(
-                        config,
-                        binding,
-                        &root.plan.peer_ids(),
-                    )
-                });
-            let meters = (0..root.peers.len())
-                .map(|peer| {
-                    prepared
-                        .as_ref()
-                        .map(|prepared| {
-                            crate::runtime::raw_ip::RawIpTraffic::new(
-                                prepared.endpoint().clone(),
-                                prepared.peers().get(peer).cloned(),
-                            )
-                        })
-                        .unwrap_or_default()
-                        .with_global(traffic.traffic_meter(&zero_api::TrafficScope::Global))
-                })
-                .collect();
+            let staged = crate::runtime::raw_ip::RawIpTraffic::prepare_for_outbound(
+                traffic,
+                config,
+                &outbound.tag,
+                &root.plan.peer_ids(),
+                root.peers.len(),
+            );
+            let prepared = staged.prepared;
+            let meters = staged.peers;
             let cancel = cancel.clone();
             standalone_tasks.push(async move {
                 root.resolve(upstream, meters, deadline, cancel).await?;
@@ -92,34 +76,14 @@ impl WireguardAdapter {
                     .ok_or_else(|| invalid("actual linked factory owner was released"))?;
                 let (prepared, meters) = if installed_generation.is_none() {
                     let plan = WireguardRawIpPlan::from_protocol(&outbound.protocol)?;
-                    let prepared = config
-                        .endpoint_bindings()
-                        .iter()
-                        .find(|binding| {
-                            binding.canonical && binding.outbound_tags.contains(&outbound.tag)
-                        })
-                        .and_then(|binding| {
-                            traffic.prepare_endpoint_traffic_for_config(
-                                config,
-                                binding,
-                                &plan.peer_ids(),
-                            )
-                        });
-                    let meters = (0..graph.peer_count())
-                        .map(|peer| {
-                            prepared
-                                .as_ref()
-                                .map(|prepared| {
-                                    crate::runtime::raw_ip::RawIpTraffic::new(
-                                        prepared.endpoint().clone(),
-                                        prepared.peers().get(peer).cloned(),
-                                    )
-                                })
-                                .unwrap_or_default()
-                                .with_global(traffic.traffic_meter(&zero_api::TrafficScope::Global))
-                        })
-                        .collect();
-                    (prepared, meters)
+                    let staged = crate::runtime::raw_ip::RawIpTraffic::prepare_for_outbound(
+                        traffic,
+                        config,
+                        &outbound.tag,
+                        &plan.peer_ids(),
+                        graph.peer_count(),
+                    );
+                    (staged.prepared, staged.peers)
                 } else {
                     (None, Vec::new())
                 };

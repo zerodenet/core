@@ -5,7 +5,7 @@ use std::{
     num::NonZeroUsize,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, OnceLock, Weak,
+        Arc, Mutex, OnceLock, Weak,
     },
 };
 
@@ -13,21 +13,19 @@ use ::tailscale::runtime::{
     NodeConfig, NodeEvent, NodeTaskSpawner, TailscaleNode, TailscaleNodeHandle,
     REQUIRED_TASK_BUDGET,
 };
-use tokio::sync::{mpsc, watch};
 use zero_core::component::ComponentInstanceId;
 use zero_platform_tokio::{
     contract::{
         admission::SessionOwner,
         component::{
             BuildContext, ComponentFactory, ComponentInstance, ComponentRoles, ComponentSpec,
-            GrantedLogicalPacketWorkspaces, PacketDeviceIdentity, ResourceAccess,
-            ResourceDeclaration, ResourceOwner, RoleKind,
+            ResourceAccess, ResourceOwner, RoleKind,
         },
         lifecycle::{BuildError, CloseReport, ResourceLifecycle, Unfinished},
         scope::TaskScopeIdentity,
         CancellationToken, ChannelError, CloseReason, Impact, Reason, Stage,
     },
-    controlled_carrier::{CarrierOrigin, LogicalPacketProviderRegistration},
+    controlled_carrier::CarrierOrigin,
 };
 use zero_transport::runner::LifecycleChain;
 
@@ -40,7 +38,7 @@ use super::{
 use crate::{
     component::background::BackgroundNetwork,
     runtime::raw_ip::{
-        EndpointPacket, EndpointStackOwner, EndpointStackRecipe, RawIpStackOptions,
+        EndpointStackOwner, ManagedRawIpEndpoint, ManagedRawIpEndpointStart, RawIpStackOptions,
         SharedRawIpDevice,
     },
 };
@@ -61,6 +59,7 @@ pub(crate) struct Options {
     pub(super) stack_options: RawIpStackOptions,
     pub(super) mtu: u16,
     pub(super) network: Option<Arc<BackgroundNetwork>>,
+    pub(super) candidate: Mutex<Option<zero_config::RuntimeConfig>>,
 }
 
 pub(super) struct LiveTailscaleNode {
@@ -78,13 +77,8 @@ impl ComponentFactory for Factory {
 
     fn describe(&self, options: &Self::Options) -> ComponentSpec {
         let (resources, task_limit) = if options.enabled {
-            let workspace = NonZeroUsize::new(65_536).expect("nonzero packet workspace");
             (
-                vec![ResourceDeclaration::LogicalPacketWorkspaces {
-                    workspaces: [workspace, workspace],
-                    control_workspace: None,
-                    supplemental: Default::default(),
-                }],
+                vec![ManagedRawIpEndpoint::logical_packet_workspace_declaration()],
                 NonZeroUsize::new(
                     EndpointStackOwner::TASK_LIMIT + REQUIRED_TASK_BUDGET + TAILSCALE_EXTRA_TASKS,
                 ),
@@ -109,13 +103,8 @@ impl ComponentFactory for Factory {
         context: BuildContext,
     ) -> Result<ComponentInstance, BuildError> {
         let (session_owner, admission) = SessionOwner::new(context.component, &context.cancel);
-        let endpoint_owner = EndpointStackOwner::suspended();
         let weak_tasks = context.tasks.downgrade();
-        if options.enabled {
-            endpoint_owner
-                .bind_scope(weak_tasks.clone())
-                .map_err(|source| prepare_error(Reason::Io, source))?;
-        }
+        let endpoint = ManagedRawIpEndpoint::new_bound(options.enabled, weak_tasks.clone())?;
         let node_cancel = context.cancel.child_token();
         let live = Arc::new(LiveTailscaleNode {
             tag: options.tag.clone(),
@@ -139,15 +128,12 @@ impl ComponentFactory for Factory {
         let owner = TailscaleLifecycleOwner {
             options,
             live,
-            endpoint_owner,
+            endpoint,
             spawner,
             resources: context.resources,
             instance,
             scope,
-            endpoint_watch: None,
             inbound_close: None,
-            logical_grants: None,
-            started: false,
         };
 
         let lifecycle = LifecycleChain::new()
@@ -169,15 +155,12 @@ impl ComponentFactory for Factory {
 struct TailscaleLifecycleOwner {
     options: Arc<Options>,
     live: Arc<LiveTailscaleNode>,
-    endpoint_owner: Arc<EndpointStackOwner>,
+    endpoint: ManagedRawIpEndpoint,
     spawner: Arc<HostTaskSpawner>,
     resources: Arc<dyn ResourceAccess>,
     instance: ComponentInstanceId,
     scope: TaskScopeIdentity,
-    endpoint_watch: Option<watch::Sender<mpsc::Sender<EndpointPacket>>>,
     inbound_close: Option<InboundPumpClose>,
-    logical_grants: Option<GrantedLogicalPacketWorkspaces>,
-    started: bool,
 }
 
 impl ResourceLifecycle for TailscaleLifecycleOwner {
@@ -193,68 +176,40 @@ impl ResourceLifecycle for TailscaleLifecycleOwner {
             ));
         }
 
-        let (endpoint_tx, mut endpoint_rx) = mpsc::channel::<EndpointPacket>(256);
-        let (watch_tx, endpoint_watch_rx) = watch::channel(endpoint_tx);
-        self.endpoint_watch = Some(watch_tx);
-
-        let memory_cell = Arc::new(OnceLock::new());
-        let placeholder_addrs = vec![
-            IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
-            IpAddr::V6(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 1)),
-        ];
-        let stack_options = self
+        let candidate_config = self
             .options
-            .stack_options
-            .clone()
-            .with_packet_memory_cell(memory_cell.clone());
-        let recipe = EndpointStackRecipe::prepare_checked(
-            placeholder_addrs,
-            self.options.mtu,
-            0,
-            endpoint_watch_rx,
-            stack_options,
-        )
-        .map_err(|source| prepare_error(Reason::InvalidConfig, source))?;
+            .candidate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let started = self
+            .endpoint
+            .start(ManagedRawIpEndpointStart {
+                tag: &self.options.tag,
+                candidate_config: candidate_config.as_ref(),
+                network: self.options.network.as_deref(),
+                placeholder_addrs: vec![
+                    IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
+                    IpAddr::V6(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 1)),
+                ],
+                mtu: self.options.mtu,
+                stack_options: self.options.stack_options.clone(),
+                instance: self.instance,
+                scope: self.scope.clone(),
+                cancel: self.live.cancel.clone(),
+                resources: self.resources.as_ref(),
+                deadline,
+            })
+            .await?;
 
-        let device = self
-            .endpoint_owner
-            .start(recipe)
-            .map_err(|source| prepare_error(Reason::Io, source))?;
-        self.started = true;
+        let _ = self.live.carrier_origin.set(started.carrier_origin);
+        let _ = self.live.device.set(started.device.clone());
 
-        let driver = self
-            .endpoint_owner
-            .driver_witness()
-            .ok_or_else(|| ChannelError::new(Stage::Prepare, Reason::Revoked, Impact::Component))?;
-        let grants = self.resources.take_logical_packet_workspaces(0, &driver)?;
-        let view = grants.reads[0]
-            .memory_view()
-            .map_err(|source| prepare_error(Reason::Revoked, source))?;
-        memory_cell
-            .set(view)
-            .map_err(|_| ChannelError::new(Stage::Prepare, Reason::StalePlan, Impact::Component))?;
-        self.logical_grants = Some(grants);
-
-        let logical = LogicalPacketProviderRegistration::from_registered_drivers(
-            PacketDeviceIdentity::new(self.instance, self.scope.clone()),
-            vec![driver],
-            self.live.cancel.child_token(),
-        )?;
-        let _ = self
-            .live
-            .carrier_origin
-            .set(CarrierOrigin::from_logical_packet(logical));
-
-        tokio::time::timeout_at(deadline, device.wait_ready())
-            .await
-            .map_err(|source| prepare_error(Reason::Timeout, source))?
-            .map_err(|source| prepare_error(Reason::Io, source))?;
-
-        let _ = self.live.device.set(device.clone());
-
+        let boundary = started.boundary;
         let transport = Arc::new(HostNodeTransport::new(
             self.options.network.clone(),
             self.live.cancel.clone(),
+            boundary.clone(),
         ));
         let (handle, mut events_rx) = TailscaleNode::start(
             self.options.config.clone(),
@@ -265,31 +220,20 @@ impl ResourceLifecycle for TailscaleLifecycleOwner {
         .map_err(|source| prepare_error(Reason::Io, source))?;
         let _ = self.live.node.set(handle.clone());
 
-        // Pump outbound client-stack IP packets into TailscaleNode.
+        // Pump outbound client-stack IP packets through the shared L3 endpoint boundary.
         let out_handle = handle.clone();
         let out_cancel = self.live.cancel.clone();
+        let out_boundary = boundary.clone();
+        let endpoint_rx = started.endpoint_rx;
         self.spawner
             .spawn(
                 "tailscale-outbound-ip",
                 Box::pin(async move {
-                    loop {
-                        tokio::select! {
-                            _ = out_cancel.cancelled() => break,
-                            maybe_pkt = endpoint_rx.recv() => {
-                                let Some(pkt) = maybe_pkt else { break };
-                                if pkt.closed.load(Ordering::Acquire) {
-                                    continue;
-                                }
-                                if out_handle
-                                    .send_ip_async(pkt.packet.to_vec())
-                                    .await
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                            }
-                        }
-                    }
+                    out_boundary
+                        .pump_outbound_packets(out_cancel, endpoint_rx, |packet| {
+                            out_handle.send_ip_async(packet)
+                        })
+                        .await;
                 }),
             )
             .map_err(|source| prepare_error(Reason::Capacity, source))?;
@@ -302,6 +246,7 @@ impl ResourceLifecycle for TailscaleLifecycleOwner {
                 instance: self.instance,
                 scope: self.scope.clone(),
                 node: handle,
+                boundary: boundary.clone(),
                 mtu: self.options.mtu,
                 spawner: self.spawner.clone(),
                 cancel: self.live.cancel.clone(),
@@ -313,10 +258,11 @@ impl ResourceLifecycle for TailscaleLifecycleOwner {
             None
         };
 
-        // Pump inbound TailscaleNode events into the client stack and optional inbound pump.
-        let ev_device = device;
+        // Pump inbound TailscaleNode events through the shared L3 endpoint boundary.
+        let ev_device = started.device;
         let ev_live = self.live.clone();
         let ev_cancel = self.live.cancel.clone();
+        let ev_boundary = boundary;
         self.spawner
             .spawn(
                 "tailscale-events",
@@ -344,11 +290,10 @@ impl ResourceLifecycle for TailscaleLifecycleOwner {
                                             .await;
                                     }
                                     NodeEvent::ReceiveIp { peer, packet, .. } => {
-                                        ev_device.observe_authenticated_packet();
-                                        let unconsumed = ev_device
-                                            .deliver_decrypted_owned(packet.into(), false)
-                                            .await;
-                                        if let Err(remaining) = unconsumed {
+                                        if let Some(remaining) = ev_boundary
+                                            .deliver_inbound_ip(&ev_device, packet.into())
+                                            .await
+                                        {
                                             if ev_live.inbound_enabled.load(Ordering::Acquire) {
                                                 if let Some(pump) = &inbound_pump {
                                                     pump.feed(peer, &remaining).await;
@@ -375,9 +320,7 @@ impl ResourceLifecycle for TailscaleLifecycleOwner {
         if let Some(close) = &self.inbound_close {
             close.revoke(reason);
         }
-        if self.started {
-            self.endpoint_owner.revoke();
-        }
+        self.endpoint.revoke();
     }
 
     async fn shutdown(
@@ -385,35 +328,15 @@ impl ResourceLifecycle for TailscaleLifecycleOwner {
         deadline: tokio::time::Instant,
     ) -> Result<CloseReport, BuildError> {
         self.live.cancel.cancel();
-        self.endpoint_watch.take();
-        if !self.started {
+        self.endpoint.close_outbound_queue();
+        if !self.endpoint.is_started() {
             if let Some(adapter) = self.options.adapter.upgrade() {
                 adapter.unregister_node(&self.options.tag, &self.live);
             }
             return Ok(CloseReport::default());
         }
 
-        let mut report = CloseReport::default();
-        let mut first_error = None;
-
-        match self.endpoint_owner.stop_users(deadline).await {
-            Ok(users) => report.append(users),
-            Err(source) => {
-                first_error.get_or_insert_with(|| {
-                    ChannelError::new(Stage::Close, Reason::Io, Impact::Component)
-                        .with_source(source)
-                });
-            }
-        }
-        match self.endpoint_owner.stop(deadline).await {
-            Ok(joined) => report.append(joined),
-            Err(source) => {
-                first_error.get_or_insert_with(|| {
-                    ChannelError::new(Stage::Close, Reason::Io, Impact::Component)
-                        .with_source(source)
-                });
-            }
-        }
+        let (mut report, mut first_error) = self.endpoint.stop_stack(deadline).await;
 
         if let Some(close) = &self.inbound_close {
             close.expire_connections().await;
@@ -441,9 +364,8 @@ impl ResourceLifecycle for TailscaleLifecycleOwner {
             }
         }
 
-        // Release logical workspace grants only once every device/stack user and worker has stopped.
         if report.unfinished.is_empty() && first_error.is_none() {
-            self.logical_grants.take();
+            self.endpoint.release_grants();
         }
 
         if let Some(adapter) = self.options.adapter.upgrade() {
