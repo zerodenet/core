@@ -137,14 +137,22 @@ pub(in crate::runtime) async fn run(
                     let accepted_original = acquisition.clone();
                     closing.push(async move {
                         let _original_join = witness.wait().await;
+                        // Drop local TaskJoined/TaskJoinWitness clones before
+                        // handoff & reap so exclusive header retirement can
+                        // reclaim bounded historical failures immediately.
+                        drop((_original_join, witness));
                         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
                         let Some(closed) = receiver.close(&claim, deadline).await.map_err(std::io::Error::other)? else {
                             return Err(EngineError::Io(std::io::Error::other("accepted users remain unconfirmed")));
                         };
+                        let _ = receiver
+                            .handoff_closed_failures(&claim, &closed, deadline)
+                            .await;
                         #[cfg(test)]
                         if let Some(original) = accepted_original { original.record_accepted_closed(claim, closed); }
                         #[cfg(not(test))]
-                        let _ = closed;
+                        drop((claim, closed));
+                        receiver.reap_task_failures();
                         Ok(())
                     });
                 }

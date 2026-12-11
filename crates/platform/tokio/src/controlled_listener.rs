@@ -4,10 +4,10 @@ mod control;
 pub use accepted::{
     AcceptedCaller, AcceptedOrigin, AcceptedPeerScope, AcceptedResource,
     AcceptedResourceObservation, AcceptedTaskFailureCursor, AcceptedTaskFailureRegistration,
-    AcceptedTaskFailureReservation, AcceptedTaskFailureView, AcceptedTaskFailures, AcceptedTasks,
-    AcceptedTcp, AcceptedTcpCarrierOrigin, AcceptedTcpClaim, AcceptedTcpClosed,
-    AcceptedTcpEvidence, AcceptedTcpNativeClosed, AcceptedTcpStream, AcceptedTcpTaskReceiver,
-    AcceptedTcpUsers,
+    AcceptedTaskFailureReservation, AcceptedTaskFailureStats, AcceptedTaskFailureView,
+    AcceptedTaskFailures, AcceptedTasks, AcceptedTcp, AcceptedTcpCapacityHealth,
+    AcceptedTcpCarrierOrigin, AcceptedTcpClaim, AcceptedTcpClosed, AcceptedTcpEvidence,
+    AcceptedTcpNativeClosed, AcceptedTcpStream, AcceptedTcpTaskReceiver, AcceptedTcpUsers,
 };
 mod native;
 mod owner;

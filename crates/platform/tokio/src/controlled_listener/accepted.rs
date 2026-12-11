@@ -5,7 +5,7 @@ mod accept;
 mod failures;
 pub use failures::{
     AcceptedTaskFailureCursor, AcceptedTaskFailureRegistration, AcceptedTaskFailureReservation,
-    AcceptedTaskFailureView, AcceptedTaskFailures,
+    AcceptedTaskFailureStats, AcceptedTaskFailureView, AcceptedTaskFailures,
 };
 mod capacity;
 mod close;
@@ -112,6 +112,14 @@ impl AcceptedTcpEvidence {
             )
     }
 }
+/// Read-only point-in-time snapshot of listener admission backpressure state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AcceptedTcpCapacityHealth {
+    pub capacity_waiting: bool,
+    pub capacity_wait_count: u64,
+    pub capacity_wait_since_unix_ms: Option<u64>,
+}
+
 pub(super) struct Pool {
     changed: tokio::sync::Notify,
     identity: Arc<()>,
@@ -123,6 +131,9 @@ pub(super) struct Pool {
     originals: OnceLock<super::totals::Binding>,
     task_failures: OnceLock<AcceptedTaskFailures>,
     logical_custody: Arc<std::sync::atomic::AtomicUsize>,
+    capacity_waiting: std::sync::atomic::AtomicBool,
+    capacity_wait_count: std::sync::atomic::AtomicU64,
+    capacity_wait_since_unix_ms: std::sync::atomic::AtomicU64,
 }
 struct PoolState {
     next: u64,

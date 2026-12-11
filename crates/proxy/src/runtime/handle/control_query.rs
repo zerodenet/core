@@ -5,7 +5,8 @@ mod endpoint;
 mod health;
 pub use endpoint::{ProxyEndpointQuery, ProxyEndpointQueryError, ProxyEndpointQueryGuard};
 mod tun;
-pub use health::ProxyHealthQuery;
+pub(in crate::runtime::handle) use health::{compute_degraded_reasons, metadata_budget_health};
+pub use health::{ProxyDiagnosticsQuery, ProxyHealthQuery};
 mod capabilities;
 pub use capabilities::ProxyCapabilitiesQuery;
 /// Borrow only synchronously while measuring/reserving/encoding. Destroy this

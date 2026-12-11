@@ -3,10 +3,14 @@ use super::*;
 pub(super) struct Rows {
     pub(super) next: u64,
     pub(super) values: PacketMetadataVec<Cell>,
+    pub(super) total_received_failures: u64,
+    pub(super) total_handed_off_failures: u64,
+    pub(super) total_reclaimed_failures: u64,
 }
 pub(super) struct Cell {
     pub(super) serial: u64,
     pub(super) reserved: bool,
+    pub(super) handed_off: bool,
     pub(super) witness: Option<TaskJoinWitness>,
     pub(super) failure: Option<TaskJoined>,
     pub(super) success: Option<TaskJoined>,
@@ -17,6 +21,7 @@ impl Cell {
         Self {
             serial: 0,
             reserved: false,
+            handed_off: false,
             witness: None,
             failure: None,
             success: None,
@@ -52,23 +57,40 @@ impl AcceptedTaskFailures {
         &self,
         prepaid: Option<zero_traits::packet_metadata::PacketMetadataCredit>,
     ) -> Result<AcceptedTaskFailureReservation, ChannelError> {
-        self.reap_successes();
+        self.reap_settled_inner(false);
         let _notifications = self.0.memory.notifications();
-        let mut rows = self.0.rows.lock().unwrap();
-        let serial = rows
-            .next
-            .checked_add(1)
-            .ok_or_else(|| capacity(PacketMemoryError::Overflow))?;
-        let plan = super::plan::required(&mut rows)?;
+        let mut retried_pressure = false;
+        let (mut rows, serial, plan, mut credit) = loop {
+            let mut rows = self.0.rows.lock().unwrap();
+            let serial = rows
+                .next
+                .checked_add(1)
+                .ok_or_else(|| capacity(PacketMemoryError::Overflow))?;
+            let plan = super::plan::required(&mut rows)?;
+            let credit = match &prepaid {
+                Some(credit) if credit.layout() == plan.total => None,
+                Some(_) => return Err(capacity(PacketMemoryError::Busy)),
+                None => match self.0.memory.reserve(plan.total) {
+                    Ok(credit) => Some(credit),
+                    Err(PacketMemoryError::Capacity) if !retried_pressure => {
+                        drop(rows);
+                        retried_pressure = true;
+                        self.reap_settled_inner(true);
+                        continue;
+                    }
+                    Err(source) => return Err(capacity(source)),
+                },
+            };
+            let credit = match credit {
+                Some(credit) => credit,
+                None => prepaid.expect("matched prepaid credit"),
+            };
+            break (rows, serial, plan, credit);
+        };
         let available = plan.available;
         let table_layout = plan.table;
         let header_layout = plan.header;
         let needs_liability = header_layout.allocations() != 0;
-        let mut credit = match prepaid {
-            Some(credit) if credit.layout() == plan.total => credit,
-            Some(_) => return Err(capacity(PacketMemoryError::Busy)),
-            None => self.0.memory.reserve(plan.total).map_err(capacity)?,
-        };
         let returned = if let Some(layout) = table_layout {
             rows.values
                 .grow_prepaid(credit.split(layout).map_err(capacity)?, usize::MAX)
@@ -100,6 +122,7 @@ impl AcceptedTaskFailures {
         let row = &mut rows.values[index];
         row.serial = serial;
         row.reserved = true;
+        row.handed_off = false;
         let actual = AcceptedTaskFailureReservation {
             receiver: self.clone(),
             key: Key { index, serial },
@@ -121,6 +144,7 @@ impl AcceptedTaskFailures {
                 return;
             }
             row.reserved = false;
+            row.handed_off = false;
             row.witness.take()
         };
         drop(old);

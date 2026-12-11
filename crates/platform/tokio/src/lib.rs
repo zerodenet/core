@@ -18,11 +18,11 @@ pub mod file;
 pub use controlled_listener::{
     AcceptedCaller, AcceptedOrigin, AcceptedPeerScope, AcceptedResource,
     AcceptedResourceObservation, AcceptedTaskFailureCursor, AcceptedTaskFailureRegistration,
-    AcceptedTaskFailureReservation, AcceptedTaskFailureView, AcceptedTaskFailures, AcceptedTasks,
-    AcceptedTcp, AcceptedTcpCarrierOrigin, AcceptedTcpClaim, AcceptedTcpClosed,
-    AcceptedTcpEvidence, AcceptedTcpNativeClosed, AcceptedTcpStream, AcceptedTcpTaskReceiver,
-    AcceptedTcpUsers, ControlledTcpListener, ControlledTcpListenerControl,
-    ControlledTcpListenerOwner,
+    AcceptedTaskFailureReservation, AcceptedTaskFailureStats, AcceptedTaskFailureView,
+    AcceptedTaskFailures, AcceptedTasks, AcceptedTcp, AcceptedTcpCapacityHealth,
+    AcceptedTcpCarrierOrigin, AcceptedTcpClaim, AcceptedTcpClosed, AcceptedTcpEvidence,
+    AcceptedTcpNativeClosed, AcceptedTcpStream, AcceptedTcpTaskReceiver, AcceptedTcpUsers,
+    ControlledTcpListener, ControlledTcpListenerControl, ControlledTcpListenerOwner,
 };
 pub mod network_statistics;
 use std::io;

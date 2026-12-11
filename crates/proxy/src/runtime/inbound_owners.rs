@@ -253,6 +253,31 @@ impl InboundOwnerRegistry {
             .get(tag)
             .cloned()
     }
+    pub(crate) fn listener_health_count(&self) -> usize {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+    pub(crate) fn fill_listener_health(
+        &self,
+        out: &mut Vec<zero_api::InboundListenerHealthSnapshot>,
+    ) {
+        let entries: Vec<(String, Arc<InboundOwner>)> = {
+            let guard = self
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .iter()
+                .map(|(tag, owner)| (tag.clone(), owner.clone()))
+                .collect()
+        };
+        for (tag, owner) in entries {
+            out.push(owner.listener_health(&tag));
+        }
+        out.sort_by(|a, b| a.tag.cmp(&b.tag));
+    }
     #[cfg(test)]
     pub(crate) async fn shutdown(&self, tag: &str, deadline: Instant) -> Result<(), EngineError> {
         let Some(receipt) = self.confirm_shutdown(tag, deadline).await? else {
