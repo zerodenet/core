@@ -177,10 +177,11 @@ JNIEXPORT jlong JNICALL Java_net_zerode_core_ZeroCore_nativeStartWithOptions(
 
 JNIEXPORT void JNICALL Java_net_zerode_core_ZeroCore_nativeShutdown(
     JNIEnv *env,
-    jclass cls,
+    jobject thiz,
     jlong handlePtr
 ) {
-    (void)cls;
+    (void)env;
+    (void)thiz;
     if (handlePtr == 0) {
         return;
     }
@@ -197,11 +198,11 @@ JNIEXPORT void JNICALL Java_net_zerode_core_ZeroCore_nativeShutdown(
 
 JNIEXPORT jstring JNICALL Java_net_zerode_core_ZeroCore_nativeQuery(
     JNIEnv *env,
-    jclass cls,
+    jobject thiz,
     jlong handlePtr,
     jstring requestJson
 ) {
-    (void)cls;
+    (void)thiz;
     if (handlePtr == 0 || requestJson == NULL) {
         return NULL;
     }
@@ -217,11 +218,11 @@ JNIEXPORT jstring JNICALL Java_net_zerode_core_ZeroCore_nativeQuery(
 
 JNIEXPORT jstring JNICALL Java_net_zerode_core_ZeroCore_nativeExecute(
     JNIEnv *env,
-    jclass cls,
+    jobject thiz,
     jlong handlePtr,
     jstring commandJson
 ) {
-    (void)cls;
+    (void)thiz;
     if (handlePtr == 0 || commandJson == NULL) {
         return NULL;
     }
@@ -237,12 +238,12 @@ JNIEXPORT jstring JNICALL Java_net_zerode_core_ZeroCore_nativeExecute(
 
 JNIEXPORT jint JNICALL Java_net_zerode_core_ZeroCore_nativeReloadConfigJson(
     JNIEnv *env,
-    jclass cls,
+    jobject thiz,
     jlong handlePtr,
     jstring configJson,
     jlong timeoutMs
 ) {
-    (void)cls;
+    (void)thiz;
     if (handlePtr == 0 || configJson == NULL) {
         return -1;
     }
@@ -258,16 +259,23 @@ JNIEXPORT jint JNICALL Java_net_zerode_core_ZeroCore_nativeReloadConfigJson(
 
 JNIEXPORT jlong JNICALL Java_net_zerode_core_ZeroCore_nativeNotifyNetworkChange(
     JNIEnv *env,
-    jclass cls,
+    jobject thiz,
     jlong handlePtr,
     jstring networkJson
 ) {
-    (void)cls;
+    (void)thiz;
     if (handlePtr == 0) {
         return -1;
     }
     AndroidHandleBox *box = (AndroidHandleBox *)(uintptr_t)handlePtr;
-    const char *raw = networkJson != NULL ? (*env)->GetStringUTFChars(env, networkJson, NULL) : NULL;
+    const char *raw = NULL;
+    if (networkJson != NULL) {
+        raw = (*env)->GetStringUTFChars(env, networkJson, NULL);
+        if (raw == NULL) {
+            /* Pending Java exception: never notify with default arguments. */
+            return -1;
+        }
+    }
     int64_t gen = zero_notify_network_change(box->handle, raw);
     if (raw != NULL) {
         (*env)->ReleaseStringUTFChars(env, networkJson, raw);
@@ -277,25 +285,39 @@ JNIEXPORT jlong JNICALL Java_net_zerode_core_ZeroCore_nativeNotifyNetworkChange(
 
 JNIEXPORT jint JNICALL Java_net_zerode_core_ZeroCore_nativeSetSystemDns(
     JNIEnv *env,
-    jclass cls,
+    jobject thiz,
+    jlong handlePtr,
     jstring dnsServersJson
 ) {
-    (void)cls;
-    const char *raw =
-        dnsServersJson != NULL ? (*env)->GetStringUTFChars(env, dnsServersJson, NULL) : NULL;
-    int32_t rc = zero_set_system_dns(raw);
-    if (raw != NULL) {
-        (*env)->ReleaseStringUTFChars(env, dnsServersJson, raw);
+    (void)thiz;
+    if (handlePtr == 0) {
+        return -1;
     }
+    AndroidHandleBox *box = (AndroidHandleBox *)(uintptr_t)handlePtr;
+    if (dnsServersJson == NULL) {
+        return (jint)zero_set_system_dns(box->handle, NULL);
+    }
+    const char *raw = (*env)->GetStringUTFChars(env, dnsServersJson, NULL);
+    if (raw == NULL) {
+        /*
+         * GetStringUTFChars already raised a Java exception (typically
+         * OutOfMemoryError). Leave it pending: the JVM throws it at this
+         * native call site, so never call zero_set_system_dns(NULL) here and
+         * never ExceptionClear() it into a fake success that clears DNS.
+         */
+        return -1;
+    }
+    int32_t rc = zero_set_system_dns(box->handle, raw);
+    (*env)->ReleaseStringUTFChars(env, dnsServersJson, raw);
     return (jint)rc;
 }
 
 JNIEXPORT jstring JNICALL Java_net_zerode_core_ZeroCore_nativeTrimMemory(
     JNIEnv *env,
-    jclass cls,
+    jobject thiz,
     jlong handlePtr
 ) {
-    (void)cls;
+    (void)thiz;
     if (handlePtr == 0) {
         return NULL;
     }
@@ -305,18 +327,24 @@ JNIEXPORT jstring JNICALL Java_net_zerode_core_ZeroCore_nativeTrimMemory(
 
 JNIEXPORT jint JNICALL Java_net_zerode_core_ZeroCore_nativeTunAttachFd(
     JNIEnv *env,
-    jclass cls,
+    jobject thiz,
     jlong handlePtr,
     jint fd,
     jstring tunOptionsJson
 ) {
-    (void)cls;
+    (void)thiz;
     if (handlePtr == 0) {
         return -1;
     }
     AndroidHandleBox *box = (AndroidHandleBox *)(uintptr_t)handlePtr;
-    const char *raw =
-        tunOptionsJson != NULL ? (*env)->GetStringUTFChars(env, tunOptionsJson, NULL) : NULL;
+    const char *raw = NULL;
+    if (tunOptionsJson != NULL) {
+        raw = (*env)->GetStringUTFChars(env, tunOptionsJson, NULL);
+        if (raw == NULL) {
+            /* Pending Java exception: never attach with default options. */
+            return -1;
+        }
+    }
     int32_t rc = zero_tun_attach_fd(box->handle, (int32_t)fd, raw);
     if (raw != NULL) {
         (*env)->ReleaseStringUTFChars(env, tunOptionsJson, raw);
@@ -326,11 +354,11 @@ JNIEXPORT jint JNICALL Java_net_zerode_core_ZeroCore_nativeTunAttachFd(
 
 JNIEXPORT jint JNICALL Java_net_zerode_core_ZeroCore_nativeTunStop(
     JNIEnv *env,
-    jclass cls,
+    jobject thiz,
     jlong handlePtr
 ) {
     (void)env;
-    (void)cls;
+    (void)thiz;
     if (handlePtr == 0) {
         return -1;
     }

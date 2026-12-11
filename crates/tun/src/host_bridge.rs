@@ -373,7 +373,18 @@ impl OwnedTunDevice for HostPacketDevice {
     fn close_owned(mut self) -> io::Result<TunCloseReceipt> {
         self.inbound_rx.close();
         self.shared.close();
-        Ok(TunCloseReceipt::from_host_bridge(self.name, self.identity))
+        Ok(TunCloseReceipt::from_host_bridge(
+            self.name.clone(),
+            self.identity.clone(),
+        ))
+    }
+}
+
+impl Drop for HostPacketDevice {
+    fn drop(&mut self) {
+        // Wake host drainers on failed startup or abandoned I/O views. This
+        // does not issue a receipt; only the original close owner can do so.
+        self.shared.close();
     }
 }
 

@@ -14,6 +14,14 @@ impl Proxy {
         dns_hijack: bool,
     ) -> Result<(), EngineError> {
         use zero_tun::TunDevice;
+        #[cfg(target_os = "android")]
+        let protector_pin = Some(Arc::new(
+            self.egress_interface
+                .pin_socket_protector()
+                .map_err(EngineError::Io)?,
+        ));
+        #[cfg(not(target_os = "android"))]
+        let protector_pin = None;
         let name: Arc<str> = interface
             .name
             .filter(|name| !name.is_empty())
@@ -46,7 +54,7 @@ impl Proxy {
             managed_config: None,
             prepared_network: None,
             external_fd: None,
-            protector_pin: None,
+            protector_pin,
             binding_override: Some(PacketDeviceBinding::HostBridge {
                 bridge_id,
                 interface: name.clone(),

@@ -4,6 +4,34 @@ use zero_core::Address;
 use zero_router::RouteAction;
 
 #[test]
+fn cold_preparation_applies_profile_for_directly_deserialized_configs() {
+    let config: RuntimeConfig = serde_json::from_str(
+        r#"{
+        "route":{"final":{"type":"direct"}},
+        "runtime":{"profile":"mobile_ios","raw_ip_max_tcp_connections":99}
+    }"#,
+    )
+    .unwrap();
+    assert!(config.runtime.packet_return_total_max_bytes.is_none());
+    let prepared = super::PreparedConfiguration::prepare(config).unwrap();
+    assert_eq!(prepared.config.runtime.event_log_capacity, 128);
+    assert_eq!(
+        prepared
+            .config
+            .runtime
+            .effective_raw_ip_max_tcp_connections(),
+        99
+    );
+    assert_eq!(
+        prepared
+            .config
+            .runtime
+            .effective_packet_return_total_max_bytes(),
+        2 * 1024 * 1024
+    );
+}
+
+#[test]
 fn one_preparation_retains_relative_resource_for_route_bypass_and_dns() {
     let directory = tempfile::tempdir().unwrap();
     let rules = directory.path().join("domains.txt");

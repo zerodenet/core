@@ -118,6 +118,7 @@ impl PreparedConfiguration {
         mut config: RuntimeConfig,
         source: Arc<ConfigurationSource>,
     ) -> Result<Self, ConfigError> {
+        config.runtime.apply_configured_profile();
         config.materialize_endpoints()?;
         let routing = PreparedRouting::prepare_after_gate(&config, &source)?;
         Ok(Self {

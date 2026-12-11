@@ -27,7 +27,8 @@ fn upstream_filter_rejects_local_and_non_routable_addresses() {
 
 #[test]
 fn host_system_dns_override_filters_local_addresses_and_deduplicates() {
-    let previous = super::set_system_dns_override(Some(vec![
+    let control = crate::EgressInterfaceControl::default();
+    control.set_system_dns_override(Some(vec![
         "127.0.0.1".parse().unwrap(),
         "8.8.8.8".parse().unwrap(),
         "1.1.1.1".parse().unwrap(),
@@ -35,8 +36,9 @@ fn host_system_dns_override_filters_local_addresses_and_deduplicates() {
         "fe80::1".parse().unwrap(),
         "2606:4700:4700::1111".parse().unwrap(),
     ]));
-    let discovered = super::system_dns_servers().expect("override supplies valid upstreams");
-    super::set_system_dns_override(previous);
+    let discovered = control
+        .system_dns_servers()
+        .expect("override supplies valid upstreams");
     assert_eq!(
         discovered,
         vec![
@@ -44,6 +46,24 @@ fn host_system_dns_override_filters_local_addresses_and_deduplicates() {
             "8.8.8.8".parse().unwrap(),
             "2606:4700:4700::1111".parse().unwrap(),
         ]
+    );
+}
+
+#[test]
+fn host_system_dns_overrides_are_instance_scoped_and_invalidate_only_their_carriers() {
+    let first = crate::EgressInterfaceControl::default();
+    let second = crate::EgressInterfaceControl::default();
+    first.set_system_dns_override(Some(vec!["1.1.1.1".parse().unwrap()]));
+    second.set_system_dns_override(Some(vec!["8.8.8.8".parse().unwrap()]));
+    let first_generation = first.generation();
+    let second_generation = second.generation();
+    first.set_system_dns_override(None);
+    assert!(first.system_dns_override().is_none());
+    assert!(first.generation() > first_generation);
+    assert_eq!(second.generation(), second_generation);
+    assert_eq!(
+        second.system_dns_servers().unwrap(),
+        vec!["8.8.8.8".parse::<std::net::IpAddr>().unwrap()]
     );
 }
 

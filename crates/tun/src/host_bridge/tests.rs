@@ -107,3 +107,33 @@ async fn host_bridge_stop_wakes_a_suspended_original_reader() {
     assert!(receipt.identity().same_owner(&identity));
     assert!(identity.closed().unwrap().matches(&identity));
 }
+
+#[tokio::test]
+async fn abandoned_bridge_view_wakes_pending_host_drain_without_fabricating_a_receipt() {
+    use std::future::Future;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll, Wake, Waker};
+    struct WakeFlag(AtomicBool);
+    impl Wake for WakeFlag {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let (device, endpoint) = HostPacketBridge::pair("abandoned", 1400, 1, 1);
+    let owner = HostBridgeOwner::new();
+    let io = owner.acquire(register_host_packet_bridge(device)).unwrap();
+    let identity = io.owned_identity().clone();
+    let flag = Arc::new(WakeFlag(AtomicBool::new(false)));
+    let waker = Waker::from(flag.clone());
+    let mut cx = Context::from_waker(&waker);
+    let mut recv = std::pin::pin!(endpoint.recv_outbound());
+    assert!(recv.as_mut().poll(&mut cx).is_pending());
+    drop(io);
+    assert!(flag.0.load(Ordering::Acquire));
+    assert!(matches!(recv.as_mut().poll(&mut cx), Poll::Ready(None)));
+    assert!(owner.closed_receipt().is_none());
+    let receipt = owner
+        .close()
+        .expect("only original owner issues close proof");
+    assert!(receipt.identity().same_owner(&identity));
+}

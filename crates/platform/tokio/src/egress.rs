@@ -4,6 +4,7 @@ use std::sync::{Arc, RwLock};
 
 use tokio::net::TcpSocket;
 mod dial;
+mod dns;
 #[cfg(any(unix, windows))]
 mod process_endpoint;
 #[cfg(any(unix, windows))]
@@ -347,6 +348,7 @@ impl EgressFamilySnapshot {
 
 #[derive(Debug, Default)]
 struct EgressInterfaces {
+    system_dns_override: Option<Vec<IpAddr>>,
     ipv4: Option<EgressInterface>,
     ipv6: Option<EgressInterface>,
     ipv4_unavailable_reason: Option<String>,

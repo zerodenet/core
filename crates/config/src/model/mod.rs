@@ -70,6 +70,7 @@ impl RuntimeConfig {
             });
         }
         let mut config = serde_json::from_str::<Self>(raw)?;
+        config.runtime.apply_configured_profile();
         config.source_dir = source_dir;
         config.validate_endpoint_projection_collisions()?;
         config.normalize();

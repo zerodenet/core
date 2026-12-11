@@ -74,6 +74,10 @@ fn ffi_abi_validation_and_null_pointer_safety() {
     assert!(last_error_text().unwrap().contains("handle"));
     unsafe { zero_shutdown(std::ptr::null_mut()) };
     unsafe { zero_free_string(std::ptr::null_mut()) };
+    assert_eq!(
+        unsafe { zero_set_system_dns(std::ptr::null_mut(), std::ptr::null()) },
+        -1
+    );
 }
 
 #[test]
@@ -121,7 +125,7 @@ fn ffi_mobile_lifecycle_query_network_change_trim_and_reload() {
     assert_eq!(reload_rc, 0, "reload failed: {:?}", last_error_text());
 
     // Clear system DNS override cleanly.
-    assert_eq!(unsafe { zero_set_system_dns(std::ptr::null()) }, 0);
+    assert_eq!(unsafe { zero_set_system_dns(handle, std::ptr::null()) }, 0);
 
     unsafe { zero_shutdown(handle) };
 }
@@ -225,7 +229,6 @@ fn ffi_packet_bridge_tun_and_socket_protector_callbacks_end_to_end() {
     let callbacks = ZeroHostCallbacks {
         protect_fd: Some(on_protect_fd),
         packet_out: Some(on_packet_out),
-        log: None,
         user_data: (&*ctx as *const CallbackCtx).cast_mut().cast(),
     };
 
@@ -299,4 +302,94 @@ fn ffi_packet_bridge_tun_and_socket_protector_callbacks_end_to_end() {
     );
     unsafe { zero_shutdown(handle) };
     let _ = server_thread.join();
+}
+
+#[cfg(unix)]
+#[test]
+fn ffi_protectors_are_instance_owned_and_do_not_leak_across_shutdown() {
+    use std::net::TcpListener;
+    use zero_ffi::{zero_execute, ZeroHandle};
+    struct Handle(*mut ZeroHandle);
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            unsafe { zero_shutdown(self.0) };
+        }
+    }
+    struct ProtectState {
+        calls: AtomicUsize,
+        reject: bool,
+    }
+    unsafe extern "C" fn protect(_fd: i32, data: *mut c_void) -> i32 {
+        let state = unsafe { &*data.cast::<ProtectState>() };
+        state.calls.fetch_add(1, Ordering::SeqCst);
+        if state.reject {
+            -1
+        } else {
+            0
+        }
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let config = serde_json::json!({
+        "inbounds": [],
+        "outbounds": [{"tag":"peer", "protocol": {
+            "type":"socks5", "server":"127.0.0.1", "port":listener.local_addr().unwrap().port()
+        }}],
+        "route":{"final":{"type":"direct"}}
+    });
+    let options = CString::new(
+        serde_json::json!({
+            "config_json":config.to_string(), "worker_threads":2
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let allow = ProtectState {
+        calls: AtomicUsize::new(0),
+        reject: false,
+    };
+    let deny = ProtectState {
+        calls: AtomicUsize::new(0),
+        reject: true,
+    };
+    let start = |state: &ProtectState| {
+        let callbacks = ZeroHostCallbacks {
+            protect_fd: Some(protect),
+            packet_out: None,
+            user_data: (state as *const ProtectState).cast_mut().cast(),
+        };
+        let ptr = unsafe { zero_start_with_options(options.as_ptr(), &callbacks) };
+        assert!(!ptr.is_null(), "startup failed: {:?}", last_error_text());
+        Handle(ptr)
+    };
+    let first = start(&allow);
+    let second = start(&deny);
+    let command =
+        CString::new(r#"{"method":"diagnostics.probe_target","params":{"target_tag":"peer"}}"#)
+            .unwrap();
+    let probe = |handle: &Handle| {
+        let json = unsafe { read_owned_string(zero_execute(handle.0, command.as_ptr())) };
+        serde_json::from_str::<serde_json::Value>(&json).unwrap()
+    };
+    assert_eq!(probe(&first)["Ok"]["result"]["reachable"], true);
+    let (peer, _) = listener
+        .accept()
+        .expect("allowing instance reached the real listener");
+    drop(peer);
+    assert!(allow.calls.load(Ordering::SeqCst) > 0);
+    assert_eq!(deny.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(probe(&second)["Ok"]["result"]["reachable"], false);
+    assert!(deny.calls.load(Ordering::SeqCst) > 0);
+    assert!(
+        matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+    );
+    drop(second);
+    let before = allow.calls.load(Ordering::SeqCst);
+    assert_eq!(probe(&first)["Ok"]["result"]["reachable"], true);
+    assert!(allow.calls.load(Ordering::SeqCst) > before);
+    let (peer, _) = listener
+        .accept()
+        .expect("remaining instance retains its protector");
+    drop(peer);
+    drop(first);
 }

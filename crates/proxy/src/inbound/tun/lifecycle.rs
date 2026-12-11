@@ -204,13 +204,11 @@ impl Proxy {
         strict: bool,
     ) -> Result<(bool, Vec<IpAddr>), EngineError> {
         let config = self.engine().config();
+        let egress = self.egress_interface.clone();
         let result = tokio::task::spawn_blocking(move || {
-            config::prepare_dns_routes(
-                config.as_ref(),
-                requested,
-                auto_route,
-                zero_platform_tokio::system_dns_servers,
-            )
+            config::prepare_dns_routes(config.as_ref(), requested, auto_route, || {
+                egress.system_dns_servers()
+            })
         })
         .await
         .map_err(|error| io::Error::other(format!("system DNS discovery task failed: {error}")))

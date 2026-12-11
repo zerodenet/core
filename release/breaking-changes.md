@@ -1,5 +1,13 @@
 # 控制面兼容性与破坏性变更
 
+### Unreleased: Mobile FFI ABI 3
+
+- `ZERO_FFI_ABI_VERSION` 升级为 `3`。`ZeroHostCallbacks` 删除未实现的 `log` 字段及 `zero_log_fn` / `ZeroLogFn` 类型，不保留占位回调或旧布局兼容入口。
+- C、Android JNI/Kotlin 与 Apple Swift 消费者必须使用同版本头文件及绑定重新编译，并在启动前验证 `zero_abi_version()`。ABI 2 的回调结构不得传给 ABI 3。
+- Socket protector 由每个 Proxy 实例独立持有。关闭一个实例不会移除其他实例的回调；回调和 `user_data` 仍须保持有效直到该实例关闭完成。
+- `zero_set_system_dns` 改为 `(ZeroHandle*, const char*)`，Kotlin / Swift 的 `setSystemDns` 改为实例方法。宿主 DNS discovery 覆盖值不再是进程全局状态，启动、网络切换和清除操作只影响对应实例；`system` DNS 查询仍遵守现有 OS resolver 的保护限制，不会绕过 SocketProtector 的 fail-closed 策略。
+- 配置中的 `runtime.profile` 在所有标准加载与冷准备入口生效。FFI 启动选项中的 `profile` 作为配置未指定 profile 时的默认值，并在重载后保留；显式配置 profile 和资源上限优先。
+
 ### Unreleased (`zero.api.v2` / `zero.event.v2`): 移除 `config_revision` 与 `intent_revision`、新增 `version` 字段并统一 Endpoint 退休确认
 
 本次内核架构整改完成了以下破坏性与行为变更，控制面契约标识由 `zero.api.v1` / `zero.event.v1`（`CONTROL_API_VERSION = 1`）升级为 `zero.api.v2` / `zero.event.v2`（`CONTROL_API_VERSION = 2`，`minimum_supported = 2`）。配置文件格式 `schema_version` 保持为 `1`（省略时默认 `1`，不支持的版本在启动及重载校验阶段显式拒绝）；HTTP `/api/v1/*` 路径与 gRPC Protobuf 包名 `zero.api.v1` 保持不变。

@@ -37,3 +37,20 @@ fn mobile_profile_roundtrips_through_serde_json() {
     );
     assert_eq!(options.event_log_capacity, 256);
 }
+
+#[test]
+fn parsed_runtime_config_applies_mobile_profile_before_validation() {
+    let config = crate::RuntimeConfig::parse(
+        r#"{
+        "inbounds":[], "outbounds":[], "route":{"final":{"type":"direct"}},
+        "runtime":{"profile":"mobile_ios", "raw_ip_max_tcp_connections":99}
+    }"#,
+    )
+    .unwrap();
+    assert_eq!(config.runtime.effective_raw_ip_max_tcp_connections(), 99);
+    assert_eq!(
+        config.runtime.effective_packet_return_total_max_bytes(),
+        2 * 1024 * 1024
+    );
+    assert_eq!(config.runtime.event_log_capacity, 128);
+}

@@ -90,7 +90,7 @@ pub use process::{
     LocalProcessInfo, LocalProcessLookup, LocalProcessLookupStart, LocalProcessTransport,
 };
 pub use socket_protector::{RawSocketDescriptor, SocketProtector, SOCKET_PROTECTOR_EFFECTIVE};
-pub use system_dns::{set_system_dns_override, system_dns_override, system_dns_servers};
+pub use system_dns::system_dns_servers;
 
 /// Resolve IP literals and `localhost` statically without invoking OS DNS
 /// (`getaddrinfo`). Returns `None` for any general hostname that would require

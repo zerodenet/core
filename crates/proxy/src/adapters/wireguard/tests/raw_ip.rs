@@ -456,6 +456,22 @@ async fn raw_ip_staging_failure_keeps_published_device() {
     drop(candidate);
     assert!(second.is_closed(), "unpublished candidate is closed");
     assert!(pool.is_current("wg", 0, [1; 32], 1, &first));
+    assert!(pool.has_unconfirmed_retirement("wg", 0));
+    pool.close_discarded().await.unwrap();
+    assert!(!pool.has_unconfirmed_retirement("wg", 0));
+    second.wait_closed().await.unwrap();
+    assert!(
+        first.is_usable(),
+        "discard cleanup keeps the published device"
+    );
+
+    // Retry follows the production StopOld-before-BuildNew ordering. A stop
+    // flag alone cannot authorize allocation of a replacement original.
+    pool.retire_changed(&std::collections::HashMap::new())
+        .await
+        .unwrap();
+    first.wait_closed().await.unwrap();
+    assert!(!pool.has_unconfirmed_retirement("wg", 0));
     let replacement_socket = TokioDatagramSocket::bind_addr("127.0.0.1:0".parse().unwrap())
         .await
         .unwrap();
@@ -486,7 +502,7 @@ async fn raw_ip_staging_failure_keeps_published_device() {
     );
     assert!(!first.is_usable(), "replaced device rejects new flows");
     assert!(pool.is_current("wg", 0, [2; 32], 1, &replacement));
-    pool.request_shutdown();
+    pool.close_all().await.unwrap();
     assert!(first.is_closed());
     assert!(replacement.is_closed());
 }

@@ -220,14 +220,16 @@ fn prepare(
     original: &Shared,
 ) -> Result<crate::inbound::tun::PreparedTunNetwork, SourceError> {
     let discover = || -> io::Result<Vec<IpAddr>> {
-        let mut servers = {
+        let mut servers = if original.egress_interface.system_dns_override().is_some() {
+            original.egress_interface.system_dns_servers()?
+        } else {
             #[cfg(target_os = "macos")]
             {
                 original.metadata.macos_system_dns_servers()?
             }
             #[cfg(not(target_os = "macos"))]
             {
-                zero_platform_tokio::system_dns_servers()?
+                original.egress_interface.system_dns_servers()?
             }
         };
         filter_tun_exclusions(&mut servers, original)

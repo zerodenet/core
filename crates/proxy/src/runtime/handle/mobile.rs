@@ -33,12 +33,20 @@ impl ProxyHandle {
         dns_servers: Option<Vec<IpAddr>>,
     ) -> u64 {
         if let Some(servers) = dns_servers {
-            zero_platform_tokio::set_system_dns_override(Some(servers));
+            self.proxy
+                .egress_interface
+                .set_system_dns_override(Some(servers));
         }
         let _ = self.proxy.resolver.clear_cache().await;
         self.proxy
             .egress_interface
             .notify_network_change(ipv4, ipv6)
+    }
+
+    /// Set or clear only this instance's host DNS discovery override.
+    pub async fn set_system_dns(&self, servers: Option<Vec<IpAddr>>) {
+        self.proxy.egress_interface.set_system_dns_override(servers);
+        let _ = self.proxy.resolver.clear_cache().await;
     }
 
     /// Reclaim non-essential cached memory in response to mobile OS pressure

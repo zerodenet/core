@@ -30,6 +30,8 @@ use zero_platform_tokio::controlled_carrier::PacketProviderRegistration;
 
 pub(crate) struct SystemTunSourceOptions {
     spec: ComponentSpec,
+    #[cfg(target_os = "macos")]
+    uses_macos_helper: bool,
     resource_name: Arc<str>,
     addresses: Vec<(IpAddr, IpAddr)>,
     mtu: u16,
@@ -157,6 +159,8 @@ impl SystemTunSourceOptions {
         #[cfg(not(windows))]
         let _ = runtime;
         Ok(Arc::new(Self {
+            #[cfg(target_os = "macos")]
+            uses_macos_helper: matches!(&binding, PacketDeviceBinding::Create { .. }),
             spec: ComponentSpec {
                 owner: ResourceOwner::Component,
                 roles: vec![RoleKind::Inbound],
@@ -254,9 +258,11 @@ impl ComponentFactory for SystemTunSourceFactory {
             .ok_or_else(|| error(Stage::Prepare, Reason::InvalidConfig))?;
         let scope = context.tasks.scope_identity();
         #[cfg(target_os = "macos")]
-        options
-            .state
-            .validate_macos_helper(instance, &scope, &context.resources)?;
+        if options.uses_macos_helper {
+            options
+                .state
+                .validate_macos_helper(instance, &scope, &context.resources)?;
+        }
         if options.state.scope.set(scope.clone()).is_err() {
             return Err(error(Stage::Prepare, Reason::StalePlan));
         }

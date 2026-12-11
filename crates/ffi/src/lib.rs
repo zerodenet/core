@@ -15,9 +15,8 @@ use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 
 use zero_config::RuntimeConfig;
-use zero_platform_tokio::set_system_dns_override;
 
-pub use callbacks::{ZeroHostCallbacks, ZeroLogFn, ZeroPacketOutFn, ZeroProtectFdFn};
+pub use callbacks::{ZeroHostCallbacks, ZeroPacketOutFn, ZeroProtectFdFn};
 pub use handle::ZeroHandle;
 
 use error::{
@@ -26,7 +25,7 @@ use error::{
 };
 use options::{parse_dns_servers, ZeroStartOptions};
 
-pub const ZERO_FFI_ABI_VERSION: u32 = 2;
+pub const ZERO_FFI_ABI_VERSION: u32 = 3;
 
 static VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 
@@ -304,14 +303,22 @@ pub unsafe extern "C" fn zero_notify_network_change(
 /// Update or clear the host-injected system DNS server list.
 ///
 /// # Safety
+/// `handle` must remain valid for the entire call.
 /// `dns_servers_json` may be null or a valid UTF-8 C string containing a JSON
 /// array of IP strings.
 #[no_mangle]
-pub unsafe extern "C" fn zero_set_system_dns(dns_servers_json: *const c_char) -> i32 {
+pub unsafe extern "C" fn zero_set_system_dns(
+    handle: *mut ZeroHandle,
+    dns_servers_json: *const c_char,
+) -> i32 {
     catch_i32(|| {
         clear_error();
+        let Some(h) = handle.as_ref() else {
+            set_error("handle is null");
+            return -1;
+        };
         if dns_servers_json.is_null() {
-            set_system_dns_override(None);
+            h.set_system_dns(None);
             return 0;
         }
         let raw = match read_c_str(dns_servers_json, "dns_servers_json") {
@@ -322,7 +329,7 @@ pub unsafe extern "C" fn zero_set_system_dns(dns_servers_json: *const c_char) ->
             }
         };
         if raw.trim().is_empty() {
-            set_system_dns_override(None);
+            h.set_system_dns(None);
             return 0;
         }
         let list: Vec<String> = match serde_json::from_str(raw) {
@@ -334,7 +341,7 @@ pub unsafe extern "C" fn zero_set_system_dns(dns_servers_json: *const c_char) ->
         };
         match parse_dns_servers(&list) {
             Ok(servers) => {
-                set_system_dns_override((!servers.is_empty()).then_some(servers));
+                h.set_system_dns((!servers.is_empty()).then_some(servers));
                 0
             }
             Err(err) => {
