@@ -46,6 +46,10 @@ jobs:
       - id: scope
         uses: ./.github/actions/ci-scope
 
+      - name: Generate workspace lockfile
+        if: env.ZERO_ROUND2 != 'true' && (steps.scope.outputs.code == 'true' || steps.scope.outputs.compatibility == 'true' || steps.scope.outputs.exhaustive == 'true')
+        run: cargo generate-lockfile
+
       - name: Retain selected workspace lockfile
         if: steps.scope.outputs.code == 'true' || steps.scope.outputs.compatibility == 'true' || steps.scope.outputs.exhaustive == 'true'
         uses: actions/upload-artifact@v4
@@ -79,6 +83,11 @@ jobs:
       - uses: actions/checkout@v5
         with:
           ref: ${{ env.ZERO_ROUND2 == 'true' && github.event.pull_request.head.sha || github.sha }}
+
+      - name: Restore selected workspace lockfile
+        uses: actions/download-artifact@v4
+        with:
+          name: workspace-lock-${{ github.run_id }}
 
       - name: Freeze round2 source and lock inputs
         if: env.ZERO_ROUND2 == 'true'
