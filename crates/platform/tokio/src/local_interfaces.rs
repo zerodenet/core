@@ -262,7 +262,7 @@ fn os_interface_ips() -> Vec<IpAddr> {
                 )));
             } else if family == libc::AF_INET6 {
                 let sin6 = unsafe { ifa.ifa_addr.cast::<libc::sockaddr_in6>().read_unaligned() };
-                out.push(IpAddr::V6(Ipv6Addr::from(sin6.sin6_addr.s6_addr)));
+                out.push(IpAddr::V6(sin6.sin6_addr.s6_addr.into()));
             }
         }
         cur = ifa.ifa_next;
