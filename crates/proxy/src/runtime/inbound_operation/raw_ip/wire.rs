@@ -127,6 +127,7 @@ pub(super) async fn run(
         .map(|endpoint| endpoint.peers.borrow().network_generation)
         .unwrap_or(0);
     let mut timers = PeerTimers::default();
+    let mut peer_timer_phases: Vec<Option<&'static str>> = Vec::new();
     let mut timer_revision = None;
     let mut pause_request = None;
     let mut pause_observed = None;
@@ -197,6 +198,13 @@ pub(super) async fn run(
                         )) {
                             Ok(actions) => {
                                 timers.update(peer, operation.device.timer_schedule(peer));
+                                observe_peer_timer_transition(
+                                    facts.endpoint,
+                                    operation.device.as_ref(),
+                                    peer,
+                                    endpoints.get(peer).copied().flatten(),
+                                    &mut peer_timer_phases,
+                                );
                                 if !send_network_actions(
                                     &mut wire_sender,
                                     carrier,
@@ -225,9 +233,19 @@ pub(super) async fn run(
         }
         if timer_revision != Some((peer_revision, generation)) {
             traffic.refresh(operation.device.as_ref());
-            timers.rebuild(operation.device.peer_count(), |peer| {
+            let peer_count = operation.device.peer_count();
+            timers.rebuild(peer_count, |peer| {
                 operation.device.timer_schedule(peer)
             });
+            peer_timer_phases.resize(peer_count, None);
+            for (peer, slot) in peer_timer_phases.iter_mut().enumerate() {
+                if slot.is_none() {
+                    *slot = operation
+                        .device
+                        .peer_timer_phase(peer)
+                        .map(|(phase, _)| phase);
+                }
+            }
             timer_revision = Some((peer_revision, generation));
         }
         if *shutdown.borrow() { break Ok(()); }
@@ -338,7 +356,16 @@ pub(super) async fn run(
                     Err(failure) => return Err(failure.source),
                 };
                 let Some(dispatch) = prepared::finish(operation.device.as_mut(),operation.endpoint.as_ref(),prepared,source,proxied_peer,&read_memory.0[0],&traffic).await? else {continue;};
-                if let Some(peer) = dispatch.peer_index { timers.update(peer, operation.device.timer_schedule(peer)); }
+                if let Some(peer) = dispatch.peer_index {
+                    timers.update(peer, operation.device.timer_schedule(peer));
+                    observe_peer_timer_transition(
+                        facts.endpoint,
+                        operation.device.as_ref(),
+                        peer,
+                        endpoints.get(peer).copied().flatten(),
+                        &mut peer_timer_phases,
+                    );
+                }
                 if dispatch.authenticated { traffic.peer(dispatch.peer_index).peer_rx(TrafficPlane::Outer, size); }
                 traffic.peer(dispatch.peer_index).dropped_count(TrafficPlane::Inner, true, zero_api::TrafficDropReason::SourceRejected, dispatch.source_rejected_packets);
                 if proxied_peer.is_some_and(|expected| dispatch.peer_index.is_some_and(|actual| expected != actual)) {
@@ -353,6 +380,9 @@ pub(super) async fn run(
                         if let (Some(endpoint), Some(source)) = (endpoints.get_mut(peer), source) { *endpoint = Some(source); }
                         if let Some(device) = operation.endpoint.as_ref().and_then(|endpoint| endpoint.peers.borrow().devices.get(peer).cloned()) {
                             device.observe_handshake(operation.device.handshake_age(peer));
+                            if dispatch.authenticated_data {
+                                device.observe_authenticated_packet();
+                            }
                         }
                     }
                 }
@@ -422,6 +452,13 @@ pub(super) async fn run(
                     let output = operation.device.send_ip_packet_owned(outgoing.peer, packet, control_buffer(&read_memory.1)?, &protocol_memory);
                     let actions = owned_result(output).inspect_err(|_| { traffic.peer(Some(outgoing.peer)).error(TrafficPlane::Inner, true); traffic.peer(Some(outgoing.peer)).dropped_reason(TrafficPlane::Inner, true, zero_api::TrafficDropReason::IoFailure); })?;
                     timers.update(outgoing.peer, operation.device.timer_schedule(outgoing.peer));
+                    observe_peer_timer_transition(
+                        facts.endpoint,
+                        operation.device.as_ref(),
+                        outgoing.peer,
+                        endpoints.get(outgoing.peer).copied().flatten(),
+                        &mut peer_timer_phases,
+                    );
                     traffic.peer(Some(outgoing.peer)).tx(TrafficPlane::Inner, bytes);
                     if let Some(observer) = &outgoing.observer { observer.sent(bytes); }
                     if !send_network_actions(&mut wire_sender, carrier.clone(), address, &actions, &traffic.peer(Some(outgoing.peer)), &mut shutdown).await {
@@ -462,6 +499,13 @@ pub(super) async fn run(
                         Err(error) => { traffic.peer(Some(peer)).error(TrafficPlane::Inner, true); traffic.peer(Some(peer)).dropped_reason(TrafficPlane::Inner, true, zero_api::TrafficDropReason::IoFailure); tracing::debug!(%error, "raw-IP inbound response encode failed"); },
                     }
                     timers.update(peer, operation.device.timer_schedule(peer));
+                    observe_peer_timer_transition(
+                        facts.endpoint,
+                        operation.device.as_ref(),
+                        peer,
+                        endpoints.get(peer).copied().flatten(),
+                        &mut peer_timer_phases,
+                    );
                 }
             }
             _ = timer::wait(timers.deadline()) => {
@@ -477,6 +521,13 @@ pub(super) async fn run(
                         timer::TimerSchedule::After(Duration::from_millis(250))
                     } else { operation.device.timer_schedule(peer) };
                     timers.update(peer, schedule);
+                    observe_peer_timer_transition(
+                        facts.endpoint,
+                        operation.device.as_ref(),
+                        peer,
+                        endpoints.get(peer).copied().flatten(),
+                        &mut peer_timer_phases,
+                    );
                     match result {
                         Ok(actions) => if let Some(endpoint) = endpoints.get(peer).copied().flatten() {
                             let carrier = peer_uses_proxy.get(peer).copied().unwrap_or(false).then(|| peer_carrier(&operation.carriers, peer)).flatten();
@@ -530,4 +581,54 @@ fn control_buffer(
 fn owned_result<T>(output: crate::runtime::raw_ip::OwnedWireResult<T>) -> Result<T, EngineError> {
     drop(output.unused_control);
     output.result.map_err(|failure| failure.source)
+}
+
+fn observe_peer_timer_transition(
+    endpoint: zero_core::component::EndpointId,
+    device: &dyn RawIpInboundDevice,
+    peer: usize,
+    peer_endpoint: Option<SocketAddr>,
+    phases: &mut Vec<Option<&'static str>>,
+) {
+    let Some((next_phase, reason)) = device.peer_timer_phase(peer) else {
+        return;
+    };
+    if phases.len() <= peer {
+        phases.resize(peer + 1, None);
+    }
+    let prev = phases[peer];
+    if prev == Some(next_phase) {
+        return;
+    }
+    phases[peer] = Some(next_phase);
+    if prev.is_none() && next_phase == "active" {
+        return;
+    }
+    let handshake_age_ms = device.handshake_age(peer).map(|age| age.as_millis() as u64);
+    let peer_id = device.peer_identity(peer);
+    if matches!(next_phase, "parked_expired" | "keepalive_probing") {
+        tracing::warn!(
+            endpoint_id = endpoint.0,
+            peer,
+            peer_id = peer_id.as_deref(),
+            peer_endpoint = ?peer_endpoint,
+            from_phase = prev.unwrap_or("initial"),
+            to_phase = next_phase,
+            reason,
+            handshake_age_ms = ?handshake_age_ms,
+            "raw-IP peer timer state transitioned"
+        );
+    } else {
+        tracing::info!(
+            endpoint_id = endpoint.0,
+            peer,
+            peer_id = peer_id.as_deref(),
+            peer_endpoint = ?peer_endpoint,
+            from_phase = prev.unwrap_or("initial"),
+            to_phase = next_phase,
+            reason,
+            handshake_age_ms = ?handshake_age_ms,
+            "raw-IP peer timer state transitioned"
+        );
+    }
 }

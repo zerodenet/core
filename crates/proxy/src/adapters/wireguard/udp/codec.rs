@@ -182,6 +182,15 @@ impl RawIpTunnel for WireguardRawIpTunnel {
     fn time_since_last_handshake(&self) -> Option<std::time::Duration> {
         self.tunnel.time_since_last_handshake()
     }
+
+    fn time_since_last_authenticated_keepalive(&self) -> Option<std::time::Duration> {
+        self.tunnel.time_since_last_authenticated_keepalive()
+    }
+
+    fn timer_phase(&self) -> Option<(&'static str, &'static str)> {
+        let (phase, reason) = self.tunnel.timer_phase();
+        Some((phase.as_str(), reason))
+    }
 }
 
 fn convert(actions: Vec<TunnelAction>) -> Vec<RawIpAction> {

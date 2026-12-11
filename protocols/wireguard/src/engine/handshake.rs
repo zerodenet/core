@@ -137,11 +137,38 @@ impl Handshake {
         self.last_handshake_completed.map(|at| at.elapsed())
     }
 
+    #[cfg(test)]
+    pub(crate) fn advance_clock_for_test(&mut self, delta: Duration) {
+        if let Some(state) = &mut self.initiator {
+            state.sent_at = state.sent_at.checked_sub(delta).unwrap_or(state.sent_at);
+        }
+        if let Some(completed) = &mut self.last_handshake_completed {
+            *completed = completed.checked_sub(delta).unwrap_or(*completed);
+        }
+    }
+
     pub(crate) fn format_handshake_initiation(
         &mut self,
         control: Option<Packet>,
     ) -> Result<WgHandshakeInit, WireGuardError> {
-        self.expired = false;
+        self.format_handshake_initiation_mode(control, true)
+    }
+
+    pub(crate) fn format_handshake_initiation_preserving_expired(
+        &mut self,
+        control: Option<Packet>,
+    ) -> Result<WgHandshakeInit, WireGuardError> {
+        self.format_handshake_initiation_mode(control, false)
+    }
+
+    fn format_handshake_initiation_mode(
+        &mut self,
+        control: Option<Packet>,
+        clear_expired: bool,
+    ) -> Result<WgHandshakeInit, WireGuardError> {
+        if clear_expired {
+            self.expired = false;
+        }
         let local_index = self.index_table.next_index();
         let ephemeral_private = random_secret();
         let ephemeral_public = PublicKey::from(&ephemeral_private);

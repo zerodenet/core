@@ -56,6 +56,7 @@ pub(crate) enum RawIpInboundAction {
 pub(crate) struct RawIpInboundDispatch {
     pub(crate) peer_index: Option<usize>,
     pub(crate) authenticated: bool,
+    pub(crate) authenticated_data: bool,
     pub(crate) actions: Vec<RawIpInboundAction>,
     /// Opaque device fact; runtime does not reimplement protocol source validation.
     pub(crate) source_rejected_packets: u64,
@@ -156,6 +157,9 @@ pub(crate) trait RawIpInboundDevice: Send {
         crate::runtime::raw_ip::timer::TimerSchedule::Polling
     }
     fn handshake_age(&self, _peer: usize) -> Option<Duration> {
+        None
+    }
+    fn peer_timer_phase(&self, _peer: usize) -> Option<(&'static str, &'static str)> {
         None
     }
 }

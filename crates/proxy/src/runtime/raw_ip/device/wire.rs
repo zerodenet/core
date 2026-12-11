@@ -241,6 +241,7 @@ impl SharedRawIpDevice {
             closed: closed.clone(),
             health: health.clone(),
             stale_send_logged: false,
+            last_timer_phase: None,
         };
         task.spawn_driver_named("wire_driver", run_device(driver, ready_tx))?;
         Ok(Arc::new(Self {

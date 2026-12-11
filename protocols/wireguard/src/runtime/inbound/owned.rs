@@ -116,6 +116,7 @@ impl InboundDevice {
                     result: Ok(InboundDispatch {
                         peer_index: None,
                         authenticated: false,
+                        authenticated_data: false,
                         source_rejected_packets: 0,
                         actions: vec![TunnelAction::SendNetwork(super::super::owned_packet(
                             cookie.into(),
@@ -258,6 +259,8 @@ impl InboundDevice {
                         result: Ok(InboundDispatch {
                             peer_index: Some(peer),
                             authenticated: received.authenticated,
+                            authenticated_data: received.authenticated_data
+                                && source_rejected_packets == 0,
                             actions,
                             source_rejected_packets,
                         }),

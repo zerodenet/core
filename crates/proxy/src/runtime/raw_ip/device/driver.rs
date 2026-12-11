@@ -33,6 +33,7 @@ pub(super) struct Device {
     pub(super) closed: Arc<AtomicBool>,
     pub(super) health: Arc<Mutex<DeviceHealth>>,
     pub(super) stale_send_logged: bool,
+    pub(super) last_timer_phase: Option<&'static str>,
 }
 
 pub(super) async fn run_device(
@@ -173,13 +174,56 @@ async fn run_device_inner(
 }
 
 impl Device {
-    fn refresh_handshake_health(&self) {
-        if let Some(age) = self.tunnel.time_since_last_handshake() {
-            let now = Instant::now();
-            self.health
+    fn refresh_handshake_health(&mut self) {
+        let now = Instant::now();
+        let handshake_age = self.tunnel.time_since_last_handshake();
+        let keepalive_age = self.tunnel.time_since_last_authenticated_keepalive();
+        if handshake_age.is_some() || keepalive_age.is_some() {
+            let mut health = self
+                .health
                 .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .last_handshake = now.checked_sub(age);
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some(age) = handshake_age {
+                health.last_handshake = now.checked_sub(age);
+            }
+            if let Some(age) = keepalive_age {
+                if let Some(observed) = now.checked_sub(age) {
+                    if health
+                        .last_authenticated_packet
+                        .is_none_or(|prev| observed > prev)
+                    {
+                        health.last_authenticated_packet = Some(observed);
+                    }
+                }
+            }
+        }
+        if let Some((next_phase, reason)) = self.tunnel.timer_phase() {
+            let prev = self.last_timer_phase;
+            if prev != Some(next_phase) {
+                self.last_timer_phase = Some(next_phase);
+                if !(prev.is_none() && next_phase == "active") {
+                    let handshake_age_ms = handshake_age.map(|age| age.as_millis() as u64);
+                    if matches!(next_phase, "parked_expired" | "keepalive_probing") {
+                        tracing::warn!(
+                            endpoint = %self.endpoint,
+                            from_phase = prev.unwrap_or("initial"),
+                            to_phase = next_phase,
+                            reason,
+                            handshake_age_ms = ?handshake_age_ms,
+                            "raw-IP standalone peer timer state transitioned"
+                        );
+                    } else {
+                        tracing::info!(
+                            endpoint = %self.endpoint,
+                            from_phase = prev.unwrap_or("initial"),
+                            to_phase = next_phase,
+                            reason,
+                            handshake_age_ms = ?handshake_age_ms,
+                            "raw-IP standalone peer timer state transitioned"
+                        );
+                    }
+                }
+            }
         }
     }
 

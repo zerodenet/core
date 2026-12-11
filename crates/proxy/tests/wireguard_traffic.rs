@@ -5,6 +5,8 @@ mod inbound;
 mod outbound_endpoint;
 #[path = "wireguard_traffic/peer.rs"]
 pub(super) mod peer;
+#[path = "wireguard_traffic/peer_recovery.rs"]
+mod peer_recovery;
 use crate::support;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use tokio::{

@@ -6,7 +6,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc, Weak,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -52,6 +52,7 @@ pub(crate) struct Tunn {
     pub(crate) timers: Timers,
     tx_bytes: usize,
     rx_bytes: usize,
+    last_authenticated_keepalive: Option<Instant>,
     _rate_limiter: Arc<RateLimiter>,
 }
 
@@ -81,6 +82,7 @@ impl Tunn {
             timers: Timers::new(persistent_keepalive),
             tx_bytes: 0,
             rx_bytes: 0,
+            last_authenticated_keepalive: None,
             _rate_limiter: rate_limiter,
         })
     }
@@ -95,12 +97,17 @@ impl Tunn {
         self.packet_queue.clear();
     }
 
+    #[cfg(test)]
     pub(crate) fn is_expired(&self) -> bool {
         self.handshake.is_expired()
     }
 
     pub(crate) fn time_since_last_handshake(&self) -> Option<Duration> {
         self.handshake.time_since_last_handshake()
+    }
+
+    pub(crate) fn time_since_last_authenticated_keepalive(&self) -> Option<Duration> {
+        self.last_authenticated_keepalive.map(|at| at.elapsed())
     }
 
     pub(crate) fn queued_packet_count(&self) -> usize {
@@ -132,6 +139,25 @@ impl Tunn {
 
     pub(crate) fn take_unused_owned_control(&mut self) -> Option<Packet> {
         self.owned_control.take()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn advance_clock_for_test(&mut self, delta: Duration) {
+        self.timers.advance_clock_for_test(delta);
+        self.handshake.advance_clock_for_test(delta);
+        if let Some(at) = self.last_authenticated_keepalive {
+            self.last_authenticated_keepalive = Some(at.checked_sub(delta).unwrap_or(at));
+        }
+    }
+
+    pub(crate) fn format_expired_keepalive_probe(
+        &mut self,
+    ) -> Result<Option<WgHandshakeInit>, WireGuardError> {
+        let control = self.owned_control.take();
+        let init = self
+            .handshake
+            .format_handshake_initiation_preserving_expired(control)?;
+        Ok(Some(init))
     }
 
     pub(crate) fn format_handshake_initiation(
@@ -189,9 +215,11 @@ impl Tunn {
     /// and initiate a WireGuard handshake.
     pub(crate) fn handle_outgoing_packet(&mut self, packet: Packet) -> Option<WgKind> {
         let now = self.timers.now();
-        if self.refresh_expiration_at(now) {
+        let revived_from_expired = self.refresh_expiration_at(now);
+        if revived_from_expired {
             self.handshake.clear_expired();
             self.timers.reset_for_revival(now);
+            self.timers.last_transition_reason = "outbound_demand_revived";
         }
         if let Some(session) = self.current_session() {
             let need_rekey = session.sending_counter() >= REKEY_AFTER_MESSAGES;
@@ -212,7 +240,10 @@ impl Tunn {
             self.packet_queue.pop_front();
         }
         self.packet_queue.push_back(packet);
-        self.format_handshake_initiation(false)
+        if !revived_from_expired && self.handshake.timer().is_none() {
+            self.timers.last_transition_reason = "outbound_demand";
+        }
+        self.format_handshake_initiation(revived_from_expired)
             .map(WgKind::HandshakeInit)
     }
 
@@ -240,7 +271,8 @@ impl Tunn {
         match packet {
             WgKind::HandshakeInit(init) => {
                 let now = self.timers.now();
-                if self.handshake.is_expired() {
+                let was_expired = self.handshake.is_expired();
+                if was_expired {
                     self.timers.reset_for_revival(now);
                 }
                 let (resp, session) = match self
@@ -257,10 +289,16 @@ impl Tunn {
                 if self.sessions[self.current].is_none() {
                     self.timers.session_established(next_slot, now, false);
                 }
+                self.timers.last_transition_reason = if was_expired {
+                    "authenticated_handshake_init_revived"
+                } else {
+                    "authenticated_handshake_init"
+                };
                 TunnResult::WriteToNetwork(WgKind::HandshakeResp(resp))
             }
             WgKind::HandshakeResp(resp) => {
                 let now = self.timers.now();
+                let was_expired = self.handshake.is_expired();
                 let session = match self.handshake.receive_handshake_response(&resp) {
                     Ok(session) => session,
                     Err(err) => return TunnResult::Err(err),
@@ -274,6 +312,11 @@ impl Tunn {
                 self.sessions[new_slot] = Some(Arc::new(session));
                 self.current = new_slot;
                 self.timers.session_established(new_slot, now, true);
+                self.timers.last_transition_reason = if was_expired {
+                    "authenticated_handshake_response_revived"
+                } else {
+                    "authenticated_handshake_response"
+                };
 
                 let control = self.owned_control.take();
                 let keepalive = match self.sessions[self.current]
@@ -372,6 +415,9 @@ impl Tunn {
             self.timers.session_established(commit.slot, now, false);
         }
         self.rx_bytes = self.rx_bytes.saturating_add(commit.plain_len);
+        if commit.plain_len == 0 {
+            self.last_authenticated_keepalive = Some(Instant::now());
+        }
         self.timers.data_received(now, commit.plain_len == 0);
         Ok(())
     }

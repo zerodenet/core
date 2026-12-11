@@ -25,6 +25,7 @@ mod profile;
 mod timer;
 use buffer::owned_packet;
 
+pub use crate::engine::PeerTimerPhase;
 pub use dynamic::{DynamicDevice, DynamicDispatch};
 pub use inbound::{InboundDevice, InboundDispatch, PeerSourceObservation, PreparedInbound};
 pub use profile::{PreparedOutbound, PreparedPeer};
@@ -78,6 +79,9 @@ pub struct ReceivedDatagram {
     pub actions: Vec<TunnelAction>,
     /// The initial wire datagram was accepted by the peer handshake or data session.
     pub authenticated: bool,
+    /// The wire datagram was an authenticated transport Data packet (32 B keepalive
+    /// or inner IP payload), distinct from handshake initiation/response messages.
+    pub authenticated_data: bool,
 }
 
 /// A cookie for an opaque carrier proves possession of only our sentinel
@@ -388,6 +392,7 @@ impl PeerTunnel {
             Err(TunnResult::WriteToNetwork(cookie)) => Ok(ReceivedDatagram {
                 actions: self.collect_result(TunnResult::WriteToNetwork(cookie))?,
                 authenticated: false,
+                authenticated_data: false,
             }),
             Err(_) => Err(TunnelError::InvalidWirePacket),
         }
@@ -396,12 +401,14 @@ impl PeerTunnel {
     fn handle_verified_packet(&mut self, packet: WgKind) -> Result<ReceivedDatagram, TunnelError> {
         let is_response = matches!(&packet, WgKind::HandshakeResp(_));
         let is_cookie = matches!(&packet, WgKind::CookieReply(_));
+        let is_data = matches!(&packet, WgKind::Data(_));
         let result = self.engine.handle_incoming_packet(packet);
         let authenticated = match &result {
             TunnResult::WriteToNetwork(WgKind::HandshakeResp(_) | WgKind::Data(_)) => !is_cookie,
             TunnResult::WriteToTunnel(_) => true,
             _ => false,
         };
+        let authenticated_data = is_data && matches!(&result, TunnResult::WriteToTunnel(_));
         let mut actions = self.collect_result(result)?;
         if is_response {
             let queued = self.engine.drain_queued_packets();
@@ -415,11 +422,25 @@ impl PeerTunnel {
         Ok(ReceivedDatagram {
             actions,
             authenticated,
+            authenticated_data,
         })
     }
 
     pub fn time_since_last_handshake(&self) -> Option<Duration> {
         self.engine.time_since_last_handshake()
+    }
+
+    pub fn time_since_last_authenticated_keepalive(&self) -> Option<Duration> {
+        self.engine.time_since_last_authenticated_keepalive()
+    }
+
+    pub fn timer_phase(&self) -> (PeerTimerPhase, &'static str) {
+        self.engine.timer_phase()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn advance_clock_for_test(&mut self, delta: Duration) {
+        self.engine.advance_clock_for_test(delta);
     }
 
     fn collect_result(&mut self, result: TunnResult) -> Result<Vec<TunnelAction>, TunnelError> {

@@ -51,6 +51,7 @@ impl PeerTunnel {
                 PreparedReceive::Complete(()) => PreparedReceive::Complete(ReceivedDatagram {
                     actions: Vec::new(),
                     authenticated: true,
+                    authenticated_data: true,
                 }),
             });
         if let Err(failure) = &mut result {

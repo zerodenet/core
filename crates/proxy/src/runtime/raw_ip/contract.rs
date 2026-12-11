@@ -110,6 +110,12 @@ pub(crate) trait RawIpTunnel: Send {
     fn time_since_last_handshake(&self) -> Option<Duration> {
         None
     }
+    fn time_since_last_authenticated_keepalive(&self) -> Option<Duration> {
+        None
+    }
+    fn timer_phase(&self) -> Option<(&'static str, &'static str)> {
+        None
+    }
 }
 
 pub(crate) struct RawIpPeerPlan {

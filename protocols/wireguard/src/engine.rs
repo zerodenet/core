@@ -20,6 +20,7 @@ pub(crate) use handshake::parse_handshake_anon;
 pub(crate) use index_table::IndexTable;
 pub(crate) use packet::{Packet, WgData, WgKind};
 pub(crate) use rate_limiter::RateLimiter;
+pub use timers::PeerTimerPhase;
 pub(crate) use tunn::{PreparedDataCommit, Tunn, TunnResult};
 
 #[cfg(test)]

@@ -35,6 +35,7 @@ impl RawIpInboundDevice for WireguardInboundDevice {
         inbound_owned(output, |dispatch| RawIpInboundDispatch {
             peer_index: dispatch.peer_index,
             authenticated: dispatch.authenticated,
+            authenticated_data: dispatch.authenticated_data,
             source_rejected_packets: dispatch.source_rejected_packets,
             actions: dispatch.actions.into_iter().map(map_action).collect(),
         })
@@ -59,6 +60,7 @@ impl RawIpInboundDevice for WireguardInboundDevice {
                 crate::runtime::raw_ip::PreparedWireReceive::Complete(RawIpInboundDispatch {
                     peer_index: dispatch.peer_index,
                     authenticated: dispatch.authenticated,
+                    authenticated_data: dispatch.authenticated_data,
                     source_rejected_packets: dispatch.source_rejected_packets,
                     actions: dispatch.actions.into_iter().map(map_action).collect(),
                 })
@@ -226,6 +228,15 @@ impl RawIpInboundDevice for WireguardInboundDevice {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .time_since_last_handshake(peer)
+    }
+
+    fn peer_timer_phase(&self, peer: usize) -> Option<(&'static str, &'static str)> {
+        self.0
+            .device
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .peer_timer_phase(peer)
+            .map(|(phase, reason)| (phase.as_str(), reason))
     }
 
     fn timer_schedule(&self, peer: usize) -> crate::runtime::raw_ip::timer::TimerSchedule {
