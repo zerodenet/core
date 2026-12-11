@@ -12,11 +12,7 @@ impl Engine {
         protocol: &str,
         inbound_tag: Option<&str>,
     ) -> Result<serde_json::Value, EngineError> {
-        let address = match target.parse::<std::net::IpAddr>() {
-            Ok(std::net::IpAddr::V4(value)) => Address::Ipv4(value.octets()),
-            Ok(std::net::IpAddr::V6(value)) => Address::Ipv6(value.octets()),
-            Err(_) => Address::Domain(target.to_owned()),
-        };
+        let address = Address::from_host(target.to_owned());
         let snapshot = self.runtime_snapshot();
         let decision = snapshot.router.decide_trace_with_context(
             RouteContext::new(&address)

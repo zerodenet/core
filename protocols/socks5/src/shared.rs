@@ -120,7 +120,7 @@ where
 
             let domain = alloc::string::String::from_utf8(domain)
                 .map_err(|_| Error::Protocol("SOCKS5 domain is not valid UTF-8"))?;
-            Ok(Address::Domain(domain))
+            Ok(Address::from_host(domain))
         }
         ATYP_IPV6 => {
             let mut bytes = [0_u8; 16];

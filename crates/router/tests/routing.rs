@@ -259,3 +259,103 @@ fn domain_only_rules_do_not_request_dns_backed_route_facts() {
 
     assert!(!ruleset.requires_resolved_ip());
 }
+
+#[test]
+fn domain_encoded_strict_ip_literals_match_ipv4_and_ipv6_cidr_and_ruleset_rules() {
+    let (compiled_cidr, _) = RuleSetCompiler
+        .compile(MatcherRuleSet::new(vec![MatcherRule::Ipv4Cidr(
+            "10.20.0.0/16".parse().unwrap(),
+        )]))
+        .expect("compile cidr matcher set");
+
+    let ruleset = RuleSet::new(
+        vec![
+            Rule {
+                condition: RuleCondition::Ip(vec!["16.10.1.1/32".parse().unwrap()]),
+                action: RouteAction::Route("exact-32".to_owned()),
+                mode: RouteMode::Auto,
+            },
+            Rule {
+                condition: RuleCondition::Ip(vec!["16.0.0.0/8".parse().unwrap()]),
+                action: RouteAction::Route("slash-8".to_owned()),
+                mode: RouteMode::Auto,
+            },
+            Rule {
+                condition: RuleCondition::Ip(vec!["2001:db8:abcd::/48".parse().unwrap()]),
+                action: RouteAction::Route("ipv6-48".to_owned()),
+                mode: RouteMode::Auto,
+            },
+            Rule {
+                condition: RuleCondition::RuleSet(RuleSetMatcher::new(
+                    "private-cidr",
+                    Arc::new(compiled_cidr),
+                )),
+                action: RouteAction::Route("ruleset-cidr".to_owned()),
+                mode: RouteMode::Auto,
+            },
+            Rule {
+                condition: RuleCondition::Domain(vec!["example.com".to_owned()]),
+                action: RouteAction::Route("domain-rule".to_owned()),
+                mode: RouteMode::Auto,
+            },
+        ],
+        RouteAction::Route("default".to_owned()),
+    );
+
+    // Exact /32 match: Address::Ipv4 and Address::Domain("16.10.1.1") must agree.
+    assert_eq!(
+        ruleset.decide(&Address::Ipv4([16, 10, 1, 1]), None),
+        RouteAction::Route("exact-32".to_owned())
+    );
+    assert_eq!(
+        ruleset.decide(&Address::Domain("16.10.1.1".to_owned()), None),
+        RouteAction::Route("exact-32".to_owned())
+    );
+
+    // /8 match: Address::Ipv4 and Address::Domain("16.20.30.40") must agree.
+    assert_eq!(
+        ruleset.decide(&Address::Ipv4([16, 20, 30, 40]), None),
+        RouteAction::Route("slash-8".to_owned())
+    );
+    assert_eq!(
+        ruleset.decide(&Address::Domain("16.20.30.40".to_owned()), None),
+        RouteAction::Route("slash-8".to_owned())
+    );
+
+    // IPv6 bare and bracketed literals match IPv6 CIDR.
+    assert_eq!(
+        ruleset.decide(&Address::Domain("2001:db8:abcd::1".to_owned()), None),
+        RouteAction::Route("ipv6-48".to_owned())
+    );
+    assert_eq!(
+        ruleset.decide(&Address::Domain("[2001:db8:abcd::1]".to_owned()), None),
+        RouteAction::Route("ipv6-48".to_owned())
+    );
+
+    // RuleSet IP-CIDR matches domain-encoded IPv4 literal too.
+    assert_eq!(
+        ruleset.decide(&Address::Domain("10.20.30.40".to_owned()), None),
+        RouteAction::Route("ruleset-cidr".to_owned())
+    );
+
+    // Ambiguous/malformed strings must NOT falsely match IP CIDR rules.
+    for non_ip in [
+        "016.10.1.1",
+        "16.10.1.1.",
+        "16.10.1",
+        "[16.10.1.1]",
+        "16.10.1.1.example.org",
+    ] {
+        assert_eq!(
+            ruleset.decide(&Address::Domain(non_ip.to_owned()), None),
+            RouteAction::Route("default".to_owned()),
+            "malformed/ambiguous `{non_ip}` must not match IP CIDR"
+        );
+    }
+
+    // Ordinary domain rules remain intact.
+    assert_eq!(
+        ruleset.decide(&Address::Domain("api.example.com".to_owned()), None),
+        RouteAction::Route("domain-rule".to_owned())
+    );
+}

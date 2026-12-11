@@ -285,7 +285,7 @@ pub(crate) fn parse_udp_packet(packet: &[u8]) -> Result<Socks5UdpPacket, Error> 
             let domain = alloc::string::String::from_utf8(packet[offset..offset + len].to_vec())
                 .map_err(|_| Error::Protocol("SOCKS5 UDP domain is not valid UTF-8"))?;
             offset += len;
-            Address::Domain(domain)
+            Address::from_host(domain)
         }
         _ => {
             return Err(Error::Unsupported(

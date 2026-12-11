@@ -13,6 +13,8 @@ use support::{
     wait_for_listener,
 };
 
+#[path = "socks5/domain_ip_literal_cidr_websocket.rs"]
+mod domain_ip_literal_cidr_websocket;
 #[path = "socks5/standard_inbound.rs"]
 mod standard_inbound;
 

@@ -67,6 +67,54 @@ pub enum AddressFamily {
 }
 
 impl Address {
+    /// Construct an `Address` from a typed `IpAddr`.
+    pub const fn from_ip(ip: IpAddr) -> Self {
+        match ip {
+            IpAddr::V4(v4) => Self::Ipv4(v4.octets()),
+            IpAddr::V6(v6) => Self::Ipv6(v6.octets()),
+        }
+    }
+
+    /// Construct an `Address` from a host string, strictly recognizing bare
+    /// IPv4, bare IPv6, and single-bracketed IPv6 literals via
+    /// [`parse_ip_literal`]. Ambiguous or malformed strings (leading zeros,
+    /// trailing dot, whitespace, ports, shortened IPv4, nested brackets, zone
+    /// IDs, and ordinary hostnames) remain `Address::Domain`.
+    pub fn from_host(host: String) -> Self {
+        match parse_ip_literal(&host) {
+            Some(ip) => Self::from_ip(ip),
+            None => Self::Domain(host),
+        }
+    }
+
+    /// Normalize `Address::Domain` carrying a strict IP literal into
+    /// `Address::Ipv4` or `Address::Ipv6`.
+    pub fn normalize_ip_literal(self) -> Self {
+        match self {
+            Self::Domain(host) => Self::from_host(host),
+            other => other,
+        }
+    }
+
+    /// In-place equivalent of [`Self::normalize_ip_literal`].
+    pub fn normalize_ip_literal_in_place(&mut self) {
+        if let Self::Domain(host) = self {
+            if let Some(ip) = parse_ip_literal(host) {
+                *self = Self::from_ip(ip);
+            }
+        }
+    }
+
+    /// Return the IP address represented by `Ipv4`, `Ipv6`, or a `Domain`
+    /// carrying a strict IP literal.
+    pub fn as_ip_literal(&self) -> Option<IpAddr> {
+        match self {
+            Self::Ipv4(bytes) => Some(IpAddr::V4((*bytes).into())),
+            Self::Ipv6(bytes) => Some(IpAddr::V6((*bytes).into())),
+            Self::Domain(host) => parse_ip_literal(host),
+        }
+    }
+
     pub fn family(&self) -> AddressFamily {
         match self {
             Self::Domain(_) => AddressFamily::Domain,

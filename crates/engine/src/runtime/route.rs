@@ -86,6 +86,14 @@ fn evaluate(
     context: RouteContext<'_>,
     resolved_ips: &[IpAddr],
 ) -> RouteEvaluation {
+    let normalized_address = match context.address {
+        Address::Domain(_) => context.address.as_ip_literal().map(Address::from_ip),
+        _ => None,
+    };
+    let context = match normalized_address.as_ref() {
+        Some(address) => RouteContext { address, ..context },
+        None => context,
+    };
     let exception = snapshot
         .bypass
         .decide_trace_with_context_and_resolved_ips(context, resolved_ips);
