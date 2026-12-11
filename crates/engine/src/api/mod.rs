@@ -397,7 +397,8 @@ fn execute_engine_command(
         CommandRequest::EndpointSetState(_)
         | CommandRequest::EndpointSetDirections(_)
         | CommandRequest::EndpointRestart(_)
-        | CommandRequest::EndpointClearOverrides(_) => Err(ApiError::new(
+        | CommandRequest::EndpointClearOverrides(_)
+        | CommandRequest::EndpointDiagnose(_) => Err(ApiError::new(
             ApiErrorCode::Unsupported,
             "endpoint lifecycle operations are not registered in this control service",
         )),

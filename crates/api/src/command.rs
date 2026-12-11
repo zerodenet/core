@@ -51,6 +51,8 @@ pub enum CommandRequest {
     EndpointRestart(crate::EndpointOperationCommand),
     #[serde(rename = "endpoints.clear_overrides")]
     EndpointClearOverrides(crate::EndpointOperationCommand),
+    #[serde(rename = "endpoints.diagnose")]
+    EndpointDiagnose(crate::EndpointDiagnoseCommand),
     #[serde(rename = "tun.recover")]
     TunRecover(TunRecoverCommand),
 }
@@ -81,7 +83,8 @@ impl CommandRequest {
             | Self::EndpointSetState(_)
             | Self::EndpointSetDirections(_)
             | Self::EndpointRestart(_)
-            | Self::EndpointClearOverrides(_) => Permission::Admin,
+            | Self::EndpointClearOverrides(_)
+            | Self::EndpointDiagnose(_) => Permission::Admin,
         }
     }
 }

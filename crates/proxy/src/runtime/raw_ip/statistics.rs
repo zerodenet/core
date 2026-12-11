@@ -7,6 +7,7 @@ pub(crate) struct RawIpTraffic {
     endpoint: Option<TrafficMeter>,
     peer: Option<TrafficMeter>,
     global: Option<TrafficMeter>,
+    transition: Option<(String, zero_engine::EndpointTransitionReporter)>,
 }
 
 /// Prepared endpoint and per-peer `RawIpTraffic` meters staged against a
@@ -29,21 +30,22 @@ impl RawIpTraffic {
         peer_ids: &[String],
         peer_count: usize,
     ) -> PreparedEndpointMeters {
-        let prepared = config
-            .endpoint_bindings()
-            .into_iter()
-            .find(|binding| {
-                binding.canonical && binding.outbound_tags.iter().any(|tag| tag == outbound_tag)
-            })
-            .and_then(|binding| {
-                engine.prepare_endpoint_traffic_for_config(config, &binding, peer_ids)
-            });
+        let binding = config.endpoint_bindings().into_iter().find(|binding| {
+            binding.canonical && binding.outbound_tags.iter().any(|tag| tag == outbound_tag)
+        });
+        let transition = binding
+            .as_ref()
+            .map(|b| (b.endpoint_id.clone(), engine.endpoint_transition_reporter()));
+        let prepared = binding.as_ref().and_then(|binding| {
+            engine.prepare_endpoint_traffic_for_config(config, binding, peer_ids)
+        });
         let global = engine.traffic_meter(&TrafficScope::Global);
         let aggregate = prepared
             .as_ref()
             .map(|prepared| Self::new(prepared.endpoint(), None))
             .unwrap_or_default()
-            .with_global(global.clone());
+            .with_global(global.clone())
+            .with_transition(transition.clone());
         let peers = (0..peer_count)
             .map(|peer| {
                 prepared
@@ -53,6 +55,7 @@ impl RawIpTraffic {
                     })
                     .unwrap_or_default()
                     .with_global(global.clone())
+                    .with_transition(transition.clone())
             })
             .collect();
         PreparedEndpointMeters {
@@ -82,6 +85,33 @@ impl RawIpTraffic {
             endpoint: Some(endpoint),
             peer,
             global: None,
+            transition: None,
+        }
+    }
+
+    pub(crate) fn with_transition(
+        mut self,
+        transition: Option<(String, zero_engine::EndpointTransitionReporter)>,
+    ) -> Self {
+        self.transition = transition;
+        self
+    }
+
+    pub(crate) fn transition_reporter(
+        &self,
+    ) -> Option<(String, zero_engine::EndpointTransitionReporter)> {
+        self.transition.clone()
+    }
+
+    pub(crate) fn report_transition(
+        &self,
+        state: zero_api::EndpointRuntimeState,
+        health: zero_api::EndpointHealthState,
+        reason: &str,
+        detail: serde_json::Value,
+    ) {
+        if let Some((endpoint_id, reporter)) = &self.transition {
+            reporter.report(endpoint_id, state, health, reason, detail);
         }
     }
     pub(crate) fn with_global(mut self, global: Option<TrafficMeter>) -> Self {

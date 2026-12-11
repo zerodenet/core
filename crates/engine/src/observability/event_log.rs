@@ -50,6 +50,26 @@ impl Default for EngineEventLog {
     }
 }
 
+/// Weak handle for pushing live endpoint state-transition events into the
+/// engine event log without retaining `Engine` or configuration snapshots.
+#[derive(Debug, Clone, Default)]
+pub struct EndpointTransitionReporter(Option<std::sync::Weak<EngineEventLog>>);
+
+impl EndpointTransitionReporter {
+    pub fn report(
+        &self,
+        endpoint_id: &str,
+        state: zero_api::EndpointRuntimeState,
+        health: zero_api::EndpointHealthState,
+        reason: &str,
+        detail: serde_json::Value,
+    ) {
+        if let Some(log) = self.0.as_ref().and_then(std::sync::Weak::upgrade) {
+            log.push_endpoint_transition(endpoint_id, state, health, reason, detail);
+        }
+    }
+}
+
 impl EngineEventLog {
     pub(crate) fn flow_snapshot_basis(&self) -> SnapshotBasis<'_> {
         SnapshotBasis {
@@ -84,6 +104,40 @@ impl EngineEventLog {
             }),
         );
         self.push_generated(event);
+    }
+
+    pub(crate) fn push_endpoint_transition(
+        &self,
+        endpoint_id: &str,
+        state: zero_api::EndpointRuntimeState,
+        health: zero_api::EndpointHealthState,
+        reason: &str,
+        detail: serde_json::Value,
+    ) {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let event = ApiEvent::new(
+            format!(
+                "endpoint-{endpoint_id}-{now_ms}-{:032x}",
+                rand::random::<u128>()
+            ),
+            event_type::ENDPOINT_STATE_CHANGED,
+            now_ms,
+            json!({
+                "endpoint_id": endpoint_id,
+                "state": state,
+                "health": health,
+                "reason": reason,
+                "detail": detail,
+            }),
+        );
+        self.push_generated(event);
+    }
+
+    pub(crate) fn transition_reporter(self: &Arc<Self>) -> EndpointTransitionReporter {
+        EndpointTransitionReporter(Some(Arc::downgrade(self)))
     }
 
     fn with_capacity(capacity: usize) -> Self {

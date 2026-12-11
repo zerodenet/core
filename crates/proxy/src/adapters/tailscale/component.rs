@@ -264,6 +264,7 @@ impl ResourceLifecycle for TailscaleLifecycleOwner {
         let ev_cancel = self.live.cancel.clone();
         let ev_boundary = boundary;
         let ev_handle = handle;
+        let ev_network = self.options.network.clone();
         let mut net_gen = self
             .options
             .network
@@ -315,6 +316,27 @@ impl ResourceLifecycle for TailscaleLifecycleOwner {
                                         let _ = ev_device
                                             .deliver_decrypted_owned(packet.into(), false)
                                             .await;
+                                    }
+                                    NodeEvent::DiagnosticTransition { reason, detail } => {
+                                        if let Some(services) = ev_network
+                                            .as_ref()
+                                            .and_then(|net| net.current_services().ok())
+                                        {
+                                            let snap = ev_handle.snapshot();
+                                            let (state, health) =
+                                                super::observation::classify_snapshot(Some(&snap));
+                                            services.engine().record_endpoint_transition(
+                                                &format!("endpoint:{}", ev_live.tag),
+                                                state,
+                                                health,
+                                                reason,
+                                                serde_json::json!({
+                                                    "detail": detail,
+                                                    "phase": super::observation::phase_str(snap.phase),
+                                                    "home_derp": snap.home_derp,
+                                                }),
+                                            );
+                                        }
                                     }
                                     NodeEvent::ReceiveIp { peer, packet, .. } => {
                                         if let Some(remaining) = ev_boundary

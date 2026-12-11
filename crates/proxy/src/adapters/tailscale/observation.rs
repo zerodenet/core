@@ -67,7 +67,7 @@ pub(super) fn phase_str(phase: NodePhase) -> &'static str {
     }
 }
 
-fn classify_snapshot(
+pub(super) fn classify_snapshot(
     snapshot: Option<&NodeSnapshot>,
 ) -> (EndpointRuntimeState, EndpointHealthState) {
     let Some(snap) = snapshot else {
@@ -240,7 +240,12 @@ impl EndpointObservationCapability for TailscaleAdapter {
                 derived_stream: !binding.outbound_tags.is_empty(),
                 derived_datagram: !binding.outbound_tags.is_empty(),
                 peer_address_learning: true,
-                operations: vec!["list".into(), "get".into(), "details".into()],
+                operations: vec![
+                    "list".into(),
+                    "get".into(),
+                    "details".into(),
+                    "diagnose".into(),
+                ],
                 operation_capabilities: Default::default(),
             },
             state,
@@ -368,5 +373,198 @@ impl TailscaleAdapter {
             ));
         }
         results
+    }
+
+    pub(crate) async fn diagnose_endpoint_async(
+        &self,
+        binding: &EndpointBindingConfig,
+        action: &str,
+        peer: Option<&str>,
+    ) -> zero_api::ApiResult<serde_json::Value> {
+        let normalized = if action.trim().is_empty() {
+            "refresh"
+        } else {
+            action.trim()
+        };
+        if normalized != "ping" {
+            return self.diagnose_endpoint(binding, normalized, peer);
+        }
+        let Some(handle) = self
+            .active_node(&binding.tag)
+            .and_then(|node| node.node.get().cloned())
+        else {
+            return Err(zero_api::ApiError::new(
+                zero_api::ApiErrorCode::Conflict,
+                format!(
+                    "tailscale endpoint `{}` is not running",
+                    binding.endpoint_id
+                ),
+            ));
+        };
+        let target = peer
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                zero_api::ApiError::new(
+                    zero_api::ApiErrorCode::InvalidArgument,
+                    "tailscale `ping` diagnostic requires a non-empty `peer` public key",
+                )
+            })?;
+        let snap = handle.snapshot();
+        let matched = snap
+            .peers
+            .iter()
+            .find(|p| {
+                let key = p.node_key.to_string();
+                key.eq_ignore_ascii_case(target)
+                    || key
+                        .to_ascii_lowercase()
+                        .starts_with(&target.to_ascii_lowercase())
+            })
+            .cloned()
+            .ok_or_else(|| {
+                zero_api::ApiError::new(
+                    zero_api::ApiErrorCode::NotFound,
+                    format!("tailscale peer `{target}` not found"),
+                )
+            })?;
+        let (latest, fresh_pong, elapsed) = handle
+            .probe_peer_and_wait(matched.node_key, std::time::Duration::from_millis(1500))
+            .await
+            .map_err(|err| {
+                zero_api::ApiError::new(
+                    zero_api::ApiErrorCode::Internal,
+                    format!("failed to probe tailscale peer: {err}"),
+                )
+            })?;
+        let peer_status = latest.unwrap_or(matched);
+        Ok(json!({
+            "endpoint_id": binding.endpoint_id,
+            "protocol": "tailscale",
+            "action": "ping",
+            "triggered": true,
+            "fresh_pong": fresh_pong,
+            "probe_elapsed_ms": elapsed.as_millis() as u64,
+            "peer": {
+                "public_key": peer_status.node_key.to_string(),
+                "home_derp": peer_status.home_derp,
+                "effective_derp": peer_status.effective_derp,
+                "active_path": peer_active_path(&peer_status),
+                "best_addr": peer_status.best_addr.map(|addr| addr.to_string()),
+                "best_addr_latency_ms": peer_status.best_addr_latency.map(|lat| lat.as_millis() as u64),
+                "trusted_direct": peer_status.trusted_direct,
+                "last_handshake_age_ms": peer_status.last_handshake_age.map(|age| age.as_millis() as u64),
+            },
+        }))
+    }
+
+    pub(crate) fn diagnose_endpoint(
+        &self,
+        binding: &EndpointBindingConfig,
+        action: &str,
+        peer: Option<&str>,
+    ) -> zero_api::ApiResult<serde_json::Value> {
+        let Some(handle) = self
+            .active_node(&binding.tag)
+            .and_then(|node| node.node.get().cloned())
+        else {
+            return Err(zero_api::ApiError::new(
+                zero_api::ApiErrorCode::Conflict,
+                format!(
+                    "tailscale endpoint `{}` is not running",
+                    binding.endpoint_id
+                ),
+            ));
+        };
+
+        let normalized = if action.trim().is_empty() {
+            "refresh"
+        } else {
+            action.trim()
+        };
+
+        match normalized {
+            "refresh" | "netcheck" => {
+                handle.trigger_diagnostic_refresh().map_err(|err| {
+                    zero_api::ApiError::new(
+                        zero_api::ApiErrorCode::Internal,
+                        format!("failed to trigger tailscale diagnostic refresh: {err}"),
+                    )
+                })?;
+                let snap = handle.snapshot();
+                Ok(json!({
+                    "endpoint_id": binding.endpoint_id,
+                    "protocol": "tailscale",
+                    "action": normalized,
+                    "triggered": true,
+                    "phase": phase_str(snap.phase),
+                    "home_derp": snap.home_derp,
+                    "connected_derp_regions": snap.connected_derp_regions,
+                    "derp_latencies_ms": snap.derp_latencies_ms,
+                    "mapping_varies_by_dest_ip": snap.mapping_varies_by_dest_ip,
+                    "working_ipv6": snap.working_ipv6,
+                    "portmap_protocol": snap.portmap_protocol,
+                    "portmap_external_addr": snap.portmap_external_addr.map(|addr| addr.to_string()),
+                    "advertised_endpoints": snap.advertised_endpoints,
+                }))
+            }
+            "ping" => {
+                let target = peer
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        zero_api::ApiError::new(
+                            zero_api::ApiErrorCode::InvalidArgument,
+                            "tailscale `ping` diagnostic requires a non-empty `peer` public key",
+                        )
+                    })?;
+                let snap = handle.snapshot();
+                let matched = snap
+                    .peers
+                    .iter()
+                    .find(|p| {
+                        let key = p.node_key.to_string();
+                        key.eq_ignore_ascii_case(target)
+                            || key
+                                .to_ascii_lowercase()
+                                .starts_with(&target.to_ascii_lowercase())
+                    })
+                    .cloned()
+                    .ok_or_else(|| {
+                        zero_api::ApiError::new(
+                            zero_api::ApiErrorCode::NotFound,
+                            format!("tailscale peer `{target}` not found"),
+                        )
+                    })?;
+                handle.trigger_peer_probe(matched.node_key).map_err(|err| {
+                    zero_api::ApiError::new(
+                        zero_api::ApiErrorCode::Internal,
+                        format!("failed to trigger tailscale peer probe: {err}"),
+                    )
+                })?;
+                Ok(json!({
+                    "endpoint_id": binding.endpoint_id,
+                    "protocol": "tailscale",
+                    "action": "ping",
+                    "triggered": true,
+                    "peer": {
+                        "public_key": matched.node_key.to_string(),
+                        "home_derp": matched.home_derp,
+                        "effective_derp": matched.effective_derp,
+                        "active_path": peer_active_path(&matched),
+                        "best_addr": matched.best_addr.map(|addr| addr.to_string()),
+                        "best_addr_latency_ms": matched.best_addr_latency.map(|lat| lat.as_millis() as u64),
+                        "trusted_direct": matched.trusted_direct,
+                        "last_handshake_age_ms": matched.last_handshake_age.map(|age| age.as_millis() as u64),
+                    },
+                }))
+            }
+            other => Err(zero_api::ApiError::new(
+                zero_api::ApiErrorCode::InvalidArgument,
+                format!(
+                    "unsupported tailscale diagnostic action `{other}`; expected `refresh`, `netcheck`, or `ping`"
+                ),
+            )),
+        }
     }
 }

@@ -238,6 +238,18 @@ pub struct EndpointOperationCommand {
     pub expected_core_instance_id: Option<String>,
 }
 
+/// On-demand diagnostic action for a running endpoint (e.g. Tailscale `refresh` /
+/// `netcheck` / `ping`, or WireGuard `refresh` / `rehandshake`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EndpointDiagnoseCommand {
+    pub endpoint_id: String,
+    #[serde(default)]
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<String>,
+}
+
 /// Reconciliation progress; successful recovery does not imply peer reachability.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EndpointRecovery {

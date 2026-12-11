@@ -31,7 +31,7 @@ pub use health::{
     PassiveRelayHealthKey, PassiveRelayOutcome, PassiveRelaySelection, ProbeTrigger,
     ProbeTriggerAck, ProbeTriggerRegistry,
 };
-pub use observability::SessionOutcome;
+pub use observability::{EndpointTransitionReporter, SessionOutcome};
 pub use plan::{
     EnginePlan, FallbackGroupPlan, LoadBalanceGroupPlan, OutboundIdentity, OutboundStaticBinding,
     OutboundTarget, ResolvedLeafOutbound, ResolvedOutbound, SelectorGroupPlan, TargetId,

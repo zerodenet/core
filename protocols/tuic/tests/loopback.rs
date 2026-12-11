@@ -1094,3 +1094,49 @@ async fn loopback_true_zero_rtt_tcp_connect_and_echo() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn server_shutdown_marks_tuic_session_not_ready() {
+    let server = ServerHarness::start(TuicInboundSettings::default()).await;
+    let profile = make_profile(
+        server.addr,
+        UdpRelayMode::Native,
+        Some(&server._cert.cert_path),
+    );
+    let client = ClientEndpoint::start(&profile, Some(&server._cert.cert_pem)).await;
+    let (session, _witness) = open_session(&client, server.addr, &profile).await;
+    assert!(session.is_ready());
+
+    let dest = zero_core::request::Destination::new(
+        zero_core::Address::Domain("echo.example".into()),
+        443,
+    );
+    let mut s = session.open_stream(&dest, None, None).await.unwrap();
+    s.write_all(b"before-server-stop").await.unwrap();
+    s.shutdown().await.unwrap();
+    let mut out = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut out))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(out, b"before-server-stop");
+    drop(s);
+
+    // Server goes away: session must promptly report !is_ready() so QuicPool retires and redials.
+    let _ = tokio::time::timeout(Duration::from_secs(5), server.shutdown())
+        .await
+        .expect("server shutdown timed out");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while session.is_ready() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !session.is_ready(),
+        "TUIC session must transition to !is_ready() after server disconnect"
+    );
+
+    session.stop();
+    drop(session);
+    client.shutdown().await;
+}

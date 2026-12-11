@@ -365,16 +365,23 @@ async fn anytls_e2e_tcp_reuse_and_udp_uot_v2() {
             }
         });
 
-        let proxy =
-            spawn_engine(Proxy::new(RuntimeConfig::parse(&config.to_string()).unwrap()).unwrap());
+        let raw_proxy = Proxy::new(RuntimeConfig::parse(&config.to_string()).unwrap()).unwrap();
+        let egress = raw_proxy.egress_interface_control();
+        let proxy = spawn_engine(raw_proxy);
         wait_for_listener(anytls_port).await;
         wait_for_listener(socks_port).await;
 
-        // 3 sequential TCP streams exercise AnyTLS idle session pooling & reuse.
-        for _ in 0..3 {
+        // 2 sequential TCP streams exercise AnyTLS idle session pooling & reuse.
+        for _ in 0..2 {
             let echoed = socks5_tcp_echo(socks_port, tcp_echo_port, tcp_payload).await;
             assert_eq!(echoed, tcp_payload);
         }
+
+        // Advance host network generation: AnyTLS must retire the stale idle
+        // session and transparently establish a fresh carrier on stream 3 + UDP.
+        egress.invalidate_network();
+        let echoed = socks5_tcp_echo(socks_port, tcp_echo_port, tcp_payload).await;
+        assert_eq!(echoed, tcp_payload);
 
         // UDP echo sequence over AnyTLS UoT v2.
         let udp_refs: Vec<&[u8]> = udp_payloads.iter().map(Vec::as_slice).collect();
@@ -396,7 +403,7 @@ async fn run_tuic_v5_e2e(udp_relay_mode: &str) {
         let (cert_path, key_path) = write_self_signed_cert(&material);
 
         let tcp_payload = b"hello-tuic-v5-1.0.0-stream";
-        let (tcp_echo_port, tcp_echo_task) = spawn_bound_tcp_echo(tcp_payload.len()).await;
+        let (tcp_echo_port, tcp_echo_task) = spawn_multi_tcp_echo(2, tcp_payload.len()).await;
 
         let udp_payloads = [
             format!("tuic-{udp_relay_mode}-pkt-1").into_bytes(),
@@ -454,8 +461,9 @@ async fn run_tuic_v5_e2e(udp_relay_mode: &str) {
             }
         });
 
-        let proxy =
-            spawn_engine(Proxy::new(RuntimeConfig::parse(&config.to_string()).unwrap()).unwrap());
+        let raw_proxy = Proxy::new(RuntimeConfig::parse(&config.to_string()).unwrap()).unwrap();
+        let egress = raw_proxy.egress_interface_control();
+        let proxy = spawn_engine(raw_proxy);
         wait_for_listener(socks_port).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
 
@@ -465,6 +473,11 @@ async fn run_tuic_v5_e2e(udp_relay_mode: &str) {
         let udp_refs: Vec<&[u8]> = udp_payloads.iter().map(Vec::as_slice).collect();
         let udp_replies = socks5_udp_echo_sequence(socks_port, udp_echo_port, &udp_refs).await;
         assert_eq!(udp_replies, udp_payloads);
+
+        // Advance host network generation: TUIC QUIC pool must retire old session and reconnect cleanly.
+        egress.invalidate_network();
+        let echoed_after = socks5_tcp_echo(socks_port, tcp_echo_port, tcp_payload).await;
+        assert_eq!(echoed_after, tcp_payload);
 
         tcp_echo_task.await.unwrap();
         udp_echo_task.await.unwrap();

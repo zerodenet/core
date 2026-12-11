@@ -30,6 +30,7 @@ pub(super) struct Device {
     pub(super) fragments: FragmentReassembler,
     pub(super) raw_packets: mpsc::Receiver<zero_stack::packet_output::ObservedPacket>,
     pub(super) forwarded_packets: mpsc::Receiver<ForwardedPackets>,
+    pub(super) rehandshake_rx: watch::Receiver<u64>,
     pub(super) closed: Arc<AtomicBool>,
     pub(super) health: Arc<Mutex<DeviceHealth>>,
     pub(super) stale_send_logged: bool,
@@ -159,6 +160,12 @@ async fn run_device_inner(
                 device.apply(actions).await?;
                 device.refresh_handshake_health();
             }
+            Ok(()) = device.rehandshake_rx.changed() => {
+                deadline = None;
+                let actions = device.tunnel.initiate_handshake().inspect_err(|_| device.traffic.error(TrafficPlane::Outer, true))?;
+                device.apply(actions).await?;
+                device.refresh_handshake_health();
+            }
             _ = cleanup.tick() => {
                 let now = Instant::now();
                 device.fragments.cleanup_expired(now);
@@ -212,6 +219,18 @@ impl Device {
                             handshake_age_ms = ?handshake_age_ms,
                             "raw-IP standalone peer timer state transitioned"
                         );
+                        self.traffic.report_transition(
+                            zero_api::EndpointRuntimeState::Running,
+                            zero_api::EndpointHealthState::Degraded,
+                            "peer_degraded",
+                            serde_json::json!({
+                                "peer_endpoint": self.endpoint.to_string(),
+                                "from_phase": prev.unwrap_or("initial"),
+                                "to_phase": next_phase,
+                                "reason": reason,
+                                "handshake_age_ms": handshake_age_ms,
+                            }),
+                        );
                     } else {
                         tracing::info!(
                             endpoint = %self.endpoint,
@@ -221,6 +240,20 @@ impl Device {
                             handshake_age_ms = ?handshake_age_ms,
                             "raw-IP standalone peer timer state transitioned"
                         );
+                        if matches!(prev, Some("parked_expired" | "keepalive_probing")) {
+                            self.traffic.report_transition(
+                                zero_api::EndpointRuntimeState::Running,
+                                zero_api::EndpointHealthState::Healthy,
+                                "peer_recovered",
+                                serde_json::json!({
+                                    "peer_endpoint": self.endpoint.to_string(),
+                                    "from_phase": prev.unwrap_or("initial"),
+                                    "to_phase": next_phase,
+                                    "reason": reason,
+                                    "handshake_age_ms": handshake_age_ms,
+                                }),
+                            );
+                        }
                     }
                 }
             }

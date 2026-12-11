@@ -411,6 +411,24 @@ impl Magicsock {
         }
     }
 
+    /// Actively initiates a Disco Ping + CallMeMaybe path probe toward `peer_key`,
+    /// resetting per-candidate ping rate limits so the probe goes out immediately.
+    pub fn trigger_peer_probe(&mut self, now: Instant, peer_key: NodePublic) -> Vec<MagicAction> {
+        self.last_now = Some(now);
+        let mut actions = Vec::new();
+        if let Some(peer) = self.peers.get_mut(&peer_key) {
+            if peer.is_wireguard_only || peer.disco_key.is_none() {
+                return actions;
+            }
+            peer.last_cmm_sent = None;
+            for cand in peer.candidates.values_mut() {
+                cand.last_ping_sent = None;
+            }
+            self.send_disco_pings_and_cmm(now, peer_key, &mut actions);
+        }
+        actions
+    }
+
     /// Invalidates stale NAT/direct-UDP path assumptions after a host network
     /// change or sleep/wake transition, triggering fresh STUN and Disco discovery.
     pub fn handle_network_change(&mut self, now: Instant) -> Vec<MagicAction> {
@@ -581,6 +599,7 @@ impl Magicsock {
                 best_addr_latency: peer.best_addr_latency,
                 trusted_direct: peer.is_trusted(now),
                 last_handshake_age: self.wg.time_since_last_handshake(peer.node_key.as_bytes()),
+                disco_pong_seq: peer.disco_pong_seq,
             })
             .collect();
         status.sort_by_key(|entry| entry.node_key);

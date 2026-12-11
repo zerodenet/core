@@ -109,4 +109,25 @@ impl ProtocolInventory {
         self.devices
             .control_endpoint_rows(binding, config, workspace)
     }
+    pub(crate) async fn diagnose_endpoint_async(
+        &self,
+        binding: &zero_config::EndpointBindingConfig,
+        config: &RuntimeConfig,
+        action: &str,
+        peer: Option<&str>,
+    ) -> zero_api::ApiResult<serde_json::Value> {
+        self.devices
+            .diagnose_endpoint_async(binding, config, action, peer)
+            .await
+    }
+    pub(crate) fn diagnose_endpoint(
+        &self,
+        binding: &zero_config::EndpointBindingConfig,
+        config: &RuntimeConfig,
+        action: &str,
+        peer: Option<&str>,
+    ) -> zero_api::ApiResult<serde_json::Value> {
+        self.devices
+            .diagnose_endpoint(binding, config, action, peer)
+    }
 }

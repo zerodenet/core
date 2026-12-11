@@ -228,6 +228,33 @@ pub(super) use lookup::execute_diagnostics_dns_lookup;
 mod trace;
 pub(super) use trace::execute_diagnostics_trace_route;
 
+pub(super) fn execute_endpoint_diagnose(
+    handle: &ProxyHandle,
+    cmd: &zero_api::EndpointDiagnoseCommand,
+) -> zero_api::ApiResult<zero_api::CommandResponse> {
+    let config = handle.proxy.engine.config();
+    let binding = config
+        .endpoint_bindings()
+        .into_iter()
+        .find(|binding| binding.endpoint_id == cmd.endpoint_id)
+        .ok_or_else(|| {
+            zero_api::ApiError::new(
+                zero_api::ApiErrorCode::NotFound,
+                format!("endpoint `{}` was not found", cmd.endpoint_id),
+            )
+        })?;
+    let result = handle.proxy.protocols.diagnose_endpoint(
+        &binding,
+        config.as_ref(),
+        &cmd.action,
+        cmd.peer.as_deref(),
+    )?;
+    Ok(zero_api::CommandResponse {
+        accepted: true,
+        result: Some(result),
+    })
+}
+
 #[expect(
     clippy::result_large_err,
     reason = "return the original unconsumed command without allocating another owner"
@@ -256,6 +283,33 @@ pub(super) fn asynchronous(
             handle
                 .execute_diagnostics_probe_outbound_command(request)
                 .await
+        })),
+        zero_api::CommandRequest::EndpointDiagnose(request) => Ok(Box::pin(async move {
+            let config = handle.proxy.engine.config();
+            let binding = config
+                .endpoint_bindings()
+                .into_iter()
+                .find(|binding| binding.endpoint_id == request.endpoint_id)
+                .ok_or_else(|| {
+                    zero_api::ApiError::new(
+                        zero_api::ApiErrorCode::NotFound,
+                        format!("endpoint `{}` was not found", request.endpoint_id),
+                    )
+                })?;
+            let result = handle
+                .proxy
+                .protocols
+                .diagnose_endpoint_async(
+                    &binding,
+                    config.as_ref(),
+                    &request.action,
+                    request.peer.as_deref(),
+                )
+                .await?;
+            Ok(zero_api::CommandResponse {
+                accepted: true,
+                result: Some(result),
+            })
         })),
         other => Err(other),
     }

@@ -52,6 +52,16 @@ pub const REQUIRED_TASK_BUDGET: usize = 32;
 
 const OUTBOUND_IP_QUEUE_CAP: usize = 256;
 const NODE_EVENT_QUEUE_CAP: usize = 256;
+const DIAGNOSTIC_CMD_QUEUE_CAP: usize = 16;
+
+/// On-demand diagnostic trigger sent from [`TailscaleNodeHandle`] to [`NodeDriver`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DiagnosticCommand {
+    /// Immediately re-run Netcheck DERP RTT probing, STUN, and LAN port mapping.
+    RefreshAll,
+    /// Immediately trigger a fresh Disco Ping + CallMeMaybe probe toward one peer.
+    ProbePeer(NodePublic),
+}
 
 /// Runtime configuration for a [`TailscaleNode`].
 #[derive(Clone, PartialEq, Eq)]
@@ -138,6 +148,11 @@ pub enum NodeEvent {
     },
     /// Synthesized IPv4/IPv6 + UDP reply for an intercepted MagicDNS query.
     MagicDnsReply { packet: Vec<u8> },
+    /// High-signal runtime health, DERP failover, or NAT state transition for control events.
+    DiagnosticTransition {
+        reason: &'static str,
+        detail: String,
+    },
 }
 
 /// Errors returned while starting or sending packets to a [`TailscaleNode`].
@@ -236,6 +251,7 @@ impl TailscaleNode {
         let (outbound_tx, outbound_rx) = mpsc::channel(OUTBOUND_IP_QUEUE_CAP);
         let (event_tx, event_rx) = mpsc::channel(NODE_EVENT_QUEUE_CAP);
         let (network_change_tx, network_change_rx) = watch::channel(0_u64);
+        let (diagnostic_tx, diagnostic_rx) = mpsc::channel(DIAGNOSTIC_CMD_QUEUE_CAP);
 
         let driver = NodeDriver::new(DriverInit {
             config,
@@ -247,6 +263,7 @@ impl TailscaleNode {
             cancel: cancel.clone(),
             outbound_rx,
             network_change_rx,
+            diagnostic_rx,
             event_tx,
             snapshot: Arc::clone(&snapshot),
             dns_table: Arc::clone(&dns_table),
@@ -260,6 +277,7 @@ impl TailscaleNode {
         let handle = TailscaleNodeHandle {
             outbound_tx,
             network_change_tx,
+            diagnostic_tx,
             snapshot,
             dns_table,
             self_addresses,
@@ -275,6 +293,7 @@ impl TailscaleNode {
 pub struct TailscaleNodeHandle {
     outbound_tx: mpsc::Sender<Vec<u8>>,
     network_change_tx: watch::Sender<u64>,
+    diagnostic_tx: mpsc::Sender<DiagnosticCommand>,
     snapshot: Arc<RwLock<NodeSnapshot>>,
     dns_table: Arc<RwLock<MagicDnsTable>>,
     self_addresses: Arc<RwLock<Vec<IpAddr>>>,
@@ -346,6 +365,76 @@ impl TailscaleNodeHandle {
         self.network_change_tx.send_modify(|gen| {
             *gen = gen.wrapping_add(1);
         });
+    }
+
+    /// Triggers an immediate Netcheck DERP RTT probe, STUN probe, and LAN portmap refresh.
+    pub fn trigger_diagnostic_refresh(&self) -> Result<(), NodeError> {
+        self.diagnostic_tx
+            .try_send(DiagnosticCommand::RefreshAll)
+            .map_err(|err| match err {
+                TrySendError::Full(_) => NodeError::QueueFull,
+                TrySendError::Closed(_) => NodeError::ChannelClosed,
+            })
+    }
+
+    /// Triggers an immediate Disco Ping + CallMeMaybe probe toward `peer_key`.
+    pub fn trigger_peer_probe(&self, peer_key: NodePublic) -> Result<(), NodeError> {
+        self.diagnostic_tx
+            .try_send(DiagnosticCommand::ProbePeer(peer_key))
+            .map_err(|err| match err {
+                TrySendError::Full(_) => NodeError::QueueFull,
+                TrySendError::Closed(_) => NodeError::ChannelClosed,
+            })
+    }
+
+    /// Triggers an immediate Disco Ping + CallMeMaybe probe toward `peer_key` and
+    /// awaits a fresh Disco Pong (up to `timeout`), returning `(latest_status, fresh_pong, elapsed)`.
+    pub async fn probe_peer_and_wait(
+        &self,
+        peer_key: NodePublic,
+        timeout: std::time::Duration,
+    ) -> Result<(Option<PeerStatus>, bool, std::time::Duration), NodeError> {
+        let before_seq = self
+            .snapshot()
+            .peers
+            .iter()
+            .find(|p| p.node_key == peer_key)
+            .map(|p| p.disco_pong_seq)
+            .unwrap_or(0);
+        let started = std::time::Instant::now();
+        self.trigger_peer_probe(peer_key)?;
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let current = self
+                .snapshot()
+                .peers
+                .into_iter()
+                .find(|p| p.node_key == peer_key);
+            if current
+                .as_ref()
+                .is_some_and(|p| p.disco_pong_seq != before_seq)
+            {
+                return Ok((current, true, started.elapsed()));
+            }
+            if tokio::time::Instant::now() >= deadline || self.cancel.is_cancelled() {
+                return Ok((current, false, started.elapsed()));
+            }
+            let step = std::time::Duration::from_millis(25)
+                .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+            if self
+                .cancel
+                .run_until_cancelled(tokio::time::sleep(step))
+                .await
+                .is_none()
+            {
+                let latest = self
+                    .snapshot()
+                    .peers
+                    .into_iter()
+                    .find(|p| p.node_key == peer_key);
+                return Ok((latest, false, started.elapsed()));
+            }
+        }
     }
 
     /// Signals graceful shutdown by cancelling the node's [`CancellationToken`].

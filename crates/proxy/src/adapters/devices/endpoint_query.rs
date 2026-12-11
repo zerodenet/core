@@ -64,6 +64,51 @@ impl Devices {
         let _ = (binding, config, workspace);
         Ok(None)
     }
+
+    pub(crate) async fn diagnose_endpoint_async(
+        &self,
+        binding: &EndpointBindingConfig,
+        config: &RuntimeConfig,
+        action: &str,
+        peer: Option<&str>,
+    ) -> zero_api::ApiResult<serde_json::Value> {
+        #[cfg(feature = "tailscale")]
+        if binding.protocol == "tailscale" {
+            if let Some(owner) = &self.tailscale {
+                return owner.diagnose_endpoint_async(binding, action, peer).await;
+            }
+        }
+        self.diagnose_endpoint(binding, config, action, peer)
+    }
+
+    pub(crate) fn diagnose_endpoint(
+        &self,
+        binding: &EndpointBindingConfig,
+        config: &RuntimeConfig,
+        action: &str,
+        peer: Option<&str>,
+    ) -> zero_api::ApiResult<serde_json::Value> {
+        #[cfg(feature = "tailscale")]
+        if binding.protocol == "tailscale" {
+            if let Some(owner) = &self.tailscale {
+                return owner.diagnose_endpoint(binding, action, peer);
+            }
+        }
+        #[cfg(feature = "wireguard")]
+        if binding.protocol == "wireguard" {
+            if let Some(owner) = &self.wireguard {
+                return owner.diagnose_endpoint(binding, config, action, peer);
+            }
+        }
+        let _ = (binding, config, action, peer);
+        Err(zero_api::ApiError::new(
+            zero_api::ApiErrorCode::Unsupported,
+            format!(
+                "endpoint `{}` (protocol `{}`) does not support active diagnostics",
+                binding.endpoint_id, binding.protocol
+            ),
+        ))
+    }
 }
 
 impl EndpointDeviceRows {

@@ -138,7 +138,12 @@ impl EndpointObservationCapability for WireguardAdapter {
                 derived_stream: !binding.outbound_tags.is_empty(),
                 derived_datagram: !binding.outbound_tags.is_empty(),
                 peer_address_learning: binding.supported_directions.inbound,
-                operations: vec!["list".into(), "get".into(), "details".into()],
+                operations: vec![
+                    "list".into(),
+                    "get".into(),
+                    "details".into(),
+                    "diagnose".into(),
+                ],
                 operation_capabilities: Default::default(),
             },
             state,
@@ -150,6 +155,126 @@ impl EndpointObservationCapability for WireguardAdapter {
                 json!({ "peers": peers }),
             )),
         })
+    }
+}
+
+impl WireguardAdapter {
+    pub(crate) fn diagnose_endpoint(
+        &self,
+        binding: &EndpointBindingConfig,
+        config: &RuntimeConfig,
+        action: &str,
+        peer: Option<&str>,
+    ) -> zero_api::ApiResult<serde_json::Value> {
+        let normalized = if action.trim().is_empty() {
+            "refresh"
+        } else {
+            action.trim()
+        };
+        if !matches!(normalized, "refresh" | "rehandshake") {
+            return Err(zero_api::ApiError::new(
+                zero_api::ApiErrorCode::InvalidArgument,
+                format!(
+                    "unsupported wireguard diagnostic action `{normalized}`; expected `refresh` or `rehandshake`"
+                ),
+            ));
+        }
+
+        let outbounds: Vec<_> = config
+            .outbounds
+            .iter()
+            .filter(|outbound| binding.outbound_tags.contains(&outbound.tag))
+            .collect();
+        let health = self.outbound_device_health(&outbounds);
+        let inbound_device = binding
+            .inbound_tags
+            .iter()
+            .find_map(|tag| self.active_inbound_live(tag));
+
+        if health.is_empty() && inbound_device.is_none() {
+            return Err(zero_api::ApiError::new(
+                zero_api::ApiErrorCode::Conflict,
+                format!(
+                    "wireguard endpoint `{}` is not running",
+                    binding.endpoint_id
+                ),
+            ));
+        }
+
+        let mut rehandshake_dispatched = 0usize;
+        let mut peers = Vec::new();
+        if let Some(outbound) = outbounds.first() {
+            if let OutboundProtocolConfig::Wireguard {
+                peers: configured, ..
+            } = &outbound.protocol
+            {
+                let mut matched_indices = Vec::new();
+                for (index, cfg_peer) in configured.iter().enumerate() {
+                    if let Some(filter) = peer.map(str::trim).filter(|s| !s.is_empty()) {
+                        let peer_id = wireguard::validation::public_peer_id(&cfg_peer.public_key)
+                            .ok()
+                            .unwrap_or_default();
+                        if !cfg_peer.public_key.starts_with(filter)
+                            && !peer_id.starts_with(filter)
+                            && filter != index.to_string()
+                        {
+                            continue;
+                        }
+                    }
+                    matched_indices.push(index);
+                    let source = inbound_device
+                        .as_ref()
+                        .and_then(|device| device.peer_source(index));
+                    peers.push(json!({
+                        "peer_index": index,
+                        "peer_id": wireguard::validation::public_peer_id(&cfg_peer.public_key).ok(),
+                        "public_key": cfg_peer.public_key,
+                        "configured_endpoint": (!cfg_peer.endpoint.is_empty()).then_some(&cfg_peer.endpoint),
+                        "authenticated_endpoint": source.and_then(|f| f.authenticated_endpoint).map(|a| a.to_string()),
+                        "last_authenticated_packet_age_ms": source.and_then(|f| f.last_authenticated_packet_age).map(|a| a.as_millis() as u64),
+                        "health": health.iter().find(|f| f.peer_index == index),
+                    }));
+                }
+
+                if normalized == "rehandshake" {
+                    if peer.map(str::trim).is_some_and(|s| !s.is_empty()) {
+                        for idx in &matched_indices {
+                            rehandshake_dispatched +=
+                                self.pool.trigger_rehandshake(&outbound.tag, Some(*idx));
+                        }
+                    } else {
+                        rehandshake_dispatched +=
+                            self.pool.trigger_rehandshake(&outbound.tag, None);
+                    }
+                }
+            }
+        }
+
+        if normalized == "rehandshake" {
+            let linked_targets: Vec<_> = {
+                let active = self
+                    .active
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                binding
+                    .inbound_tags
+                    .iter()
+                    .filter_map(|tag| active.linked_endpoints.get(tag).cloned())
+                    .collect()
+            };
+            for linked in linked_targets {
+                rehandshake_dispatched += linked.trigger_rehandshake();
+            }
+        }
+
+        Ok(json!({
+            "endpoint_id": binding.endpoint_id,
+            "protocol": "wireguard",
+            "action": normalized,
+            "triggered": true,
+            "rehandshake_dispatched": rehandshake_dispatched,
+            "peers": peers,
+        }))
     }
 }
 

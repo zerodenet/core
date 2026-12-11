@@ -259,6 +259,9 @@ pub(super) async fn run(
     // Release all in-flight stream permits and wake every waiting UDP receiver.
     drop(in_flight_unis);
     shared.close_all();
+    if conn.close_reason().is_none() {
+        conn.close(quinn::VarInt::from_u32(0), b"");
+    }
     drop(conn);
     Ok(())
 }

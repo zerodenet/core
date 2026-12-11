@@ -84,6 +84,25 @@ impl LinkedEndpoint {
             owned_resources: OnceLock::new(),
         }
     }
+
+    /// Triggers an immediate WireGuard handshake initiation across active peers
+    /// bound to this shared bidirectional endpoint by advancing its peer watch generation.
+    pub(in crate::adapters::wireguard) fn trigger_rehandshake(&self) -> usize {
+        if !self.io.active.load(Ordering::Acquire) {
+            return 0;
+        }
+        let current = self.io.peers.borrow().clone();
+        let peer_count = current.devices.len();
+        self.io.peers.send_replace(Arc::new(EndpointPeerState {
+            revision: current.revision,
+            network_generation: current.network_generation.wrapping_add(1),
+            devices: current.devices.clone(),
+            initial_endpoints: current.initial_endpoints.clone(),
+            prepared_outer: current.prepared_outer.clone(),
+            outer_memory: current.outer_memory.clone(),
+        }));
+        peer_count
+    }
     /// A new virtual graph can retain this Source's exact native wire pipe.
     /// This is reuse of live custody, never a task/native close receipt.
     pub(in crate::adapters::wireguard) fn retains_active_source(

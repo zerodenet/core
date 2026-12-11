@@ -29,7 +29,7 @@ use super::driver_netmap::{collect_stun_targets, effective_advertised_routes};
 use super::icmp::build_icmp_echo_reply;
 use super::portmap_worker::{probe_portmap, PortmapOutcome};
 use super::transport::{NodeTaskSpawner, NodeTransport, NodeUdpSocket};
-use super::{NodeConfig, NodeEvent, NodePhase, NodeSnapshot};
+use super::{DiagnosticCommand, NodeConfig, NodeEvent, NodePhase, NodeSnapshot};
 
 const UDP_RX_QUEUE_CAP: usize = 256;
 const DERP_RX_QUEUE_CAP: usize = 256;
@@ -56,6 +56,7 @@ pub(crate) struct DriverInit {
     pub cancel: CancellationToken,
     pub outbound_rx: mpsc::Receiver<Vec<u8>>,
     pub network_change_rx: watch::Receiver<u64>,
+    pub diagnostic_rx: mpsc::Receiver<DiagnosticCommand>,
     pub event_tx: mpsc::Sender<NodeEvent>,
     pub snapshot: Arc<RwLock<NodeSnapshot>>,
     pub dns_table: Arc<RwLock<MagicDnsTable>>,
@@ -84,6 +85,7 @@ pub(crate) struct NodeDriver {
     cancel: CancellationToken,
     outbound_rx: mpsc::Receiver<Vec<u8>>,
     network_change_rx: watch::Receiver<u64>,
+    diagnostic_rx: mpsc::Receiver<DiagnosticCommand>,
     event_tx: mpsc::Sender<NodeEvent>,
     pub(crate) snapshot: Arc<RwLock<NodeSnapshot>>,
     pub(crate) dns_table: Arc<RwLock<MagicDnsTable>>,
@@ -100,6 +102,7 @@ pub(crate) struct NodeDriver {
     portmap_outcome: PortmapOutcome,
     next_portmap_probe_at: Option<Instant>,
     last_sent_nat_info: SentNatInfo,
+    last_control_phase: Option<NodePhase>,
     dns_forward_inflight: Arc<AtomicUsize>,
 }
 
@@ -120,6 +123,7 @@ impl NodeDriver {
             cancel: init.cancel,
             outbound_rx: init.outbound_rx,
             network_change_rx: init.network_change_rx,
+            diagnostic_rx: init.diagnostic_rx,
             event_tx: init.event_tx,
             snapshot: init.snapshot,
             dns_table: init.dns_table,
@@ -136,6 +140,7 @@ impl NodeDriver {
             portmap_outcome: PortmapOutcome::default(),
             next_portmap_probe_at: None,
             last_sent_nat_info: SentNatInfo::default(),
+            last_control_phase: None,
             dns_forward_inflight: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -198,6 +203,7 @@ impl NodeDriver {
 
         let mut outbound_closed = false;
         let mut network_change_closed = false;
+        let mut diagnostic_closed = false;
 
         loop {
             let timer_delay = self.next_sleep_delay(Instant::now());
@@ -217,6 +223,14 @@ impl NodeDriver {
                             self.handle_network_change(&child_cancel, &mut derp_pool, &control_update_tx, &probe_tx, &portmap_tx).await;
                         }
                         Err(_) => network_change_closed = true,
+                    }
+                }
+                maybe_diag = self.diagnostic_rx.recv(), if !diagnostic_closed => {
+                    match maybe_diag {
+                        Some(cmd) => {
+                            self.handle_diagnostic_command(cmd, &child_cancel, &mut derp_pool, &control_update_tx, &probe_tx, &portmap_tx).await;
+                        }
+                        None => diagnostic_closed = true,
                     }
                 }
                 Some((data, src)) = udp_rx.recv() => {
@@ -520,6 +534,10 @@ impl NodeDriver {
                 "tailscale home DERP selected"
             );
             let _ = control_update_tx.try_send(ControlUpdate::HomeDerp(next_region));
+            let _ = self.event_tx.try_send(NodeEvent::DiagnosticTransition {
+                reason: "home_derp_changed",
+                detail: format!("prev={prev_region} next={next_region} cause={reason}"),
+            });
         }
     }
 
@@ -646,6 +664,14 @@ impl NodeDriver {
                 lifetime_secs = mapping.lifetime.as_secs(),
                 "tailscale LAN port mapping established"
             );
+            let _ = self.event_tx.try_send(NodeEvent::DiagnosticTransition {
+                reason: "portmap_established",
+                detail: format!(
+                    "protocol={} external={}",
+                    mapping.protocol.as_str(),
+                    mapping.external_addr
+                ),
+            });
         } else {
             self.next_portmap_probe_at = Some(now + PORTMAP_FAILURE_RETRY_INTERVAL);
         }
@@ -672,7 +698,14 @@ impl NodeDriver {
         if current == self.last_sent_nat_info {
             return;
         }
+        let prev_sym = self.last_sent_nat_info.mapping_varies_by_dest_ip;
         self.last_sent_nat_info = current;
+        if current.mapping_varies_by_dest_ip == Some(true) && prev_sym != Some(true) {
+            let _ = self.event_tx.try_send(NodeEvent::DiagnosticTransition {
+                reason: "symmetric_nat_detected",
+                detail: "mapping_varies_by_dest_ip=true".to_string(),
+            });
+        }
         let _ = control_update_tx.try_send(ControlUpdate::NatInfo {
             working_ipv6: current.working_ipv6,
             mapping_varies_by_dest_ip: current.mapping_varies_by_dest_ip,
@@ -680,6 +713,31 @@ impl NodeDriver {
             pmp: current.pmp,
             pcp: current.pcp,
         });
+    }
+
+    async fn handle_diagnostic_command(
+        &mut self,
+        cmd: DiagnosticCommand,
+        child_cancel: &CancellationToken,
+        derp_pool: &mut DerpPool,
+        control_update_tx: &mpsc::Sender<ControlUpdate>,
+        probe_tx: &mpsc::Sender<Vec<DerpProbeOutcome>>,
+        portmap_tx: &mpsc::Sender<PortmapOutcome>,
+    ) {
+        match cmd {
+            DiagnosticCommand::RefreshAll => {
+                self.maybe_spawn_derp_probe(child_cancel, probe_tx);
+                self.maybe_spawn_portmap_probe(child_cancel, portmap_tx);
+                self.send_stun_probes().await;
+                self.refresh_live_snapshot(derp_pool);
+            }
+            DiagnosticCommand::ProbePeer(peer_key) => {
+                let actions = self.magicsock.trigger_peer_probe(Instant::now(), peer_key);
+                self.dispatch_actions(actions, derp_pool, control_update_tx)
+                    .await;
+                self.refresh_live_snapshot(derp_pool);
+            }
+        }
     }
 
     async fn handle_network_change(
@@ -733,6 +791,10 @@ impl NodeDriver {
         self.maybe_push_nat_info(control_update_tx);
 
         let _ = control_update_tx.try_send(ControlUpdate::NetworkChanged);
+        let _ = self.event_tx.try_send(NodeEvent::DiagnosticTransition {
+            reason: "network_changed",
+            detail: format!("home_derp={}", self.magicsock.home_derp()),
+        });
         self.refresh_live_snapshot(derp_pool);
     }
 
@@ -757,6 +819,26 @@ impl NodeDriver {
             }
             ControlEvent::NodeKeyRotated(new_priv) => {
                 self.handle_node_key_rotated(new_priv, derp_pool);
+            }
+            ControlEvent::PhaseChanged { phase, detail } => {
+                let prev = self.last_control_phase;
+                self.last_control_phase = Some(phase);
+                match (prev, phase) {
+                    (_, NodePhase::Degraded) if prev != Some(NodePhase::Degraded) => {
+                        let _ = self.event_tx.try_send(NodeEvent::DiagnosticTransition {
+                            reason: "control_degraded",
+                            detail: detail
+                                .unwrap_or_else(|| "control session degraded".to_string()),
+                        });
+                    }
+                    (Some(NodePhase::Degraded), NodePhase::Running) => {
+                        let _ = self.event_tx.try_send(NodeEvent::DiagnosticTransition {
+                            reason: "control_recovered",
+                            detail: "control map stream restored".to_string(),
+                        });
+                    }
+                    _ => {}
+                }
             }
         }
     }

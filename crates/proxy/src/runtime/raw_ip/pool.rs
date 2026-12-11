@@ -68,6 +68,25 @@ impl RawIpDevicePool {
         }
     }
 
+    /// Triggers an immediate WireGuard rehandshake on matching usable standalone devices.
+    pub(crate) fn trigger_rehandshake(&self, tag: &str, peer_filter: Option<usize>) -> usize {
+        let devices: Vec<Arc<SharedRawIpDevice>> = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state
+                .entries
+                .iter()
+                .filter(|((entry_tag, peer_index), _)| {
+                    entry_tag == tag && peer_filter.is_none_or(|want| want == *peer_index)
+                })
+                .filter_map(|(_, entry)| entry.cell.get().cloned())
+                .collect()
+        };
+        devices
+            .into_iter()
+            .filter(|device| device.trigger_rehandshake())
+            .count()
+    }
+
     pub(crate) fn health_snapshot(
         &self,
         tag: &str,

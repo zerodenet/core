@@ -35,10 +35,10 @@ pub use command::{
 };
 pub use endpoint::{
     EndpointCapabilities, EndpointConfiguration, EndpointConfigurationOrigin, EndpointCounters,
-    EndpointDetailsSnapshot, EndpointDirections, EndpointGetQuery, EndpointHealthState,
-    EndpointListQuery, EndpointListSnapshot, EndpointOperationCapability, EndpointOperationCommand,
-    EndpointPersistence, EndpointRecovery, EndpointRecoveryPhase, EndpointRuntimeState,
-    EndpointSetDirectionsCommand, EndpointSetStateCommand, EndpointSnapshot,
+    EndpointDetailsSnapshot, EndpointDiagnoseCommand, EndpointDirections, EndpointGetQuery,
+    EndpointHealthState, EndpointListQuery, EndpointListSnapshot, EndpointOperationCapability,
+    EndpointOperationCommand, EndpointPersistence, EndpointRecovery, EndpointRecoveryPhase,
+    EndpointRuntimeState, EndpointSetDirectionsCommand, EndpointSetStateCommand, EndpointSnapshot,
     EndpointSourceFileCapability, EndpointStateSource,
 };
 pub use error::{ApiError, ApiErrorCode, ErrorDetail};

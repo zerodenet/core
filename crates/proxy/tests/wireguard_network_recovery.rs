@@ -11,9 +11,11 @@ use tokio::{
     time::{sleep, timeout, Duration},
 };
 use wireguard::x25519::{PublicKey, StaticSecret};
+use zero_api::{CommandRequest, CommandService, EndpointDiagnoseCommand};
 use zero_config::RuntimeConfig;
 use zero_core::Address;
-use zero_proxy::Proxy;
+use zero_engine::EngineHandle;
+use zero_proxy::{Proxy, ProxyHandle};
 
 use support::{free_port, free_udp_port, spawn_engine, wait_for_listener};
 
@@ -71,6 +73,7 @@ async fn wireguard_tcp_udp_recover_after_network_changes_without_config_reload()
     let proxy = Proxy::new(config).unwrap();
     let egress = proxy.egress_interface_control();
     let engine = proxy.engine().clone();
+    let handle = ProxyHandle::new(EngineHandle::new(engine.clone()), proxy.clone());
     let before = engine.runtime_snapshot();
     let client = spawn_engine(proxy);
     wait_for_listener(socks_port).await;
@@ -163,6 +166,36 @@ async fn wireguard_tcp_udp_recover_after_network_changes_without_config_reload()
         previous_generation = endpoint.generation;
         assert!(engine.runtime_snapshot().same_committed_baseline(&before));
     }
+
+    let diagnose = handle
+        .execute(CommandRequest::EndpointDiagnose(EndpointDiagnoseCommand {
+            endpoint_id: "legacy:outbound:wg".into(),
+            action: "rehandshake".into(),
+            peer: None,
+        }))
+        .expect("wireguard endpoints.diagnose rehandshake succeeds");
+    assert!(diagnose.accepted);
+    let diag_body = diagnose.result.expect("diagnose result payload");
+    assert_eq!(diag_body["endpoint_id"], "legacy:outbound:wg");
+    assert_eq!(diag_body["protocol"], "wireguard");
+    assert_eq!(diag_body["action"], "rehandshake");
+    assert_eq!(diag_body["triggered"], true);
+    assert!(
+        diag_body["rehandshake_dispatched"]
+            .as_u64()
+            .is_some_and(|count| count >= 1),
+        "expected rehandshake_dispatched >= 1, got {diag_body:?}"
+    );
+    let mut stream = connect(socks_port, host, tcp_port).await.unwrap();
+    let payload = b"post-rehandshake-check";
+    stream.write_all(payload).await.unwrap();
+    let mut echoed = vec![0; payload.len()];
+    timeout(Duration::from_secs(5), stream.read_exact(&mut echoed))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(echoed, payload);
+
     tcp_echo.abort();
     udp_echo.abort();
     client.shutdown().await.unwrap();

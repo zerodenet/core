@@ -183,6 +183,15 @@ pub(super) async fn run(
                 network(device, actions, wire_ready).await?;
                 device.refresh_handshake_health();
             }
+            Ok(()) = device.rehandshake_rx.changed() => {
+                deadline = None;
+                let output = device
+                    .tunnel
+                    .reinitiate_handshake_owned(control(&reads.control)?, &reads.memory());
+                let actions = owned(output).inspect_err(|_| device.traffic.error(TrafficPlane::Outer, true))?;
+                network(device, actions, wire_ready).await?;
+                device.refresh_handshake_health();
+            }
             _ = cleanup.tick() => {
                 let now = Instant::now();
                 fragments.cleanup_expired(now);

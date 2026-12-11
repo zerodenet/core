@@ -35,6 +35,10 @@ const MAX_SEEN_PING_URLS: usize = 64;
 pub(crate) enum ControlEvent {
     MapResponse(Box<MapResponse>),
     NodeKeyRotated(NodePrivate),
+    PhaseChanged {
+        phase: NodePhase,
+        detail: Option<String>,
+    },
 }
 
 /// Dynamic local state pushed from the driver to the control-plane task for lite map updates.
@@ -144,7 +148,11 @@ pub(crate) async fn run_control_loop(mut args: ControlLoopArgs) {
                     break;
                 }
                 tracing::warn!(%err, backoff_secs = backoff.as_secs(), "tailscale control session degraded");
-                set_degraded(&args.snapshot, err);
+                set_degraded(&args.snapshot, err.clone());
+                let _ = args.event_tx.try_send(ControlEvent::PhaseChanged {
+                    phase: NodePhase::Degraded,
+                    detail: Some(err),
+                });
 
                 if args
                     .cancel
@@ -246,6 +254,10 @@ async fn run_single_session(
                     Ok(Ok(Some(resp))) => {
                         if !resp.keep_alive {
                             *backoff = INITIAL_BACKOFF;
+                            let _ = args.event_tx.try_send(ControlEvent::PhaseChanged {
+                                phase: NodePhase::Running,
+                                detail: None,
+                            });
                         }
                         if let Some(ping) = resp.ping_request.as_ref() {
                             handle_ping_request(&client, ping, &mut seen_pings, &args.cancel).await;

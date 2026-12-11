@@ -248,4 +248,24 @@ impl Engine {
             self.event_log.push_endpoint_state_changed(&changed);
         }
     }
+
+    /// Emits a structured `endpoint.state_changed` transition event into `zero.event.v2`
+    /// for live protocol-level health, relay, or path transitions.
+    pub fn record_endpoint_transition(
+        &self,
+        endpoint_id: &str,
+        state: zero_api::EndpointRuntimeState,
+        health: zero_api::EndpointHealthState,
+        reason: &str,
+        detail: serde_json::Value,
+    ) {
+        self.event_log
+            .push_endpoint_transition(endpoint_id, state, health, reason, detail);
+    }
+
+    /// Returns a weak reporter for live endpoint state transitions that retains
+    /// neither `Engine` nor configuration snapshots.
+    pub fn endpoint_transition_reporter(&self) -> crate::EndpointTransitionReporter {
+        self.event_log.transition_reporter()
+    }
 }
