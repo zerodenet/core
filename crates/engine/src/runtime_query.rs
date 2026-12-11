@@ -20,6 +20,7 @@ pub(crate) mod workspace;
 enum Kind<'a> {
     Runtime,
     Principal,
+    Principals,
     Sinks,
     Stats,
     DeviceLoad,
@@ -38,6 +39,7 @@ pub struct EngineRuntimeQueryGuard<'a> {
     engine: &'a Engine,
     snapshot: Arc<EngineRuntimeSnapshot>,
     kind: Kind<'a>,
+    principal_policies: Option<crate::principal::PrincipalPolicyQueryGuard<'a>>,
     active: Option<SessionQueryGuard<'a>>,
     completed: Option<CompletedQueryGuard<'a>>,
     stats: Option<StatsQueryGuard<'a>>,
@@ -53,6 +55,7 @@ pub struct EngineRuntimeQuery<'a> {
     active: Option<ActiveQueryRows<'a>>,
     stats: Option<StatsQueryView<'a>>,
     principals: Option<crate::session::PrincipalQueryRows<'a>>,
+    principal_details: Option<crate::session::PrincipalDetailQueryRows<'a>>,
     packets: Option<crate::runtime::packet_route::PacketQueryRows<'a>>,
 }
 #[derive(Debug)]
@@ -107,6 +110,7 @@ impl Engine {
         let kind = match request {
             QueryRequest::Runtime(_) => Kind::Runtime,
             QueryRequest::PrincipalFlows(_) => Kind::Principal,
+            QueryRequest::Principals(_) => Kind::Principals,
             QueryRequest::Sinks(_) => Kind::Sinks,
             QueryRequest::Stats(_) => Kind::Stats,
             QueryRequest::DeviceLoad(_) => Kind::DeviceLoad,
@@ -126,9 +130,15 @@ impl Engine {
         let (registry, history, stats) = self.query_data_roots();
         // No reverse edges: removal drops registry before finish/row work; completion
         // drops stats before history. No row mutator acquires these membership guards.
+        let principal_policies = matches!(kind, Kind::Principals)
+            .then(|| self.principal_policy_registry().query_guard());
         let active = matches!(
             kind,
-            Kind::Runtime | Kind::Principal | Kind::Active(_) | Kind::Flow { .. }
+            Kind::Runtime
+                | Kind::Principal
+                | Kind::Principals
+                | Kind::Active(_)
+                | Kind::Flow { .. }
         )
         .then(|| registry.query_guard());
         let completed = matches!(kind, Kind::Runtime | Kind::Recent(_) | Kind::Flow { .. })
@@ -142,6 +152,7 @@ impl Engine {
             engine: self,
             snapshot,
             kind,
+            principal_policies,
             active,
             completed,
             stats,
@@ -184,7 +195,7 @@ impl EngineRuntimeQueryGuard<'_> {
             }
             _ => (None, usize::MAX, None),
         };
-        let active = if matches!(self.kind, Kind::Principal) {
+        let active = if matches!(self.kind, Kind::Principal | Kind::Principals) {
             None
         } else {
             self.active
@@ -198,6 +209,21 @@ impl EngineRuntimeQueryGuard<'_> {
                     .as_ref()
                     .expect("principal query retained actual registry")
                     .principals(workspace)?,
+            )
+        } else {
+            None
+        };
+        let principal_details = if matches!(self.kind, Kind::Principals) {
+            Some(
+                self.active
+                    .as_ref()
+                    .expect("principals query retained actual registry")
+                    .principal_details(
+                        self.principal_policies
+                            .as_ref()
+                            .expect("principals query retained actual policy registry"),
+                        workspace,
+                    )?,
             )
         } else {
             None
@@ -220,6 +246,7 @@ impl EngineRuntimeQueryGuard<'_> {
             active,
             stats,
             principals,
+            principal_details,
             packets,
         }))
     }
@@ -235,6 +262,7 @@ impl Serialize for EngineRuntimeQuery<'_> {
         let key = match self.guard.kind {
             Kind::Runtime => "runtime",
             Kind::Principal => "principal_flows",
+            Kind::Principals => "principals",
             Kind::Sinks => "sinks",
             Kind::Stats => "stats",
             Kind::DeviceLoad => "device_load",

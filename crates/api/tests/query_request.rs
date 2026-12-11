@@ -6,8 +6,8 @@
 
 use zero_api::{
     CapabilitiesQuery, ConfigQuery, DiagnosticsQuery, FlowFilter, FlowListQuery, HealthQuery,
-    PoliciesQuery, PrincipalFlowsQuery, QueryRequest, RuntimeQuery, SinksQuery, StatsQuery,
-    TunStatusQuery,
+    PoliciesQuery, PrincipalFlowsQuery, PrincipalSnapshot, PrincipalsQuery, PrincipalsSnapshot,
+    QueryRequest, QueryResponse, RuntimeQuery, SinksQuery, StatsQuery, TunStatusQuery,
 };
 
 // ── Unit-struct query types: deserialize from {"key":{}} ──────────
@@ -52,6 +52,12 @@ fn deser_stats() {
 fn deser_principal_flows() {
     let qr: QueryRequest = serde_json::from_str(r#"{"principal_flows":{}}"#).unwrap();
     assert_eq!(qr, QueryRequest::PrincipalFlows(PrincipalFlowsQuery));
+}
+
+#[test]
+fn deser_principals() {
+    let qr: QueryRequest = serde_json::from_str(r#"{"principals":{}}"#).unwrap();
+    assert_eq!(qr, QueryRequest::Principals(PrincipalsQuery));
 }
 
 #[test]
@@ -158,6 +164,7 @@ fn round_trip_unit_structs() {
         QueryRequest::Runtime(RuntimeQuery),
         QueryRequest::Stats(StatsQuery),
         QueryRequest::PrincipalFlows(PrincipalFlowsQuery),
+        QueryRequest::Principals(PrincipalsQuery),
         QueryRequest::Policies(PoliciesQuery),
         QueryRequest::Diagnostics(DiagnosticsQuery),
         QueryRequest::Sinks(SinksQuery),
@@ -223,4 +230,37 @@ fn borrowed_query_response_encoding_preserves_wire_shape_and_complete_unknown_va
     let response: zero_api::QueryResponse = serde_json::from_value(raw.clone()).unwrap();
     assert_eq!(serde_json::to_value(request).unwrap(), raw);
     assert_eq!(serde_json::to_value(response).unwrap(), raw);
+}
+
+#[test]
+fn principals_query_response_roundtrips_with_principals_key() {
+    let response = QueryResponse::Principals(PrincipalsSnapshot {
+        core_instance_id: "core-1".to_owned(),
+        session_registry_revision: 7,
+        principals: vec![PrincipalSnapshot {
+            principal_key: "spiffe://example.org/ns/default/sa/web".to_owned(),
+            active_sessions: 3,
+            unique_devices: 2,
+            bytes_up: 1024,
+            bytes_down: 4096,
+            policy_revision: Some(5),
+            disabled: false,
+            last_transition_revision: 7,
+            observed_at_unix_ms: 1_760_000_000_000,
+        }],
+    });
+    let value = serde_json::to_value(&response).expect("serialize principals response");
+    assert_eq!(value["principals"]["core_instance_id"], "core-1");
+    assert_eq!(value["principals"]["session_registry_revision"], 7);
+    assert_eq!(
+        value["principals"]["principals"][0]["principal_key"],
+        "spiffe://example.org/ns/default/sa/web"
+    );
+    assert_eq!(value["principals"]["principals"][0]["unique_devices"], 2);
+    assert_eq!(value["principals"]["principals"][0]["policy_revision"], 5);
+    assert_eq!(value["principals"]["principals"][0]["disabled"], false);
+
+    let decoded: QueryResponse =
+        serde_json::from_value(value).expect("deserialize principals response");
+    assert_eq!(decoded, response);
 }

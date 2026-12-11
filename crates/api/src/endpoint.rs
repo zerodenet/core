@@ -242,7 +242,11 @@ pub struct EndpointOperationCommand {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EndpointRecovery {
     pub network_generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconciled_network_generation: Option<u64>,
     pub phase: EndpointRecoveryPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     pub observed_at_unix_ms: u64,
     pub retry_after_ms: Option<u64>,
     pub error: Option<String>,

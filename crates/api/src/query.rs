@@ -23,6 +23,7 @@ pub enum QueryRequest {
     TrafficStat(crate::TrafficGetQuery),
     TrafficStats(crate::TrafficListQuery),
     PrincipalFlows(PrincipalFlowsQuery),
+    Principals(PrincipalsQuery),
     ActiveFlows(FlowListQuery),
     RecentFlows(FlowListQuery),
     Flow(FlowGetQuery),
@@ -65,6 +66,7 @@ pub enum QueryResponse {
     TrafficStat(crate::TrafficSnapshot),
     TrafficStats(crate::TrafficListSnapshot),
     PrincipalFlows(crate::PrincipalFlowsSnapshot),
+    Principals(crate::PrincipalsSnapshot),
     ActiveFlows(Vec<crate::FlowSnapshot>),
     RecentFlows(Vec<crate::CompletedFlowSnapshot>),
     Flow(crate::FlowSnapshot),
@@ -103,6 +105,9 @@ pub struct DeviceLoadQuery;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrincipalFlowsQuery;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrincipalsQuery;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PoliciesQuery;

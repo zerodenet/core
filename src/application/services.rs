@@ -12,6 +12,7 @@ mod cleanup_fault;
 mod logging;
 use cleanup_fault::{CleanupOwner, CleanupReceivers};
 mod control;
+pub(in crate::application) mod control_link;
 mod startup;
 #[cfg(all(test, any(unix, feature = "sink-jsonl", feature = "grpc-api")))]
 pub(in crate::application) use startup::PRODUCTION_STARTUP_TEST;
@@ -50,6 +51,8 @@ struct ApplicationAttempt {
     control_budget: Option<zero_runtime::configuration::ControlBudgetCandidate>,
     #[cfg(feature = "event-dispatcher")]
     reported_dispatcher_preparation: Option<Arc<zero_connector::ConnectorError>>,
+    #[cfg(feature = "connector")]
+    control_link_prepared: Option<zero_connector::PreparedControlLinkConfig>,
 }
 struct ApplicationServiceState {
     attempt: Option<ApplicationAttempt>,

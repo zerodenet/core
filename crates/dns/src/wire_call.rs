@@ -229,9 +229,14 @@ impl DnsQueryCall {
                                 }
                                 if !tasks.native_retirement_complete(retirement, query) {
                                     return Err(match self.0.cleanup_failure.get() {
-                                    Some(source)=>io::Error::new(source.kind(),source.clone()),
-                                    None=>io::Error::other("DNS original query/descendant native retirement is unconfirmed"),
-                                });
+                                        Some(source) => io::Error::new(source.kind(), source.clone()),
+                                        None => io::Error::other(
+                                            "DNS original query/descendant native retirement is unconfirmed",
+                                        ),
+                                    });
+                                }
+                                if let Some(descendant_error) = tasks.descendant_failure(query) {
+                                    return Err(io::Error::other(descendant_error));
                                 }
                                 let failure = joined.result().err();
                                 let cleanup_failure_registration = canonical_cleanup
@@ -270,10 +275,10 @@ impl DnsQueryCall {
                 })
                 .clone())
         };
-        tokio::time::timeout_at(end, work).await.map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                "DNS original caller/query cleanup is unconfirmed",
+        tokio::time::timeout_at(end, work).await.map_err(|source| {
+            crate::retirement_observation::deadline(
+                source,
+                "DNS original caller/query cleanup remains pending",
             )
         })?
     }

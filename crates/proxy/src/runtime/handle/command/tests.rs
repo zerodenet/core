@@ -153,6 +153,7 @@ async fn acknowledged_dns_lookup_runs_from_async_control_plane() {
         .execute_acknowledged(CommandRequest::DiagnosticsDnsLookup(
             DiagnosticsDnsLookupCommand {
                 hostname: "internal.example".to_owned(),
+                record_type: None,
             },
         ))
         .await

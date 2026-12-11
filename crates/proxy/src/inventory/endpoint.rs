@@ -1,7 +1,7 @@
 use super::ProtocolInventory;
 use zero_api::{
-    EndpointDirections, EndpointOperationCapability, EndpointPersistence, EndpointRuntimeState,
-    EndpointSnapshot,
+    EndpointDirections, EndpointHealthState, EndpointOperationCapability, EndpointPersistence,
+    EndpointRecoveryPhase, EndpointRuntimeState, EndpointSnapshot,
 };
 use zero_config::RuntimeConfig;
 
@@ -68,6 +68,17 @@ impl ProtocolInventory {
             endpoint.state = observed.state;
         }
         endpoint.health = observed.health;
+        if endpoint.enabled
+            && endpoint.state != EndpointRuntimeState::Failed
+            && endpoint.recovery.as_ref().is_some_and(|recovery| {
+                matches!(
+                    recovery.phase,
+                    EndpointRecoveryPhase::Preparing | EndpointRecoveryPhase::Retrying
+                )
+            })
+        {
+            endpoint.health = EndpointHealthState::Degraded;
+        }
         endpoint.generation = observed.generation.or(endpoint.generation);
         endpoint.effective = if endpoint.enabled && endpoint.state == EndpointRuntimeState::Running
         {

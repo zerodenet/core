@@ -16,6 +16,7 @@ pub(super) enum VlessInboundTransportResult {
     Stream {
         stream: VlessInboundTransportStream,
         sni: Option<String>,
+        verified_client_identity: Option<String>,
     },
     FallbackReplay(crate::inbound::VlessFallbackReplay<TcpRelayStream>),
 }
@@ -63,11 +64,13 @@ pub(super) async fn accept_vless_inbound_transport(
             Ok(VlessInboundTransportResult::Stream {
                 stream: VlessInboundTransportStream::Reality(stream),
                 sni,
+                verified_client_identity: None,
             })
         }
         (None, None) => Ok(VlessInboundTransportResult::Stream {
             stream: VlessInboundTransportStream::Raw(stream),
             sni: None,
+            verified_client_identity: None,
         }),
         (Some(_), Some(_)) => Err(RuntimeError::Io(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -251,9 +254,11 @@ async fn accept_vless_tls_inbound_transport(
                     )
                     .await
                     .map_err(|error| RuntimeError::Io(io::Error::other(error)))?;
+                    let verified_client_identity = tls_stream.verified_client_identity();
                     return Ok(VlessInboundTransportResult::Stream {
                         stream: VlessInboundTransportStream::Tls(Box::new(tls_stream)),
                         sni,
+                        verified_client_identity,
                     });
                 }
             }
@@ -263,17 +268,21 @@ async fn accept_vless_tls_inbound_transport(
             tls::accept_tls_handshake(tls_acceptor, ReplayStream::new(stream, consumed))
                 .await
                 .map_err(|error| RuntimeError::Io(io::Error::other(error)))?;
+        let verified_client_identity = tls_stream.verified_client_identity();
         return Ok(VlessInboundTransportResult::Stream {
             stream: VlessInboundTransportStream::Tls(Box::new(tls_stream)),
             sni,
+            verified_client_identity,
         });
     }
 
     let tls_stream = tls::accept_tls_handshake(tls_acceptor, ReplayStream::new(stream, Vec::new()))
         .await
         .map_err(|error| RuntimeError::Io(io::Error::other(error)))?;
+    let verified_client_identity = tls_stream.verified_client_identity();
     Ok(VlessInboundTransportResult::Stream {
         stream: VlessInboundTransportStream::Tls(Box::new(tls_stream)),
         sni: None,
+        verified_client_identity,
     })
 }

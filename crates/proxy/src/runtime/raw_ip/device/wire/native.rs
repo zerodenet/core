@@ -1,7 +1,27 @@
 //! One unique native input to the already existing wire driver, not a task ACK.
 use super::*;
-use zero_platform_tokio::contract::{component::GrantedBoundDatagram, scope::TaskJoinWitness};
+use zero_core::component::NetworkGeneration;
+use zero_platform_tokio::contract::{
+    component::{GrantedBoundDatagram, ResourceAccess},
+    scope::TaskJoinWitness,
+};
 use zero_tun::packet_memory::NativeReadGrant;
+
+pub(crate) struct WireRebindRequest {
+    pub(crate) endpoint: SocketAddr,
+    pub(crate) network_generation: NetworkGeneration,
+    pub(crate) reply: tokio::sync::oneshot::Sender<Result<(), EngineError>>,
+}
+
+pub(in crate::runtime::raw_ip::device) struct HostedWireRebind {
+    pub(in crate::runtime::raw_ip::device) hosted:
+        Arc<super::super::super::carrier::HostedRawIpWireCarrier>,
+    pub(in crate::runtime::raw_ip::device) resources: Arc<dyn ResourceAccess>,
+    pub(in crate::runtime::raw_ip::device) ordinal: usize,
+    pub(in crate::runtime::raw_ip::device) driver: TaskJoinWitness,
+    pub(in crate::runtime::raw_ip::device) receiver: mpsc::Receiver<WireRebindRequest>,
+}
+
 pub(crate) struct PendingNativeWire {
     input: tokio::sync::oneshot::Sender<NativeWireGrant>,
     pending: tokio::sync::oneshot::Receiver<()>,
@@ -24,7 +44,12 @@ struct NativeWireGrant {
     reason = "retain the actual bound original inside its prepaid owner"
 )]
 enum WireInputOriginal {
-    Bound(zero_platform_tokio::contract::component::BoundDatagramSocket),
+    Bound {
+        socket: zero_platform_tokio::contract::component::BoundDatagramSocket,
+        resources: Arc<dyn ResourceAccess>,
+        ordinal: usize,
+        rebind: mpsc::Receiver<WireRebindRequest>,
+    },
     Logical(Arc<dyn RawIpWireCarrier>),
 }
 pub(in crate::runtime::raw_ip::device) struct WireReads {
@@ -83,6 +108,7 @@ impl NativeWireInput {
         Option<(
             WireReads,
             crate::runtime::packet_route::host::pause::Checkpoint,
+            Option<HostedWireRebind>,
         )>,
         EngineError,
     > {
@@ -116,13 +142,26 @@ impl NativeWireInput {
             );
         }
         let reads = grant.reads;
-        match grant.original {
-            WireInputOriginal::Bound(socket) => {
-                self.hosted
+        let rebind = match grant.original {
+            WireInputOriginal::Bound {
+                socket,
+                resources,
+                ordinal,
+                rebind,
+            } => {
+                let hosted = self
+                    .hosted
                     .as_ref()
                     .ok_or_else(|| std::io::Error::other("bound input belongs to a logical wire"))?
-                    .install(socket, &actual)
-                    .await?
+                    .clone();
+                hosted.install(socket, &actual).await?;
+                Some(HostedWireRebind {
+                    hosted,
+                    resources,
+                    ordinal,
+                    driver: actual,
+                    receiver: rebind,
+                })
             }
             WireInputOriginal::Logical(path) => {
                 if self.hosted.is_some() || !path.matches_driver(&actual) {
@@ -135,9 +174,10 @@ impl NativeWireInput {
                 // exact wire task. The configuration task can only hand off
                 // the controller and wait for actual wire readiness.
                 path.initialize().await?;
+                None
             }
-        }
-        Ok(Some((reads, grant.checkpoint)))
+        };
+        Ok(Some((reads, grant.checkpoint, rebind)))
     }
 }
 impl PendingNativeWire {
@@ -175,6 +215,10 @@ impl PendingNativeWire {
         })?;
         Ok(())
     }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the unique hosted wire handoff binds socket, prepaid reads, driver, pause, and rebind control"
+    )]
     pub(crate) fn install(
         self,
         grant: GrantedBoundDatagram,
@@ -182,6 +226,9 @@ impl PendingNativeWire {
         control: NativeReadGrant,
         driver: TaskJoinWitness,
         checkpoint: crate::runtime::packet_route::host::pause::Checkpoint,
+        resources: Arc<dyn ResourceAccess>,
+        ordinal: usize,
+        rebind: mpsc::Receiver<WireRebindRequest>,
     ) -> Result<(), EngineError> {
         let reads = WireReads { reads, control };
         let origin = grant
@@ -194,7 +241,12 @@ impl PendingNativeWire {
             );
         }
         let original = NativeWireGrant {
-            original: WireInputOriginal::Bound(grant.socket),
+            original: WireInputOriginal::Bound {
+                socket: grant.socket,
+                resources,
+                ordinal,
+                rebind,
+            },
             reads,
             driver,
             checkpoint,

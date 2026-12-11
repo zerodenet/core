@@ -28,6 +28,8 @@ pub(crate) struct Devices {
     pub(crate) direct: Option<Arc<super::direct::DirectAdapter>>,
     #[cfg(feature = "wireguard")]
     pub(crate) wireguard: Option<Arc<super::wireguard::WireguardAdapter>>,
+    #[cfg(feature = "tailscale")]
+    pub(crate) tailscale: Option<Arc<super::tailscale::TailscaleAdapter>>,
 }
 pub(crate) struct HealthRow {
     pub(crate) outbound: usize,
@@ -49,16 +51,33 @@ impl std::fmt::Debug for Devices {
 #[cfg(feature = "raw-ip-runtime")]
 impl Devices {
     pub(crate) fn health_row_count(&self, config: &RuntimeConfig) -> std::io::Result<usize> {
+        #[cfg_attr(
+            not(any(feature = "wireguard", feature = "tailscale")),
+            allow(unused_mut)
+        )]
+        let mut total = 0usize;
         #[cfg(feature = "wireguard")]
         if let Some(owner) = &self.wireguard {
-            return owner.health_row_count(config);
+            total = total
+                .checked_add(owner.health_row_count(config)?)
+                .ok_or_else(|| std::io::Error::other("device health row count overflow"))?;
+        }
+        #[cfg(feature = "tailscale")]
+        if let Some(owner) = &self.tailscale {
+            total = total
+                .checked_add(owner.health_row_count(config)?)
+                .ok_or_else(|| std::io::Error::other("device health row count overflow"))?;
         }
         let _ = config;
-        Ok(0)
+        Ok(total)
     }
     pub(crate) fn fill_health_rows(&self, config: &RuntimeConfig, rows: &mut Vec<HealthRow>) {
         #[cfg(feature = "wireguard")]
         if let Some(owner) = &self.wireguard {
+            owner.fill_health_rows(config, rows);
+        }
+        #[cfg(feature = "tailscale")]
+        if let Some(owner) = &self.tailscale {
             owner.fill_health_rows(config, rows);
         }
         let _ = (config, rows);
@@ -165,12 +184,21 @@ impl Devices {
         &self,
         config: &RuntimeConfig,
     ) -> Vec<zero_api::OutboundDeviceHealthSnapshot> {
+        #[cfg_attr(
+            not(any(feature = "wireguard", feature = "tailscale")),
+            allow(unused_mut)
+        )]
+        let mut rows = Vec::new();
         #[cfg(feature = "wireguard")]
         if let Some(owner) = &self.wireguard {
-            return owner.outbound_device_health(&config.outbounds.iter().collect::<Vec<_>>());
+            rows.extend(owner.outbound_device_health(&config.outbounds.iter().collect::<Vec<_>>()));
+        }
+        #[cfg(feature = "tailscale")]
+        if let Some(owner) = &self.tailscale {
+            rows.extend(owner.outbound_device_health(&config.outbounds.iter().collect::<Vec<_>>()));
         }
         let _ = config;
-        Vec::new()
+        rows
     }
     pub(crate) fn request_shutdown(&self) {
         if let Some(owner) = &self.direct {
@@ -180,28 +208,47 @@ impl Devices {
         if let Some(owner) = &self.wireguard {
             owner.request_device_shutdown();
         }
+        #[cfg(feature = "tailscale")]
+        if let Some(owner) = &self.tailscale {
+            owner.request_device_shutdown();
+        }
     }
     pub(crate) async fn close(&self) -> Result<(), EngineError> {
         self.request_shutdown();
         #[cfg(feature = "wireguard")]
-        let result = if let Some(owner) = &self.wireguard {
+        let wireguard = if let Some(owner) = &self.wireguard {
             owner.close_devices().await
         } else {
             Ok(())
         };
         #[cfg(not(feature = "wireguard"))]
-        let result = Ok(());
+        let wireguard: Result<(), EngineError> = Ok(());
+        #[cfg(feature = "tailscale")]
+        let tailscale = if let Some(owner) = &self.tailscale {
+            owner.close_devices()
+        } else {
+            Ok(())
+        };
+        #[cfg(not(feature = "tailscale"))]
+        let tailscale: Result<(), EngineError> = Ok(());
         let direct = if let Some(owner) = &self.direct {
             owner.close_devices().await
         } else {
             Ok(())
         };
-        if result.is_err() {
+        if wireguard.is_err() {
+            if let Err(error) = &tailscale {
+                tracing::warn!(%error, "additional Tailscale device cleanup failure");
+            }
+            if let Err(error) = &direct {
+                tracing::warn!(%error, "additional original Direct device cleanup failure");
+            }
+        } else if tailscale.is_err() {
             if let Err(error) = &direct {
                 tracing::warn!(%error, "additional original Direct device cleanup failure");
             }
         }
-        result.and(direct)
+        wireguard.and(tailscale).and(direct)
     }
 }
 #[cfg(feature = "raw-ip-runtime")]
@@ -247,6 +294,11 @@ impl Devices {
         #[cfg(feature = "wireguard")]
         if let Some(adapter) = &self.wireguard {
             adapter.set_packet_return_totals(self.packet_return_totals.clone());
+        }
+        #[cfg(feature = "tailscale")]
+        if let Some(adapter) = &self.tailscale {
+            adapter.set_packet_return_totals(self.packet_return_totals.clone());
+            adapter.set_node_network(network);
         }
     }
     pub(crate) fn prepare_inbound(

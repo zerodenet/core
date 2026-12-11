@@ -49,18 +49,21 @@ impl OrchestrationState {
         }
         let config = snapshot.config();
         let dispatch = snapshot.dns_dispatch();
-        let resources = proxy.resolver.prepare_reload_resources_with_host_scopes(
-            config.runtime.dns.as_ref(),
-            dispatch,
-            affected,
-            |instance, scope| {
-                components
-                    .component(instance.component)
-                    .is_some_and(|slot| {
-                        slot.instance_id() == instance && slot.matches_live_scope(scope)
-                    })
-            },
-        )?;
+        let resources = proxy
+            .resolver
+            .prepare_reload_resources_with_host_scopes_and_hosts(
+                config.runtime.dns.as_ref(),
+                &config.effective_hosts(),
+                dispatch,
+                affected,
+                |instance, scope| {
+                    components
+                        .component(instance.component)
+                        .is_some_and(|slot| {
+                            slot.instance_id() == instance && slot.matches_live_scope(scope)
+                        })
+                },
+            )?;
         proxy.resolver.prepare_fake_ip_journal_limit(
             &resources,
             config.runtime.effective_file_read_max_bytes(),
@@ -82,7 +85,7 @@ impl OrchestrationState {
         snapshot: &'a Arc<EngineRuntimeSnapshot>,
         components: &'a Arc<ComponentPlan>,
         retire_active_queries: bool,
-    ) -> zero_platform_tokio::contract::BoxFuture<'a, io::Result<()>> {
+    ) -> zero_platform_tokio::contract::BoxFuture<'a, io::Result<bool>> {
         Box::pin(async move {
             let replaced = proxy
                 .protocols
@@ -101,7 +104,17 @@ impl OrchestrationState {
             proxy
                 .protocols
                 .drive_component_supervision(proxy.resolver.retire_paused_donors(&resources, end))
-                .await
+                .await?;
+            let paused_providers = proxy.resolver.paused_provider_instances(&resources);
+            if !paused_providers.is_empty() && !replaced.is_empty() {
+                proxy
+                    .protocols
+                    .runtime_host()
+                    .components()
+                    .release_confirmed_loans(&paused_providers, &replaced);
+                return Ok(true);
+            }
+            Ok(false)
         })
     }
     pub(super) fn dns_reload_resources(

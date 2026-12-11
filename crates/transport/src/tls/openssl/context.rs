@@ -101,7 +101,7 @@ pub(crate) fn use_openssl_server(profile: &(impl ServerTlsProfile + ?Sized)) -> 
         .map_err(io::Error::other)?
         || !options.ech_server_keys.is_empty();
     match options.backend {
-        TlsBackend::Auto => Ok(required),
+        TlsBackend::Auto => Ok(required && options.client_ca_paths.is_empty()),
         TlsBackend::Rustls => Ok(false),
         TlsBackend::OpenSsl => Ok(true),
     }

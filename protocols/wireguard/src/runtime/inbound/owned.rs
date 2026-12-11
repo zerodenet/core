@@ -49,6 +49,20 @@ impl InboundDevice {
         }
         output
     }
+    pub fn initiate_handshake_peer_owned(
+        &mut self,
+        peer: usize,
+        control: PacketBuffer,
+    ) -> OwnedTunnelResult<Vec<TunnelAction>> {
+        let Some(tunnel) = self.peers.get_mut(peer) else {
+            return failed(TunnelError::UnknownPeer, None, None, control);
+        };
+        let output = tunnel.reinitiate_handshake_owned(control);
+        if let Ok(actions) = &output.result {
+            self.register_indices(peer, actions);
+        }
+        output
+    }
     pub fn receive_datagram_owned(
         &mut self,
         source: Option<SocketAddr>,
@@ -102,6 +116,7 @@ impl InboundDevice {
                     result: Ok(InboundDispatch {
                         peer_index: None,
                         authenticated: false,
+                        authenticated_data: false,
                         source_rejected_packets: 0,
                         actions: vec![TunnelAction::SendNetwork(super::super::owned_packet(
                             cookie.into(),
@@ -244,6 +259,8 @@ impl InboundDevice {
                         result: Ok(InboundDispatch {
                             peer_index: Some(peer),
                             authenticated: received.authenticated,
+                            authenticated_data: received.authenticated_data
+                                && source_rejected_packets == 0,
                             actions,
                             source_rejected_packets,
                         }),

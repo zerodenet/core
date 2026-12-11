@@ -4,7 +4,7 @@ impl DnsSystem {
     fn system_resolver(&self, expected: u64) -> io::Result<TokioSystemResolver> {
         let inner = self.inner.read().expect("dns system lock poisoned");
         if self.config_generation.load(Ordering::Acquire) == expected {
-            if let DnsSystemInner::System(backend) = &*inner {
+            if let DnsSystemInner::System { backend, .. } = &*inner {
                 match backend.as_ref() {
                     ResolverBackend::System(resolver) => return Ok(resolver.clone()),
                     #[cfg(any(feature = "udp", feature = "doh", feature = "dot", feature = "doq"))]
@@ -58,7 +58,7 @@ impl DnsSystem {
             ));
         }
         let work = coordinator.resolve(key, async move {
-            match native {
+            let addresses = match native {
                 Some(source) => {
                     source
                         .lookup_system(
@@ -66,15 +66,19 @@ impl DnsSystem {
                             tokio::time::Instant::now() + std::time::Duration::from_secs(5),
                         )
                         .await?
-                        .result
+                        .result?
                 }
-                None => sys_resolver.resolve(&domain).await,
-            }
+                None => sys_resolver.resolve(&domain).await?,
+            };
+            Ok(crate::lookup_trace::ResolvedRecordSet::addresses_only(
+                addresses,
+            ))
         });
-        match node {
+        let resolved = match node {
             Some(node) => node.source.tasks()?.bootstrap(work).await?,
             None => work.await,
-        }
+        }?;
+        Ok(resolved.addresses)
     }
 
     pub(super) async fn resolve_system_type_coordinated(
@@ -150,7 +154,7 @@ impl DnsSystem {
             ));
         }
         let work = coordinator.resolve(key, async move {
-            match native {
+            let addresses = match native {
                 Some(source) => {
                     let lookup = source
                         .lookup_system(
@@ -160,7 +164,7 @@ impl DnsSystem {
                         .await?;
                     let addresses =
                         crate::family::filter_addresses(&domain, lookup.result?, family)?;
-                    Ok(addresses
+                    addresses
                         .into_iter()
                         .filter(|address| {
                             matches!(
@@ -169,15 +173,19 @@ impl DnsSystem {
                                     | (message::TYPE_AAAA, IpAddress::V6(_))
                             )
                         })
-                        .collect())
+                        .collect()
                 }
-                None => resolver.resolve_type(&domain, query_type, family).await,
-            }
+                None => resolver.resolve_type(&domain, query_type, family).await?,
+            };
+            Ok(crate::lookup_trace::ResolvedRecordSet::addresses_only(
+                addresses,
+            ))
         });
-        match node {
+        let resolved = match node {
             Some(node) => node.source.tasks()?.bootstrap(work).await?,
             None => work.await,
-        }
+        }?;
+        Ok(resolved.addresses)
     }
 }
 
@@ -187,7 +195,7 @@ impl DnsSystem {
         request: zero_platform_tokio::contract::dns::DnsRequest,
         context: zero_platform_tokio::contract::dns::DnsQueryContext,
         source: Arc<native::NativeDnsSource>,
-        coordinator: QueryCoordinator<Vec<IpAddress>>,
+        coordinator: QueryCoordinator<crate::lookup_trace::ResolvedRecordSet>,
     ) -> Result<
         zero_platform_tokio::contract::dns::DnsResolution,
         zero_platform_tokio::contract::ChannelError,
@@ -241,12 +249,16 @@ impl DnsSystem {
             .unwrap_or_else(|| tokio::time::Instant::now() + std::time::Duration::from_secs(5));
         let result = coordinator.resolve(key, async move {
             let lookup = source.lookup_system(domain.clone(), end).await?;
-            crate::family::filter_addresses(&domain, lookup.result?, request.family)
+            let addresses =
+                crate::family::filter_addresses(&domain, lookup.result?, request.family)?;
+            Ok(crate::lookup_trace::ResolvedRecordSet::addresses_only(
+                addresses,
+            ))
         });
         let addresses = tokio::select! {biased;
             _=context.cancel.cancelled()=>return Err(error(io::Error::new(io::ErrorKind::Interrupted,"system DNS caller cancelled"))),
             _=network.changed()=>return Err(ChannelError::new(Stage::Dial, Reason::StalePlan, Impact::Session)),
-            result=tokio::time::timeout_at(end,result)=>result.map_err(|source|error(io::Error::new(io::ErrorKind::TimedOut,source)))?.map_err(error)?,
+            result=tokio::time::timeout_at(end,result)=>result.map_err(|source|error(io::Error::new(io::ErrorKind::TimedOut,source)))?.map_err(error)?.addresses,
         };
         if context.cancel.is_cancelled() || self.generation() != generation {
             return Err(ChannelError::new(

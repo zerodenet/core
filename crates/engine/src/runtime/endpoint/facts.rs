@@ -2,7 +2,10 @@
 
 use std::{collections::BTreeMap, sync::Mutex};
 
-use zero_api::{EndpointDirections, EndpointRuntimeState, EndpointSnapshot, ErrorDetail};
+use zero_api::{
+    EndpointDirections, EndpointHealthState, EndpointRecoveryPhase, EndpointRuntimeState,
+    EndpointSnapshot, ErrorDetail,
+};
 
 #[derive(Debug, Clone)]
 pub(crate) struct Fact {
@@ -58,6 +61,17 @@ impl EndpointFacts {
             endpoint.started_at_unix_ms = fact.started_at_unix_ms;
             endpoint.last_error = fact.last_error.clone();
             endpoint.recovery = fact.recovery.clone();
+            if endpoint.enabled
+                && endpoint.state != EndpointRuntimeState::Failed
+                && endpoint.recovery.as_ref().is_some_and(|recovery| {
+                    matches!(
+                        recovery.phase,
+                        EndpointRecoveryPhase::Preparing | EndpointRecoveryPhase::Retrying
+                    )
+                })
+            {
+                endpoint.health = EndpointHealthState::Degraded;
+            }
         }
     }
 

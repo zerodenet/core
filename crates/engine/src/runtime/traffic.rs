@@ -93,9 +93,20 @@ impl Engine {
         binding: &zero_config::EndpointBindingConfig,
         peers: &[String],
     ) -> Option<crate::PreparedEndpointTraffic> {
+        self.prepare_endpoint_traffic_for_config(&self.config(), binding, peers)
+    }
+
+    /// Stage endpoint/peer traffic meters against a validated candidate
+    /// configuration before commit. Uncommitted scopes stay pending until the
+    /// candidate commits and reconciles into the live registry.
+    pub fn prepare_endpoint_traffic_for_config(
+        &self,
+        config: &zero_config::RuntimeConfig,
+        binding: &zero_config::EndpointBindingConfig,
+        peers: &[String],
+    ) -> Option<crate::PreparedEndpointTraffic> {
         if !binding.canonical
-            || !self
-                .config()
+            || !config
                 .endpoint_bindings()
                 .iter()
                 .any(|known| known.canonical && known.endpoint_id == binding.endpoint_id)
@@ -103,6 +114,28 @@ impl Engine {
             return None;
         }
         Some(self.traffic.prepare_endpoint(&binding.endpoint_id, peers))
+    }
+
+    /// Stage an inbound role meter against a validated candidate configuration
+    /// before commit. Uncommitted scopes stay pending until commit reconciles.
+    pub fn prepare_inbound_traffic_for_config(
+        &self,
+        config: &zero_config::RuntimeConfig,
+        tag: &str,
+    ) -> Option<crate::TrafficMeter> {
+        let declared = config.inbounds.iter().any(|inbound| inbound.tag == tag)
+            || config
+                .runtime
+                .tun
+                .as_ref()
+                .is_some_and(|tun| tun.tag == tag);
+        if !declared {
+            return None;
+        }
+        Some(
+            self.traffic
+                .prepare_scope(TrafficScope::Inbound { tag: tag.into() }),
+        )
     }
 
     pub fn traffic_snapshot(

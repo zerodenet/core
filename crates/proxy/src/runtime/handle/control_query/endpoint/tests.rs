@@ -72,7 +72,7 @@ fn all_canonical_legacy_directions_details_and_page_wire_match_genuine_owned_que
                 assert!(peer["peer_id"].as_str().unwrap().starts_with("wireguard:"));
                 assert!(peer.get("private_key").is_none());
                 assert!(peer.get("preshared_key").is_none());
-                let facts = &view.observations[0].as_ref().unwrap().facts.wireguard;
+                let facts = view.observations[0].as_ref().unwrap().facts.wireguard();
                 assert!(
                     facts
                         .peers
@@ -128,7 +128,7 @@ fn peer_and_endpoint_storage_refusal_holds_no_guard_or_native_authority_and_can_
                 .as_ref()
                 .unwrap()
                 .facts
-                .wireguard
+                .wireguard()
                 .peers
                 .len(),
             1
@@ -185,4 +185,60 @@ fn original_endpoint_counter_captures_do_not_change_when_owning_meter_advances()
             .outer_tx_bytes,
         Some(42)
     );
+}
+
+#[test]
+fn retrying_recovery_projects_degraded_health_and_fields_identically_on_both_query_paths() {
+    let handle = fixture();
+    let engine = handle.engine_handle().inner();
+    let id = "endpoint:same-雪";
+    let mut snapshot = engine
+        .endpoint_snapshot(&zero_api::EndpointGetQuery {
+            endpoint_id: id.into(),
+        })
+        .unwrap();
+    snapshot.state = zero_api::EndpointRuntimeState::Running;
+    engine.record_endpoint_runtime_state(&snapshot);
+    engine.record_endpoint_recovery(
+        id,
+        zero_api::EndpointRecovery {
+            network_generation: 9,
+            reconciled_network_generation: Some(8),
+            phase: zero_api::EndpointRecoveryPhase::Retrying,
+            reason: Some("egress_changed".into()),
+            observed_at_unix_ms: 1234,
+            retry_after_ms: Some(500),
+            error: Some("raw_ip_stack_worker_join timeout".into()),
+        },
+    );
+    let book = ControlBudget::new(ControlBudgetLimits::from_runtime(&Default::default()));
+    for request in [
+        QueryRequest::Endpoints(Default::default()),
+        QueryRequest::Endpoint(zero_api::EndpointGetQuery {
+            endpoint_id: id.into(),
+        }),
+    ] {
+        let mut expected = serde_json::to_value(handle.query(request.clone()).unwrap()).unwrap();
+        let mut workspace = book.reserve(ControlCharge::ResponseBytes(0)).unwrap();
+        {
+            let guard = handle.control_endpoint_query(&request).unwrap().unwrap();
+            let view = guard.freeze(&mut workspace).unwrap();
+            let actual = serde_json::to_value(&view).unwrap();
+            times(&mut expected, &actual);
+            assert_eq!(actual, expected);
+            let row = match &request {
+                QueryRequest::Endpoint(_) => &actual["endpoint"],
+                QueryRequest::Endpoints(_) => &actual["endpoints"]["endpoints"][0],
+                _ => unreachable!(),
+            };
+            assert_eq!(row["health"], "degraded");
+            assert_eq!(row["recovery"]["network_generation"], 9);
+            assert_eq!(row["recovery"]["reconciled_network_generation"], 8);
+            assert_eq!(row["recovery"]["reason"], "egress_changed");
+            assert_eq!(row["recovery"]["phase"], "retrying");
+            assert!(row["counters"]["inner_rx_bytes"].is_null());
+        }
+        drop(workspace);
+        assert_eq!(book.usage().response_bytes, 0);
+    }
 }

@@ -203,8 +203,15 @@ pub(crate) async fn open_source_flow(
         .components
         .as_ref()
         .map_err(|error| crate::component::instance::retained(error.clone()))?;
+    let has_logical_packet_workspaces = slot.recipe.spec().resources.iter().any(|resource| {
+        matches!(
+            resource,
+            zero_platform_tokio::contract::component::ResourceDeclaration::LogicalPacketWorkspaces { .. }
+        )
+    });
     if !plan.has_device_carrier_provider(slot.role_id())
         && slot.accepted_carrier_provider().is_none()
+        && !has_logical_packet_workspaces
     {
         return Err(invalid(
             Reason::StalePlan,

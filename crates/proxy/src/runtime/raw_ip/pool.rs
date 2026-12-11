@@ -56,6 +56,18 @@ impl RawIpDevicePool {
         ids
     }
 
+    /// Update the recorded egress generation for an endpoint whose outer UDP
+    /// path was rebound in-place so subsequent config reloads reuse the same
+    /// live `SharedRawIpDevice` entries without triggering retirement.
+    pub(crate) fn update_egress_generation(&self, tag: &str, generation: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for ((entry_tag, _), entry) in &mut state.entries {
+            if entry_tag == tag {
+                entry.egress_generation = generation;
+            }
+        }
+    }
+
     pub(crate) fn health_snapshot(
         &self,
         tag: &str,

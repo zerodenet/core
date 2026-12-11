@@ -94,14 +94,18 @@ impl SystemLeakGuard {
             .expect("same installed leak-protection original"))
     }
 
-    pub fn reconcile(&mut self, protected: &[IpNet], excluded: &[IpAddr]) -> io::Result<bool> {
+    pub fn reconcile(
+        &mut self,
+        protected: &[IpNet],
+        excluded: &[IpAddr],
+    ) -> io::Result<crate::route::RouteReconcileOutcome> {
         let protected = normalized_prefixes(protected);
         let excluded = normalized_exclusions(excluded);
         let policy_changed = protected != self.protected || excluded != self.excluded;
         let expected = expected_filter_keys(&self.recovery_key, &protected, &excluded);
         let complete = policy_is_complete(self.sublayer_key, &expected)?;
         if !policy_changed && complete {
-            return Ok(false);
+            return Ok(crate::route::RouteReconcileOutcome::default());
         }
 
         install_policy(
@@ -114,7 +118,11 @@ impl SystemLeakGuard {
         )?;
         self.protected = protected;
         self.excluded = excluded;
-        Ok(true)
+        Ok(crate::route::RouteReconcileOutcome {
+            egress_or_gateway_changed: false,
+            exclusions_changed: policy_changed,
+            routes_repaired: !policy_changed,
+        })
     }
 
     pub fn close(mut self) -> io::Result<()> {

@@ -65,6 +65,10 @@ impl ResourceLifecycle for Owner {
         if let Some(record) = record {
             record.stop();
         }
+        let logicals: Vec<_> = self.state.logical.lock().unwrap().clone();
+        for logical in logicals {
+            logical.cancel_stale();
+        }
     }
     async fn shutdown(&mut self, end: Instant) -> Result<CloseReport, BuildError> {
         self.revoke(CloseReason::Shutdown);
@@ -94,10 +98,23 @@ impl ResourceLifecycle for Owner {
                 break;
             }
             if tokio::time::timeout_at(end, changed).await.is_err() {
+                let (retained_count, first_session) = {
+                    let logicals = self.state.logical.lock().unwrap();
+                    (
+                        logicals.len(),
+                        logicals.first().and_then(|entry| entry.session_id()),
+                    )
+                };
+                tracing::warn!(
+                    instance = ?self.state.instance,
+                    retained_count,
+                    ?first_session,
+                    "SS UDP logical Tx/Rx or controls remained retained at shutdown deadline"
+                );
                 report.unfinished.push(
-                    zero_platform_tokio::contract::lifecycle::Unfinished::Resource(
-                        "same SS UDP logical Tx/Rx or controls remain retained".into(),
-                    ),
+                    zero_platform_tokio::contract::lifecycle::Unfinished::Resource(format!(
+                        "same SS UDP logical Tx/Rx or controls remain retained (count={retained_count}, first_session={first_session:?})"
+                    )),
                 );
                 break;
             }

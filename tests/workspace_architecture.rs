@@ -163,6 +163,43 @@ fn connector_webhooks_cross_the_application_egress_boundary() {
 }
 
 #[test]
+fn reverse_control_link_shares_control_request_and_crosses_the_dialer_boundary() {
+    let root = workspace_root();
+    let ipc_protocol = read(&root.join("src/ipc/protocol.rs"));
+    assert!(
+        ipc_protocol.contains("pub use zero_api::ControlRequest as IpcRequest;"),
+        "local IPC and outbound control-link must share zero_api::ControlRequest"
+    );
+
+    let ws_transport = read(&root.join("crates/connector/src/control_link/ws.rs"));
+    let grpc_transport = read(&root.join("crates/grpc/src/reverse.rs"));
+    for (name, source) in [
+        ("control-link WS transport", ws_transport),
+        ("control-link gRPC transport", grpc_transport),
+    ] {
+        assert!(
+            source.contains("dialer"),
+            "{name} must dial through ControlLinkDialer"
+        );
+        assert!(
+            !source.contains("TcpStream::connect") && !source.contains("reqwest"),
+            "{name} must not bypass ControlLinkDialer with direct sockets or reqwest"
+        );
+    }
+
+    let app_control_link = read(&root.join("src/application/services/control_link.rs"));
+    assert!(
+        app_control_link.contains("connect_outbound_tcp"),
+        "Zero application must inject ProxyHandle's underlay-safe and detour-capable dialer"
+    );
+    let connector_manifest = read(&root.join("crates/connector/Cargo.toml"));
+    assert!(
+        !connector_manifest.contains("zero-proxy"),
+        "zero-connector must remain decoupled from zero-proxy"
+    );
+}
+
+#[test]
 fn outbound_quic_node_resolution_stays_behind_the_runtime_dns_bridge() {
     let transport = read(&workspace_root().join("crates/transport/src/quic.rs"));
     let hysteria2 = read(&workspace_root().join("protocols/hysteria2/src/transport/connection.rs"));
@@ -701,8 +738,16 @@ fn engine_and_transport_sources_do_not_name_concrete_proxy_protocols() {
                 {
                     continue;
                 }
+                // The English word "masquerade" (used by Hysteria's cover HTTP
+                // responder) shares the prefix "masque"; strip it so any actual
+                // reference to the MASQUE protocol is still rejected everywhere.
+                let checked = if protocol == "masque" {
+                    source.replace("masquerade", "")
+                } else {
+                    source.clone()
+                };
                 assert!(
-                    !source.contains(protocol.as_str()),
+                    !checked.contains(protocol.as_str()),
                     "{} must not know concrete protocol `{protocol}`",
                     path.display()
                 );

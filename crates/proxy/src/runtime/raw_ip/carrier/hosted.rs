@@ -5,13 +5,13 @@ use zero_platform_tokio::{
 };
 pub(crate) struct HostedRawIpWireCarrier {
     view: tokio::sync::RwLock<Option<BoundDatagramSocket>>,
-    origin: std::sync::OnceLock<NativeDatagramOrigin>,
+    origin: std::sync::Mutex<Option<NativeDatagramOrigin>>,
 }
 impl HostedRawIpWireCarrier {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             view: tokio::sync::RwLock::new(None),
-            origin: std::sync::OnceLock::new(),
+            origin: std::sync::Mutex::new(None),
         })
     }
     pub(crate) async fn install(
@@ -28,19 +28,52 @@ impl HostedRawIpWireCarrier {
             ));
         }
         let mut original = self.view.write().await;
-        if original.is_some() || self.origin.get().is_some() {
+        let mut origin_slot = self
+            .origin
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if original.is_some() || origin_slot.is_some() {
             return Err(io::Error::other(
                 "same bound wire view was already handed off",
             ));
         }
-        self.origin
-            .set(actual)
-            .map_err(|_| io::Error::other("same bound wire origin was already handed off"))?;
+        *origin_slot = Some(actual);
+        *original = Some(view);
+        Ok(())
+    }
+    /// Replace the live bound UDP view after the prior view was returned and
+    /// its native descriptor deterministically closed by `HostResources`.
+    pub(crate) async fn replace(
+        &self,
+        view: BoundDatagramSocket,
+        driver: &zero_platform_tokio::contract::scope::TaskJoinWitness,
+    ) -> io::Result<()> {
+        let actual = view
+            .original()
+            .ok_or_else(|| io::Error::other("bound original has no retained provider"))?;
+        if !actual.driver().same_registration(driver) {
+            return Err(io::Error::other(
+                "bound original names another actual wire driver",
+            ));
+        }
+        let mut original = self.view.write().await;
+        if original.is_some() {
+            return Err(io::Error::other(
+                "prior bound wire view must be returned before replacement",
+            ));
+        }
+        *self
+            .origin
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(actual);
         *original = Some(view);
         Ok(())
     }
     pub(crate) fn original(&self) -> Option<NativeDatagramOrigin> {
-        self.origin.get().cloned()
+        self.origin
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
     /// The caller first consumes that same driver's actual Scope witness.
     /// This returns the unique view, independently of physical native closure.
@@ -56,8 +89,7 @@ impl RawIpWireCarrier for HostedRawIpWireCarrier {
     }
     async fn close_native(&self) -> Result<(), EngineError> {
         let actual = self
-            .origin
-            .get()
+            .original()
             .ok_or_else(|| io::Error::other("same hosted wire never issued a native original"))?;
         if actual
             .closed()

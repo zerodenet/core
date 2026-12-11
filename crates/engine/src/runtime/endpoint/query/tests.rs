@@ -48,7 +48,9 @@ fn same_endpoint_binding_facts_errors_recovery_and_wire_are_borrowed_after_prepa
         id,
         zero_api::EndpointRecovery {
             network_generation: 3,
+            reconciled_network_generation: Some(2),
             phase: zero_api::EndpointRecoveryPhase::Retrying,
+            reason: Some("egress_changed".into()),
             observed_at_unix_ms: 7,
             retry_after_ms: Some(19),
             error: Some("same retained retry diagnostic".into()),

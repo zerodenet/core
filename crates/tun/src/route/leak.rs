@@ -81,8 +81,12 @@ impl SystemLeakGuard {
         Ok(())
     }
 
-    pub fn reconcile(&mut self, _protected: &[IpNet], _excluded: &[IpAddr]) -> io::Result<bool> {
-        Ok(false)
+    pub fn reconcile(
+        &mut self,
+        _protected: &[IpNet],
+        _excluded: &[IpAddr],
+    ) -> io::Result<super::RouteReconcileOutcome> {
+        Ok(super::RouteReconcileOutcome::default())
     }
 
     pub fn close(self) -> io::Result<()> {

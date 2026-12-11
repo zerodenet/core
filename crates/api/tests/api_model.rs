@@ -4,8 +4,8 @@ use serde_json::json;
 use zero_api::{
     event_type, ApiErrorCode, ApiEvent, AuthContext, AuthInfo, CommandRequest, ConfigApplyCommand,
     ConfigValidateCommand, EndpointRef, FakeIpClearCommand, FlowEventPayload, FlowOutcome,
-    FlowTiming, Network, Permission, PolicySelectCommand, RouteDecision, TargetAddress,
-    TrafficStats, EVENT_SCHEMA_ID,
+    FlowTiming, Network, Permission, PolicySelectCommand, PrincipalRevokeCommand,
+    PrincipalRevokedPayload, RouteDecision, TargetAddress, TrafficStats, EVENT_SCHEMA_ID,
 };
 
 #[test]
@@ -322,6 +322,7 @@ fn event_type_catalog_lists_current_api_events() {
             event_type::FLOW_UPDATED,
             event_type::FLOW_COMPLETED,
             event_type::FLOW_SNAPSHOT,
+            event_type::PRINCIPAL_REVOKED,
             event_type::POLICY_SELECTED,
             event_type::POLICY_PROBE_COMPLETED,
             event_type::POLICY_PASSIVE_RELAY_HEALTH_CHANGED,
@@ -343,7 +344,61 @@ fn event_type_catalog_lists_current_api_events() {
         ]
     );
     assert!(event_type::is_known("flow.completed"));
+    assert!(event_type::is_known("principal.revoked"));
     assert!(!event_type::is_known("panel.user.changed"));
+}
+
+#[test]
+fn principal_revoke_command_roundtrips_and_requires_control_permission() {
+    let command = CommandRequest::PrincipalRevoke(PrincipalRevokeCommand {
+        principal_key: "spiffe://example.org/ns/default/sa/web".to_owned(),
+        reason: Some("compromised_cert".to_owned()),
+        block_reconnect: true,
+    });
+    assert_eq!(command.required_permission(), Permission::Control);
+
+    let value = serde_json::to_value(&command).expect("serialize principals.revoke");
+    assert_eq!(value["method"], "principals.revoke");
+    assert_eq!(
+        value["params"]["principal_key"],
+        "spiffe://example.org/ns/default/sa/web"
+    );
+    assert_eq!(value["params"]["reason"], "compromised_cert");
+    assert_eq!(value["params"]["block_reconnect"], true);
+
+    let decoded: CommandRequest =
+        serde_json::from_value(value).expect("deserialize principals.revoke");
+    assert_eq!(decoded, command);
+
+    let minimal: CommandRequest = serde_json::from_value(json!({
+        "method": "principals.revoke",
+        "params": { "principal_key": "user:1" }
+    }))
+    .expect("deserialize minimal principals.revoke");
+    assert_eq!(
+        minimal,
+        CommandRequest::PrincipalRevoke(PrincipalRevokeCommand {
+            principal_key: "user:1".to_owned(),
+            reason: None,
+            block_reconnect: false,
+        })
+    );
+}
+
+#[test]
+fn principal_revoked_payload_roundtrips() {
+    let payload = PrincipalRevokedPayload {
+        principal_key: "user:42".to_owned(),
+        reason: "manual_kick".to_owned(),
+        revoked_session_count: 2,
+        revoked_session_ids: vec![10, 11],
+        revoked_carrier_count: 1,
+        block_reconnect: true,
+    };
+    let value = serde_json::to_value(&payload).expect("serialize principal revoked payload");
+    let decoded: PrincipalRevokedPayload =
+        serde_json::from_value(value).expect("deserialize principal revoked payload");
+    assert_eq!(decoded, payload);
 }
 
 #[test]

@@ -97,7 +97,7 @@ fn state() -> FakeRouteState {
 #[test]
 fn target_transition_replaces_owned_route_state() {
     let mut state = state();
-    let changed = reconcile_route_state(
+    let outcome = reconcile_route_state(
         &mut state,
         RouteInterface::new("physical1".to_owned(), 8).unwrap(),
         "198.51.100.1".to_owned(),
@@ -105,7 +105,11 @@ fn target_transition_replaces_owned_route_state() {
     )
     .unwrap();
 
-    assert!(changed);
+    assert!(outcome.egress_or_gateway_changed);
+    assert!(outcome.exclusions_changed);
+    assert!(!outcome.routes_repaired);
+    assert!(outcome.invalidates_network());
+    assert!(outcome.any_change());
     assert_eq!(state.egress.name(), "physical1");
     assert_eq!(state.gateway, "198.51.100.1");
     assert_eq!(state.excluded, vec![address(11)]);
@@ -156,27 +160,49 @@ fn failed_exclusion_only_diff_restores_previous_working_state() {
 }
 
 #[test]
-fn identical_interface_returning_still_repairs_missing_routes() {
+fn identical_interface_returning_still_repairs_missing_routes_without_invalidating_network() {
     let mut state = state();
     state.route_missing = true;
-    let changed = reconcile_route_state(
+    let outcome = reconcile_route_state(
         &mut state,
         RouteInterface::new("physical0".into(), 7).unwrap(),
         "192.0.2.1".into(),
         vec![address(10)],
     )
     .unwrap();
-    assert!(changed);
+    assert!(!outcome.egress_or_gateway_changed);
+    assert!(!outcome.exclusions_changed);
+    assert!(outcome.routes_repaired);
+    assert!(outcome.any_change());
+    assert!(!outcome.invalidates_network());
     assert!(!state.route_missing);
     assert_eq!(state.audits, 1);
-    assert!(!reconcile_route_state(
+    let steady = reconcile_route_state(
         &mut state,
         RouteInterface::new("physical0".into(), 7).unwrap(),
         "192.0.2.1".into(),
-        vec![address(10)]
+        vec![address(10)],
     )
-    .unwrap());
+    .unwrap();
+    assert!(!steady.any_change());
+    assert!(!steady.invalidates_network());
     assert_eq!(state.audits, 2);
+}
+
+#[test]
+fn exclusion_only_change_reports_exclusions_changed_without_egress_change() {
+    let mut state = state();
+    let outcome = reconcile_route_state(
+        &mut state,
+        RouteInterface::new("physical0".into(), 7).unwrap(),
+        "192.0.2.1".into(),
+        vec![address(10), address(11)],
+    )
+    .unwrap();
+    assert!(!outcome.egress_or_gateway_changed);
+    assert!(outcome.exclusions_changed);
+    assert!(!outcome.routes_repaired);
+    assert!(outcome.invalidates_network());
 }
 
 #[test]

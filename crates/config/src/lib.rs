@@ -9,8 +9,13 @@ pub use auth::AuthRequirement;
 pub use error::ConfigError;
 pub use mieru_config::{MieruTrafficPatternConfig, MieruTransportOptions};
 pub use model::{
-    ApiConfig, BrowserDialerConfig, ClientTlsConfig, ControlApiConfig, ControlGrpcConfig,
-    ControlGrpcTlsConfig, DirectPacketDeviceBackend, DirectPacketDeviceConfig,
+    normalize_host_pattern, parse_control_connect_url, ControlConnectConfig,
+    ControlConnectEndpoint, ControlConnectScheme, ControlConnectTlsConfig, EndpointRoleBindingRef,
+    UdpReceiveQueueConfig,
+};
+pub use model::{
+    AnytlsUserConfig, ApiConfig, BrowserDialerConfig, ClientTlsConfig, ControlApiConfig,
+    ControlGrpcConfig, ControlGrpcTlsConfig, DirectPacketDeviceBackend, DirectPacketDeviceConfig,
     DnsAddressFamilyPolicy, DnsAnswerConfig, DnsCacheConfig, DnsConfig, DnsDispatchRuleConfig,
     DnsPolicyConfig, DnsRcodeConfig, DnsReverseMappingConfig, DnsServerConfig,
     EndpointBindingConfig, EndpointConfig, EndpointProtocolConfig, EventDispatcherConfig,
@@ -21,20 +26,20 @@ pub use model::{
     Hysteria2TransportConfig, Hysteria2UserConfig, HysteriaCarrierMasqueradeConfig,
     HysteriaTransportConfig, InboundConfig, InboundProtocolConfig, InboundRealityConfig,
     ListenConfig, LoadBalanceStrategy, LogConfig, LogFileConfig, LogRateLimit, MaskItemConfig,
-    MaskRangeConfig, MieruTransport, MieruUserConfig, MkcpConfig, ModeConfig, NetworkOptionsConfig,
-    NoiseItemConfig, OutboundAddressFamily, OutboundConfig, OutboundDialConfig,
-    OutboundGroupConfig, OutboundGroupKind, OutboundProtocolConfig, OutboundRuntimeKind,
-    PortSpecConfig, QuicConfig, QuicParametersConfig, RealityConfig, RealityFallbackRateConfig,
-    RealityTargetConfig, ReverseSniffingConfig, RouteActionConfig, RouteConfig, RouteModeConfig,
-    RouteRuleConfig, RouteRuleSetConfig, RuleConditionConfig, RuleSetConfig, RuleSetFormatConfig,
-    RuleSetSourceType, RuntimeConfig, RuntimeOptionsConfig, RuntimeProfile, ShadowsocksUserConfig,
+    MaskRangeConfig, MasqueUserConfig, MieruTransport, MieruUserConfig, MkcpConfig, ModeConfig,
+    NetworkOptionsConfig, NoiseItemConfig, OutboundAddressFamily, OutboundConfig,
+    OutboundDialConfig, OutboundGroupConfig, OutboundGroupKind, OutboundProtocolConfig,
+    OutboundRuntimeKind, PortSpecConfig, QuicConfig, QuicParametersConfig, RealityConfig,
+    RealityFallbackRateConfig, RealityTargetConfig, ReverseSniffingConfig, RouteActionConfig,
+    RouteConfig, RouteModeConfig, RouteRuleConfig, RouteRuleSetConfig, RuleConditionConfig,
+    RuleSetConfig, RuleSetFormatConfig, RuleSetSourceType, RuntimeConfig, RuntimeOptionsConfig,
+    RuntimeProfile, ShadowsocksUserConfig, ShadowtlsHandshakeConfig, ShadowtlsUserConfig,
     Socks5UserConfig, SplitHttpConfig, SplitHttpDownloadConfig, SplitHttpRangeConfig,
-    SplitHttpXmuxConfig, TcpMaskConfig, TcpMaskItemConfig, TlsConfig, TrojanUserConfig, TunConfig,
-    UdpHopConfig, UdpMaskConfig, UrlRewriteRule, VlessUserConfig, VmessUserConfig, WebSocketConfig,
-    WireguardInboundPeerConfig, WireguardPeerConfig, WireguardSecret, DEFAULT_EVENT_LOG_CAPACITY,
-    DEFAULT_LATENCY_TEST_URL,
+    SplitHttpXmuxConfig, TailscaleSecret, TcpMaskConfig, TcpMaskItemConfig, TlsConfig,
+    TransparentNetwork, TrojanUserConfig, TuicUserConfig, TunConfig, UdpHopConfig, UdpMaskConfig,
+    UrlRewriteRule, VlessUserConfig, VmessUserConfig, WebSocketConfig, WireguardInboundPeerConfig,
+    WireguardPeerConfig, WireguardSecret, DEFAULT_EVENT_LOG_CAPACITY, DEFAULT_LATENCY_TEST_URL,
 };
-pub use model::{EndpointRoleBindingRef, UdpReceiveQueueConfig};
 pub use zero_api::CONFIG_SCHEMA_VERSION;
 
 pub use model::{

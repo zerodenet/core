@@ -291,11 +291,47 @@ impl super::ProtocolInventory {
     ) -> Option<Result<Arc<ComponentPlan>, SharedError>> {
         self.host.components().prepared_candidate(config)
     }
+    #[cfg(feature = "raw-ip-runtime")]
+    pub(crate) fn network_reconcile_clusters(
+        &self,
+        config: &RuntimeConfig,
+        target_generation: u64,
+    ) -> Vec<Vec<String>> {
+        self.devices
+            .network_reconcile_clusters(config, target_generation)
+    }
+    #[cfg(feature = "raw-ip-runtime")]
+    pub(crate) async fn rebind_direct_wireguard_endpoints(
+        &self,
+        config: &RuntimeConfig,
+        upstream: &crate::protocol_registry::UpstreamConnectServices,
+        target_generation: u64,
+        deadline: tokio::time::Instant,
+    ) -> Vec<(String, Result<(), zero_engine::EngineError>)> {
+        self.devices
+            .rebind_direct_wireguard_endpoints(config, upstream, target_generation, deadline)
+            .await
+    }
+    #[cfg(feature = "raw-ip-runtime")]
+    pub(crate) fn active_network_generation(
+        &self,
+        config: &RuntimeConfig,
+        outbound_tag: &str,
+    ) -> Option<u64> {
+        self.devices.active_network_generation(config, outbound_tag)
+    }
     /// Accepted transactions alone extend the cold union with device recipes.
     /// Ordinary TcpRuntimeServices readers continue to reuse prepare_components.
     pub(crate) fn prepare_device_components(
         &self,
         config: Arc<RuntimeConfig>,
+    ) -> Result<Arc<ComponentPlan>, SharedError> {
+        self.prepare_device_components_for_tags(config, None)
+    }
+    pub(crate) fn prepare_device_components_for_tags(
+        &self,
+        config: Arc<RuntimeConfig>,
+        target_tags: Option<&std::collections::BTreeSet<String>>,
     ) -> Result<Arc<ComponentPlan>, SharedError> {
         #[cfg(feature = "raw-ip-runtime")]
         {
@@ -314,10 +350,12 @@ impl super::ProtocolInventory {
             self.host
                 .components()
                 .prepare_with_device_resources(config.clone(), |resources| {
-                    let deferred = self.devices.prepare_component_resources(
+                    let deferred = self.devices.prepare_component_resources_for_tags(
                         &config,
                         resources,
                         &self.registry,
+                        Default::default(),
+                        target_tags,
                     )?;
                     let sources = self
                         .devices
@@ -328,6 +366,7 @@ impl super::ProtocolInventory {
         }
         #[cfg(not(feature = "raw-ip-runtime"))]
         {
+            let _ = target_tags;
             self.prepare_components(config)
         }
     }
@@ -480,21 +519,24 @@ impl super::ProtocolInventory {
             result = preparation => result,
         }
     }
-    #[cfg(feature = "raw-ip-runtime")]
     pub(crate) async fn discard_device_components(
         &self,
         config: &Arc<RuntimeConfig>,
         deadline: tokio::time::Instant,
     ) -> Result<(), zero_engine::EngineError> {
+        #[cfg(feature = "raw-ip-runtime")]
         let publication = self.stop_device_publication(Some(config), deadline).await?;
         self.host
             .components()
             .discard_device_candidate(config, deadline)
             .await
             .map_err(|error| zero_engine::EngineError::Io(std::io::Error::other(error)))?;
-        self.devices.cleanup_discarded_resources(config).await?;
-        if let Some(publication) = publication {
-            self.clear_device_publication(&publication);
+        #[cfg(feature = "raw-ip-runtime")]
+        {
+            self.devices.cleanup_discarded_resources(config).await?;
+            if let Some(publication) = publication {
+                self.clear_device_publication(&publication);
+            }
         }
         Ok(())
     }

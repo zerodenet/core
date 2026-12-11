@@ -227,3 +227,72 @@ async fn scoped_wire_native_close_and_view_return_do_not_substitute_actual_join(
     scope.begin_shutdown();
     assert!(scope.next_receipt().await.is_none());
 }
+
+#[tokio::test]
+async fn scoped_in_place_rebind_closes_old_descriptor_and_opens_fresh_socket_on_same_live_driver() {
+    let mut scope =
+        TaskScope::suspended_hosted(tokio::runtime::Handle::current(), NonZeroUsize::new(1));
+    scope.enable_registration().unwrap();
+    let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = peer.local_addr().unwrap();
+    let stop = scope.registrar().cancellation();
+    let (_, witness) = scope
+        .registrar()
+        .spawn_tracked(TaskClass::Critical, async move {
+            stop.cancelled().await;
+            Ok(())
+        })
+        .unwrap();
+    let provider = HostBoundDatagramResources::new_scoped(
+        instance(),
+        scope.registrar().scope_identity(),
+        &declaration(),
+        CancellationToken::new(),
+    )
+    .unwrap();
+    let policy = source();
+    let gen0 = NetworkGeneration(policy.egress.generation());
+    let binding0 = provider.authorize(policy.clone(), gen0).unwrap();
+    provider.activate_driver(&witness).unwrap();
+
+    let grant0 = provider
+        .open_bound_outbound_datagram(BoundDatagramRequest {
+            binding: binding0,
+            peer: address,
+            expected_network_generation: gen0,
+        })
+        .unwrap();
+    let origin0 = grant0.socket.original().unwrap();
+    assert!(origin0.closed().is_none());
+
+    // Advance network generation: rebind must refuse while old view is still held.
+    policy.egress.invalidate_network();
+    let gen1 = NetworkGeneration(policy.egress.generation());
+    assert_eq!(
+        provider.rebind(address, gen1).unwrap_err().reason,
+        Reason::Capacity
+    );
+
+    // Return old view, then rebind in-place under max_sockets == 1.
+    drop(grant0);
+    let (_, grant1) = provider.rebind(address, gen1).unwrap();
+    let closed0 = origin0
+        .closed()
+        .expect("old bound UDP descriptor must be closed before replacement acquisition");
+    assert!(closed0.matches(origin0.owner()));
+    let origin1 = grant1.socket.original().unwrap();
+    assert!(!origin1.same_original(&origin0));
+    assert!(origin1.driver().same_registration(&witness));
+    assert!(origin1.closed().is_none());
+    assert!(!witness.is_joined());
+
+    // Shutdown cleanly closes the rebound descriptor once its view is returned and driver joins.
+    drop(grant1);
+    scope.begin_shutdown();
+    let receipt = scope.next_receipt().await.unwrap();
+    receipt.result().unwrap();
+    scope.acknowledge(&receipt).unwrap();
+    assert!(provider.shutdown_io().unwrap().is_complete());
+    assert!(origin1.closed().unwrap().matches(origin1.owner()));
+    assert!(provider.retired(0));
+}

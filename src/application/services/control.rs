@@ -9,6 +9,8 @@ pub(super) struct ControlServers {
     pub(super) http: Option<Arc<crate::http_adapter::HttpServerHandle>>,
     #[cfg(feature = "grpc-api")]
     pub(super) grpc: Option<Arc<zero_grpc::GrpcHandle>>,
+    #[cfg(feature = "connector")]
+    pub(super) control_link: Option<Arc<zero_connector::ControlLinkHandle>>,
 }
 impl ApplicationServices {
     pub(in crate::application) fn control_budget(
@@ -66,6 +68,29 @@ impl ApplicationServices {
         control.grpc = Some(original);
         Ok(())
     }
+    #[cfg(feature = "connector")]
+    pub(in crate::application) fn install_control_link(
+        &self,
+        original: Arc<zero_connector::ControlLinkHandle>,
+    ) -> io::Result<()> {
+        let mut control = self
+            .control
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if control.control_link.is_some() {
+            return Err(io::Error::other("original control link still installed"));
+        }
+        control.control_link = Some(original);
+        Ok(())
+    }
+    #[cfg(feature = "connector")]
+    pub(super) fn control_link(&self) -> Option<Arc<zero_connector::ControlLinkHandle>> {
+        self.control
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .control_link
+            .clone()
+    }
     pub(in crate::application) fn control_retirement_complete(&self) -> bool {
         let originals = self
             .control
@@ -80,6 +105,10 @@ impl ApplicationServices {
         }
         #[cfg(feature = "grpc-api")]
         if originals.grpc.is_some() {
+            return false;
+        }
+        #[cfg(feature = "connector")]
+        if originals.control_link.is_some() {
             return false;
         }
         drop(originals);
@@ -124,6 +153,16 @@ impl ApplicationServices {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .grpc = None;
+            }
+        }
+        #[cfg(feature = "connector")]
+        if let Some(original) = originals.control_link {
+            outcomes.push(original.shutdown().await);
+            if original.retirement_complete() {
+                self.control
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .control_link = None;
             }
         }
         // Parent control tasks must really join/ACK before their command
@@ -174,6 +213,13 @@ impl ApplicationServices {
             }
             std::future::pending::<io::Result<()>>().await
         };
+        let control_link = async {
+            #[cfg(feature = "connector")]
+            if let Some(original) = originals.control_link {
+                return original.wait_terminated().await;
+            }
+            std::future::pending::<io::Result<()>>().await
+        };
         let monitor = async {
             #[cfg(feature = "event-dispatcher")]
             {
@@ -182,6 +228,12 @@ impl ApplicationServices {
             #[cfg(not(feature = "event-dispatcher"))]
             std::future::pending::<io::Result<()>>().await
         };
-        tokio::select! { result = ipc => result, result = http => result, result = grpc => result, result = monitor => result }
+        tokio::select! {
+            result = ipc => result,
+            result = http => result,
+            result = grpc => result,
+            result = control_link => result,
+            result = monitor => result,
+        }
     }
 }

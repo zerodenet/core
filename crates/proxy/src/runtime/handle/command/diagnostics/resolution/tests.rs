@@ -13,7 +13,7 @@ async fn actual_cancel(trace: bool) {
   let handle=ProxyHandle::new(zero_engine::EngineHandle::new(proxy.engine().clone()),proxy.clone());
   handle.apply_runtime_config_and_wait(config,Duration::from_secs(5)).await.unwrap();
   let command=if trace{zero_api::CommandRequest::DiagnosticsTraceRoute(zero_api::DiagnosticsTraceRouteCommand{target:"trace.actual.example".into(),port:80,protocol:Some("tcp".into()),inbound_tag:None})}
-   else{zero_api::CommandRequest::DiagnosticsDnsLookup(zero_api::DiagnosticsDnsLookupCommand{hostname:"lookup.actual.example".into()})};
+   else{zero_api::CommandRequest::DiagnosticsDnsLookup(zero_api::DiagnosticsDnsLookupCommand{hostname:"lookup.actual.example".into(),record_type:None})};
   let observation=zero_runtime::ApplyObservation::new();let observed=observation.clone();
   let stop=zero_platform_tokio::contract::CancellationToken::new();let stopping=stop.clone();
   let request=tokio::spawn(async move{observed.scope_with_stop(stopping,handle.execute_acknowledged(command)).await});
@@ -50,4 +50,33 @@ async fn acknowledged_lookup_cancellation_waits_same_async_command_and_both_orig
 async fn acknowledged_trace_cancellation_waits_same_async_command_and_both_original_query_receipts()
 {
     actual_cancel(true).await;
+}
+
+#[tokio::test]
+async fn pending_resolution_cleanup_observation_does_not_escalate_to_command_fault() {
+    let observation = zero_runtime::ApplyObservation::new();
+    let pending_source = std::sync::Arc::new(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "pending DNS cleanup observation",
+    ));
+    let recorded = observation
+        .scope({
+            let pending_source = pending_source.clone();
+            async move {
+                zero_runtime::ApplyObservation::retain_pending_cleanup(
+                    zero_runtime::CommandCleanupKind::Resolution,
+                    pending_source,
+                )
+            }
+        })
+        .await
+        .expect("pending cleanup must be accepted by active observation");
+    assert!(recorded
+        .retained_source()
+        .is_some_and(|actual| std::sync::Arc::ptr_eq(&actual, &pending_source)));
+    assert!(
+        observation.completion_fault(None).is_none(),
+        "pending-only cleanup must not publish a fatal command/Host fault"
+    );
+    assert_eq!(observation.pending_cleanups().len(), 1);
 }

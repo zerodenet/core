@@ -17,7 +17,7 @@ pub(crate) use standard_packet::PacketSubmission;
 #[cfg(test)]
 mod tests;
 mod wire;
-pub(crate) use wire::{PendingNativeWire, WireStackRecipe};
+pub(crate) use wire::{PendingNativeWire, WireRebindRequest, WireStackRecipe};
 mod workers;
 
 use std::{
@@ -90,6 +90,19 @@ impl SharedRawIpDevice {
 
     pub(crate) fn is_usable(&self) -> bool {
         !self.retired.load(Ordering::Acquire) && !self.is_closed()
+    }
+
+    pub(crate) fn set_local_addresses(
+        &self,
+        local_addresses: Vec<IpAddr>,
+    ) -> Result<(), EngineError> {
+        self.tcp
+            .set_local_addresses(local_addresses.clone())
+            .map_err(stack_tcp_error)?;
+        self.udp
+            .set_local_addresses(local_addresses)
+            .map_err(stack_udp_error)?;
+        Ok(())
     }
 
     pub(crate) async fn wait_ready(&self) -> Result<(), EngineError> {

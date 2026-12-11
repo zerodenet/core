@@ -7,6 +7,29 @@ use zero_runtime::component::catalog::supervision::SupervisionFailure;
 
 use crate::runtime::Proxy;
 
+fn format_cause_chain(source: &(dyn std::error::Error + 'static)) -> String {
+    let mut parts = Vec::new();
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(source);
+    let mut depth = 0usize;
+    while let Some(err) = current {
+        if depth >= 16 {
+            parts.push("...".to_owned());
+            break;
+        }
+        parts.push(err.to_string());
+        if let Some(inner) = err
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::get_ref)
+        {
+            current = Some(inner);
+        } else {
+            current = err.source();
+        }
+        depth += 1;
+    }
+    parts.join(" -> ")
+}
+
 pub(in crate::runtime) fn component_failure(
     proxy: &Proxy,
     failure: SupervisionFailure,
@@ -15,12 +38,14 @@ pub(in crate::runtime) fn component_failure(
         && proxy
             .inbound_owners
             .stop_faulted_dependencies(&proxy.protocols);
+    let cause_chain = format_cause_chain(&failure.source);
     tracing::error!(
         core_instance_id = proxy.core_instance_id(),
         instance = ?failure.instance, kind = ?failure.kind,
         stage = ?failure.source.stage, reason = ?failure.source.reason,
         impact = ?failure.source.impact, delivery = ?failure.source.delivery,
         decision = if isolated { "isolate_component" } else { "stop_host" },
+        cause_chain = %cause_chain,
         source = ?failure.source,
         "component supervision fault disposition"
     );

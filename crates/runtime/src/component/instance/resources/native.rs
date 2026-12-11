@@ -548,6 +548,24 @@ impl ResourceAccess for HostResources {
         self.reads.prepare_driver(ordinal, driver)?;
         Ok(binding)
     }
+    fn rebind_bound_datagram(
+        &self,
+        ordinal: usize,
+        peer: std::net::SocketAddr,
+        expected_network_generation: zero_core::component::NetworkGeneration,
+    ) -> Result<zero_platform_tokio::contract::component::GrantedBoundDatagram, ChannelError> {
+        if self.cancel.is_cancelled()
+            || self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .closed
+        {
+            return Err(self.denied());
+        }
+        self.bounds
+            .rebind(ordinal, peer, expected_network_generation)
+    }
     fn select_bound_outbound_datagram(
         &self,
         request: zero_platform_tokio::contract::component::BoundDatagramRequest,

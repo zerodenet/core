@@ -41,6 +41,10 @@ mod extensions;
 mod hello_retry;
 mod server_hello;
 
+/// Optional mutator applied to the serialized initial ClientHello handshake
+/// message before framing and transcript hashing.
+pub type ClientHelloMutator = Arc<dyn Fn(&mut [u8]) + Send + Sync>;
+
 /// Configuration for a generic TLS 1.3 client.
 #[derive(Clone)]
 pub struct Tls13Config {
@@ -60,6 +64,9 @@ pub struct Tls13Config {
     pub key_exchange_provider: Option<Arc<rustls::crypto::CryptoProvider>>,
     /// Certificate verification policy. `None` uses the public WebPKI roots.
     pub server_verifier: Option<Arc<dyn ServerCertVerifier>>,
+    /// Optional mutator applied to the serialized initial ClientHello handshake
+    /// message before it is framed into a TLS record and fed into the transcript.
+    pub client_hello_mutator: Option<ClientHelloMutator>,
     /// Handshake timeout in milliseconds.
     pub handshake_timeout_ms: u64,
 }
@@ -220,6 +227,7 @@ impl Default for Tls13Config {
             },
             key_exchange_provider: None,
             server_verifier: None,
+            client_hello_mutator: None,
             handshake_timeout_ms: 10_000,
         }
     }
@@ -260,6 +268,7 @@ enum State {
 pub struct Tls13Connection {
     negotiated_alpn: Option<Vec<u8>>,
     offered_alpn: Vec<String>,
+    server_random: Option<[u8; 32]>,
     tickets: crate::post_handshake::TicketSink,
     read_secret: Option<crate::post_handshake::traffic::TrafficSecret>,
     write_secret: Option<crate::post_handshake::traffic::TrafficSecret>,
@@ -305,6 +314,7 @@ impl Tls13Connection {
             },
             negotiated_alpn: None,
             offered_alpn: Vec::new(),
+            server_random: None,
             tickets: Default::default(),
             read_secret: None,
             write_secret: None,
@@ -362,7 +372,7 @@ impl Tls13Connection {
                     self.config.key_exchange_provider.clone(),
                     !self.config.client_hello_options.supported_groups.is_empty(),
                 );
-        let client_hello = crate::fingerprint::wire::build_with_options(
+        let mut client_hello = crate::fingerprint::wire::build_with_options(
             &client_random,
             &session_id,
             &self.config.server_name,
@@ -372,6 +382,9 @@ impl Tls13Connection {
             &self.config.client_hello_options,
             |group| extra_keys.offer(group, our_public_key.as_bytes()),
         )?;
+        if let Some(mutator) = &self.config.client_hello_mutator {
+            mutator(&mut client_hello);
+        }
 
         self.offered_alpn = extensions::offered_alpn(&client_hello)?;
         let mut record = write_record_header(CONTENT_TYPE_HANDSHAKE, client_hello.len() as u16);
@@ -394,6 +407,16 @@ impl Tls13Connection {
 
     pub fn alpn_protocol(&self) -> Option<&[u8]> {
         self.negotiated_alpn.as_deref()
+    }
+
+    pub fn server_random(&self) -> Option<[u8; 32]> {
+        self.server_random
+    }
+
+    pub(crate) fn take_buffered_ciphertext(&mut self) -> Vec<u8> {
+        let remaining = self.ciphertext_read_buf.as_slice().to_vec();
+        self.ciphertext_read_buf.consume(remaining.len());
+        remaining
     }
 
     pub(crate) fn buffered_ciphertext_len(&self) -> usize {
@@ -614,6 +637,11 @@ impl Tls13Connection {
         // REALITY client (reality_client_connection.rs) already does this
         // correctly; this path must match.
         let server_hello = &record[TLS_RECORD_HEADER_SIZE..];
+        if server_hello.len() >= 38 {
+            let mut random = [0u8; 32];
+            random.copy_from_slice(&server_hello[6..38]);
+            self.server_random = Some(random);
+        }
         let mut transcript = digest::Context::new(cipher_suite.digest_algorithm());
         transcript.update(retry_transcript);
         transcript.update(&client_hello_bytes);

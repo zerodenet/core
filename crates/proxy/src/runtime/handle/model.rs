@@ -81,6 +81,127 @@ impl ProxyHandle {
         self.proxy.stop_tun().await
     }
 
+    /// Dial a TCP stream to `host:port` through the specified route target
+    /// (`outbound`, `endpoint`, or `outbound_group`), or directly through Zero's
+    /// TUN underlay-safe egress and DNS/hosts resolver when `target_tag` is `None`.
+    pub async fn connect_outbound_tcp(
+        &self,
+        target_tag: Option<&str>,
+        host: &str,
+        port: u16,
+    ) -> std::io::Result<std::pin::Pin<Box<dyn zero_platform_tokio::contract::stream::StreamIo>>>
+    {
+        let Some(tag) = target_tag else {
+            return self.connect_direct_underlay_tcp(host, port).await;
+        };
+
+        let address = match zero_core::address::parse_ip_literal(host) {
+            Some(std::net::IpAddr::V4(v4)) => zero_core::Address::Ipv4(v4.octets()),
+            Some(std::net::IpAddr::V6(v6)) => zero_core::Address::Ipv6(v6.octets()),
+            None => zero_core::Address::Domain(host.to_owned()),
+        };
+        let snapshot = self.proxy.engine().runtime_snapshot();
+        let target_id = snapshot.plan().target_id(tag).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("control-link detour target `{tag}` was not found"),
+            )
+        })?;
+        let (resolved, _plan) = self
+            .proxy
+            .engine()
+            .resolve_target_id_in_snapshot(&snapshot, target_id)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("failed to resolve control-link detour target `{tag}`"),
+                )
+            })?;
+        let services = self
+            .proxy
+            .tcp_runtime_services_for_snapshot(snapshot)
+            .with_service_invocation(crate::component::direct_bridge::ServiceInvocation {
+                deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(15),
+                caller: None,
+                purpose: zero_core::request::ServicePurpose::BackgroundControl,
+            });
+        let session = zero_core::Session::new(
+            0,
+            address,
+            port,
+            zero_core::Network::Tcp,
+            zero_core::ProtocolType::UNKNOWN,
+        );
+        let outbound = crate::runtime::tcp_dispatch::dispatch_tcp_outbound(
+            services,
+            &session,
+            resolved,
+            zero_engine::RouteMode::Auto,
+            crate::runtime::tcp_dispatch::TcpDispatchIntent::DiagnosticProbe,
+        )
+        .await
+        .map_err(|failure| std::io::Error::other(failure.error.to_string()))?;
+        let extracted = crate::transport::extract_tcp_stream(outbound)
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        Ok(extracted.upstream)
+    }
+
+    async fn connect_direct_underlay_tcp(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> std::io::Result<std::pin::Pin<Box<dyn zero_platform_tokio::contract::stream::StreamIo>>>
+    {
+        let candidates: Vec<std::net::SocketAddr> =
+            if let Some(ip) = zero_core::address::parse_ip_literal(host) {
+                vec![std::net::SocketAddr::new(ip, port)]
+            } else {
+                let resolved = self.proxy.resolver.resolve_node(host).await?;
+                resolved
+                    .into_iter()
+                    .map(|ip| {
+                        let std_ip = match ip {
+                            zero_traits::IpAddress::V4(octets) => {
+                                std::net::IpAddr::V4(std::net::Ipv4Addr::from(octets))
+                            }
+                            zero_traits::IpAddress::V6(octets) => {
+                                std::net::IpAddr::V6(std::net::Ipv6Addr::from(octets))
+                            }
+                        };
+                        std::net::SocketAddr::new(std_ip, port)
+                    })
+                    .collect()
+            };
+        if candidates.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("no addresses resolved for control-link host `{host}`"),
+            ));
+        }
+
+        let mut last_error = None;
+        for addr in candidates {
+            let selection = self.proxy.egress_interface.select_for_peer(addr);
+            if let Err(error) = selection.ensure_connectable() {
+                last_error = Some(error);
+                continue;
+            }
+            match zero_platform_tokio::TokioSocket::connect_addr_with_policy(
+                addr,
+                &zero_traits::DialPolicy::default(),
+                &selection,
+            )
+            .await
+            {
+                Ok(socket) => return Ok(Box::pin(socket)),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            std::io::Error::other(format!("failed to connect control-link `{host}:{port}`"))
+        }))
+    }
+
     /// Apply a complete configuration and wait until the proxy runtime has
     /// reconciled its listeners. This is stronger than the engine-level
     /// `config.apply` acknowledgement, which only confirms plan installation.

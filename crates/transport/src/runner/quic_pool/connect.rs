@@ -194,7 +194,7 @@ impl<P: QuicPoolProtocol> QuicPoolGeneration<P> {
         index: usize,
         client: &quinn::ClientConfig,
         end: Instant,
-    ) -> Result<OwnedConnection, ChannelError> {
+    ) -> Result<(OwnedConnection, Option<OwnedZeroRttAccepted>), ChannelError> {
         let options = &self.profiles[profile];
         if state.permit.is_none() || state.retirement.is_none() {
             return Err(error(Stage::Prepare, Reason::StalePlan));
@@ -272,11 +272,16 @@ impl<P: QuicPoolProtocol> QuicPoolGeneration<P> {
                 )?;
             receiver.confirm()?;
         }
-        tokio::time::timeout_at(
-            end,
-            handle.connect(logical, P::profile_server_name(options)),
-        )
-        .await
-        .map_err(|source| error(Stage::Dial, Reason::Timeout).with_source(source))?
+        let server_name = P::profile_server_name(options);
+        if P::profile_zero_rtt(options) {
+            tokio::time::timeout_at(end, handle.connect_0rtt(logical, server_name))
+                .await
+                .map_err(|source| error(Stage::Dial, Reason::Timeout).with_source(source))?
+        } else {
+            let connection = tokio::time::timeout_at(end, handle.connect(logical, server_name))
+                .await
+                .map_err(|source| error(Stage::Dial, Reason::Timeout).with_source(source))??;
+            Ok((connection, None))
+        }
     }
 }

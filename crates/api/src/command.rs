@@ -17,6 +17,8 @@ pub enum CommandRequest {
     PacketRouteClose(crate::PacketRouteCloseCommand),
     #[serde(rename = "flows.close")]
     FlowClose(FlowCloseCommand),
+    #[serde(rename = "principals.revoke")]
+    PrincipalRevoke(PrincipalRevokeCommand),
     #[serde(rename = "policies.select")]
     PolicySelect(PolicySelectCommand),
     #[serde(rename = "policies.probe")]
@@ -59,9 +61,10 @@ impl CommandRequest {
             Self::ConfigValidate(_) | Self::ConfigApply(_) | Self::ConfigApplyRuntime(_) => {
                 Permission::Config
             }
-            Self::FlowClose(_) | Self::PolicySelect(_) | Self::PolicyProbe(_) => {
-                Permission::Control
-            }
+            Self::FlowClose(_)
+            | Self::PrincipalRevoke(_)
+            | Self::PolicySelect(_)
+            | Self::PolicyProbe(_) => Permission::Control,
             Self::PacketRouteClose(_)
             | Self::StatsReset(_)
             | Self::DiagnosticsProbeTarget(_)
@@ -109,6 +112,18 @@ pub struct ConfigValidateCommand {
 pub struct FlowCloseCommand {
     #[serde(default)]
     pub flow_id: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrincipalRevokeCommand {
+    #[serde(default)]
+    pub principal_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Also mark the principal disabled in the runtime policy registry until
+    /// config reload / reinstate.
+    #[serde(default)]
+    pub block_reconnect: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,10 +197,21 @@ pub struct ModeSetCommand {
     pub outbound: Option<String>,
 }
 
+/// Record type filter for `diagnostics.dns_lookup`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum DnsLookupRecordType {
+    A,
+    Aaaa,
+    Both,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiagnosticsDnsLookupCommand {
     #[serde(default)]
     pub hostname: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_type: Option<DnsLookupRecordType>,
 }
 
 /// Inspect the DNS resolver cache (`diagnostics.dns_cache`).

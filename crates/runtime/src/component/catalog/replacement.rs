@@ -39,7 +39,7 @@ pub(super) struct Replacement {
     // contain affected shared/native owners and their transitive consumers.
     affected_current: Box<[ComponentInstanceId]>,
     parts: Vec<Part>,
-    order: Vec<Vec<ComponentInstanceId>>,
+    waves: Vec<Vec<Vec<ComponentInstanceId>>>,
     dependencies: BTreeMap<ComponentInstanceId, BTreeSet<ComponentInstanceId>>,
     terminal: OnceLock<Arc<DeclaredComponentTerminal>>,
     released: Mutex<publication::Publication>,
@@ -158,12 +158,12 @@ impl Replacement {
                 )
             })
             .collect();
-        let order = order::close_order(&seen, &loans)?;
+        let waves = order::close_waves(&seen, &loans)?;
         Ok(Self {
             candidate,
             affected_current,
             parts,
-            order,
+            waves,
             dependencies,
             terminal: OnceLock::new(),
             released: Mutex::new(publication::Publication::Pending),
@@ -211,30 +211,64 @@ impl Replacement {
         }
         let mut pending = None;
         let mut blocked: BTreeSet<ComponentInstanceId> = BTreeSet::new();
-        for group in &self.order {
-            let part = self
-                .parts
-                .iter()
-                .find(|part| part.instances.contains(&group[0]))
-                .unwrap();
-            if group.iter().any(|id| !part.instances.contains(id)) {
-                return Err(invalid(
-                    Reason::StalePlan,
-                    "actual lifecycle group is split across retirement plans",
-                ));
+        for (wave_index, wave) in self.waves.iter().enumerate() {
+            if pending.is_some() && tokio::time::Instant::now() >= deadline {
+                tracing::warn!(
+                    wave_index,
+                    remaining_ms = 0_u64,
+                    deferred_groups = ?wave,
+                    "skipping subsequent retirement wave after prior component exhausted shutdown deadline"
+                );
+                break;
             }
-            if group.iter().any(|identity| blocked.contains(identity)) {
-                for identity in group {
-                    blocked.extend(self.dependencies[identity].iter());
+            let mut by_part: BTreeMap<usize, Vec<&Vec<ComponentInstanceId>>> = BTreeMap::new();
+            for group in wave {
+                let part_index = self
+                    .parts
+                    .iter()
+                    .position(|part| part.instances.contains(&group[0]))
+                    .unwrap();
+                let part = &self.parts[part_index];
+                if group.iter().any(|id| !part.instances.contains(id)) {
+                    return Err(invalid(
+                        Reason::StalePlan,
+                        "actual lifecycle group is split across retirement plans",
+                    ));
                 }
+                if group.iter().any(|identity| blocked.contains(identity)) {
+                    for identity in group {
+                        blocked.extend(self.dependencies[identity].iter());
+                    }
+                    continue;
+                }
+                by_part.entry(part_index).or_default().push(group);
+            }
+            if by_part.is_empty() {
                 continue;
             }
-            let exact = group.iter().copied().collect();
-            if let Err(error) = part.plan.confirm_instances(&exact, deadline).await {
-                for identity in group {
-                    blocked.extend(self.dependencies[identity].iter());
+            use futures_util::{stream::FuturesUnordered, StreamExt};
+            let mut closing = FuturesUnordered::new();
+            for (part_index, groups) in by_part {
+                let part = &self.parts[part_index];
+                let exact: BTreeSet<_> = groups.iter().flat_map(|g| g.iter().copied()).collect();
+                closing.push(async move {
+                    let result = part.plan.confirm_instances(&exact, deadline).await;
+                    (part_index, groups, result)
+                });
+            }
+            while let Some((part_index, groups, result)) = closing.next().await {
+                if let Err(error) = result {
+                    let part = &self.parts[part_index];
+                    for group in groups {
+                        let group_set: BTreeSet<_> = group.iter().copied().collect();
+                        if !part.plan.confirmed(&group_set) {
+                            for identity in group {
+                                blocked.extend(self.dependencies[identity].iter());
+                            }
+                        }
+                    }
+                    pending.get_or_insert(error);
                 }
-                pending.get_or_insert(error);
             }
         }
         if let Some(error) = pending {

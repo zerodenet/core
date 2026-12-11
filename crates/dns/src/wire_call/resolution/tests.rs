@@ -54,6 +54,8 @@ async fn both_actual_unowned_udp_family_originals_remain_unknown_after_caller_ca
  let error=call.wait_closed(end()).await.unwrap_err();
  let retained=error.get_ref().unwrap().downcast_ref::<DnsResolutionUnsettled>().unwrap();
  assert!(retained.call().same_call(&call));assert_eq!(retained.faults().count(),2);
+ assert!(!retained.is_pending_only(),"unowned library tasks are real faults, not pending deadlines");
+ assert!(!DnsResolutionUnsettled::is_pending_only_error(&error));
  assert!(call.closed().is_none(),"unowned library tasks cannot supply installed Host/native receipts");
  dns.shutdown_queries(end()).await.unwrap();
  }).await.unwrap();

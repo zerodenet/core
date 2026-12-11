@@ -129,6 +129,11 @@ fn error_diagnostics_preserve_subsystem_field_paths_and_avoid_false_flow_id() {
     ));
     assert_eq!(dns.details[0].field_path.as_deref(), Some("runtime.dns"));
 
+    let hosts = config_error_to_api(ConfigError::InvalidHosts(
+        "`hosts` contains invalid domain `*`".to_owned(),
+    ));
+    assert_eq!(hosts.details[0].field_path.as_deref(), Some("hosts"));
+
     let plan = engine_error_to_api(EngineError::InvalidPlan {
         message: "endpoint `endpoint:a` reload conflict".to_owned(),
     });

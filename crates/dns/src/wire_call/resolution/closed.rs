@@ -31,6 +31,7 @@ pub struct DnsResolutionUnsettled {
     call: DnsResolutionCall,
     faults: [Option<Arc<io::Error>>; 2],
     conflict: bool,
+    has_confirmed_fault: bool,
 }
 impl DnsResolutionUnsettled {
     pub fn call(&self) -> &DnsResolutionCall {
@@ -38,6 +39,25 @@ impl DnsResolutionUnsettled {
     }
     pub fn faults(&self) -> impl Iterator<Item = &Arc<io::Error>> {
         self.faults.iter().flatten()
+    }
+    /// True only when there is no coverage conflict, no confirmed query or
+    /// cleanup fault on any completed slot, and every unsettled slot failed
+    /// solely with this crate's proven [`crate::DnsRetirementPending`]
+    /// observation deadline.
+    pub fn is_pending_only(&self) -> bool {
+        !self.conflict
+            && !self.has_confirmed_fault
+            && self.faults().next().is_some()
+            && self
+                .faults()
+                .all(|error| crate::retirement_observation::is_pending(error))
+    }
+    /// Top-level inspection of an `io::Error` returned by [`DnsResolutionCall::wait_closed`].
+    pub fn is_pending_only_error(error: &io::Error) -> bool {
+        error
+            .get_ref()
+            .and_then(|actual| actual.downcast_ref::<Self>())
+            .is_some_and(Self::is_pending_only)
     }
 }
 impl std::fmt::Display for DnsResolutionUnsettled {
@@ -80,7 +100,12 @@ impl DnsResolutionCall {
             if let Some(query) = closed.query() {
                 let joined = tokio::time::timeout_at(end, query.wait_registration_released())
                     .await
-                    .map_err(|source| io::Error::new(io::ErrorKind::TimedOut, source))?;
+                    .map_err(|source| {
+                        crate::retirement_observation::deadline(
+                            source,
+                            "DNS resolution actual query registration ACK remains pending",
+                        )
+                    })?;
                 if !query.matches_joined(&joined) || !joined.registration_released() {
                     return Err(io::Error::other(
                         "DNS resolution actual query registration remains unreleased",
@@ -102,11 +127,20 @@ impl DnsResolutionCall {
                     })
                 })
                 .clone()),
-            (a, b) => Err(io::Error::other(DnsResolutionUnsettled {
-                call: self.clone(),
-                faults: [a.err().map(Arc::new), b.err().map(Arc::new)],
-                conflict,
-            })),
+            (a, b) => {
+                let slot_faulted = |slot: &io::Result<Arc<DnsQueryCallClosed>>| {
+                    slot.as_ref().is_ok_and(|closed| {
+                        closed.failure().is_some() || closed.cleanup_failure().is_some()
+                    })
+                };
+                let has_confirmed_fault = slot_faulted(&a) || slot_faulted(&b);
+                Err(io::Error::other(DnsResolutionUnsettled {
+                    call: self.clone(),
+                    faults: [a.err().map(Arc::new), b.err().map(Arc::new)],
+                    conflict,
+                    has_confirmed_fault,
+                }))
+            }
         }
     }
 }

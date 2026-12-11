@@ -9,6 +9,7 @@ impl DnsSystem {
     pub(super) fn prepare_reload_resources(
         &self,
         config: Option<&DnsConfig>,
+        hosts: Option<&BTreeMap<String, Vec<std::net::IpAddr>>>,
         dispatch: Option<zero_router::DomainDispatcher<String>>,
         affected_detours: &BTreeSet<String>,
         refresh_queries: bool,
@@ -30,6 +31,13 @@ impl DnsSystem {
                 "another DNS reload is already prepared",
             ));
         }
+        let candidate_hosts = Arc::new(
+            hosts
+                .or_else(|| config.map(|cfg| &cfg.hosts))
+                .map(hosts::StaticHosts::from_map)
+                .transpose()?
+                .unwrap_or_default(),
+        );
         let (previous, previous_system, generation, native_profile_changed) = {
             let inner = self.inner.read().expect("DNS system lock poisoned");
             let servers = match &*inner {
@@ -37,7 +45,7 @@ impl DnsSystem {
                 _ => BTreeMap::new(),
             };
             let system = match &*inner {
-                DnsSystemInner::System(backend) => Some(backend.clone()),
+                DnsSystemInner::System { backend, .. } => Some(backend.clone()),
                 _ => None,
             };
             (
@@ -56,7 +64,7 @@ impl DnsSystem {
                                     .as_ref()
                                     .is_some_and(|next| dispatcher.matches(next))
                         }
-                        DnsSystemInner::System(_) => config.is_some(),
+                        DnsSystemInner::System { .. } => config.is_some(),
                     },
             )
         };
@@ -94,7 +102,15 @@ impl DnsSystem {
                 .inner
                 .read()
                 .expect("DNS system lock poisoned")
-                .matches_reload(config, dispatch.as_ref(), &servers);
+                .matches_reload(config, &candidate_hosts, dispatch.as_ref(), &servers);
+        let reused_system = if config.is_none() {
+            previous_system
+                .as_ref()
+                .filter(|backend| backend.resource_admission_open())
+                .cloned()
+        } else {
+            None
+        };
         if !unchanged && config.and_then(DnsConfig::fake_ip).is_some() {
             let mut guard = self
                 .fake_ip_state_lease
@@ -119,12 +135,14 @@ impl DnsSystem {
         if !unchanged {
             Self::build_inner(
                 config,
+                Arc::clone(&candidate_hosts),
                 dispatch.clone(),
                 self.snapshot_fake_ip(),
                 self.snapshot_reverse_mapping(),
                 None,
                 servers.clone(),
                 &self.egress_interface,
+                reused_system.clone(),
             )?;
         }
         let mut retiring = original_servers
@@ -137,13 +155,15 @@ impl DnsSystem {
             })
             .map(|old| old.backend.clone())
             .collect::<Vec<_>>();
-        if !unchanged {
+        if !unchanged && reused_system.is_none() {
             retiring.extend(previous_system);
         }
         let candidate = Arc::new(PreparedDnsReload {
             config: config.cloned(),
+            hosts: candidate_hosts,
             dispatch,
             servers,
+            reused_system,
             retired: AtomicBool::new(retiring.is_empty()),
             retiring,
             generation,

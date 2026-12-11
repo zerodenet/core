@@ -14,6 +14,16 @@ mod admission;
 mod identity;
 pub use identity::SessionIdentity;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrincipalRevokeReport {
+    pub principal_key: String,
+    pub reason: String,
+    pub revoked_sessions: usize,
+    pub revoked_session_ids: Vec<u64>,
+    pub revoked_carriers: usize,
+    pub block_reconnect: bool,
+}
+
 impl Engine {
     pub(crate) fn register_session_cancellation<F>(&self, id: u64, cancel: F) -> bool
     where
@@ -314,8 +324,44 @@ impl Engine {
         let cancelled = self
             .session_registry
             .cancel_principal(principal_key, reason);
-        self.principal_cancellations.cancel(principal_key, reason);
+        let _ = self.principal_cancellations.cancel(principal_key, reason);
         cancelled
+    }
+
+    pub fn revoke_principal(
+        &self,
+        principal_key: &str,
+        reason: Option<&str>,
+        block_reconnect: bool,
+    ) -> PrincipalRevokeReport {
+        let effective_reason = reason
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("revoked");
+        if block_reconnect {
+            self.principal_policies.disable(principal_key);
+        }
+        let revoked_session_ids = self
+            .session_registry
+            .cancel_principal(principal_key, effective_reason);
+        let revoked_carriers = self
+            .principal_cancellations
+            .cancel(principal_key, effective_reason);
+        self.event_log.push_principal_revoked(
+            principal_key,
+            effective_reason,
+            &revoked_session_ids,
+            revoked_carriers,
+            block_reconnect,
+        );
+        PrincipalRevokeReport {
+            principal_key: principal_key.to_owned(),
+            reason: effective_reason.to_owned(),
+            revoked_sessions: revoked_session_ids.len(),
+            revoked_session_ids,
+            revoked_carriers,
+            block_reconnect,
+        }
     }
 
     pub fn forget_principal_policy_state(&self, principal_key: &str) {

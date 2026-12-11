@@ -22,16 +22,25 @@ impl DatagramResource {
         actual: std::net::SocketAddr,
         egress: Option<zero_platform_tokio::EgressInterfaceControl>,
     ) -> Result<Self, EngineError> {
-        let ResourceDeclaration::DatagramListener {
-            destination,
-            max_bind_attempts,
-            ..
-        } = declaration
-        else {
-            return Err(std::io::Error::other(denied()).into());
+        let (destination, max_bind_attempts) = match declaration {
+            ResourceDeclaration::DatagramListener {
+                destination,
+                max_bind_attempts,
+                ..
+            }
+            | ResourceDeclaration::TransparentDatagramListener {
+                destination,
+                max_bind_attempts,
+                ..
+            } => (destination, max_bind_attempts),
+            _ => {
+                return Err(std::io::Error::other(denied()).into());
+            }
         };
         let mut concrete = declaration.clone();
-        if let ResourceDeclaration::DatagramListener { destination, .. } = &mut concrete {
+        if let ResourceDeclaration::DatagramListener { destination, .. }
+        | ResourceDeclaration::TransparentDatagramListener { destination, .. } = &mut concrete
+        {
             *destination = Destination::new(
                 match actual.ip() {
                     std::net::IpAddr::V4(ip) => zero_core::Address::Ipv4(ip.octets()),

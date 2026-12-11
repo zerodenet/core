@@ -400,3 +400,24 @@ fn fixed_public_peer_identity_matches_the_original_canonical_owned_text() {
     }
     assert!(wireguard::validation::public_peer_id_bytes("invalid").is_err());
 }
+
+#[test]
+fn constructs_keys_from_bytes_and_networks_from_parts() {
+    let bytes = [0x11_u8; 32];
+    let raw = wireguard::validation::Key::from_bytes(bytes);
+    assert_eq!(raw.as_bytes(), &bytes);
+
+    let v4 =
+        wireguard::validation::IpNetwork::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 24).unwrap();
+    assert_eq!(v4.network_address(), IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)));
+    assert_eq!(
+        wireguard::validation::IpNetwork::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 33),
+        Err(NetworkError::InvalidPrefix)
+    );
+    let v6 = wireguard::validation::IpNetwork::new("::1".parse().unwrap(), 128).unwrap();
+    assert_eq!(v6.prefix_len(), 128);
+    assert_eq!(
+        wireguard::validation::IpNetwork::new("::1".parse().unwrap(), 129),
+        Err(NetworkError::InvalidPrefix)
+    );
+}

@@ -121,13 +121,14 @@ impl DeviceWorkers {
             .owner
             .clone()
     }
-    pub(super) fn spawn_driver(
+    pub(super) fn spawn_driver_named(
         &self,
+        role: &'static str,
         driver: impl Future<Output = Result<(), EngineError>> + Send + 'static,
     ) -> Result<(), EngineError> {
         if let Some(owner) = self.scoped() {
             let witness = owner
-                .spawn_tracked(async move { driver.await.map_err(driver_failure) })
+                .spawn_tracked_named(role, async move { driver.await.map_err(driver_failure) })
                 .map_err(as_engine)?;
             self.driver.set(witness).map_err(|_| {
                 as_engine(ChannelError::new(
@@ -152,13 +153,25 @@ impl DeviceWorkers {
         }
     }
     #[cfg(test)]
+    pub(super) fn spawn_driver(
+        &self,
+        driver: impl Future<Output = Result<(), EngineError>> + Send + 'static,
+    ) -> Result<(), EngineError> {
+        self.spawn_driver_named("driver", driver)
+    }
+    pub(super) fn diagnostics(&self) -> Option<scoped::WorkerJoinDiagnostics> {
+        self.scoped().map(|owner| owner.diagnostics())
+    }
+    #[cfg(test)]
     pub(super) fn spawn_packet_worker(
         &self,
         worker: impl Future<Output = Result<(), EngineError>> + Send + 'static,
     ) -> Result<(), EngineError> {
         if let Some(owner) = self.scoped() {
             return owner
-                .spawn(async move { worker.await.map_err(driver_failure) })
+                .spawn_named("packet_worker", async move {
+                    worker.await.map_err(driver_failure)
+                })
                 .map_err(as_engine);
         }
         self.spawn_fixture_driver(worker)
@@ -222,7 +235,7 @@ impl zero_stack::TcpTaskOwner for DeviceWorkers {
     fn spawn(&self, worker: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> bool {
         if let Some(owner) = self.scoped() {
             return owner
-                .spawn(async move {
+                .spawn_named("tcp_worker", async move {
                     worker.await;
                     Ok(())
                 })

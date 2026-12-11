@@ -228,6 +228,10 @@ fn shape(config: &RuntimeConfig, input: &OutboundConfig) -> Option<Shape> {
             packet_carrier: true,
             ..Shape::stream(true)
         }),
+        #[cfg(feature = "http")]
+        P::Http { .. } => Some(Shape::stream(false)),
+        #[cfg(feature = "anytls")]
+        P::Anytls { .. } => Some(Shape::pool(true)),
         #[cfg(feature = "vless")]
         P::VlessReverse => Some(Shape {
             root_only: true,
@@ -308,6 +312,24 @@ fn shape(config: &RuntimeConfig, input: &OutboundConfig) -> Option<Shape> {
             packet_underlay: true,
             ..Shape::pool(true)
         }),
+        #[cfg(feature = "tuic")]
+        P::Tuic { .. } => Some(Shape {
+            reentrant: false,
+            packet_carrier: true,
+            root_only: true,
+            packet_underlay: true,
+            ..Shape::pool(true)
+        }),
+        #[cfg(feature = "masque")]
+        P::Masque { .. } => Some(Shape {
+            reentrant: false,
+            packet_carrier: true,
+            root_only: true,
+            packet_underlay: true,
+            ..Shape::pool(true)
+        }),
+        #[cfg(feature = "shadowtls")]
+        P::Shadowtls { .. } => Some(Shape::stream(false)),
         #[cfg(feature = "shadowsocks")]
         P::Shadowsocks { plugin, .. }
             if super::super::shadowsocks::component::registered_input(input) =>
@@ -325,6 +347,11 @@ fn shape(config: &RuntimeConfig, input: &OutboundConfig) -> Option<Shape> {
         }
         #[cfg(feature = "wireguard")]
         P::Wireguard { .. } => Some(Shape {
+            root_only: true,
+            ..Shape::stream(true)
+        }),
+        #[cfg(feature = "tailscale")]
+        P::Tailscale { .. } => Some(Shape {
             root_only: true,
             ..Shape::stream(true)
         }),

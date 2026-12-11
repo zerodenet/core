@@ -11,7 +11,8 @@ impl WireguardAdapter {
         config: &Arc<zero_config::RuntimeConfig>,
         resources: &mut crate::component::ResourcePreparation<'_>,
         registry: &crate::protocol_registry::ProtocolRegistry,
-        generation: u64,
+        effective_generation: u64,
+        current_generation: u64,
         network: &Option<Arc<crate::component::background::BackgroundNetwork>>,
         options: &crate::runtime::raw_ip::RawIpStackOptions,
         outer_materials: &mut super::super::recipe::outer::OuterMaterials,
@@ -83,28 +84,39 @@ impl WireguardAdapter {
             Some(outer) => outer.device_identity(config, protocol)?,
             None => protocol,
         });
-        let peers = self.retained_peer_count(
-            outbound,
-            &config.inbounds,
-            &plan,
-            identity,
-            generation,
-            admission.outbound_denial(&outbound.tag).is_some(),
-        )?;
-        let recipe = LinkedEndpointRecipe::prepare_with_resources(
-            self,
-            outbound,
-            inbound,
-            plan,
-            LinkedRecipeSettings {
+        let prepare_for_generation = |target_generation: u64| {
+            let peers = self.retained_peer_count(
+                outbound,
+                &config.inbounds,
+                &plan,
                 identity,
-                network_generation: NetworkGeneration(generation),
-                stacks: vec![options.clone(); peers],
-                outer,
-                dependencies,
-            },
-            resources,
-        )?;
+                target_generation,
+                admission.outbound_denial(&outbound.tag).is_some(),
+            )?;
+            LinkedEndpointRecipe::prepare_with_resources(
+                self,
+                outbound,
+                inbound,
+                plan.clone(),
+                LinkedRecipeSettings {
+                    identity,
+                    network_generation: NetworkGeneration(target_generation),
+                    stacks: vec![options.clone(); peers],
+                    outer: outer.clone(),
+                    dependencies: dependencies.clone(),
+                },
+                resources,
+            )
+        };
+        let recipe = prepare_for_generation(effective_generation)?;
+        // A deferred non-target endpoint may retain its prior published
+        // network generation only when its installed graph is actually reused.
+        // If its prior slot was retired/faulted and requires a fresh BuildNew,
+        // the new recipe must bind to the live current network generation so
+        // resolve/install cannot fail with recipe.binding != demand.binding.
+        if effective_generation != current_generation && recipe.pending().ready().is_none() {
+            return prepare_for_generation(current_generation);
+        }
 
         Ok(recipe)
     }

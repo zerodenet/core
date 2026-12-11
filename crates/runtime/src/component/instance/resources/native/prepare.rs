@@ -213,6 +213,11 @@ impl HostResources {
                     destination,
                     max_bind_attempts,
                     accepted,
+                }
+                | ResourceDeclaration::TransparentTcpListener {
+                    destination,
+                    max_bind_attempts,
+                    accepted,
                 } => {
                     let address = sockets::literal(component, destination)?;
                     let mut native = if let Some(limits) = accepted {
@@ -292,12 +297,23 @@ impl HostResources {
                     max_bind_attempts,
                     max_pending_sends,
                     ..
+                }
+                | ResourceDeclaration::TransparentDatagramListener {
+                    destination,
+                    max_bind_attempts,
+                    max_pending_sends,
+                    ..
                 } => {
+                    let transparent = matches!(
+                        declaration,
+                        ResourceDeclaration::TransparentDatagramListener { .. }
+                    );
                     let address = sockets::literal(component, destination)?;
-                    let mut owner = sockets::DatagramGrant::new(
+                    let mut owner = sockets::DatagramGrant::new_with_transparent(
                         component,
                         *max_bind_attempts,
                         *max_pending_sends,
+                        transparent,
                     )?;
                     if let (Some((instance, _)), Some(tasks)) = (&identity, &original_tasks) {
                         let scope = tasks.retirement_observation().ok_or_else(|| {

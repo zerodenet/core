@@ -6,6 +6,7 @@ use zero_platform_tokio::ClientStream;
 pub struct VlessInboundStreamMetadata {
     pub(super) sni: Option<String>,
     pub(super) alpn: Option<String>,
+    pub(super) verified_client_identity: Option<String>,
     pub(super) source: Option<SocketAddr>,
     pub(super) destination: Option<SocketAddr>,
 }

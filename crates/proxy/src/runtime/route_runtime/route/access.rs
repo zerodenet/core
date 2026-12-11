@@ -119,12 +119,10 @@ impl InboundRouteRuntimeFactory {
     }
     #[cfg(feature = "raw-ip-runtime")]
     pub(crate) fn inbound_packet_traffic(&self) -> Option<zero_engine::TrafficMeter> {
-        self.shared
-            .tcp_services()
+        let services = self.shared.tcp_services();
+        services
             .engine()
-            .traffic_meter(&zero_api::TrafficScope::Inbound {
-                tag: self.inbound_tag.clone(),
-            })
+            .prepare_inbound_traffic_for_config(services.config(), &self.inbound_tag)
     }
     #[cfg(feature = "raw-ip-runtime")]
     pub(crate) fn packet_statistics_pins(&self) -> crate::runtime::packet_route::PacketSessionPins {
@@ -168,12 +166,12 @@ impl InboundRouteRuntimeFactory {
     ) -> Option<zero_engine::PreparedEndpointTraffic> {
         let services = self.shared.tcp_services();
         let engine = services.engine();
-        let binding = engine
-            .config()
+        let config = services.config();
+        let binding = config
             .endpoint_bindings()
             .into_iter()
             .find(|b| b.canonical && b.inbound_tags.contains(&self.inbound_tag))?;
-        engine.prepare_endpoint_traffic(&binding, peers)
+        engine.prepare_endpoint_traffic_for_config(config, &binding, peers)
     }
 
     #[cfg(feature = "raw-ip-runtime")]

@@ -47,7 +47,7 @@ pub(super) async fn finish(
                     prepared.consume(),
                     "same actual tuple stayed locked through commit"
                 );
-                return Ok(Some(dispatch(peer, Vec::new(), 0)));
+                return Ok(Some(dispatch(peer, true, Vec::new(), 0)));
             }
         }
         // Only an unmatched/fragment/non-TCP packet enters the original
@@ -81,16 +81,23 @@ pub(super) async fn finish(
     } else {
         Vec::new()
     };
-    Ok(Some(dispatch(peer, actions, u64::from(!data.allowed))))
+    Ok(Some(dispatch(
+        peer,
+        data.allowed,
+        actions,
+        u64::from(!data.allowed),
+    )))
 }
 fn dispatch(
     peer: Option<usize>,
+    authenticated_data: bool,
     actions: Vec<RawIpInboundAction>,
     rejected: u64,
 ) -> RawIpInboundDispatch {
     RawIpInboundDispatch {
         peer_index: peer,
         authenticated: true,
+        authenticated_data,
         actions,
         source_rejected_packets: rejected,
     }

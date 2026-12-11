@@ -35,6 +35,12 @@ impl OwnedDnsQueryTasks {
                         return; // Keep the unmatched original record charged.
                     }
                     if let Err(source) = joined.result() {
+                        tracing::error!(
+                            kind = "dns_child_failure",
+                            task_id = ?id,
+                            error = %source,
+                            "original DNS worker task failed"
+                        );
                         let original = state.records[index].retirement.clone();
                         if state
                             .faults

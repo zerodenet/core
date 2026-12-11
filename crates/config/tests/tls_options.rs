@@ -158,3 +158,91 @@ fn unsupported_tls_backend_combinations_fail_during_config_validation() {
     });
     assert!(RuntimeConfig::parse(&fingerprinted_legacy.to_string()).is_err());
 }
+
+#[test]
+fn mtls_and_spiffe_server_options_roundtrip_and_validate() {
+    let valid = json!({
+        "inbounds": [{
+            "tag": "vless-mtls",
+            "listen": {"address": "127.0.0.1", "port": 8443},
+            "protocol": {
+                "type": "vless",
+                "users": [{"id": "test"}],
+                "tls": {
+                    "cert_path": "server.pem",
+                    "key_path": "server.key",
+                    "options": {
+                        "client_ca_paths": ["ca1.pem", "ca2.pem"],
+                        "require_client_cert": true,
+                        "allowed_spiffe_trust_domains": ["corp.example", "mesh-01.internal_net"],
+                        "allowed_client_sans": [
+                            "spiffe://corp.example/ns/prod/*",
+                            "*.svc.corp.example",
+                            "ops@corp.example"
+                        ]
+                    }
+                }
+            }
+        }],
+        "route": {"final": {"type": "direct"}}
+    });
+    let parsed = RuntimeConfig::parse(&valid.to_string()).unwrap();
+    let encoded = serde_json::to_value(parsed).unwrap();
+    let options = &encoded["inbounds"][0]["protocol"]["tls"]["options"];
+    assert_eq!(options["client_ca_paths"], json!(["ca1.pem", "ca2.pem"]));
+    assert_eq!(options["require_client_cert"], true);
+    assert_eq!(
+        options["allowed_spiffe_trust_domains"],
+        json!(["corp.example", "mesh-01.internal_net"])
+    );
+    assert_eq!(
+        options["allowed_client_sans"],
+        json!([
+            "spiffe://corp.example/ns/prod/*",
+            "*.svc.corp.example",
+            "ops@corp.example"
+        ])
+    );
+    RuntimeConfig::parse(&encoded.to_string()).unwrap();
+
+    let too_long_domain = "a".repeat(256);
+    let invalid_cases = [
+        json!({"require_client_cert": true}),
+        json!({"allowed_spiffe_trust_domains": ["corp.example"]}),
+        json!({"allowed_client_sans": ["client.corp.example"]}),
+        json!({"client_ca_paths": [""]}),
+        json!({"client_ca_paths": ["   "]}),
+        json!({"client_ca_paths": ["ca.pem"], "allowed_spiffe_trust_domains": [""]}),
+        json!({"client_ca_paths": ["ca.pem"], "allowed_spiffe_trust_domains": ["spiffe://corp.example"]}),
+        json!({"client_ca_paths": ["ca.pem"], "allowed_spiffe_trust_domains": ["corp.example/ns/prod"]}),
+        json!({"client_ca_paths": ["ca.pem"], "allowed_spiffe_trust_domains": ["CORP.EXAMPLE"]}),
+        json!({"client_ca_paths": ["ca.pem"], "allowed_spiffe_trust_domains": [too_long_domain]}),
+        json!({"client_ca_paths": ["ca.pem"], "allowed_client_sans": [""]}),
+        json!({"client_ca_paths": ["ca.pem"], "allowed_client_sans": ["bad san"]}),
+        json!({"client_ca_paths": ["ca.pem"], "allowed_client_sans": ["bad\tsan"]}),
+        json!({"backend": "openssl", "client_ca_paths": ["ca.pem"], "require_client_cert": true}),
+        json!({
+            "backend": "auto",
+            "client_ca_paths": ["ca.pem"],
+            "ech_server_keys": "ACAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAH/g0AAwAAIA=="
+        }),
+    ];
+    for options in invalid_cases {
+        let raw = json!({
+            "inbounds": [{
+                "tag": "vless-mtls",
+                "listen": {"address": "127.0.0.1", "port": 8443},
+                "protocol": {
+                    "type": "vless",
+                    "users": [{"id": "test"}],
+                    "tls": {"cert_path": "server.pem", "key_path": "server.key", "options": options}
+                }
+            }],
+            "route": {"final": {"type": "direct"}}
+        });
+        assert!(
+            RuntimeConfig::parse(&raw.to_string()).is_err(),
+            "expected invalid mTLS config to be rejected: {options}"
+        );
+    }
+}

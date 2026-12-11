@@ -215,7 +215,7 @@ impl InboundPeerTasks {
         }
     }
     #[cfg(feature = "managed-datagram-runtime")]
-    pub(in crate::runtime) fn with_limit(
+    pub(crate) fn with_limit(
         identity: ComponentInstanceId,
         cancel: CancellationToken,
         protocols: ProtocolInventory,

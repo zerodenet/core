@@ -94,6 +94,15 @@ impl Logical {
     pub(super) fn settled(&self) -> bool {
         self.state.lock().unwrap().closed
     }
+    pub(super) fn session_id(&self) -> Option<SessionId> {
+        self.session
+    }
+    pub(super) fn same_original(&self, origin: &CarrierOrigin) -> bool {
+        self.original.same_original(origin)
+    }
+    pub(super) fn cancel_stale(&self) {
+        self.stop.cancel();
+    }
     fn try_close(&self) -> CloseReport {
         self.stop.cancel();
         let returned = {

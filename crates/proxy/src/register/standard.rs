@@ -1,5 +1,8 @@
 //! Standard built-in, SOCKS5, HTTP, and Mixed protocol registrations.
+#[allow(unused_imports)]
 use std::sync::Arc;
+#[allow(unused_imports)]
+use zero_traits::ProtocolMetadata;
 
 use super::{BackgroundNetwork, RegistrationBundle};
 
@@ -85,6 +88,47 @@ pub(super) fn register_socks5_and_http(
         use zero_traits::ProtocolMetadata;
 
         use crate::adapters::http::HttpConnectAdapter;
+        if let Some(network) = bundle
+            .node_network
+            .clone()
+            .or_else(|| bundle.background.clone())
+        {
+            bundle
+                .components
+                .register_with_resources(
+                    ::http::HttpConnectProtocol.descriptor(),
+                    crate::component::background::stateless::Factory(
+                        ::http::component::OutboundFactory,
+                    ),
+                    move |input, resources| {
+                        crate::adapters::http::outbound::stateless_options(
+                            input,
+                            resources,
+                            network.clone(),
+                        )
+                    },
+                )
+                .expect("unique HTTP outbound component registration");
+        } else {
+            bundle
+                .components
+                .register_with_resources(
+                    ::http::HttpConnectProtocol.descriptor(),
+                    ::http::component::OutboundFactory,
+                    |input, resources| {
+                        crate::adapters::http::outbound::component_options(
+                            input,
+                            resources.source_dir(),
+                        )
+                        .map_err(crate::component::RegistrationError::Options)
+                    },
+                )
+                .expect("unique HTTP outbound component registration");
+        }
+        bundle.components.set_legacy_connect_stage(
+            "http",
+            crate::adapters::http::outbound::LEGACY_CONNECT_STAGE,
+        );
         bundle
             .registry
             .inbounds

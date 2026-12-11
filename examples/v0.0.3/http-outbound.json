@@ -1,0 +1,42 @@
+{
+  "inbounds": [
+    {
+      "tag": "socks5-in",
+      "listen": { "address": "127.0.0.1", "port": 1080 },
+      "protocol": { "type": "socks5" }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "direct",
+      "protocol": { "type": "direct" }
+    },
+    {
+      "tag": "block",
+      "protocol": { "type": "block" }
+    },
+    {
+      "tag": "http-out",
+      "protocol": {
+        "type": "http",
+        "server": "proxy.example.com",
+        "port": 8080,
+        "username": "alice",
+        "password": "secret",
+        "headers": {
+          "User-Agent": "zero"
+        },
+        "tls": {
+          "server_name": "proxy.example.com"
+        }
+      }
+    }
+  ],
+  "route": {
+    "rules": [],
+    "final": {
+      "type": "route",
+      "outbound": "http-out"
+    }
+  }
+}

@@ -73,6 +73,123 @@ pub enum OutboundProtocolConfig {
         #[serde(default)]
         password: Option<String>,
     },
+    #[serde(rename = "http")]
+    Http {
+        server: String,
+        port: u16,
+        #[serde(default)]
+        username: Option<String>,
+        #[serde(default)]
+        password: Option<String>,
+        #[serde(default)]
+        headers: std::collections::BTreeMap<String, String>,
+        #[serde(default)]
+        tls: Option<Box<ClientTlsConfig>>,
+    },
+    #[serde(rename = "anytls")]
+    Anytls {
+        server: String,
+        port: u16,
+        password: String,
+        #[serde(default)]
+        idle_session_check_interval_secs: Option<u64>,
+        #[serde(default)]
+        idle_session_timeout_secs: Option<u64>,
+        #[serde(default)]
+        min_idle_session: Option<usize>,
+        #[serde(default)]
+        tls: Option<Box<ClientTlsConfig>>,
+    },
+    #[serde(rename = "tuic")]
+    Tuic {
+        server: String,
+        port: u16,
+        uuid: String,
+        #[serde(default)]
+        password: String,
+        #[serde(default)]
+        congestion_control: Option<String>,
+        #[serde(default)]
+        udp_relay_mode: Option<String>,
+        #[serde(default)]
+        zero_rtt_handshake: bool,
+        #[serde(default)]
+        heartbeat_secs: Option<u64>,
+        #[serde(default)]
+        gc_interval_secs: Option<u64>,
+        #[serde(default)]
+        gc_lifetime_secs: Option<u64>,
+        #[serde(default)]
+        max_idle_time_secs: Option<u64>,
+        #[serde(default)]
+        max_udp_relay_packet_size: Option<usize>,
+        #[serde(default)]
+        alpn: Vec<String>,
+        #[serde(default)]
+        server_name: Option<String>,
+        #[serde(default)]
+        disable_sni: bool,
+        #[serde(default)]
+        insecure: bool,
+        #[serde(default)]
+        client_fingerprint: Option<String>,
+        #[serde(default)]
+        ca_cert_path: Option<String>,
+        #[serde(default)]
+        tls_options: super::ClientTlsOptionsConfig,
+    },
+    #[serde(rename = "masque")]
+    Masque {
+        server: String,
+        port: u16,
+        #[serde(default)]
+        mode: Option<String>,
+        #[serde(default)]
+        auth_token: Option<String>,
+        #[serde(default)]
+        udp_uri_template: Option<String>,
+        #[serde(default)]
+        ip_uri_template: Option<String>,
+        #[serde(default)]
+        mtu: Option<u16>,
+        #[serde(default)]
+        congestion_control: Option<String>,
+        #[serde(default)]
+        zero_rtt_handshake: bool,
+        #[serde(default)]
+        max_idle_time_secs: Option<u64>,
+        #[serde(default)]
+        alpn: Vec<String>,
+        #[serde(default)]
+        server_name: Option<String>,
+        #[serde(default)]
+        disable_sni: bool,
+        #[serde(default)]
+        insecure: bool,
+        #[serde(default)]
+        client_fingerprint: Option<String>,
+        #[serde(default)]
+        ca_cert_path: Option<String>,
+        #[serde(default)]
+        tls_options: super::ClientTlsOptionsConfig,
+    },
+    #[serde(rename = "shadowtls")]
+    Shadowtls {
+        server: String,
+        port: u16,
+        #[serde(default = "default_shadowtls_version")]
+        version: u8,
+        password: String,
+        sni: String,
+        #[serde(default)]
+        strict_mode: bool,
+        #[serde(default)]
+        client_fingerprint: Option<String>,
+        #[serde(default)]
+        insecure: bool,
+        #[serde(default)]
+        ca_cert_path: Option<String>,
+    },
     #[serde(rename = "vless")]
     Vless {
         #[serde(default)]
@@ -243,6 +360,35 @@ pub enum OutboundProtocolConfig {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         outer_udp_proxy: Option<String>,
     },
+    #[serde(rename = "tailscale")]
+    Tailscale {
+        #[serde(default = "default_tailscale_control_url")]
+        control_url: String,
+        #[serde(default)]
+        auth_key: Option<TailscaleSecret>,
+        #[serde(default)]
+        hostname: Option<String>,
+        #[serde(default)]
+        state_path: Option<String>,
+        #[serde(default)]
+        ephemeral: bool,
+        #[serde(default)]
+        exit_node: Option<String>,
+        #[serde(default)]
+        exit_node_allow_lan_access: bool,
+        #[serde(default)]
+        accept_routes: bool,
+        #[serde(default)]
+        advertise_routes: Vec<String>,
+        #[serde(default)]
+        advertise_exit_node: bool,
+        #[serde(default = "default_tailscale_accept_dns")]
+        accept_dns: bool,
+        #[serde(default = "default_tailscale_mtu")]
+        mtu: u16,
+        #[serde(default)]
+        udp_port: u16,
+    },
 }
 
 impl OutboundProtocolConfig {
@@ -251,6 +397,11 @@ impl OutboundProtocolConfig {
             Self::Direct => "direct",
             Self::Block => "block",
             Self::Socks5 { .. } => "socks5",
+            Self::Http { .. } => "http",
+            Self::Anytls { .. } => "anytls",
+            Self::Tuic { .. } => "tuic",
+            Self::Masque { .. } => "masque",
+            Self::Shadowtls { .. } => "shadowtls",
             Self::Vless { .. } | Self::VlessReverse => "vless",
             Self::Hysteria2 { .. } => "hysteria2",
             Self::Shadowsocks { .. } => "shadowsocks",
@@ -258,6 +409,7 @@ impl OutboundProtocolConfig {
             Self::Vmess { .. } => "vmess",
             Self::Mieru { .. } => "mieru",
             Self::Wireguard { .. } => "wireguard",
+            Self::Tailscale { .. } => "tailscale",
         }
     }
 
@@ -272,13 +424,22 @@ impl OutboundProtocolConfig {
     pub fn endpoint(&self) -> Option<(&str, u16)> {
         match self {
             Self::Socks5 { server, port, .. }
+            | Self::Http { server, port, .. }
+            | Self::Anytls { server, port, .. }
+            | Self::Tuic { server, port, .. }
+            | Self::Masque { server, port, .. }
+            | Self::Shadowtls { server, port, .. }
             | Self::Vless { server, port, .. }
             | Self::Hysteria2 { server, port, .. }
             | Self::Shadowsocks { server, port, .. }
             | Self::Trojan { server, port, .. }
             | Self::Vmess { server, port, .. }
             | Self::Mieru { server, port, .. } => Some((server, *port)),
-            Self::Direct | Self::Block | Self::VlessReverse | Self::Wireguard { .. } => None,
+            Self::Direct
+            | Self::Block
+            | Self::VlessReverse
+            | Self::Wireguard { .. }
+            | Self::Tailscale { .. } => None,
         }
     }
 
@@ -286,8 +447,12 @@ impl OutboundProtocolConfig {
     pub fn auth_requirement(&self) -> crate::auth::AuthRequirement {
         use crate::auth::AuthRequirement::*;
         match self {
-            Self::Socks5 { .. } | Self::Mieru { .. } => UsernamePassword,
-            Self::Hysteria2 { .. } | Self::Shadowsocks { .. } | Self::Trojan { .. } => PasswordOnly,
+            Self::Socks5 { .. } | Self::Http { .. } | Self::Mieru { .. } => UsernamePassword,
+            Self::Hysteria2 { .. }
+            | Self::Shadowsocks { .. }
+            | Self::Trojan { .. }
+            | Self::Anytls { .. }
+            | Self::Shadowtls { .. } => PasswordOnly,
             Self::Direct | Self::Block | Self::VlessReverse => None,
             _ => Other,
         }
@@ -296,6 +461,9 @@ impl OutboundProtocolConfig {
     pub(super) fn normalize(&mut self) {
         match self {
             Self::Socks5 {
+                username, password, ..
+            }
+            | Self::Http {
                 username, password, ..
             } => {
                 let resolved = crate::auth::resolve_username_password(
@@ -318,12 +486,17 @@ impl OutboundProtocolConfig {
             }
             Self::Direct
             | Self::Block
+            | Self::Anytls { .. }
+            | Self::Tuic { .. }
+            | Self::Masque { .. }
+            | Self::Shadowtls { .. }
             | Self::Vless { .. }
             | Self::VlessReverse
             | Self::Hysteria2 { .. }
             | Self::Shadowsocks { .. }
             | Self::Trojan { .. }
-            | Self::Wireguard { .. } => {}
+            | Self::Wireguard { .. }
+            | Self::Tailscale { .. } => {}
         }
     }
 }
@@ -348,6 +521,10 @@ fn default_vmess_cipher() -> String {
 
 const fn default_wireguard_mtu() -> u16 {
     ::wireguard::validation::DEFAULT_MTU
+}
+
+const fn default_shadowtls_version() -> u8 {
+    ::shadowtls::validation::SUPPORTED_VERSION
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

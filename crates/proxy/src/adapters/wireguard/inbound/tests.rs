@@ -30,6 +30,7 @@ fn receive(
         .map(|dispatch| RawIpInboundDispatch {
             peer_index: dispatch.peer_index,
             authenticated: dispatch.authenticated,
+            authenticated_data: dispatch.authenticated_data,
             source_rejected_packets: dispatch.source_rejected_packets,
             actions: dispatch
                 .actions

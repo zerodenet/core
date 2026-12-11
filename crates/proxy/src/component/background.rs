@@ -49,7 +49,7 @@ pub(crate) struct BackgroundNetwork {
     services: OnceLock<Weak<CurrentServiceSource>>,
 }
 impl BackgroundNetwork {
-    pub(super) fn current_services(&self) -> std::io::Result<Arc<CurrentServiceSource>> {
+    pub(crate) fn current_services(&self) -> std::io::Result<Arc<CurrentServiceSource>> {
         self.services.get().and_then(Weak::upgrade).ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::NotConnected,
@@ -86,6 +86,9 @@ impl BackgroundNetwork {
     pub(crate) fn install(&self, resolver: &Arc<DnsSystem>, source: Weak<CurrentServiceSource>) {
         assert!(self.resolver.set(Arc::downgrade(resolver)).is_ok());
         assert!(self.services.set(source).is_ok());
+    }
+    pub(crate) fn node_resolver(&self) -> Option<Arc<DnsSystem>> {
+        self.resolver.get().and_then(Weak::upgrade)
     }
 }
 #[cfg(any(test, feature = "managed-stream-runtime"))]

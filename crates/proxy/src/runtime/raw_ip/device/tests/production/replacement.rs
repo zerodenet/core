@@ -63,7 +63,63 @@ async fn config_and_network_rebuild_real_stacks_on_same_live_source_pipe_after_o
         assert!(joins.len() >= 3);
         assert!(joins.iter().all(|join| !join.is_joined()));
         if network {
+            let mut reconciled = proxy.reconciled_device_generations();
             proxy.egress_interface_control().invalidate_network();
+            let target_gen = proxy.egress_interface_control().generation();
+            tokio::time::timeout_at(end(), reconciled.wait_for(|done| *done >= target_gen))
+                .await
+                .expect("in-place linked network rebind must complete promptly")
+                .unwrap();
+            let current_devices = proxy
+                .protocols
+                .test_outbound_devices(proxy.engine().config().as_ref());
+            assert_eq!(current_devices.len(), 1);
+            assert!(current_devices[0].is_usable());
+            assert_eq!(
+                current_devices[0].incarnation, previous[0].incarnation,
+                "in-place linked network rebind must preserve virtual stacks"
+            );
+            assert!(joins.iter().all(|join| !join.is_joined()));
+            assert!(previous.iter().all(|device| !device.is_closed()));
+            assert!(Arc::ptr_eq(
+                &source,
+                &proxy.inbound_owners.owner("wg-source").unwrap()
+            ));
+            let snapshot = proxy.engine().runtime_snapshot();
+            let plan = proxy
+                .protocols
+                .current_components(snapshot.config())
+                .unwrap();
+            let role = plan.configured("wg").unwrap().role_id();
+            assert!(plan.has_device_carrier_provider(role));
+            // Existing TCP stream survives in-place linked network rebind!
+            client.write_all(b"still-live").await.unwrap();
+            let mut bytes = [0; 10];
+            tokio::time::timeout_at(end(), client.read_exact(&mut bytes))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&bytes, b"still-live");
+            let mut next = echo(socks).await;
+            let current = proxy
+                .protocols
+                .test_packet_source_origins(proxy.engine().config().as_ref())
+                .remove(0);
+            assert!(current.same_original(&first));
+            assert!(current
+                .driver()
+                .unwrap()
+                .same_registration(first.driver().unwrap()));
+            assert!(current.closed().is_none());
+            assert!(!current.driver().unwrap().is_joined());
+            next.write_all(b"still-live").await.unwrap();
+            tokio::time::timeout_at(end(), next.read_exact(&mut bytes))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&bytes, b"still-live");
+            client = next;
+            previous = current_devices;
         } else {
             let mut changed = config.clone();
             changed
@@ -84,64 +140,64 @@ async fn config_and_network_rebuild_real_stacks_on_same_live_source_pipe_after_o
                     joins.iter().map(|witness| witness.try_joined()).collect::<Vec<_>>(),
                 );
             }
-        }
-        tokio::time::timeout_at(end(), async {
-            loop {
-                let current = proxy
-                    .protocols
-                    .test_outbound_devices(proxy.engine().config().as_ref());
-                if current.len() == 1
-                    && current[0].is_usable()
-                    && current[0].incarnation != previous[0].incarnation
-                {
-                    break;
+            tokio::time::timeout_at(end(), async {
+                loop {
+                    let current = proxy
+                        .protocols
+                        .test_outbound_devices(proxy.engine().config().as_ref());
+                    if current.len() == 1
+                        && current[0].is_usable()
+                        && current[0].incarnation != previous[0].incarnation
+                    {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
                 }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("fresh actual graph after confirmed old users/worker retirement");
-        assert!(joins.iter().all(|join| join.is_joined()));
-        assert!(previous.iter().all(|device| device.is_closed()));
-        assert!(Arc::ptr_eq(
-            &source,
-            &proxy.inbound_owners.owner("wg-source").unwrap()
-        ));
-        let snapshot = proxy.engine().runtime_snapshot();
-        let plan = proxy
-            .protocols
-            .current_components(snapshot.config())
-            .unwrap();
-        let role = plan.configured("wg").unwrap().role_id();
-        assert!(plan.has_device_carrier_provider(role));
-        let mut next = echo(socks).await;
-        let current = proxy
-            .protocols
-            .test_packet_source_origins(proxy.engine().config().as_ref())
-            .remove(0);
-        assert!(current.same_original(&first));
-        assert!(current
-            .driver()
-            .unwrap()
-            .same_registration(first.driver().unwrap()));
-        assert!(current.closed().is_none());
-        assert!(!current.driver().unwrap().is_joined());
-        let mut stopped = [0];
-        let result = tokio::time::timeout_at(end(), client.read(&mut stopped))
+            })
             .await
-            .unwrap();
-        assert!(matches!(result, Ok(0)) || result.is_err());
-        next.write_all(b"still-live").await.unwrap();
-        let mut bytes = [0; 10];
-        tokio::time::timeout_at(end(), next.read_exact(&mut bytes))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(&bytes, b"still-live");
-        client = next;
-        previous = proxy
-            .protocols
-            .test_outbound_devices(proxy.engine().config().as_ref());
+            .expect("fresh actual graph after confirmed old users/worker retirement");
+            assert!(joins.iter().all(|join| join.is_joined()));
+            assert!(previous.iter().all(|device| device.is_closed()));
+            assert!(Arc::ptr_eq(
+                &source,
+                &proxy.inbound_owners.owner("wg-source").unwrap()
+            ));
+            let snapshot = proxy.engine().runtime_snapshot();
+            let plan = proxy
+                .protocols
+                .current_components(snapshot.config())
+                .unwrap();
+            let role = plan.configured("wg").unwrap().role_id();
+            assert!(plan.has_device_carrier_provider(role));
+            let mut next = echo(socks).await;
+            let current = proxy
+                .protocols
+                .test_packet_source_origins(proxy.engine().config().as_ref())
+                .remove(0);
+            assert!(current.same_original(&first));
+            assert!(current
+                .driver()
+                .unwrap()
+                .same_registration(first.driver().unwrap()));
+            assert!(current.closed().is_none());
+            assert!(!current.driver().unwrap().is_joined());
+            let mut stopped = [0];
+            let result = tokio::time::timeout_at(end(), client.read(&mut stopped))
+                .await
+                .unwrap();
+            assert!(matches!(result, Ok(0)) || result.is_err());
+            next.write_all(b"still-live").await.unwrap();
+            let mut bytes = [0; 10];
+            tokio::time::timeout_at(end(), next.read_exact(&mut bytes))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&bytes, b"still-live");
+            client = next;
+            previous = proxy
+                .protocols
+                .test_outbound_devices(proxy.engine().config().as_ref());
+        }
     }
     tokio::time::timeout_at(end(), running.shutdown())
         .await

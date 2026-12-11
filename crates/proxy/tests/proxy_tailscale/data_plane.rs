@@ -1,0 +1,1339 @@
+//! End-to-end outbound and inbound TCP data-plane tests over mock ts2021 + TLS DERP + WireGuard.
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    io,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
+use bytes::Bytes;
+use http_uri::{Method, Response, StatusCode};
+use rustls::pki_types::PrivateKeyDer;
+use serde_json::json;
+use tailscale::{
+    control::encode_map_frame,
+    derp::{
+        read_frame, write_frame, DerpClient, DerpFrame, DERP_MAGIC, FRAME_HEADER_LEN,
+        FRAME_SERVER_KEY, KEY_LEN,
+    },
+    key::{MachinePrivate, NodePrivate, NodePublic},
+    noise::{encode_early_payload, NoiseResponder, NoiseStream},
+    tailcfg::{
+        DerpMap, DerpNode, DerpRegion, DnsConfig, FilterRule, KeyResponse, MapRequest, MapResponse,
+        NetPortRange, Node, PortRange, RegisterRequest, RegisterResponse,
+    },
+    CAPABILITY_VERSION,
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::{mpsc, oneshot},
+};
+use tokio_rustls::TlsAcceptor;
+use wireguard::{
+    runtime::{DynamicDevice, PeerConfig, TunnelAction},
+    validation::IpNetwork,
+};
+use zero_api::{
+    EndpointGetQuery, QueryRequest, QueryResponse, QueryService, TrafficGetQuery, TrafficPlane,
+    TrafficScope,
+};
+use zero_config::RuntimeConfig;
+use zero_platform_tokio::contract::CancellationToken;
+use zero_proxy::Proxy;
+use zero_stack::ClientTcpStack;
+#[cfg(feature = "socks5")]
+use zero_stack::{tcp_mss_for_mtu, UserNetworkStack};
+use zero_traits::ClientTlsOptions;
+#[cfg(feature = "socks5")]
+use zero_traits::TcpStack;
+use zero_transport::profile::OwnedClientTlsProfile;
+
+use super::{make_handle, read_h2_body, read_http_head};
+use crate::support::spawn_engine;
+#[cfg(feature = "socks5")]
+use crate::support::{free_port, wait_for_listener};
+
+const PEER_IP: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 20);
+
+struct MockDerpServer {
+    addr: SocketAddr,
+    clients: Arc<Mutex<HashMap<NodePublic, mpsc::UnboundedSender<DerpFrame>>>>,
+    cancel: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl MockDerpServer {
+    async fn start() -> Self {
+        let certified =
+            rcgen::generate_simple_self_signed(vec!["derp.local".to_owned()]).expect("rcgen cert");
+        let cert_der = certified.cert.der().clone();
+        let key_der = PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into());
+        let tls_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("tls versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .expect("tls server config");
+        let acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
+
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind mock DERP");
+        let addr = listener.local_addr().expect("mock DERP local addr");
+        let server_priv = Arc::new(NodePrivate::generate());
+        let clients = Arc::new(Mutex::new(HashMap::new()));
+        let cancel = CancellationToken::new();
+
+        let task_cancel = cancel.clone();
+        let task_clients = clients.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    _ = task_cancel.cancelled() => break,
+                    res = listener.accept() => res,
+                };
+                let Ok((tcp, _)) = accepted else { break };
+                let acceptor = acceptor.clone();
+                let priv_key = server_priv.clone();
+                let clients = task_clients.clone();
+                let conn_cancel = task_cancel.child_token();
+                tokio::spawn(async move {
+                    if let Ok(tls) = acceptor.accept(tcp).await {
+                        let _ = serve_derp_conn(tls, priv_key, clients, conn_cancel).await;
+                    }
+                });
+            }
+        });
+
+        Self {
+            addr,
+            clients,
+            cancel,
+            task,
+        }
+    }
+
+    fn has_client(&self, key: &NodePublic) -> bool {
+        self.clients.lock().unwrap().contains_key(key)
+    }
+
+    async fn shutdown(self) {
+        self.cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(3), self.task).await;
+    }
+}
+
+async fn read_head_generic<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<String> {
+    let mut buf = Vec::with_capacity(512);
+    let mut byte = [0u8; 1];
+    loop {
+        let n = stream.read(&mut byte).await?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "eof before head",
+            ));
+        }
+        buf.push(byte[0]);
+        if buf.ends_with(b"\r\n\r\n") {
+            return String::from_utf8(buf)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-utf8 head"));
+        }
+        if buf.len() > 16_384 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "head too large"));
+        }
+    }
+}
+
+async fn serve_derp_conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    mut stream: S,
+    server_priv: Arc<NodePrivate>,
+    clients: Arc<Mutex<HashMap<NodePublic, mpsc::UnboundedSender<DerpFrame>>>>,
+    cancel: CancellationToken,
+) -> io::Result<()> {
+    let head = read_head_generic(&mut stream).await?;
+    if !head.starts_with("GET /derp ") {
+        return Ok(());
+    }
+
+    let server_pub = server_priv.public();
+    let http_101 = format!(
+        "HTTP/1.1 101 Switching Protocols\r\n\
+         Upgrade: DERP\r\n\
+         Connection: Upgrade\r\n\
+         Derp-Version: 2\r\n\
+         Derp-Public-Key: {}\r\n\r\n",
+        server_pub.untyped_hex()
+    );
+    let mut corked =
+        Vec::with_capacity(http_101.len() + FRAME_HEADER_LEN + DERP_MAGIC.len() + KEY_LEN);
+    corked.extend_from_slice(http_101.as_bytes());
+    corked.push(FRAME_SERVER_KEY);
+    corked.extend_from_slice(&((DERP_MAGIC.len() + KEY_LEN) as u32).to_be_bytes());
+    corked.extend_from_slice(&DERP_MAGIC);
+    corked.extend_from_slice(server_pub.as_bytes());
+    stream.write_all(&corked).await?;
+    stream.flush().await?;
+
+    let (client_key, nonce, sealed) = match read_frame(&mut stream).await {
+        Ok(DerpFrame::ClientInfo {
+            public_key,
+            nonce,
+            sealed,
+        }) => (public_key, nonce, sealed),
+        _ => return Ok(()),
+    };
+
+    // Echo ClientInfo's valid NaCl box back as ServerInfo: both share the same
+    // SalsaBox shared secret and `{"version":2,"CanAckPings":true}` deserializes
+    // cleanly into `ServerInfoPayload`.
+    write_frame(&mut stream, &DerpFrame::ServerInfo { nonce, sealed })
+        .await
+        .map_err(|err| io::Error::other(err.to_string()))?;
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<DerpFrame>();
+    clients.lock().unwrap().insert(client_key, tx);
+
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let write_cancel = cancel.clone();
+    let write_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = write_cancel.cancelled() => break,
+                maybe = rx.recv() => {
+                    let Some(frame) = maybe else { break };
+                    if write_frame(&mut writer, &frame).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    loop {
+        let next = cancel.run_until_cancelled(read_frame(&mut reader)).await;
+        let Some(Ok(frame)) = next else { break };
+        match frame {
+            DerpFrame::SendPacket { dst, data } => {
+                let target = clients.lock().unwrap().get(&dst).cloned();
+                if let Some(target_tx) = target {
+                    let _ = target_tx.send(DerpFrame::RecvPacket {
+                        src: client_key,
+                        data,
+                    });
+                }
+            }
+            DerpFrame::Ping(data) => {
+                if let Some(me) = clients.lock().unwrap().get(&client_key).cloned() {
+                    let _ = me.send(DerpFrame::Pong(data));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    cancel.cancel();
+    clients.lock().unwrap().remove(&client_key);
+    let _ = write_task.await;
+    Ok(())
+}
+
+struct DataPlaneControlServer {
+    addr: SocketAddr,
+    cancel: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl DataPlaneControlServer {
+    async fn start(peer_pub: NodePublic, derp_port: u16) -> (Self, oneshot::Receiver<NodePublic>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind data-plane control server");
+        let addr = listener.local_addr().expect("control server local addr");
+        let cancel = CancellationToken::new();
+        let control_priv = Arc::new(MachinePrivate::generate());
+        let (ts_pub_tx, ts_pub_rx) = oneshot::channel();
+        let ts_pub_tx = Arc::new(Mutex::new(Some(ts_pub_tx)));
+
+        let task_cancel = cancel.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    _ = task_cancel.cancelled() => break,
+                    res = listener.accept() => res,
+                };
+                let Ok((stream, _)) = accepted else { break };
+                let priv_key = control_priv.clone();
+                let conn_cancel = task_cancel.clone();
+                let pub_tx = ts_pub_tx.clone();
+                tokio::spawn(async move {
+                    let _ = handle_dp_control_conn(
+                        stream,
+                        priv_key,
+                        peer_pub,
+                        derp_port,
+                        pub_tx,
+                        conn_cancel,
+                    )
+                    .await;
+                });
+            }
+        });
+
+        (Self { addr, cancel, task }, ts_pub_rx)
+    }
+
+    fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    async fn shutdown(self) {
+        self.cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(3), self.task).await;
+    }
+}
+
+async fn handle_dp_control_conn(
+    mut stream: TcpStream,
+    control_priv: Arc<MachinePrivate>,
+    peer_pub: NodePublic,
+    derp_port: u16,
+    ts_pub_tx: Arc<Mutex<Option<oneshot::Sender<NodePublic>>>>,
+    cancel: CancellationToken,
+) -> io::Result<()> {
+    let head = read_http_head(&mut stream).await?;
+    let first_line = head.lines().next().unwrap_or("");
+
+    if first_line.starts_with("GET /key?") {
+        let body = serde_json::to_vec(&KeyResponse {
+            legacy_public_key: Some(format!("mkey:{}", "00".repeat(32))),
+            public_key: Some(control_priv.public()),
+        })
+        .unwrap();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(resp.as_bytes()).await?;
+        stream.write_all(&body).await?;
+        stream.flush().await?;
+        return Ok(());
+    }
+
+    if first_line.starts_with("POST /ts2021 ") {
+        let b64 = head
+            .lines()
+            .find(|line| {
+                line.to_ascii_lowercase()
+                    .starts_with("x-tailscale-handshake:")
+            })
+            .and_then(|line| line.split_once(':'))
+            .map(|(_, value)| value.trim())
+            .ok_or_else(|| io::Error::other("missing handshake header"))?;
+        let init = BASE64_STANDARD
+            .decode(b64)
+            .map_err(|_| io::Error::other("invalid handshake base64"))?;
+        let (version, _client_pub, resp_frame, cipher) =
+            NoiseResponder::accept_initiation(&control_priv, &init)
+                .map_err(|err| io::Error::other(err.to_string()))?;
+        assert_eq!(version, CAPABILITY_VERSION);
+
+        let mut corked = Vec::new();
+        corked.extend_from_slice(
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: tailscale-control-protocol\r\nConnection: upgrade\r\n\r\n",
+        );
+        corked.extend_from_slice(&resp_frame);
+        stream.write_all(&corked).await?;
+        stream.flush().await?;
+
+        let mut noise = NoiseStream::new(stream, cipher);
+        let early = encode_early_payload(b"{}").unwrap();
+        noise.write_all(&early).await?;
+        noise.flush().await?;
+
+        let mut h2_conn = match h2::server::handshake(noise).await {
+            Ok(conn) => conn,
+            Err(_) => return Ok(()),
+        };
+
+        loop {
+            let accepted = cancel.run_until_cancelled(h2_conn.accept()).await;
+            let Some(Some(Ok((req, respond)))) = accepted else {
+                break;
+            };
+            let stream_cancel = cancel.clone();
+            let stream_pub_tx = ts_pub_tx.clone();
+            tokio::spawn(async move {
+                handle_dp_h2_stream(
+                    req,
+                    respond,
+                    peer_pub,
+                    derp_port,
+                    stream_pub_tx,
+                    stream_cancel,
+                )
+                .await;
+            });
+        }
+    }
+    Ok(())
+}
+
+async fn handle_dp_h2_stream(
+    req: http_uri::Request<h2::RecvStream>,
+    mut respond: h2::server::SendResponse<Bytes>,
+    peer_pub: NodePublic,
+    derp_port: u16,
+    ts_pub_tx: Arc<Mutex<Option<oneshot::Sender<NodePublic>>>>,
+    cancel: CancellationToken,
+) {
+    match (req.method(), req.uri().path()) {
+        (&Method::POST, "/machine/register") => {
+            let body = read_h2_body(req.into_body()).await;
+            let parsed: RegisterRequest = serde_json::from_slice(&body).unwrap();
+            assert_eq!(parsed.version, CAPABILITY_VERSION);
+            let reply = serde_json::to_vec(&RegisterResponse {
+                machine_authorized: true,
+                ..Default::default()
+            })
+            .unwrap();
+            if let Ok(mut send) = respond.send_response(
+                Response::builder().status(StatusCode::OK).body(()).unwrap(),
+                false,
+            ) {
+                let _ = send.send_data(Bytes::from(reply), true);
+            }
+        }
+        (&Method::POST, "/machine/map") => {
+            let body = read_h2_body(req.into_body()).await;
+            let parsed: MapRequest = serde_json::from_slice(&body).unwrap();
+            if !parsed.stream {
+                if let Ok(mut send) = respond.send_response(
+                    Response::builder().status(StatusCode::OK).body(()).unwrap(),
+                    false,
+                ) {
+                    let _ = send.send_data(Bytes::from_static(b"ok"), true);
+                }
+                return;
+            }
+
+            if let Some(tx) = ts_pub_tx.lock().unwrap().take() {
+                let _ = tx.send(parsed.node_key);
+            }
+
+            let Ok(mut send) = respond.send_response(
+                Response::builder().status(StatusCode::OK).body(()).unwrap(),
+                false,
+            ) else {
+                return;
+            };
+
+            let mut regions = BTreeMap::new();
+            regions.insert(
+                1,
+                Some(DerpRegion {
+                    region_id: 1,
+                    region_code: "mock1".into(),
+                    region_name: "Mock DERP 1".into(),
+                    nodes: vec![DerpNode {
+                        name: "1a".into(),
+                        region_id: 1,
+                        host_name: "derp.local".into(),
+                        ipv4: "127.0.0.1".into(),
+                        derp_port,
+                        stun_port: -1,
+                        insecure_for_tests: true,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+            );
+
+            let map_resp = MapResponse {
+                node: Some(Node {
+                    id: 1,
+                    name: "zero-test.example.ts.net.".into(),
+                    key: parsed.node_key,
+                    addresses: vec!["100.64.0.10/32".into()],
+                    allowed_ips: Some(vec!["100.64.0.10/32".into()]),
+                    home_derp: 1,
+                    ..Default::default()
+                }),
+                peers: Some(vec![Node {
+                    id: 2,
+                    name: "peer-echo.example.ts.net.".into(),
+                    key: peer_pub,
+                    addresses: vec![format!("{PEER_IP}/32")],
+                    allowed_ips: Some(vec![format!("{PEER_IP}/32")]),
+                    home_derp: 1,
+                    ..Default::default()
+                }]),
+                derp_map: Some(DerpMap {
+                    regions: Some(regions),
+                    omit_default_regions: true,
+                    ..Default::default()
+                }),
+                dns_config: Some(DnsConfig {
+                    domains: vec!["example.ts.net".into()],
+                    ..Default::default()
+                }),
+                packet_filter: Some(vec![FilterRule {
+                    src_ips: vec!["*".into()],
+                    dst_ports: vec![NetPortRange {
+                        ip: "*".into(),
+                        ports: PortRange {
+                            first: 0,
+                            last: 65535,
+                        },
+                    }],
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            };
+            let frame = encode_map_frame(&map_resp, true).unwrap();
+            let _ = send.send_data(Bytes::from(frame), false);
+            cancel.cancelled().await;
+            let _ = send.send_data(Bytes::new(), true);
+        }
+        _ => {
+            let _ = respond.send_response(
+                Response::builder()
+                    .status(StatusCode::NOT_FOUND)
+                    .body(())
+                    .unwrap(),
+                true,
+            );
+        }
+    }
+}
+
+async fn spawn_wg_derp_pump(
+    derp_addr: SocketAddr,
+    peer_priv: NodePrivate,
+    ts_pub: NodePublic,
+    mut from_stack_rx: mpsc::Receiver<Vec<u8>>,
+    to_stack_tx: mpsc::Sender<Vec<u8>>,
+    cancel: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    let tcp = zero_platform_tokio::TokioSocket::connect_addr_on(derp_addr, None)
+        .await
+        .expect("peer connect mock DERP TCP");
+    let profile = OwnedClientTlsProfile {
+        options: ClientTlsOptions::default(),
+        server_name: Some("derp.local".to_owned()),
+        disable_sni: false,
+        ca_cert_path: None,
+        insecure: true,
+        alpn: Vec::new(),
+        client_fingerprint: None,
+    };
+    let tls = zero_transport::tls::connect_tls_stream(tcp, &profile, None, "derp.local")
+        .await
+        .expect("peer DERP TLS handshake");
+    let http_host = format!("derp.local:{}", derp_addr.port());
+    let client = DerpClient::connect(tls, &http_host, None, &peer_priv, true)
+        .await
+        .expect("peer DERP client handshake");
+    let (mut derp_reader, mut derp_writer) = client.into_split();
+
+    let mut wg = DynamicDevice::new(&peer_priv.to_wireguard_key(), 1280).expect("peer wg device");
+    let ts_wg_key = ts_pub.to_wireguard_key();
+    wg.upsert_peer(
+        PeerConfig {
+            public_key: &ts_wg_key,
+            pre_shared_key: None,
+            keepalive_secs: 0,
+        },
+        vec![IpNetwork::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0).expect("default v4 cidr")],
+    )
+    .expect("peer wg upsert ts0");
+
+    tokio::spawn(async move {
+        let mut timer = tokio::time::interval(Duration::from_millis(100));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                maybe_ip = from_stack_rx.recv() => {
+                    let Some(ip_pkt) = maybe_ip else { break };
+                    if let Ok(actions) = wg.send_ip_packet(ts_pub.as_bytes(), &ip_pkt) {
+                        for action in actions {
+                            if let TunnelAction::SendNetwork(buf) = action {
+                                if derp_writer.send_packet(ts_pub, &buf).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+                res = derp_reader.recv_frame() => {
+                    let Ok(frame) = res else { break };
+                    if let DerpFrame::RecvPacket { src, data } = frame {
+                        if src != ts_pub {
+                            continue;
+                        }
+                        if let Ok(dispatch) = wg.receive_datagram_from_peer(ts_pub.as_bytes(), None, &data) {
+                            for action in dispatch.actions {
+                                match action {
+                                    TunnelAction::SendNetwork(buf) => {
+                                        if derp_writer.send_packet(ts_pub, &buf).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    TunnelAction::ReceiveIp { packet, .. } => {
+                                        if to_stack_tx.send(packet.to_vec()).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ = timer.tick() => {
+                    if let Ok(actions) = wg.tick_peer(ts_pub.as_bytes()) {
+                        for action in actions {
+                            if let TunnelAction::SendNetwork(buf) = action {
+                                if derp_writer.send_packet(ts_pub, &buf).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+async fn wait_for_tailscale_derp_ready(
+    handle: &zero_proxy::ProxyHandle,
+    derp: &MockDerpServer,
+    ts_pub: &NodePublic,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(QueryResponse::EndpointDetails(details)) =
+            handle.query(QueryRequest::EndpointDetails(EndpointGetQuery {
+                endpoint_id: "endpoint:ts0".into(),
+            }))
+        {
+            let running = details.details["phase"] == "running";
+            let has_ip = details.details["self_addresses"]
+                .as_array()
+                .is_some_and(|addrs| addrs.iter().any(|ip| ip == "100.64.0.10"));
+            let has_derp = details.details["connected_derp_regions"]
+                .as_array()
+                .is_some_and(|regions| regions.iter().any(|id| id == 1));
+            if running && has_ip && has_derp && derp.has_client(ts_pub) {
+                return;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("tailscale node did not connect to DERP in time; details={details:?}");
+            }
+        } else if tokio::time::Instant::now() >= deadline {
+            panic!("tailscale endpoint details unavailable before deadline");
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[cfg(feature = "socks5")]
+#[tokio::test]
+async fn tailscale_outbound_tcp_via_magic_dns_and_derp_roundtrips_through_proxy() {
+    let peer_priv = NodePrivate::generate();
+    let peer_pub = peer_priv.public();
+
+    let derp = MockDerpServer::start().await;
+    let (control, ts_pub_rx) = DataPlaneControlServer::start(peer_pub, derp.addr.port()).await;
+    let socks_port = free_port();
+
+    let raw = json!({
+        "inbounds": [
+            {
+                "tag": "socks-in",
+                "listen": { "address": "127.0.0.1", "port": socks_port },
+                "protocol": { "type": "socks5" }
+            }
+        ],
+        "endpoints": [
+            {
+                "tag": "ts0",
+                "enabled": true,
+                "directions": { "inbound": false, "outbound": true },
+                "protocol": {
+                    "type": "tailscale",
+                    "control_url": control.url(),
+                    "auth_key": "tskey-auth-outbound-e2e",
+                    "hostname": "zero-test",
+                    "ephemeral": true,
+                    "accept_dns": true,
+                    "mtu": 1280,
+                    "udp_port": 0
+                }
+            }
+        ],
+        "route": {
+            "rules": [
+                {
+                    "condition": { "type": "inbound", "values": ["socks-in"] },
+                    "action": { "type": "route", "outbound": "ts0" }
+                }
+            ],
+            "final": { "type": "direct" }
+        }
+    });
+    let config = RuntimeConfig::parse(&raw.to_string()).expect("valid outbound e2e config");
+    let proxy = Proxy::new(config).expect("proxy builds");
+    let handle = make_handle(&proxy);
+    let running = spawn_engine(proxy.clone());
+
+    wait_for_listener(socks_port).await;
+    let ts_pub = tokio::time::timeout(Duration::from_secs(5), ts_pub_rx)
+        .await
+        .expect("ts0 mapped within 5s")
+        .expect("ts0 node key");
+    wait_for_tailscale_derp_ready(&handle, &derp, &ts_pub).await;
+
+    // Spin up the remote Tailscale peer with a UserNetworkStack TCP echo server on 100.64.0.20:8080.
+    let peer_cancel = CancellationToken::new();
+    let (stack_out_tx, stack_out_rx) = mpsc::channel::<Vec<u8>>(128);
+    let (to_stack_tx, mut to_stack_rx) = mpsc::channel::<Vec<u8>>(128);
+    let (peer_tcp, _peer_udp) =
+        UserNetworkStack::new(stack_out_tx, tcp_mss_for_mtu(1280)).into_parts();
+
+    let pump_task = spawn_wg_derp_pump(
+        derp.addr,
+        peer_priv,
+        ts_pub,
+        stack_out_rx,
+        to_stack_tx,
+        peer_cancel.clone(),
+    )
+    .await;
+
+    let feed_tcp = peer_tcp.clone();
+    let feed_cancel = peer_cancel.clone();
+    let feed_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = feed_cancel.cancelled() => break,
+                maybe = to_stack_rx.recv() => {
+                    let Some(pkt) = maybe else { break };
+                    feed_tcp.feed(&pkt).await;
+                }
+            }
+        }
+    });
+
+    let echo_cancel = peer_cancel.clone();
+    let echo_task = tokio::spawn(async move {
+        loop {
+            let accepted = tokio::select! {
+                _ = echo_cancel.cancelled() => break,
+                res = peer_tcp.accept() => res,
+            };
+            let Some((mut stream, _src, dst)) = accepted else {
+                break;
+            };
+            assert_eq!(dst.port, 8080);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if stream.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                            let _ = stream.flush().await;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    // Connect through SOCKS5 using the MagicDNS hostname `peer-echo.example.ts.net:8080`.
+    let roundtrip = tokio::time::timeout(Duration::from_secs(8), async {
+        let mut socks = TcpStream::connect(("127.0.0.1", socks_port))
+            .await
+            .expect("connect socks5");
+        socks.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut method_resp = [0u8; 2];
+        socks.read_exact(&mut method_resp).await.unwrap();
+        assert_eq!(method_resp, [0x05, 0x00]);
+
+        let host = b"peer-echo.example.ts.net";
+        let mut req = Vec::with_capacity(7 + host.len());
+        req.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, host.len() as u8]);
+        req.extend_from_slice(host);
+        req.extend_from_slice(&8080u16.to_be_bytes());
+        socks.write_all(&req).await.unwrap();
+
+        let mut rep_head = [0u8; 4];
+        socks.read_exact(&mut rep_head).await.unwrap();
+        assert_eq!(rep_head[0], 0x05);
+        assert_eq!(
+            rep_head[1],
+            0x00,
+            "SOCKS5 CONNECT failed: {rep_head:?}; completed={:?}",
+            proxy.engine().completed_sessions()
+        );
+        match rep_head[3] {
+            0x01 => {
+                let mut tail = [0u8; 6];
+                socks.read_exact(&mut tail).await.unwrap();
+            }
+            0x04 => {
+                let mut tail = [0u8; 18];
+                socks.read_exact(&mut tail).await.unwrap();
+            }
+            other => panic!("unexpected SOCKS5 atyp {other}"),
+        }
+
+        let payload = b"hello-over-tailnet";
+        socks.write_all(payload).await.unwrap();
+        socks.flush().await.unwrap();
+        let mut echoed = vec![0u8; payload.len()];
+        socks.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(echoed, payload);
+        drop(socks);
+    })
+    .await;
+    roundtrip.expect("outbound tailscale TCP roundtrip completed within 8s");
+
+    // Verify endpoint and outbound traffic accounting on outbound-only Tailscale endpoint.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let ep_stat = traffic_snapshot(
+            &handle,
+            TrafficScope::Endpoint {
+                endpoint_id: "endpoint:ts0".into(),
+            },
+        );
+        let out_stat = traffic_snapshot(&handle, TrafficScope::Outbound { tag: "ts0".into() });
+        let ep_inner = plane_counters(&ep_stat, TrafficPlane::Inner);
+        let ep_outer = plane_counters(&ep_stat, TrafficPlane::Outer);
+        let out_inner = plane_counters(&out_stat, TrafficPlane::Inner);
+        let out_flow = plane_counters(&out_stat, TrafficPlane::Flow);
+        if ep_inner.rx_bytes.unwrap_or(0) > 0
+            && ep_inner.tx_bytes.unwrap_or(0) > 0
+            && ep_outer.rx_bytes.unwrap_or(0) > 0
+            && ep_outer.tx_bytes.unwrap_or(0) > 0
+            && out_inner.rx_bytes.unwrap_or(0) > 0
+            && out_inner.tx_bytes.unwrap_or(0) > 0
+            && out_flow.rx_bytes.unwrap_or(0) >= 18
+            && out_flow.tx_bytes.unwrap_or(0) >= 18
+        {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!(
+                "tailscale outbound traffic did not settle; ep_stat={ep_stat:?}, out_stat={out_stat:?}"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let ep_stat = traffic_snapshot(
+        &handle,
+        TrafficScope::Endpoint {
+            endpoint_id: "endpoint:ts0".into(),
+        },
+    );
+    let ep_snap = endpoint_snapshot_from_list(&handle, "endpoint:ts0");
+    let ep_inner = plane_counters(&ep_stat, TrafficPlane::Inner);
+    let ep_outer = plane_counters(&ep_stat, TrafficPlane::Outer);
+    assert_eq!(ep_snap.counters.inner_rx_bytes, ep_inner.rx_bytes);
+    assert_eq!(ep_snap.counters.inner_tx_bytes, ep_inner.tx_bytes);
+    assert_eq!(ep_snap.counters.outer_rx_bytes, ep_outer.rx_bytes);
+    assert_eq!(ep_snap.counters.outer_tx_bytes, ep_outer.tx_bytes);
+    assert!(ep_inner.rx_packets.unwrap_or(0) > 0);
+    assert!(ep_inner.tx_packets.unwrap_or(0) > 0);
+
+    peer_cancel.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(3), pump_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), feed_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), echo_task).await;
+    tokio::time::timeout(Duration::from_secs(5), running.shutdown())
+        .await
+        .expect("proxy shutdown within 5s")
+        .expect("clean proxy shutdown");
+    control.shutdown().await;
+    derp.shutdown().await;
+}
+
+#[tokio::test]
+async fn tailscale_inbound_tcp_from_peer_routes_through_engine_to_local_echo() {
+    let peer_priv = NodePrivate::generate();
+    let peer_pub = peer_priv.public();
+
+    // Start local TCP echo server on 127.0.0.1:<echo_port>.
+    let echo_listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind local echo server");
+    let echo_addr = echo_listener.local_addr().expect("echo local addr");
+    let echo_cancel = CancellationToken::new();
+    let echo_task_cancel = echo_cancel.clone();
+    let local_echo_task = tokio::spawn(async move {
+        loop {
+            let accepted = tokio::select! {
+                _ = echo_task_cancel.cancelled() => break,
+                res = echo_listener.accept() => res,
+            };
+            let Ok((mut stream, _)) = accepted else { break };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if stream.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                            let _ = stream.flush().await;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let derp = MockDerpServer::start().await;
+    let (control, ts_pub_rx) = DataPlaneControlServer::start(peer_pub, derp.addr.port()).await;
+
+    let raw = json!({
+        "endpoints": [
+            {
+                "tag": "ts0",
+                "enabled": true,
+                "directions": { "inbound": true, "outbound": true },
+                "protocol": {
+                    "type": "tailscale",
+                    "control_url": control.url(),
+                    "auth_key": "tskey-auth-inbound-e2e",
+                    "hostname": "zero-test",
+                    "ephemeral": true,
+                    "advertise_routes": ["127.0.0.1/32"],
+                    "accept_dns": true,
+                    "mtu": 1280,
+                    "udp_port": 0
+                }
+            }
+        ],
+        "route": {
+            "rules": [],
+            "final": { "type": "direct" }
+        }
+    });
+    let config = RuntimeConfig::parse(&raw.to_string()).expect("valid inbound e2e config");
+    let proxy = Proxy::new(config).expect("proxy builds");
+    let handle = make_handle(&proxy);
+    let running = spawn_engine(proxy.clone());
+
+    let ts_pub = tokio::time::timeout(Duration::from_secs(5), ts_pub_rx)
+        .await
+        .expect("ts0 mapped within 5s")
+        .expect("ts0 node key");
+    wait_for_tailscale_derp_ready(&handle, &derp, &ts_pub).await;
+
+    // Spin up the remote Tailscale peer with a ClientTcpStack dialing 127.0.0.1:<echo_port>.
+    let peer_cancel = CancellationToken::new();
+    let (stack_out_tx, stack_out_rx) = mpsc::channel::<Vec<u8>>(128);
+    let (to_stack_tx, mut to_stack_rx) = mpsc::channel::<Vec<u8>>(128);
+    let client_stack = Arc::new(
+        ClientTcpStack::new(vec![IpAddr::V4(PEER_IP)], stack_out_tx, 1280)
+            .expect("peer ClientTcpStack"),
+    );
+
+    let pump_task = spawn_wg_derp_pump(
+        derp.addr,
+        peer_priv,
+        ts_pub,
+        stack_out_rx,
+        to_stack_tx,
+        peer_cancel.clone(),
+    )
+    .await;
+
+    let feed_stack = client_stack.clone();
+    let feed_cancel = peer_cancel.clone();
+    let feed_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = feed_cancel.cancelled() => break,
+                maybe = to_stack_rx.recv() => {
+                    let Some(pkt) = maybe else { break };
+                    feed_stack.feed(&pkt).await;
+                }
+            }
+        }
+    });
+
+    let roundtrip = tokio::time::timeout(Duration::from_secs(8), async {
+        let mut stream = client_stack
+            .connect(IpAddr::V4(PEER_IP), echo_addr)
+            .await
+            .expect("peer TCP connect through tailscale inbound to local echo");
+        let payload = b"inbound-tailnet-ping";
+        stream.write_all(payload).await.expect("write ping");
+        stream.flush().await.expect("flush ping");
+        let mut echoed = vec![0u8; payload.len()];
+        stream.read_exact(&mut echoed).await.unwrap_or_else(|err| {
+            panic!(
+                "read pong: {err:?}; completed={:?}",
+                proxy.engine().completed_sessions()
+            )
+        });
+        assert_eq!(echoed, payload);
+        drop(stream);
+    })
+    .await;
+    roundtrip.expect("inbound tailscale TCP roundtrip completed within 8s");
+
+    let ep_stat = traffic_snapshot(
+        &handle,
+        TrafficScope::Endpoint {
+            endpoint_id: "endpoint:ts0".into(),
+        },
+    );
+    let ep_snap = endpoint_snapshot_from_list(&handle, "endpoint:ts0");
+    let ep_inner = plane_counters(&ep_stat, TrafficPlane::Inner);
+    let ep_outer = plane_counters(&ep_stat, TrafficPlane::Outer);
+    assert!(ep_inner.rx_bytes.unwrap_or(0) > 0);
+    assert!(ep_inner.tx_bytes.unwrap_or(0) > 0);
+    assert!(ep_outer.rx_bytes.unwrap_or(0) > 0);
+    assert!(ep_outer.tx_bytes.unwrap_or(0) > 0);
+    assert_eq!(ep_snap.counters.inner_rx_bytes, ep_inner.rx_bytes);
+    assert_eq!(ep_snap.counters.inner_tx_bytes, ep_inner.tx_bytes);
+    assert_eq!(ep_snap.counters.outer_rx_bytes, ep_outer.rx_bytes);
+    assert_eq!(ep_snap.counters.outer_tx_bytes, ep_outer.tx_bytes);
+
+    peer_cancel.cancel();
+    echo_cancel.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(3), pump_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), feed_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), local_echo_task).await;
+    tokio::time::timeout(Duration::from_secs(5), running.shutdown())
+        .await
+        .expect("proxy shutdown within 5s")
+        .expect("clean proxy shutdown");
+    control.shutdown().await;
+    derp.shutdown().await;
+}
+
+fn traffic_snapshot(
+    handle: &zero_proxy::ProxyHandle,
+    scope: TrafficScope,
+) -> zero_api::TrafficSnapshot {
+    match handle
+        .query(QueryRequest::TrafficStat(TrafficGetQuery { scope }))
+        .expect("traffic_stat query")
+    {
+        QueryResponse::TrafficStat(snapshot) => snapshot,
+        other => panic!("unexpected traffic_stat response: {other:?}"),
+    }
+}
+
+fn plane_counters(
+    snapshot: &zero_api::TrafficSnapshot,
+    plane: TrafficPlane,
+) -> &zero_api::TrafficCounters {
+    &snapshot
+        .planes
+        .iter()
+        .find(|entry| entry.plane == plane)
+        .expect("traffic plane present")
+        .counters
+}
+
+fn endpoint_snapshot_from_list(
+    handle: &zero_proxy::ProxyHandle,
+    endpoint_id: &str,
+) -> zero_api::EndpointSnapshot {
+    match handle
+        .query(QueryRequest::Endpoints(Default::default()))
+        .expect("endpoints query")
+    {
+        QueryResponse::Endpoints(list) => list
+            .endpoints
+            .into_iter()
+            .find(|ep| ep.endpoint_id == endpoint_id)
+            .expect("endpoint present in list"),
+        other => panic!("unexpected endpoints response: {other:?}"),
+    }
+}
+
+#[cfg(feature = "socks5")]
+#[tokio::test]
+async fn dynamically_applied_tailscale_endpoint_accounts_inner_and_outer_traffic_once() {
+    let peer_priv = NodePrivate::generate();
+    let peer_pub = peer_priv.public();
+
+    let derp = MockDerpServer::start().await;
+    let (control, ts_pub_rx) = DataPlaneControlServer::start(peer_pub, derp.addr.port()).await;
+    let socks_port = free_port();
+
+    // Start with only a SOCKS5 inbound and no Tailscale endpoint.
+    let initial = RuntimeConfig::parse(
+        &json!({
+            "inbounds": [
+                {
+                    "tag": "socks-in",
+                    "listen": { "address": "127.0.0.1", "port": socks_port },
+                    "protocol": { "type": "socks5" }
+                }
+            ],
+            "route": {
+                "rules": [],
+                "final": { "type": "direct" }
+            }
+        })
+        .to_string(),
+    )
+    .expect("valid initial config");
+    let proxy = Proxy::new(initial).expect("proxy builds");
+    let handle = make_handle(&proxy);
+    let running = spawn_engine(proxy.clone());
+    wait_for_listener(socks_port).await;
+
+    // Dynamically apply a config adding a bidirectional Tailscale endpoint `ts0`.
+    let applied = RuntimeConfig::parse(
+        &json!({
+            "inbounds": [
+                {
+                    "tag": "socks-in",
+                    "listen": { "address": "127.0.0.1", "port": socks_port },
+                    "protocol": { "type": "socks5" }
+                }
+            ],
+            "endpoints": [
+                {
+                    "tag": "ts0",
+                    "enabled": true,
+                    "directions": { "inbound": true, "outbound": true },
+                    "protocol": {
+                        "type": "tailscale",
+                        "control_url": control.url(),
+                        "auth_key": "tskey-auth-dynamic-apply",
+                        "hostname": "zero-test",
+                        "ephemeral": true,
+                        "accept_dns": true,
+                        "mtu": 1280,
+                        "udp_port": 0
+                    }
+                }
+            ],
+            "route": {
+                "rules": [
+                    {
+                        "condition": { "type": "inbound", "values": ["socks-in"] },
+                        "action": { "type": "route", "outbound": "ts0" }
+                    }
+                ],
+                "final": { "type": "direct" }
+            }
+        })
+        .to_string(),
+    )
+    .expect("valid applied tailscale config");
+
+    handle
+        .apply_config_and_wait(applied, Duration::from_secs(5))
+        .await
+        .expect("dynamic apply_config_and_wait succeeds");
+
+    let ts_pub = tokio::time::timeout(Duration::from_secs(5), ts_pub_rx)
+        .await
+        .expect("ts0 mapped within 5s")
+        .expect("ts0 node key");
+    wait_for_tailscale_derp_ready(&handle, &derp, &ts_pub).await;
+
+    // Baseline after DERP/control connect and before inner business traffic: inner must be 0.
+    let baseline = endpoint_snapshot_from_list(&handle, "endpoint:ts0");
+    assert_eq!(baseline.counters.inner_rx_bytes, Some(0));
+    assert_eq!(baseline.counters.inner_tx_bytes, Some(0));
+
+    let peer_cancel = CancellationToken::new();
+    let (stack_out_tx, mut stack_out_rx) = mpsc::channel::<Vec<u8>>(128);
+    let (counted_out_tx, counted_out_rx) = mpsc::channel::<Vec<u8>>(128);
+    let (to_stack_tx, mut to_stack_rx) = mpsc::channel::<Vec<u8>>(128);
+    let (peer_tcp, _peer_udp) =
+        UserNetworkStack::new(stack_out_tx, tcp_mss_for_mtu(1280)).into_parts();
+
+    // Count exact inner IP packets/bytes sent by the remote peer toward `ts0`.
+    let peer_tx_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let peer_tx_packets = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let count_bytes = Arc::clone(&peer_tx_bytes);
+    let count_packets = Arc::clone(&peer_tx_packets);
+    let count_cancel = peer_cancel.clone();
+    let count_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = count_cancel.cancelled() => break,
+                maybe = stack_out_rx.recv() => {
+                    let Some(pkt) = maybe else { break };
+                    count_bytes.fetch_add(pkt.len() as u64, std::sync::atomic::Ordering::SeqCst);
+                    count_packets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if counted_out_tx.send(pkt).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let pump_task = spawn_wg_derp_pump(
+        derp.addr,
+        peer_priv,
+        ts_pub,
+        counted_out_rx,
+        to_stack_tx,
+        peer_cancel.clone(),
+    )
+    .await;
+
+    let feed_tcp = peer_tcp.clone();
+    let feed_cancel = peer_cancel.clone();
+    let feed_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = feed_cancel.cancelled() => break,
+                maybe = to_stack_rx.recv() => {
+                    let Some(pkt) = maybe else { break };
+                    feed_tcp.feed(&pkt).await;
+                }
+            }
+        }
+    });
+
+    let echo_cancel = peer_cancel.clone();
+    let echo_task = tokio::spawn(async move {
+        loop {
+            let accepted = tokio::select! {
+                _ = echo_cancel.cancelled() => break,
+                res = peer_tcp.accept() => res,
+            };
+            let Some((mut stream, _src, _dst)) = accepted else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if stream.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                            let _ = stream.flush().await;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let payload = b"dynamic-tailscale-traffic-check";
+    let roundtrip = tokio::time::timeout(Duration::from_secs(8), async {
+        let mut socks = TcpStream::connect(("127.0.0.1", socks_port))
+            .await
+            .expect("connect socks5");
+        socks.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut method_resp = [0u8; 2];
+        socks.read_exact(&mut method_resp).await.unwrap();
+        assert_eq!(method_resp, [0x05, 0x00]);
+
+        let host = b"peer-echo.example.ts.net";
+        let mut req = Vec::with_capacity(7 + host.len());
+        req.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, host.len() as u8]);
+        req.extend_from_slice(host);
+        req.extend_from_slice(&8080u16.to_be_bytes());
+        socks.write_all(&req).await.unwrap();
+
+        let mut rep_head = [0u8; 4];
+        socks.read_exact(&mut rep_head).await.unwrap();
+        assert_eq!(rep_head[0], 0x05);
+        assert_eq!(rep_head[1], 0x00);
+        let mut tail = [0u8; 6];
+        socks.read_exact(&mut tail).await.unwrap();
+
+        socks.write_all(payload).await.unwrap();
+        socks.flush().await.unwrap();
+        let mut echoed = vec![0u8; payload.len()];
+        socks.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(echoed, payload);
+        drop(socks);
+    })
+    .await;
+    roundtrip.expect("dynamic tailscale roundtrip completed");
+
+    // Wait for the FIN/ACK exchange to settle so endpoint inner RX matches peer TX 1:1.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let ep_stat = traffic_snapshot(
+            &handle,
+            TrafficScope::Endpoint {
+                endpoint_id: "endpoint:ts0".into(),
+            },
+        );
+        let ep_inner = plane_counters(&ep_stat, TrafficPlane::Inner);
+        let expected_rx = peer_tx_bytes.load(std::sync::atomic::Ordering::SeqCst);
+        let expected_pkts = peer_tx_packets.load(std::sync::atomic::Ordering::SeqCst);
+        if expected_rx > 0
+            && ep_inner.rx_bytes == Some(expected_rx)
+            && ep_inner.rx_packets == Some(expected_pkts)
+            && ep_inner.tx_bytes.unwrap_or(0) > 0
+        {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!(
+                "endpoint:ts0 inner counters did not match peer TX ({expected_rx} B / {expected_pkts} pkts); ep_stat={ep_stat:?}"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let ep_stat = traffic_snapshot(
+        &handle,
+        TrafficScope::Endpoint {
+            endpoint_id: "endpoint:ts0".into(),
+        },
+    );
+    let out_stat = traffic_snapshot(&handle, TrafficScope::Outbound { tag: "ts0".into() });
+    let ep_snap = endpoint_snapshot_from_list(&handle, "endpoint:ts0");
+    let ep_inner = plane_counters(&ep_stat, TrafficPlane::Inner);
+    let ep_outer = plane_counters(&ep_stat, TrafficPlane::Outer);
+    let out_inner = plane_counters(&out_stat, TrafficPlane::Inner);
+
+    assert_eq!(ep_snap.counters.inner_rx_bytes, ep_inner.rx_bytes);
+    assert_eq!(ep_snap.counters.inner_tx_bytes, ep_inner.tx_bytes);
+    assert_eq!(ep_snap.counters.inner_rx_packets, ep_inner.rx_packets);
+    assert_eq!(ep_snap.counters.inner_tx_packets, ep_inner.tx_packets);
+    assert_eq!(ep_snap.counters.outer_rx_bytes, ep_outer.rx_bytes);
+    assert_eq!(ep_snap.counters.outer_tx_bytes, ep_outer.tx_bytes);
+    assert!(ep_outer.rx_bytes.unwrap_or(0) > ep_inner.rx_bytes.unwrap_or(0));
+    assert!(ep_outer.tx_bytes.unwrap_or(0) > ep_inner.tx_bytes.unwrap_or(0));
+    assert!(out_inner.rx_bytes.unwrap_or(0) > 0);
+    assert!(out_inner.tx_bytes.unwrap_or(0) > 0);
+
+    peer_cancel.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(3), count_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), pump_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), feed_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), echo_task).await;
+    tokio::time::timeout(Duration::from_secs(5), running.shutdown())
+        .await
+        .expect("proxy shutdown within 5s")
+        .expect("clean proxy shutdown");
+    control.shutdown().await;
+    derp.shutdown().await;
+}

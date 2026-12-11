@@ -125,10 +125,20 @@ pub(crate) struct Managed {
 }
 struct Record {
     adoption: CarrierAdoption,
+    network_generation: zero_core::component::NetworkGeneration,
     flow: Mutex<Option<ShadowsocksUdpSocketFlow>>,
     driver: Mutex<Option<TaskJoinWitness>>,
 }
 impl Record {
+    fn origin(
+        &self,
+    ) -> Result<zero_platform_tokio::controlled_carrier::CarrierOrigin, ChannelError> {
+        let witness =
+            self.driver.lock().unwrap().clone().ok_or_else(|| {
+                error(self.adoption.instance(), Stage::Prepare, Reason::StalePlan)
+            })?;
+        self.adoption.origin(&witness)
+    }
     fn stop(&self) {
         self.adoption.request_retirement();
         let flow = self.flow.lock().unwrap().clone();

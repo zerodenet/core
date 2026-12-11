@@ -16,6 +16,10 @@ permissions:
 env:
   ZERO_ROUND2: ${{ github.base_ref == 'codex/v003-cloud-r2-integration' || startsWith(github.ref_name, 'codex/v003-cloud-r2-') }}
   RUSTUP_TOOLCHAIN: ${{ (github.base_ref == 'codex/v003-cloud-r2-integration' || startsWith(github.ref_name, 'codex/v003-cloud-r2-')) && '1.99.0' || 'stable' }}
+  # Keep full file:line panic and GDB backtraces while slashing DWARF/PDB size,
+  # linker I/O, and rust-cache transfer time across CI dev/test builds.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -41,6 +45,15 @@ jobs:
         uses: ./.github/actions/round2-inputs
       - id: scope
         uses: ./.github/actions/ci-scope
+
+      - name: Retain selected workspace lockfile
+        if: steps.scope.outputs.code == 'true' || steps.scope.outputs.compatibility == 'true' || steps.scope.outputs.exhaustive == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: workspace-lock-${{ github.run_id }}
+          path: Cargo.lock
+          if-no-files-found: error
+          overwrite: true
 
       - name: Verify round2 lock was unchanged
         if: always() && env.ZERO_ROUND2 == 'true'
@@ -77,6 +90,13 @@ jobs:
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Cache vendored OpenSSL
+        uses: ./.github/actions/cache-openssl
+        with:
+          target: x86_64-unknown-linux-gnu
 
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
@@ -105,14 +125,6 @@ jobs:
           rustup target add thumbv7em-none-eabi
           cargo check --target thumbv7em-none-eabi -p zero-traits -p zero-core
 
-      - name: Retain selected workspace lockfile
-        uses: actions/upload-artifact@v4
-        with:
-          name: workspace-lock-${{ github.run_id }}
-          path: Cargo.lock
-          if-no-files-found: error
-          overwrite: true
-
       - name: Verify round2 lock was unchanged
         if: always() && env.ZERO_ROUND2 == 'true'
         shell: bash
@@ -131,7 +143,7 @@ jobs:
     name: Check & Test (Linux)
     runs-on: ubuntu-22.04
     timeout-minutes: 45
-    needs: [scope, static]
+    needs: [scope]
     if: needs.scope.outputs.code == 'true'
     steps:
       - uses: actions/checkout@v5
@@ -152,6 +164,13 @@ jobs:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Cache vendored OpenSSL
+        uses: ./.github/actions/cache-openssl
+        with:
+          target: x86_64-unknown-linux-gnu
 
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
@@ -165,13 +184,14 @@ jobs:
       # zero-proxy's runtime_boundary integration test; do not compile it twice.
       - name: Prepare symbolic native test-worker diagnosis
         run: |
-          sudo apt-get update && sudo apt-get install -y gdb
+          sudo apt-get update && sudo apt-get install -y gdb lld
           mkdir -p "$RUNNER_TEMP/zero-workspace-cores"
           sudo sysctl -w "kernel.core_pattern=$RUNNER_TEMP/zero-workspace-cores/core.%e.%p"
 
       - name: Test (workspace, including connector webhook delivery)
         env:
           RUST_MIN_STACK: "16777216"
+          RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
         run: |
           ulimit -c 2097152
           bash scripts/test-workspace.sh
@@ -212,14 +232,13 @@ jobs:
   tun-platform-check:
     name: TUN platform check (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    # Keep the cold macOS kernel build separate from native close deadlines.
-    timeout-minutes: ${{ matrix.os == 'macos-15-intel' && 120 || 60 }}
-    needs: [scope, static]
+    timeout-minutes: 60
+    needs: [scope]
     if: needs.scope.outputs.compatibility == 'true'
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, macos-15-intel, windows-2022]
+        os: [ubuntu-22.04, macos-15, windows-2022]
     steps:
       - uses: actions/checkout@v5
         with:
@@ -240,6 +259,18 @@ jobs:
           components: clippy
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Cache vendored OpenSSL
+        uses: ./.github/actions/cache-openssl
+        with:
+          target: ${{ matrix.os == 'ubuntu-22.04' && 'x86_64-unknown-linux-gnu' || matrix.os == 'macos-15' && 'aarch64-apple-darwin' || 'x86_64-pc-windows-msvc' }}
+
+      - name: Install protoc
+        uses: ./.github/actions/setup-protoc
+        with:
+          version: "35.0"
 
       - name: Check native TUN and socket backends
         run: cargo clippy --locked --all-targets --all-features --no-deps -p zero-tun -p zero-platform-tokio -- -D warnings
@@ -268,6 +299,9 @@ jobs:
           RUST_MIN_STACK: "16777216"
         run: cargo test --locked -p zero-ffi --test mobile_ffi
 
+      - name: Check opt-in Tailscale endpoint on this platform
+        run: cargo check -p zero-proxy --no-default-features --features tailscale
+
       - name: Verify validation alongside a running kernel
         run: cargo test --test validate_isolation
 
@@ -295,7 +329,7 @@ jobs:
     name: Build Linux musl compatibility artifact
     runs-on: ubuntu-22.04
     timeout-minutes: 45
-    needs: [scope, static]
+    needs: [scope]
     if: needs.scope.outputs.compatibility == 'true'
     steps:
       - uses: actions/checkout@v5
@@ -314,23 +348,28 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+          targets: x86_64-unknown-linux-musl
 
       - uses: Swatinem/rust-cache@v2
-
-      - name: Install cross
-        uses: taiki-e/install-action@v2
         with:
-          tool: cross@0.2.5
-          fallback: none
+          shared-key: release-linux-x86_64-musl
+          cache-on-failure: true
 
-      - name: Verify cross environment
-        shell: bash
-        run: |
-          cross --version
-          docker version --format '{{.Server.Version}}'
+      - name: Cache vendored OpenSSL
+        uses: ./.github/actions/cache-openssl
+        with:
+          target: x86_64-unknown-linux-musl
+
+      - name: Install protoc
+        uses: ./.github/actions/setup-protoc
+        with:
+          version: "35.0"
+
+      - name: Install musl toolchain
+        run: sudo apt-get update && sudo apt-get install --yes musl-tools
 
       - name: Build compatibility binary
-        run: cross build --features full,status-api,connector --release --target x86_64-unknown-linux-musl
+        run: cargo build --all-features --release --target x86_64-unknown-linux-musl
 
       - name: Verify static linkage
         shell: bash
@@ -366,7 +405,7 @@ jobs:
     name: Proxy feature compatibility
     runs-on: ubuntu-22.04
     timeout-minutes: 45
-    needs: [scope, static]
+    needs: [scope]
     if: needs.scope.outputs.code == 'true'
     steps:
       - uses: actions/checkout@v5
@@ -387,6 +426,13 @@ jobs:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Cache vendored OpenSSL
+        uses: ./.github/actions/cache-openssl
+        with:
+          target: x86_64-unknown-linux-gnu
 
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
@@ -402,7 +448,7 @@ jobs:
         shell: bash
         run: |
           failed=0
-          for feature in core-only http socks5 mixed shadowsocks hysteria2 trojan vless vmess mieru wireguard dns; do
+          for feature in core-only http socks5 mixed shadowsocks hysteria2 trojan vless vmess mieru wireguard tailscale anytls tuic masque shadowtls dns; do
             echo "::group::Minimal proxy feature: $feature"
             args=(--no-default-features)
             if [[ "$feature" != core-only ]]; then
@@ -441,7 +487,7 @@ jobs:
     name: Optional surface compatibility
     runs-on: ubuntu-22.04
     timeout-minutes: 45
-    needs: [scope, static]
+    needs: [scope]
     if: needs.scope.outputs.exhaustive == 'true'
     steps:
       - uses: actions/checkout@v5
@@ -462,6 +508,8 @@ jobs:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
 
       - name: Install protoc
         uses: ./.github/actions/setup-protoc

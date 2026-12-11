@@ -138,7 +138,11 @@ pub(super) async fn run_retransmission_worker(
                 return;
             }
             RetransmissionWait::Idle => notified.await,
-            RetransmissionWait::Delay(delay) if delay.is_zero() => {}
+            RetransmissionWait::Delay(delay) if delay.is_zero() => {
+                // Ensure a continuously due retransmission loop yields to cancellation
+                // and peer tasks instead of starving ScopedWorkers shutdown.
+                tokio::task::yield_now().await;
+            }
             RetransmissionWait::Delay(delay) => {
                 tokio::select! {
                     _ = tokio::time::sleep(delay) => {}

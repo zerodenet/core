@@ -5,7 +5,7 @@ use crate::runtime::route_runtime::route_trace_for_target;
 use tracing::info;
 use zero_core::Network;
 use zero_dns::DnsQueryRole;
-use zero_traits::{DnsResolver, IpAddress};
+use zero_traits::IpAddress;
 
 use super::super::util::parse_ip_address;
 use super::super::ProxyHandle;

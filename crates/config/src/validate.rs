@@ -4,6 +4,7 @@ use std::path::{Component, Path, PathBuf};
 use crate::{ConfigError, EventSinkConfig, ModeConfig, RuntimeConfig, RuntimeOptionsConfig};
 
 mod api;
+mod api_connect;
 mod control_messages;
 mod dial;
 mod dns;
@@ -188,6 +189,7 @@ impl RuntimeConfig {
             }
         }
 
+        dns::validate_hosts_map("hosts", &self.hosts, ConfigError::InvalidHosts)?;
         let rule_set_tags = validate_rule_sets(&self.route.rule_sets)?;
         self.route
             .validate(&route_target_tags, &inbound_tags, &rule_set_tags)?;
@@ -198,7 +200,7 @@ impl RuntimeConfig {
             &route_target_tags,
         )?;
         validate_mode(&self.mode, &route_target_tags)?;
-        validate_api(&self.api)?;
+        validate_api(&self.api, &route_target_tags)?;
         validate_connector_state_paths(self)?;
         self.automatic_route_prefixes()?;
 
@@ -221,6 +223,19 @@ fn validate_connector_state_paths(config: &RuntimeConfig) -> Result<(), ConfigEr
         if let EventSinkConfig::JsonLines { path, .. } = sink {
             paths.push((
                 format!("api.event_sinks[{index}].path"),
+                path.as_str(),
+                true,
+            ));
+        }
+    }
+    for (index, endpoint) in config.endpoints.iter().enumerate() {
+        if let crate::EndpointProtocolConfig::Tailscale {
+            state_path: Some(path),
+            ..
+        } = &endpoint.protocol
+        {
+            paths.push((
+                format!("endpoints[{index}].protocol.state_path"),
                 path.as_str(),
                 true,
             ));

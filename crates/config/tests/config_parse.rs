@@ -4035,3 +4035,157 @@ fn inbound_sniff_options_default_to_disabled_and_omit_defaults_on_export() {
     assert!(custom_cfg.inbounds[0].sniff);
     assert!(!custom_cfg.inbounds[0].sniff_override_destination);
 }
+
+#[test]
+fn top_level_hosts_supports_single_array_wildcards_merge_and_validation() {
+    let minimal = RuntimeConfig::parse(
+        r#"{
+            "hosts": {
+                "api.internal": "10.0.0.5",
+                "dual.internal": ["10.0.0.6", "fd00::6"],
+                "*.corp.internal": "10.1.0.1",
+                "*.dev.corp.internal": ["10.2.0.1", "fd00:2::1"]
+            },
+            "route": { "final": { "type": "direct" } }
+        }"#,
+    )
+    .expect("top-level hosts must work without runtime.dns");
+    assert!(minimal.runtime.dns.is_none());
+    assert_eq!(
+        minimal.hosts.get("api.internal").unwrap(),
+        &vec!["10.0.0.5".parse::<std::net::IpAddr>().unwrap()]
+    );
+    assert_eq!(minimal.hosts.get("dual.internal").unwrap().len(), 2);
+    assert_eq!(minimal.effective_hosts().len(), 4);
+
+    let exported = serde_json::to_value(&minimal).expect("serialize RuntimeConfig with hosts");
+    assert!(exported.get("hosts").is_some());
+    let reparsed = RuntimeConfig::parse(&exported.to_string()).expect("round-trip hosts config");
+    assert_eq!(reparsed.hosts, minimal.hosts);
+
+    let empty = RuntimeConfig::parse(r#"{"route":{"final":{"type":"direct"}}}"#).unwrap();
+    assert!(serde_json::to_value(&empty).unwrap().get("hosts").is_none());
+
+    let merged = RuntimeConfig::parse(
+        r#"{
+            "hosts": {
+                "Shared.Local.": "10.0.0.99",
+                "top.local": "10.0.0.10"
+            },
+            "runtime": {
+                "dns": {
+                    "servers": { "sys": { "type": "system" } },
+                    "default_server": "sys",
+                    "hosts": {
+                        "shared.local": "10.0.0.1",
+                        "legacy.local": "10.0.0.2"
+                    }
+                }
+            },
+            "route": { "final": { "type": "direct" } }
+        }"#,
+    )
+    .expect("top-level and legacy dns.hosts merge cleanly");
+    let effective = merged.effective_hosts();
+    assert_eq!(
+        effective.get("shared.local").unwrap(),
+        &vec!["10.0.0.99".parse::<std::net::IpAddr>().unwrap()],
+        "top-level hosts must override legacy runtime.dns.hosts on the same pattern"
+    );
+    assert_eq!(
+        effective.get("legacy.local").unwrap(),
+        &vec!["10.0.0.2".parse::<std::net::IpAddr>().unwrap()]
+    );
+    assert_eq!(
+        effective.get("top.local").unwrap(),
+        &vec!["10.0.0.10".parse::<std::net::IpAddr>().unwrap()]
+    );
+
+    for invalid in [
+        r#"{"hosts":{"bad.local":[]},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"hosts":{"*":"10.0.0.1"},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"hosts":{"*.":"10.0.0.1"},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"hosts":{"a.*.local":"10.0.0.1"},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"hosts":{"*foo.local":"10.0.0.1"},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"hosts":{"**.local":"10.0.0.1"},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"hosts":{"a..local":"10.0.0.1"},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"hosts":{"App.Local":"10.0.0.1","app.local.":"10.0.0.2"},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"hosts":{"bad.local":"not-an-ip"},"route":{"final":{"type":"direct"}}}"#,
+    ] {
+        assert!(
+            RuntimeConfig::parse(invalid).is_err(),
+            "expected invalid hosts config to be rejected: {invalid}"
+        );
+    }
+}
+
+#[test]
+fn api_control_connect_supports_multi_url_detour_mtls_and_validation() {
+    let valid = RuntimeConfig::parse(
+        r#"{
+            "outbounds": [{
+                "tag": "relay-b",
+                "protocol": { "type": "direct" }
+            }],
+            "api": {
+                "control": {
+                    "connect": {
+                        "urls": [
+                            "wss://relay-hk.example.com/zero/control",
+                            "grpcs://panel.example.com:8443",
+                            "ws://127.0.0.1:9090/control"
+                        ],
+                        "api_key_env": "ZERO_CONTROL_TOKEN",
+                        "source_id": "node-hk-01",
+                        "headers": { "X-Cluster": "edge-a" },
+                        "detour": "relay-b",
+                        "tls": {
+                            "ca_cert_path": "ca.pem",
+                            "client_cert_path": "client.pem",
+                            "client_key_path": "client.key",
+                            "server_name": "panel.example.com"
+                        }
+                    }
+                }
+            },
+            "route": { "final": { "type": "direct" } }
+        }"#,
+    )
+    .expect("api.control.connect must work independently of passive api.control.enabled");
+    assert!(!valid.api.control.enabled);
+    let connect = valid.api.control.connect.as_ref().expect("connect config");
+    assert_eq!(connect.urls.len(), 3);
+    assert_eq!(connect.detour.as_deref(), Some("relay-b"));
+    assert_eq!(connect.source_id.as_deref(), Some("node-hk-01"));
+
+    let exported = serde_json::to_value(&valid).expect("serialize config with control.connect");
+    let reparsed = RuntimeConfig::parse(&exported.to_string()).expect("round-trip control.connect");
+    assert_eq!(reparsed.api.control.connect, valid.api.control.connect);
+
+    let parsed_ipv6 = zero_config::parse_control_connect_url("ws://[::1]:8080/ws?token=1")
+        .expect("parse IPv6 loopback ws URL");
+    assert!(parsed_ipv6.is_loopback());
+    assert_eq!(parsed_ipv6.host, "::1");
+    assert_eq!(parsed_ipv6.port, 8080);
+    assert_eq!(parsed_ipv6.path_and_query, "/ws?token=1");
+
+    for invalid in [
+        r#"{"api":{"control":{"connect":{"urls":[]}}},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"api":{"control":{"connect":{"urls":["https://panel.example.com"]}}},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"api":{"control":{"connect":{"urls":["ws://panel.example.com/control"]}}},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"api":{"control":{"connect":{"urls":["grpc://panel.example.com:8080"]}}},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"api":{"control":{"connect":{"urls":["wss://a.example.com","wss://a.example.com"]}}},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"api":{"control":{"connect":{"urls":["wss://a.example.com"],"api_key":"k","api_key_env":"ENV"}}},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"api":{"control":{"connect":{"urls":["wss://a.example.com"],"headers":{"Authorization":"Bearer x"}}}},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"api":{"control":{"connect":{"urls":["wss://a.example.com"],"headers":{"x-zero-version":"1"}}}},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"api":{"control":{"connect":{"urls":["wss://a.example.com"],"detour":"missing-outbound"}}},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"api":{"control":{"connect":{"urls":["wss://a.example.com"],"tls":{"client_cert_path":"c.pem"}}}},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"api":{"control":{"connect":{"urls":["wss://a.example.com"],"heartbeat_interval_ms":0}}},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"api":{"control":{"connect":{"urls":["wss://a.example.com"],"reconnect_initial_delay_ms":5000,"reconnect_max_delay_ms":1000}}},"route":{"final":{"type":"direct"}}}"#,
+    ] {
+        assert!(
+            RuntimeConfig::parse(invalid).is_err(),
+            "expected invalid api.control.connect config to be rejected: {invalid}"
+        );
+    }
+}

@@ -22,23 +22,6 @@ impl Managed {
             self.changed.notify_waiters();
         }
     }
-    pub(in crate::component::udp) fn origin(
-        &self,
-    ) -> Result<zero_platform_tokio::controlled_carrier::CarrierOrigin, ChannelError> {
-        let current = self
-            .current
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| error(self.instance, Stage::Prepare, Reason::StalePlan))?;
-        let witness = current
-            .driver
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| error(self.instance, Stage::Prepare, Reason::StalePlan))?;
-        current.adoption.origin(&witness)
-    }
 }
 
 impl PoolRoot {

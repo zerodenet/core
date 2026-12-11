@@ -210,14 +210,22 @@ fn publish(original: &Shared, snapshot: &Snapshot, trigger: ReconcileTrigger) {
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let spec = &native.spec;
-    if snapshot.healthy && trigger.invalidates_network(snapshot.changed) {
+    if snapshot.healthy && trigger.invalidates_network(snapshot.outcome) {
         let before = original.egress_interface.generation();
         original.egress_interface.invalidate_network();
         crate::inbound::tun::log_tun_generation_change(
             &original.egress_interface,
             before,
             "source_route_reconcile",
-            Some(snapshot.changed),
+            Some(snapshot.outcome.invalidates_network()),
+        );
+    } else if snapshot.healthy && snapshot.outcome.routes_repaired {
+        tracing::info!(
+            event_type = "tun_routes_repaired_locally",
+            tun_name = %spec.tun_name,
+            generation = original.egress_interface.generation(),
+            ?trigger,
+            "TUN capture or leak routes repaired locally with unchanged physical egress; preserving network generation"
         );
     }
     let mut info = original.tun_info.lock().unwrap();

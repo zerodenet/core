@@ -171,3 +171,100 @@ fn large_scope_sampling_rotates_bounded_pages_and_recovers_after_configuration_c
         ApiErrorCode::Conflict
     );
 }
+
+#[test]
+fn candidate_endpoint_traffic_stages_until_commit_and_drops_on_rollback() {
+    let empty_config = RuntimeConfig::parse(
+        &serde_json::json!({
+            "route": { "rules": [], "final": { "type": "direct" } }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let candidate_config = (*self::engine().config()).clone();
+    let binding = candidate_config.endpoint_bindings().remove(0);
+    let scope = TrafficScope::Endpoint {
+        endpoint_id: binding.endpoint_id.clone(),
+    };
+    let peer_scope = TrafficScope::Peer {
+        endpoint_id: binding.endpoint_id.clone(),
+        peer_id: "peer-1".into(),
+    };
+
+    let engine = Engine::new(empty_config.clone()).unwrap();
+    // Before commit, prepare_endpoint_traffic_for_config stages meters in pending
+    // without exposing them in entries, even if publish() is invoked early.
+    let staged = engine
+        .prepare_endpoint_traffic_for_config(&candidate_config, &binding, &["peer-1".into()])
+        .unwrap();
+    staged.endpoint().enable(
+        TrafficPlane::Inner,
+        &[TrafficMetric::RxBytes, TrafficMetric::TxBytes],
+    );
+    staged.endpoint().received(TrafficPlane::Inner, 64);
+    staged.publish();
+    assert_eq!(
+        engine
+            .traffic_snapshot(&TrafficGetQuery {
+                scope: scope.clone()
+            })
+            .unwrap_err()
+            .code,
+        ApiErrorCode::NotFound
+    );
+
+    // Rolling back (reconciling old config) clears uncommitted staged scopes.
+    engine.reload_runtime_config(empty_config).unwrap();
+    assert_eq!(
+        engine
+            .traffic_snapshot(&TrafficGetQuery {
+                scope: scope.clone()
+            })
+            .unwrap_err()
+            .code,
+        ApiErrorCode::NotFound
+    );
+    drop(staged);
+
+    // Stage again for a committing reload: both outbound resolve and inbound wire
+    // preparing the same endpoint/peers share one CounterSet and version.
+    let staged_out = engine
+        .prepare_endpoint_traffic_for_config(&candidate_config, &binding, &["peer-1".into()])
+        .unwrap();
+    let staged_wire = engine
+        .prepare_endpoint_traffic_for_config(&candidate_config, &binding, &["peer-1".into()])
+        .unwrap();
+    staged_out.endpoint().enable(
+        TrafficPlane::Inner,
+        &[TrafficMetric::RxBytes, TrafficMetric::TxBytes],
+    );
+    staged_wire.peers().first().unwrap().enable(
+        TrafficPlane::Inner,
+        &[TrafficMetric::RxBytes, TrafficMetric::TxBytes],
+    );
+    staged_wire.publish();
+    assert_eq!(
+        engine
+            .traffic_snapshot(&TrafficGetQuery {
+                scope: scope.clone()
+            })
+            .unwrap_err()
+            .code,
+        ApiErrorCode::NotFound
+    );
+
+    // Commit promotes the staged CounterSet into entries; live writes remain attached.
+    engine.reload_runtime_config(candidate_config).unwrap();
+    staged_out.publish();
+    staged_wire.endpoint().sent(TrafficPlane::Inner, 128);
+    staged_wire.endpoint().received(TrafficPlane::Inner, 256);
+    staged_wire.peers()[0].sent(TrafficPlane::Inner, 128);
+
+    let ep = engine.traffic_snapshot(&TrafficGetQuery { scope }).unwrap();
+    assert_eq!(ep.planes[1].counters.tx_bytes, Some(128));
+    assert_eq!(ep.planes[1].counters.rx_bytes, Some(256));
+    let peer = engine
+        .traffic_snapshot(&TrafficGetQuery { scope: peer_scope })
+        .unwrap();
+    assert_eq!(peer.planes[1].counters.tx_bytes, Some(128));
+}

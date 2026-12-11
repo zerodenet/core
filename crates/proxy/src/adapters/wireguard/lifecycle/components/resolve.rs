@@ -18,6 +18,7 @@ impl WireguardAdapter {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .iter()
+            .filter(|(_, candidate)| candidate.owns_candidate_originals())
             .map(|(tag, candidate)| (tag.clone(), candidate.root.clone()))
             .collect::<Vec<_>>();
         let mut standalone_tasks = Vec::with_capacity(roots.len());
@@ -27,27 +28,15 @@ impl WireguardAdapter {
                 .iter()
                 .find(|outbound| outbound.tag == tag)
                 .ok_or_else(|| invalid("actual standalone root has no candidate outbound"))?;
-            let prepared = config
-                .endpoint_bindings()
-                .iter()
-                .find(|binding| binding.canonical && binding.outbound_tags.contains(&outbound.tag))
-                .and_then(|binding| {
-                    traffic.prepare_endpoint_traffic(binding, &root.plan.peer_ids())
-                });
-            let meters = (0..root.peers.len())
-                .map(|peer| {
-                    prepared
-                        .as_ref()
-                        .map(|prepared| {
-                            crate::runtime::raw_ip::RawIpTraffic::new(
-                                prepared.endpoint().clone(),
-                                prepared.peers().get(peer).cloned(),
-                            )
-                        })
-                        .unwrap_or_default()
-                        .with_global(traffic.traffic_meter(&zero_api::TrafficScope::Global))
-                })
-                .collect();
+            let staged = crate::runtime::raw_ip::RawIpTraffic::prepare_for_outbound(
+                traffic,
+                config,
+                &outbound.tag,
+                &root.plan.peer_ids(),
+                root.peers.len(),
+            );
+            let prepared = staged.prepared;
+            let meters = staged.peers;
             let cancel = cancel.clone();
             standalone_tasks.push(async move {
                 root.resolve(upstream, meters, deadline, cancel).await?;
@@ -76,6 +65,7 @@ impl WireguardAdapter {
                 untouched.push((tag, invocation));
                 continue;
             }
+            let installed_generation = invocation.installed_generation();
             let setup = (|| -> Result<_, EngineError> {
                 let outbound = config.outbounds.iter().find(|outbound|matches!(&outbound.protocol, OutboundProtocolConfig::Wireguard {inbound_tag:Some(inbound),..} if inbound == &tag)).ok_or_else(||invalid("actual linked invocation has no candidate outbound"))?;
                 let pending = candidate
@@ -84,30 +74,19 @@ impl WireguardAdapter {
                 let graph = pending
                     .actual_graph()
                     .ok_or_else(|| invalid("actual linked factory owner was released"))?;
-                let plan = WireguardRawIpPlan::from_protocol(&outbound.protocol)?;
-                let prepared = config
-                    .endpoint_bindings()
-                    .iter()
-                    .find(|binding| {
-                        binding.canonical && binding.outbound_tags.contains(&outbound.tag)
-                    })
-                    .and_then(|binding| {
-                        traffic.prepare_endpoint_traffic(binding, &plan.peer_ids())
-                    });
-                let meters = (0..graph.peer_count())
-                    .map(|peer| {
-                        prepared
-                            .as_ref()
-                            .map(|prepared| {
-                                crate::runtime::raw_ip::RawIpTraffic::new(
-                                    prepared.endpoint().clone(),
-                                    prepared.peers().get(peer).cloned(),
-                                )
-                            })
-                            .unwrap_or_default()
-                            .with_global(traffic.traffic_meter(&zero_api::TrafficScope::Global))
-                    })
-                    .collect();
+                let (prepared, meters) = if installed_generation.is_none() {
+                    let plan = WireguardRawIpPlan::from_protocol(&outbound.protocol)?;
+                    let staged = crate::runtime::raw_ip::RawIpTraffic::prepare_for_outbound(
+                        traffic,
+                        config,
+                        &outbound.tag,
+                        &plan.peer_ids(),
+                        graph.peer_count(),
+                    );
+                    (staged.prepared, staged.peers)
+                } else {
+                    (None, Vec::new())
+                };
                 Ok((graph, prepared, meters, outbound.dial.to_policy()))
             })();
             match setup {
@@ -123,16 +102,20 @@ impl WireguardAdapter {
                                     binding: UpstreamBinding {
                                         prefix: Vec::new(),
                                         dial,
-                                        network_generation: NetworkGeneration(
-                                            upstream.egress_generation(),
+                                        network_generation: installed_generation.unwrap_or_else(
+                                            || NetworkGeneration(upstream.egress_generation()),
                                         ),
                                     },
                                 },
                             )
                             .await
                             .and_then(|()| {
-                                graph.apply_traffic(meters)?;
-                                Ok(prepared)
+                                if installed_generation.is_none() {
+                                    graph.apply_traffic(meters)?;
+                                    Ok(prepared)
+                                } else {
+                                    Ok(None)
+                                }
                             });
                         (tag, invocation, outcome)
                     });

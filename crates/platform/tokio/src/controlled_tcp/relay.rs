@@ -9,10 +9,10 @@ use std::{
     task::{Wake, Waker},
 };
 
-pub(super) struct IoRelays {
+pub(crate) struct IoRelays {
     critical: Arc<AtomicUsize>,
-    pub(super) read: Arc<IoRelay>,
-    pub(super) write: Arc<IoRelay>,
+    pub(crate) read: Arc<IoRelay>,
+    pub(crate) write: Arc<IoRelay>,
 }
 impl IoRelays {
     pub(super) fn new() -> Self {
@@ -67,7 +67,7 @@ impl Drop for StateGuard<'_> {
         self.entry.wakes.leave();
     }
 }
-pub(super) struct IoRelay {
+pub(crate) struct IoRelay {
     critical: Arc<AtomicUsize>,
     pending: AtomicBool,
     target: Mutex<Weak<WaitTarget>>,
@@ -80,7 +80,7 @@ impl IoRelay {
             target: Mutex::new(Weak::new()),
         }
     }
-    pub(super) fn waiter(self: &Arc<Self>) -> Arc<WaitTarget> {
+    pub(crate) fn waiter(self: &Arc<Self>) -> Arc<WaitTarget> {
         let target = Arc::new(WaitTarget {
             user: Mutex::new(None),
         });
@@ -120,11 +120,11 @@ impl Wake for IoRelay {
 }
 /// Held only by the actual waiting future. Replacing/dropping external wakers
 /// never happens inside either the native mutex or a relay/target mutex.
-pub(super) struct WaitTarget {
+pub(crate) struct WaitTarget {
     user: Mutex<Option<Arc<Waker>>>,
 }
 impl WaitTarget {
-    pub(super) fn publish(&self, waker: &Waker) {
+    pub(crate) fn publish(&self, waker: &Waker) {
         let next = Arc::new(waker.clone());
         let old = self
             .user

@@ -277,6 +277,13 @@ impl<'a> RouteContext<'a> {
     }
 }
 
+/// Result of dispatching a domain through [`DomainDispatcher::select_trace`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DomainDispatchMatch<'a, T> {
+    pub target: &'a T,
+    pub matched_rule_index: Option<usize>,
+}
+
 /// Ordered, first-match-wins dispatch over the shared domain condition model.
 ///
 /// DNS uses this to select one named resolver without inheriting traffic-route
@@ -293,12 +300,19 @@ impl<T> DomainDispatcher<T> {
     }
 
     pub fn select(&self, domain: &str) -> &T {
+        self.select_trace(domain).target
+    }
+
+    /// Select the target for `domain` together with the 0-based index of the
+    /// matching dispatch rule, or `None` when falling through to the default.
+    pub fn select_trace(&self, domain: &str) -> DomainDispatchMatch<'_, T> {
         let address = Address::Domain(domain.to_owned());
         let context = RouteContext::new(&address);
         let queries = condition::prepare_route_queries(&address, &[]);
         self.rules
             .iter()
-            .find(|(rule, _)| {
+            .enumerate()
+            .find(|(_, (rule, _))| {
                 queries.iter().any(|query| {
                     condition::condition_matches(
                         rule,
@@ -309,8 +323,14 @@ impl<T> DomainDispatcher<T> {
                     )
                 })
             })
-            .map(|(_, value)| value)
-            .unwrap_or(&self.default)
+            .map(|(index, (_, value))| DomainDispatchMatch {
+                target: value,
+                matched_rule_index: Some(index),
+            })
+            .unwrap_or(DomainDispatchMatch {
+                target: &self.default,
+                matched_rule_index: None,
+            })
     }
 
     pub fn rules(&self) -> &[(RuleCondition, T)] {
@@ -464,5 +484,34 @@ mod tests {
         assert_eq!(dispatcher.select("api.internal.example"), &"private");
         assert_eq!(dispatcher.select("telemetry.vendor.example"), &"filtered");
         assert_eq!(dispatcher.select("example.com"), &"public");
+    }
+
+    #[test]
+    fn domain_dispatcher_select_trace_reports_rule_index_or_default() {
+        let dispatcher = DomainDispatcher::new(
+            vec![
+                (
+                    RuleCondition::Domain(vec!["internal.example".to_owned()]),
+                    "private",
+                ),
+                (
+                    RuleCondition::DomainKeyword(vec!["telemetry".to_owned()]),
+                    "filtered",
+                ),
+            ],
+            "public",
+        );
+
+        let first = dispatcher.select_trace("api.internal.example");
+        assert_eq!(first.target, &"private");
+        assert_eq!(first.matched_rule_index, Some(0));
+
+        let second = dispatcher.select_trace("telemetry.vendor.example");
+        assert_eq!(second.target, &"filtered");
+        assert_eq!(second.matched_rule_index, Some(1));
+
+        let default = dispatcher.select_trace("example.com");
+        assert_eq!(default.target, &"public");
+        assert_eq!(default.matched_rule_index, None);
     }
 }

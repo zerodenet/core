@@ -1,0 +1,64 @@
+name: Cache vendored OpenSSL
+description: Restore and persist prebuilt OpenSSL 4.0.2 static artifacts across Cargo profiles and workflows
+
+inputs:
+  target:
+    description: Rust target triple being compiled
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Prepare OpenSSL cache directory (Linux)
+      id: env_linux
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        set -euo pipefail
+        os_id="linux-$(. /etc/os-release && printf '%s' "${VERSION_ID:-unknown}")"
+        cache_dir="$RUNNER_TEMP/zero-openssl-cache"
+        mkdir -p "$cache_dir"
+        echo "ZERO_OPENSSL_CACHE_DIR=$cache_dir" >> "$GITHUB_ENV"
+        echo "path=$cache_dir" >> "$GITHUB_OUTPUT"
+        echo "os_id=$os_id" >> "$GITHUB_OUTPUT"
+
+    - name: Prepare OpenSSL cache directory (macOS)
+      id: env_macos
+      if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        set -euo pipefail
+        os_id="macos-$(sw_vers -productVersion | cut -d. -f1)"
+        cache_dir="$RUNNER_TEMP/zero-openssl-cache"
+        mkdir -p "$cache_dir"
+        echo "ZERO_OPENSSL_CACHE_DIR=$cache_dir" >> "$GITHUB_ENV"
+        echo "path=$cache_dir" >> "$GITHUB_OUTPUT"
+        echo "os_id=$os_id" >> "$GITHUB_OUTPUT"
+
+    - name: Prepare OpenSSL cache directory (Windows)
+      id: env_windows
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = "Stop"
+        $osId = if ($env:ImageOS) { $env:ImageOS } else { "windows" }
+        $cacheDir = Join-Path $env:RUNNER_TEMP "zero-openssl-cache"
+        New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
+        "ZERO_OPENSSL_CACHE_DIR=$cacheDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        "path=$cacheDir" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+        "os_id=$osId" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+        if (-not $env:OPENSSL_SRC_PERL) {
+          $perl = Join-Path $env:SystemDrive "Strawberry\perl\bin\perl.exe"
+          if (Test-Path $perl) {
+            & $perl -MLocale::Maketext::Simple -e "1" 2>$null
+            if ($LASTEXITCODE -eq 0) {
+              "OPENSSL_SRC_PERL=$perl" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            }
+          }
+        }
+
+    - name: Cache prebuilt OpenSSL 4.0.2 artifacts
+      uses: actions/cache@v4
+      with:
+        path: ${{ steps.env_linux.outputs.path || steps.env_macos.outputs.path || steps.env_windows.outputs.path }}
+        key: zero-openssl-4.0.2-v1-${{ steps.env_linux.outputs.os_id || steps.env_macos.outputs.os_id || steps.env_windows.outputs.os_id }}-${{ runner.arch }}-${{ inputs.target }}-${{ hashFiles('vendor/openssl-sys-0.9.117-openssl4/Cargo.toml', 'vendor/openssl-sys-0.9.117-openssl4/build/**') }}

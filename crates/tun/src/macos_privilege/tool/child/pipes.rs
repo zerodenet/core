@@ -56,8 +56,8 @@ impl ChildOriginal {
                 }
             }
             let mut ends = [None, None];
-            for slot in 0..2 {
-                ends[slot] = self.relocated[slot]
+            for (slot, end) in ends.iter_mut().enumerate() {
+                *end = self.relocated[slot]
                     .take()
                     .or_else(|| self.preparing[slot].take());
             }

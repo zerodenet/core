@@ -98,6 +98,8 @@ impl TokioDatagramSocket {
             bind_udp_to_interface(&socket, source, interface)
                 .map_err(|error| phase("bind_interface", error))?;
         }
+        super::apply_routing_mark(&socket2::SockRef::from(&socket), dial.routing_mark)
+            .map_err(|error| phase("configure_mark", error))?;
         socket
             .set_nonblocking(true)
             .map_err(|error| phase("configure_socket", error))?;

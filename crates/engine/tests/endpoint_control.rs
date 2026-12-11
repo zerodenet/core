@@ -206,7 +206,9 @@ fn actual_component_replacement_advances_generation_while_recovery_and_policy_do
         &query.endpoint_id,
         zero_api::EndpointRecovery {
             network_generation: 7,
+            reconciled_network_generation: Some(6),
             phase: zero_api::EndpointRecoveryPhase::Retrying,
+            reason: Some("egress_changed".into()),
             observed_at_unix_ms: 1,
             retry_after_ms: Some(1000),
             error: Some("offline".into()),
@@ -214,6 +216,7 @@ fn actual_component_replacement_advances_generation_while_recovery_and_policy_do
     );
     let retry = engine.endpoint_snapshot(&query).unwrap();
     assert_eq!(retry.generation, first.generation);
+    assert_eq!(retry.health, zero_api::EndpointHealthState::Degraded);
     assert_eq!(
         retry.recovery.unwrap().phase,
         zero_api::EndpointRecoveryPhase::Retrying

@@ -9,12 +9,54 @@ mod packet;
 #[cfg(test)]
 mod tests;
 
+#[cfg(target_os = "linux")]
+const MAX_TRANSPARENT_REPLY_SOCKETS: usize = 256;
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct TransparentReplyPool {
+    closed: bool,
+    sockets: Vec<(SocketAddr, Arc<tokio::net::UdpSocket>)>,
+}
+
+#[cfg(target_os = "linux")]
+impl TransparentReplyPool {
+    fn get_or_bind(&mut self, orig_dst: SocketAddr) -> std_io::Result<Arc<tokio::net::UdpSocket>> {
+        if self.closed {
+            return Err(std_io::Error::new(
+                std_io::ErrorKind::BrokenPipe,
+                "transparent UDP listener is closed",
+            ));
+        }
+        if let Some(pos) = self.sockets.iter().position(|(addr, _)| *addr == orig_dst) {
+            let entry = self.sockets.remove(pos);
+            let socket = entry.1.clone();
+            self.sockets.push(entry);
+            return Ok(socket);
+        }
+        let std_socket = crate::dial::transparent::bind_transparent_reply_socket(orig_dst)?;
+        let tokio_socket = Arc::new(tokio::net::UdpSocket::from_std(std_socket)?);
+        if self.sockets.len() >= MAX_TRANSPARENT_REPLY_SOCKETS {
+            self.sockets.remove(0);
+        }
+        self.sockets.push((orig_dst, tokio_socket.clone()));
+        Ok(tokio_socket)
+    }
+
+    fn close_all(&mut self) {
+        self.closed = true;
+        self.sockets.clear();
+    }
+}
+
 struct Shared {
     socket: ControlledDatagramSocket,
     egress: Option<crate::EgressInterfaceControl>,
     retired: Mutex<bool>,
     writer: AsyncMutex<()>,
     sends: Semaphore,
+    #[cfg(target_os = "linux")]
+    transparent_replies: Mutex<TransparentReplyPool>,
 }
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, bool> {
@@ -95,7 +137,7 @@ impl ControlledDatagramOwner {
         ),
         DatagramAcquisitionError,
     > {
-        self.bind_listener_inner(address, max_pending_sends, protector, None, None)
+        self.bind_listener_inner(address, max_pending_sends, protector, None, None, false)
     }
 
     pub fn bind_listener_with_egress(
@@ -116,9 +158,33 @@ impl ControlledDatagramOwner {
         } else {
             egress.and_then(crate::EgressInterfaceControl::socket_protector_handle)
         };
-        self.bind_listener_inner(address, max_pending_sends, None, protector, egress.cloned())
+        self.bind_listener_inner(
+            address,
+            max_pending_sends,
+            None,
+            protector,
+            egress.cloned(),
+            false,
+        )
     }
 
+    /// Acquire one exact transparent UDP listener (`IP_TRANSPARENT` + `IP_RECVORIGDSTADDR`).
+    pub fn bind_transparent_listener(
+        &mut self,
+        address: SocketAddr,
+        max_pending_sends: NonZeroUsize,
+    ) -> Result<
+        (
+            ControlledDatagramListenerRx,
+            ControlledDatagramListenerTx,
+            ControlledDatagramListenerControl,
+        ),
+        DatagramAcquisitionError,
+    > {
+        self.bind_listener_inner(address, max_pending_sends, None, None, None, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn bind_listener_inner(
         &mut self,
         address: SocketAddr,
@@ -126,6 +192,7 @@ impl ControlledDatagramOwner {
         protector: Option<&dyn crate::SocketProtector>,
         protector_handle: Option<crate::socket_protector::SocketProtectorHandle>,
         egress: Option<crate::EgressInterfaceControl>,
+        transparent: bool,
     ) -> Result<
         (
             ControlledDatagramListenerRx,
@@ -144,11 +211,15 @@ impl ControlledDatagramOwner {
                 )),
             ));
         }
-        let socket = match protector_handle {
-            Some(handle) => {
-                self.bind_native_listener_with_protector_handle(address, Some(handle))?
+        let socket = if transparent {
+            self.bind_native_transparent_listener(address)?
+        } else {
+            match protector_handle {
+                Some(handle) => {
+                    self.bind_native_listener_with_protector_handle(address, Some(handle))?
+                }
+                None => self.bind_native_listener_with_protector(address, protector)?,
             }
-            None => self.bind_native_listener_with_protector(address, protector)?,
         };
         let shared = Arc::new(Shared {
             socket,
@@ -156,6 +227,8 @@ impl ControlledDatagramOwner {
             retired: Mutex::new(false),
             writer: AsyncMutex::new(()),
             sends: Semaphore::new(max_pending_sends.get()),
+            #[cfg(target_os = "linux")]
+            transparent_replies: Mutex::new(TransparentReplyPool::default()),
         });
         let users = Arc::new(ListenerUsers {
             rx: std::sync::atomic::AtomicBool::new(true),
@@ -211,8 +284,53 @@ impl ControlledDatagramListenerRx {
             }) => result,
         }
     }
+    /// Receive one datagram along with its kernel `IP_ORIGDSTADDR` / `IPV6_ORIGDSTADDR`
+    /// original destination on Linux `TPROXY` UDP listeners.
+    pub async fn recv_from_with_orig_dst(
+        &mut self,
+        bytes: &mut [u8],
+    ) -> std_io::Result<(usize, SocketAddr, SocketAddr)> {
+        #[cfg(target_os = "linux")]
+        {
+            let shared = &self.shared;
+            tokio::select! {
+                biased;
+                _ = shared.socket.entry.retired.cancelled() => Err(shared.cancelled()),
+                result = poll_fn(|cx| {
+                    let mut prepared = match shared.socket.prepare_poll(super::wake_relay::Direction::Read, cx) {
+                        Ok(prepared) => prepared,
+                        Err(error) => return std::task::Poll::Ready(Err(error)),
+                    };
+                    let retired = shared.lock();
+                    if let Err(error) = shared.check(*retired) {
+                        return std::task::Poll::Ready(Err(error));
+                    }
+                    let (result, observer) =
+                        shared.socket.poll_recv_with_orig_dst_unobserved(&prepared, bytes);
+                    drop(retired);
+                    if let std::task::Poll::Ready(ref res) = result {
+                        if let Some(observer) = observer.as_deref() {
+                            match res {
+                                Ok((size, _, _)) => observer.received_datagram(*size),
+                                Err(_) => observer.error(),
+                            }
+                        }
+                    }
+                    prepared.pending(result.is_pending());
+                    result
+                }) => result,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = bytes;
+            Err(std_io::Error::new(
+                std_io::ErrorKind::Unsupported,
+                "recv_from_with_orig_dst requires Linux IP_RECVORIGDSTADDR",
+            ))
+        }
+    }
 }
-/// Weak actual-original identity, never I/O or native-close permission.
 #[derive(Clone)]
 pub struct DatagramListenerIdentity(std::sync::Weak<Shared>);
 impl DatagramListenerIdentity {
@@ -271,6 +389,52 @@ impl ControlledDatagramListenerTx {
             } => result,
         }
     }
+    /// Send a transparent UDP reply from a host-owned bounded `IP_TRANSPARENT` socket
+    /// bound to `orig_dst` toward `client_src`.
+    pub async fn send_from_orig_dst(
+        &self,
+        bytes: &[u8],
+        orig_dst: SocketAddr,
+        client_src: SocketAddr,
+    ) -> std_io::Result<usize> {
+        #[cfg(target_os = "linux")]
+        {
+            let shared = &self.shared;
+            shared.check(*shared.lock())?;
+            let _admission = shared.sends.try_acquire().map_err(|_| {
+                std_io::Error::new(
+                    std_io::ErrorKind::WouldBlock,
+                    "UDP listener send capacity exhausted",
+                )
+            })?;
+            let reply_socket = shared
+                .transparent_replies
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get_or_bind(orig_dst)?;
+            let result = tokio::select! {
+                biased;
+                _ = shared.socket.entry.retired.cancelled() => Err(shared.cancelled()),
+                result = reply_socket.send_to(bytes, client_src) => result,
+            };
+            let observer = shared.socket.observer();
+            if let Some(observer) = observer.as_deref() {
+                match &result {
+                    Ok(size) => observer.sent_datagram(*size),
+                    Err(_) => observer.error(),
+                }
+            }
+            result
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (bytes, orig_dst, client_src);
+            Err(std_io::Error::new(
+                std_io::ErrorKind::Unsupported,
+                "transparent UDP reply requires Linux IP_TRANSPARENT",
+            ))
+        }
+    }
 }
 impl ControlledDatagramListenerControl {
     /// A persistent packet-policy restoration fault is separate from native
@@ -296,6 +460,12 @@ impl ControlledDatagramListenerControl {
         *retired = true;
         drop(retired);
         self.shared.socket.entry.retire_io();
+        #[cfg(target_os = "linux")]
+        self.shared
+            .transparent_replies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .close_all();
         self.shared.socket.close()
     }
     /// Observation mutates the already owned original, even if callbacks panic.

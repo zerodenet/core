@@ -105,6 +105,9 @@ pub struct InboundDispatch {
     pub peer_index: Option<usize>,
     /// The datagram was accepted by the selected peer's Noise state machine.
     pub authenticated: bool,
+    /// True when the datagram was an authenticated transport Data packet
+    /// (32 B empty keepalive or AllowedIPs-accepted inner IP packet).
+    pub authenticated_data: bool,
     pub actions: Vec<TunnelAction>,
     /// Authenticated inner packets rejected by protocol-owned AllowedIPs validation.
     pub source_rejected_packets: u64,
@@ -235,6 +238,7 @@ impl InboundDevice {
                 return Ok(InboundDispatch {
                     peer_index: None,
                     authenticated: false,
+                    authenticated_data: false,
                     source_rejected_packets: 0,
                     actions: vec![TunnelAction::SendNetwork(super::owned_packet(packet))],
                 });
@@ -321,6 +325,7 @@ impl InboundDevice {
         Ok(InboundDispatch {
             peer_index: Some(peer_index),
             authenticated: received.authenticated,
+            authenticated_data: received.authenticated_data && source_rejected_packets == 0,
             actions: checked,
             source_rejected_packets,
         })
@@ -356,6 +361,13 @@ impl InboundDevice {
 
     pub fn time_since_last_handshake(&self, peer_index: usize) -> Option<core::time::Duration> {
         self.peers.get(peer_index)?.time_since_last_handshake()
+    }
+
+    pub fn peer_timer_phase(
+        &self,
+        peer_index: usize,
+    ) -> Option<(super::PeerTimerPhase, &'static str)> {
+        Some(self.peers.get(peer_index)?.timer_phase())
     }
 
     fn register_indices(&mut self, peer_index: usize, actions: &[TunnelAction]) {

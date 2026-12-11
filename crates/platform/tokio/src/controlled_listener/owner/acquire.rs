@@ -1,7 +1,11 @@
 use super::*;
 type Failure = (&'static str, io::Error);
 
-pub(super) fn bind(state: &mut State, address: SocketAddr) -> Result<(), Failure> {
+pub(super) fn bind(
+    state: &mut State,
+    address: SocketAddr,
+    transparent: bool,
+) -> Result<(), Failure> {
     let original = super::create::socket(address).map_err(|source| ("create_socket", source))?;
     state.raw = Some(original.into());
     if let Some(attempt) = state.attempt.as_ref().and_then(std::sync::Weak::upgrade) {
@@ -22,6 +26,10 @@ pub(super) fn bind(state: &mut State, address: SocketAddr) -> Result<(), Failure
         original
             .set_reuse_address(true)
             .map_err(|source| ("reuse_address", source))?;
+        if transparent {
+            crate::dial::transparent::configure_transparent_tcp(&original, address)
+                .map_err(|source| ("transparent", source))?;
+        }
         original
             .set_nonblocking(true)
             .map_err(|source| ("nonblocking", source))?;

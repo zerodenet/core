@@ -21,6 +21,13 @@ pub(crate) trait RawIpTunnel: Send {
     ) -> OwnedWireResult<Vec<RawIpAction>> {
         OwnedWireResult::unsupported(None, control)
     }
+    fn reinitiate_handshake_owned(
+        &mut self,
+        control: zero_traits::PacketBuffer,
+        memory: &zero_tun::packet_memory::PacketDatagramWorkspaces,
+    ) -> OwnedWireResult<Vec<RawIpAction>> {
+        self.initiate_handshake_owned(control, memory)
+    }
     fn send_ip_packet_owned(
         &mut self,
         packet: zero_traits::PacketBuffer,
@@ -101,6 +108,12 @@ pub(crate) trait RawIpTunnel: Send {
     }
     fn allows_source(&self, source: IpAddr) -> bool;
     fn time_since_last_handshake(&self) -> Option<Duration> {
+        None
+    }
+    fn time_since_last_authenticated_keepalive(&self) -> Option<Duration> {
+        None
+    }
+    fn timer_phase(&self) -> Option<(&'static str, &'static str)> {
         None
     }
 }

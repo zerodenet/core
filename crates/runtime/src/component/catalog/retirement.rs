@@ -172,8 +172,8 @@ impl ComponentPlan {
             .filter(|slot| instances.contains(&slot.instance_id()))
             .map(|slot| (slot.instance_id(), slot.clone()))
             .collect();
-        let ordered =
-            super::replacement::order::close_order(&nodes, &self.borrowing.loan_snapshot().1)?;
+        let waves =
+            super::replacement::order::close_waves(&nodes, &self.borrowing.loan_snapshot().1)?;
         if nodes.len() != instances.len() {
             return Err(invalid(
                 Reason::InvalidConfig,
@@ -185,40 +185,70 @@ impl ComponentPlan {
         }
         let mut pending = None;
         let mut blocked: BTreeSet<ComponentInstanceId> = BTreeSet::new();
-        for group in ordered {
-            if group.iter().any(|id| blocked.contains(id)) {
-                for id in &group {
-                    blocked.extend(self.retirement_dependencies(&nodes[id]));
-                }
-                continue;
+        for (wave_index, wave) in waves.into_iter().enumerate() {
+            if pending.is_some() && tokio::time::Instant::now() >= deadline {
+                tracing::warn!(
+                    wave_index,
+                    remaining_ms = 0_u64,
+                    deferred_groups = ?wave,
+                    "skipping subsequent plan retirement wave after prior component exhausted shutdown deadline"
+                );
+                break;
             }
-            let mut closing = FuturesUnordered::new();
-            for identity in &group {
-                if self
-                    .confirmed_declared_close
-                    .lock()
-                    .expect("component close proof poisoned")
-                    .contains(identity)
-                {
+            let mut active_groups = Vec::new();
+            for group in wave {
+                if group.iter().any(|id| blocked.contains(id)) {
+                    for id in &group {
+                        blocked.extend(self.retirement_dependencies(&nodes[id]));
+                    }
                     continue;
                 }
-                let slot = nodes[identity].clone();
-                closing.push(async move {
-                    let result = slot.shutdown(deadline).await;
-                    // Archive inside the awaited original, before it becomes a
-                    // completed stream item that an observer could discard.
-                    self.receive_instance_close(&slot, result)
-                });
+                active_groups.push(group);
             }
-            let mut incomplete = false;
-            while let Some(result) = closing.next().await {
+            let mut closing = FuturesUnordered::new();
+            for (group_index, group) in active_groups.iter().enumerate() {
+                for identity in group {
+                    if self
+                        .confirmed_declared_close
+                        .lock()
+                        .expect("component close proof poisoned")
+                        .contains(identity)
+                    {
+                        continue;
+                    }
+                    let slot = nodes[identity].clone();
+                    closing.push(async move {
+                        let started = tokio::time::Instant::now();
+                        let stage_remaining_ms =
+                            deadline.saturating_duration_since(started).as_millis() as u64;
+                        let result = slot.shutdown(deadline).await;
+                        let elapsed_ms = started.elapsed().as_millis() as u64;
+                        // Archive inside the awaited original, before it becomes a
+                        // completed stream item that an observer could discard.
+                        let outcome = self.receive_instance_close(&slot, result);
+                        if let Err(error) = &outcome {
+                            tracing::warn!(
+                                instance = ?slot.instance_id(),
+                                owner = ?slot.recipe.spec().owner,
+                                stage_remaining_ms,
+                                elapsed_ms,
+                                error = %error,
+                                "component retirement failed"
+                            );
+                        }
+                        (group_index, outcome)
+                    });
+                }
+            }
+            let mut failed_groups = BTreeSet::new();
+            while let Some((group_index, result)) = closing.next().await {
                 if let Err(error) = result {
-                    incomplete = true;
+                    failed_groups.insert(group_index);
                     pending.get_or_insert(error);
                 }
             }
-            if incomplete {
-                for id in &group {
+            for group_index in failed_groups {
+                for id in &active_groups[group_index] {
                     blocked.extend(self.retirement_dependencies(&nodes[id]));
                 }
             }

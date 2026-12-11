@@ -28,13 +28,26 @@ impl PreparedEndpointTraffic {
             .management
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let scope = TrafficScope::Endpoint {
+            endpoint_id: self.id.clone(),
+        };
+        if !self
+            .registry
+            .declared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&scope)
+        {
+            return;
+        }
         if self
             .registry
             .source_versions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&self.id)
-            != Some(&self.version)
+            .map(|(version, _)| *version)
+            != Some(self.version)
         {
             return;
         }
@@ -43,9 +56,6 @@ impl PreparedEndpointTraffic {
             .entries
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        let scope = TrafficScope::Endpoint {
-            endpoint_id: self.id.clone(),
-        };
         if !entries
             .get(&scope)
             .is_some_and(|counter| Arc::ptr_eq(counter, &self.endpoint.0))
@@ -81,6 +91,20 @@ impl PreparedEndpointTraffic {
     }
 }
 impl TrafficRegistry {
+    pub fn prepare_scope(&self, scope: TrafficScope) -> TrafficMeter {
+        let _guard = self.management.lock().unwrap_or_else(|e| e.into_inner());
+        let entries = self.entries.read().unwrap_or_else(|e| e.into_inner());
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.retain(|_, counter| counter.strong_count() != 0);
+        let counter = entries
+            .get(&scope)
+            .cloned()
+            .or_else(|| pending.get(&scope).and_then(Weak::upgrade))
+            .unwrap_or_else(|| Arc::new(CounterSet::new(None)));
+        pending.insert(scope, Arc::downgrade(&counter));
+        TrafficMeter(counter)
+    }
+
     pub fn prepare_endpoint(
         self: &Arc<Self>,
         id: &str,
@@ -107,7 +131,7 @@ impl TrafficRegistry {
             .generation
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let peers = peers
+        let peer_meters = peers
             .iter()
             .map(|peer| {
                 let meter = get(TrafficScope::Peer {
@@ -118,17 +142,24 @@ impl TrafficRegistry {
                 (peer.clone(), meter)
             })
             .collect();
-        let version = self.next_source_version.fetch_add(1, Ordering::Relaxed);
-        self.source_versions
+        let mut versions = self
+            .source_versions
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id.into(), version);
+            .unwrap_or_else(|e| e.into_inner());
+        let version = match versions.get(id) {
+            Some((existing, existing_peers)) if existing_peers.as_slice() == peers => *existing,
+            _ => {
+                let next = self.next_source_version.fetch_add(1, Ordering::Relaxed);
+                versions.insert(id.into(), (next, peers.to_vec()));
+                next
+            }
+        };
         PreparedEndpointTraffic {
             registry: self.clone(),
             id: id.into(),
             version,
             endpoint,
-            peers,
+            peers: peer_meters,
         }
     }
 }

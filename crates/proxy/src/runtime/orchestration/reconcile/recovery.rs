@@ -416,8 +416,9 @@ pub(super) async fn prepare_recovery_dns<'a>(
     let dispatch = snapshot.dns_dispatch();
     let token = proxy
         .resolver
-        .prepare_reload_resources_with_host_scopes(
+        .prepare_reload_resources_with_host_scopes_and_hosts(
             config.runtime.dns.as_ref(),
+            &config.effective_hosts(),
             dispatch,
             &std::collections::BTreeSet::new(),
             |instance, scope| {
