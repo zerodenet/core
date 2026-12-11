@@ -193,8 +193,8 @@ async fn connect_region_client(
             return Err("cancelled".to_string());
         }
 
-        let dial_host = select_dial_host(node);
-        if dial_host.is_empty() {
+        let candidates = candidate_dial_hosts(node);
+        if candidates.is_empty() {
             continue;
         }
         let port = node.effective_derp_port();
@@ -203,54 +203,65 @@ async fn connect_region_client(
         let verify_cert = !node.insecure_for_tests;
         let ideal_node = if idx > 0 { first_node_name } else { None };
         let http_host = format_http_host(sni, port);
-
-        let attempt = async {
-            let stream = transport
-                .dial_tls(dial_host, port, sni, verify_cert, cert_pin)
-                .await
-                .map_err(|err| format!("dial DERP {dial_host}:{port} failed: {err}"))?;
-            DerpClient::connect(stream, &http_host, ideal_node, node_priv, is_preferred)
-                .await
-                .map_err(|err| format!("DERP handshake with {dial_host}:{port} failed: {err}"))
+        let per_candidate_timeout = if candidates.len() > 1 {
+            DERP_CONNECT_TIMEOUT / 2
+        } else {
+            DERP_CONNECT_TIMEOUT
         };
 
-        match cancel
-            .run_until_cancelled(tokio::time::timeout(DERP_CONNECT_TIMEOUT, attempt))
-            .await
-        {
-            None => return Err("cancelled".to_string()),
-            Some(Err(_elapsed)) => {
-                last_err = format!("DERP connect to {dial_host}:{port} timed out");
+        for dial_host in candidates {
+            if cancel.is_cancelled() {
+                return Err("cancelled".to_string());
             }
-            Some(Ok(Ok(client))) => return Ok(client),
-            Some(Ok(Err(err))) => last_err = err,
+            let attempt = async {
+                let stream = transport
+                    .dial_tls(dial_host, port, sni, verify_cert, cert_pin)
+                    .await
+                    .map_err(|err| format!("dial DERP {dial_host}:{port} failed: {err}"))?;
+                DerpClient::connect(stream, &http_host, ideal_node, node_priv, is_preferred)
+                    .await
+                    .map_err(|err| format!("DERP handshake with {dial_host}:{port} failed: {err}"))
+            };
+
+            match cancel
+                .run_until_cancelled(tokio::time::timeout(per_candidate_timeout, attempt))
+                .await
+            {
+                None => return Err("cancelled".to_string()),
+                Some(Err(_elapsed)) => {
+                    last_err = format!("DERP connect to {dial_host}:{port} timed out");
+                }
+                Some(Ok(Ok(client))) => return Ok(client),
+                Some(Ok(Err(err))) => last_err = err,
+            }
         }
     }
 
     Err(last_err)
 }
 
-fn select_dial_host(node: &DerpNode) -> &str {
-    if !node.ipv4.is_empty() && !node.ipv4.eq_ignore_ascii_case("none") {
-        return &node.ipv4;
+pub(super) fn candidate_dial_hosts(node: &DerpNode) -> Vec<&str> {
+    let mut out = Vec::with_capacity(3);
+    for raw in [&node.ipv4, &node.ipv6, &node.host_name] {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("none") && !out.contains(&trimmed) {
+            out.push(trimmed);
+        }
     }
-    if !node.ipv6.is_empty() && !node.ipv6.eq_ignore_ascii_case("none") {
-        return &node.ipv6;
-    }
-    &node.host_name
+    out
 }
 
-fn select_sni(node: &DerpNode) -> &str {
+pub(super) fn select_sni(node: &DerpNode) -> &str {
     if !node.host_name.is_empty() {
         return &node.host_name;
     }
     if !node.cert_name.is_empty() && !node.cert_name.starts_with(SHA256_RAW_PREFIX) {
         return &node.cert_name;
     }
-    select_dial_host(node)
+    candidate_dial_hosts(node).first().copied().unwrap_or("")
 }
 
-fn parse_cert_pin(cert_name: &str) -> Option<[u8; 32]> {
+pub(super) fn parse_cert_pin(cert_name: &str) -> Option<[u8; 32]> {
     let hex_str = cert_name.strip_prefix(SHA256_RAW_PREFIX)?;
     parse_hex32(hex_str).ok()
 }

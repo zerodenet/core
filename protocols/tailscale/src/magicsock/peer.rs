@@ -14,7 +14,9 @@ use super::{PING_MIN_INTERVAL, PING_TIMEOUT, TRUST_UDP_DURATION};
 pub struct PeerStatus {
     pub node_key: NodePublic,
     pub home_derp: u16,
+    pub effective_derp: Option<u16>,
     pub best_addr: Option<SocketAddr>,
+    pub best_addr_latency: Option<Duration>,
     pub trusted_direct: bool,
     pub last_handshake_age: Option<Duration>,
 }

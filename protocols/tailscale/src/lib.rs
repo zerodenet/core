@@ -46,6 +46,9 @@ pub mod disco;
 pub mod stun;
 
 #[cfg(feature = "runtime")]
+pub mod portmap;
+
+#[cfg(feature = "runtime")]
 pub mod filter;
 
 #[cfg(feature = "runtime")]

@@ -431,6 +431,12 @@ async fn tailscale_enabled_endpoint_connects_observes_reloads_and_shuts_down() {
     assert_eq!(details.schema_id, "zero.endpoint.tailscale.v1");
     assert_eq!(details.details["magic_dns_suffix"], "example.ts.net");
     assert!(details.details["self_node_key"].is_string());
+    assert!(details.details["derp_latencies_ms"].is_object());
+    assert!(details.details["advertised_endpoints"].is_array());
+    assert!(details.details.get("mapping_varies_by_dest_ip").is_some());
+    assert!(details.details.get("working_ipv6").is_some());
+    assert!(details.details.get("portmap_protocol").is_some());
+    assert!(details.details.get("portmap_external_addr").is_some());
 
     // Verify zero-copy control wire serializer emits zero.endpoint.tailscale.v1 as well.
     {
@@ -456,6 +462,14 @@ async fn tailscale_enabled_endpoint_connects_observes_reloads_and_shuts_down() {
             wire_json["details"]["self_addresses"],
             json!(["100.64.0.10"])
         );
+        assert!(wire_json["details"]["derp_latencies_ms"].is_object());
+        assert!(wire_json["details"]["advertised_endpoints"].is_array());
+        assert!(wire_json["details"]
+            .get("mapping_varies_by_dest_ip")
+            .is_some());
+        assert!(wire_json["details"].get("working_ipv6").is_some());
+        assert!(wire_json["details"].get("portmap_protocol").is_some());
+        assert!(wire_json["details"].get("portmap_external_addr").is_some());
     }
 
     // Verify HealthSnapshot includes the tailscale outbound device row.

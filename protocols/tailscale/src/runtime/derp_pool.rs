@@ -137,6 +137,13 @@ struct RegionHandle {
     connected: bool,
 }
 
+/// Outcome returned by [`DerpPool::handle_disconnected`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct DerpDisconnectInfo {
+    pub was_home: bool,
+    pub was_connected: bool,
+}
+
 /// Manages active DERP region connections for a [`TailscaleNode`](super::TailscaleNode).
 pub(crate) struct DerpPool {
     transport: Arc<dyn NodeTransport>,
@@ -173,12 +180,41 @@ impl DerpPool {
 
     pub(crate) fn update_derp_map(&mut self, map: DerpMap) {
         self.derp_map = map;
+        let stale: Vec<u16> = self
+            .regions
+            .keys()
+            .copied()
+            .filter(|&id| {
+                self.lookup_region(id)
+                    .is_none_or(|r| !r.nodes.iter().any(|n| !n.stun_only))
+            })
+            .collect();
+        for id in stale {
+            if let Some(handle) = self.regions.remove(&id) {
+                handle.cancel.cancel();
+                handle.queue.close();
+            }
+        }
     }
 
     pub(crate) fn set_home_derp(&mut self, region_id: u16) {
-        let changed = self.home_derp != region_id;
+        let prev_home = self.home_derp;
+        let changed = prev_home != region_id;
         self.home_derp = region_id;
         if changed {
+            // Cancel any in-flight (not yet connected) dial to the previous home
+            // region immediately so failover does not keep an offline dial hanging.
+            if prev_home != 0
+                && self
+                    .regions
+                    .get(&prev_home)
+                    .is_some_and(|handle| !handle.connected)
+            {
+                if let Some(handle) = self.regions.remove(&prev_home) {
+                    handle.cancel.cancel();
+                    handle.queue.close();
+                }
+            }
             for (&rid, handle) in &self.regions {
                 handle
                     .queue
@@ -187,6 +223,19 @@ impl DerpPool {
         }
         if region_id != 0 {
             self.ensure_region(region_id);
+        }
+    }
+
+    pub(crate) fn is_connected(&self, region_id: u16) -> bool {
+        self.regions
+            .get(&region_id)
+            .is_some_and(|handle| handle.connected)
+    }
+
+    pub(crate) fn reconnect_for_network_change(&mut self) {
+        self.shutdown_all();
+        if self.home_derp != 0 {
+            self.ensure_region(self.home_derp);
         }
     }
 
@@ -277,19 +326,27 @@ impl DerpPool {
         }
     }
 
-    pub(crate) fn handle_disconnected(&mut self, region_id: u16, generation: u64) -> bool {
+    pub(crate) fn handle_disconnected(
+        &mut self,
+        region_id: u16,
+        generation: u64,
+    ) -> DerpDisconnectInfo {
         let should_remove = self
             .regions
             .get(&region_id)
             .is_some_and(|handle| handle.generation == generation);
         if should_remove {
             if let Some(handle) = self.regions.remove(&region_id) {
+                let was_connected = handle.connected;
                 handle.cancel.cancel();
                 handle.queue.close();
+                return DerpDisconnectInfo {
+                    was_home: region_id == self.home_derp,
+                    was_connected,
+                };
             }
-            return region_id == self.home_derp;
         }
-        false
+        DerpDisconnectInfo::default()
     }
 
     pub(crate) fn rotate_node_key(&mut self, new_priv: NodePrivate) {

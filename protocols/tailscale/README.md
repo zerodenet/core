@@ -14,8 +14,8 @@ First-party Tailscale node protocol crate for Zero.
 | Auth-key registration (Tailscale & Headscale) | ✅ | `/machine/register`, `NodeKeyExpired` rotation, optional `state_path` persistence; `--TL` tailnet-lock keys rejected |
 | Streaming NetMap (`/machine/map`) | ✅ | 4-byte LE + zstd framing, keepalive watchdog (120 s), full & delta updates, lite updates, Noise `PingRequest` HEAD |
 | WireGuard data plane | ✅ | Reuses `wireguard::runtime::DynamicDevice` (O(1) multi-peer demux, zero PSK) |
-| DERP v2 relay | ✅ | HTTP/1.1 Upgrade, NaCl `crypto_box` handshake, token-bucket rate limit, multi-region pool |
-| Disco & STUN NAT traversal | ✅ | `TS💬` NaCl precomputed boxes, Ping/Pong latency scoring with hysteresis, DERP CallMeMaybe, STUN Binding |
+| DERP v2 relay & failover | ✅ | HTTP/1.1 Upgrade, NaCl `crypto_box` handshake, token-bucket rate limit, multi-region pool, IPv4/IPv6/hostname fallback dialing, cross-region home failover with cooldown/backoff, concurrent Netcheck RTT probing with hysteresis & `DERPLatency` reporting |
+| Disco, STUN & Portmap NAT traversal | ✅ | `TS💬` NaCl precomputed boxes, Ping/Pong latency scoring with hysteresis, DERP CallMeMaybe, multi-region STUN fallback, symmetric NAT (`MappingVariesByDestIP`) & IPv6 detection, PCP/NAT-PMP/UPnP IGD port mapping, multi-NIC IP discovery, host network-change refresh |
 | Exit node & subnet routes | ✅ | Client-side exit selection (IP / name / StableID), fail-closed blackhole when missing, `accept_routes`, SNAT masq |
 | Packet filter & inbound reachability | ✅ | ACL rules, TCP SYN vs non-SYN, outbound UDP/SCTP LRU, ICMP/TSMP, fail-closed empty filter |
 | MagicDNS | ✅ | `100.100.100.100` / `fd7a:115c:a1e0::53` A/AAAA/PTR wire responder, `ExtraRecords`, split DNS, exit-node DoH target |

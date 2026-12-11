@@ -102,6 +102,7 @@ fn map_request_wire_format() {
                 working_udp: Some(true),
                 working_ipv6: Some(false),
                 derp_latency,
+                ..NetInfo::default()
             }),
             ..Hostinfo::default()
         }),

@@ -87,6 +87,9 @@ impl BackgroundNetwork {
         assert!(self.resolver.set(Arc::downgrade(resolver)).is_ok());
         assert!(self.services.set(source).is_ok());
     }
+    pub(crate) fn node_resolver(&self) -> Option<Arc<DnsSystem>> {
+        self.resolver.get().and_then(Weak::upgrade)
+    }
 }
 #[cfg(any(test, feature = "managed-stream-runtime"))]
 pub(crate) struct BackgroundCarrier {

@@ -8,22 +8,26 @@
 mod control_dial;
 mod control_loop;
 mod derp_pool;
+mod derp_probe;
+mod derp_selector;
 mod derp_worker;
 mod dns_forward;
 mod dns_packet;
 mod driver;
 mod driver_netmap;
 mod icmp;
+mod portmap_worker;
 pub mod transport;
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
-use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::{mpsc, watch};
 use zero_platform_tokio::contract::CancellationToken;
 
 use crate::dns::MagicDnsTable;
@@ -111,6 +115,12 @@ pub struct NodeSnapshot {
     pub selected_exit_node: Option<String>,
     pub magic_dns_suffix: Option<String>,
     pub connected_derp_regions: Vec<u16>,
+    pub derp_latencies_ms: BTreeMap<u16, u64>,
+    pub mapping_varies_by_dest_ip: Option<bool>,
+    pub working_ipv6: Option<bool>,
+    pub portmap_protocol: Option<&'static str>,
+    pub portmap_external_addr: Option<SocketAddr>,
+    pub advertised_endpoints: Vec<String>,
     pub peers: Vec<PeerStatus>,
     pub last_error: Option<String>,
 }
@@ -209,6 +219,12 @@ impl TailscaleNode {
             selected_exit_node: None,
             magic_dns_suffix: None,
             connected_derp_regions: Vec::new(),
+            derp_latencies_ms: BTreeMap::new(),
+            mapping_varies_by_dest_ip: None,
+            working_ipv6: None,
+            portmap_protocol: None,
+            portmap_external_addr: None,
+            advertised_endpoints: Vec::new(),
             peers: Vec::new(),
             last_error: None,
         };
@@ -219,6 +235,7 @@ impl TailscaleNode {
 
         let (outbound_tx, outbound_rx) = mpsc::channel(OUTBOUND_IP_QUEUE_CAP);
         let (event_tx, event_rx) = mpsc::channel(NODE_EVENT_QUEUE_CAP);
+        let (network_change_tx, network_change_rx) = watch::channel(0_u64);
 
         let driver = NodeDriver::new(DriverInit {
             config,
@@ -229,6 +246,7 @@ impl TailscaleNode {
             spawner: Arc::clone(&spawner),
             cancel: cancel.clone(),
             outbound_rx,
+            network_change_rx,
             event_tx,
             snapshot: Arc::clone(&snapshot),
             dns_table: Arc::clone(&dns_table),
@@ -241,6 +259,7 @@ impl TailscaleNode {
 
         let handle = TailscaleNodeHandle {
             outbound_tx,
+            network_change_tx,
             snapshot,
             dns_table,
             self_addresses,
@@ -255,6 +274,7 @@ impl TailscaleNode {
 #[derive(Clone)]
 pub struct TailscaleNodeHandle {
     outbound_tx: mpsc::Sender<Vec<u8>>,
+    network_change_tx: watch::Sender<u64>,
     snapshot: Arc<RwLock<NodeSnapshot>>,
     dns_table: Arc<RwLock<MagicDnsTable>>,
     self_addresses: Arc<RwLock<Vec<IpAddr>>>,
@@ -318,6 +338,14 @@ impl TailscaleNodeHandle {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Signals that host network topology or egress interfaces changed,
+    /// prompting local endpoint refresh, STUN/DERP re-probing, and control reconnect.
+    pub fn notify_network_change(&self) {
+        self.network_change_tx.send_modify(|gen| {
+            *gen = gen.wrapping_add(1);
+        });
     }
 
     /// Signals graceful shutdown by cancelling the node's [`CancellationToken`].

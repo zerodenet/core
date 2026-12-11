@@ -308,6 +308,18 @@ pub struct NetInfo {
     )]
     pub working_ipv6: Option<bool>,
     #[serde(
+        rename = "MappingVariesByDestIP",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub mapping_varies_by_dest_ip: Option<bool>,
+    #[serde(rename = "UPnP", default, skip_serializing_if = "Option::is_none")]
+    pub upnp: Option<bool>,
+    #[serde(rename = "PMP", default, skip_serializing_if = "Option::is_none")]
+    pub pmp: Option<bool>,
+    #[serde(rename = "PCP", default, skip_serializing_if = "Option::is_none")]
+    pub pcp: Option<bool>,
+    #[serde(
         rename = "DERPLatency",
         default,
         deserialize_with = "deserialize_null_default",

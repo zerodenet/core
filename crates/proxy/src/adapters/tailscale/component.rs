@@ -245,7 +245,7 @@ impl ResourceLifecycle for TailscaleLifecycleOwner {
                 inbound_enabled: self.live.inbound_enabled.clone(),
                 instance: self.instance,
                 scope: self.scope.clone(),
-                node: handle,
+                node: handle.clone(),
                 boundary: boundary.clone(),
                 mtu: self.options.mtu,
                 spawner: self.spawner.clone(),
@@ -258,11 +258,17 @@ impl ResourceLifecycle for TailscaleLifecycleOwner {
             None
         };
 
-        // Pump inbound TailscaleNode events through the shared L3 endpoint boundary.
+        // Pump inbound TailscaleNode events and host network-generation updates.
         let ev_device = started.device;
         let ev_live = self.live.clone();
         let ev_cancel = self.live.cancel.clone();
         let ev_boundary = boundary;
+        let ev_handle = handle;
+        let mut net_gen = self
+            .options
+            .network
+            .as_ref()
+            .map(|net| net.egress.subscribe_generation());
         self.spawner
             .spawn(
                 "tailscale-events",
@@ -270,6 +276,27 @@ impl ResourceLifecycle for TailscaleLifecycleOwner {
                     loop {
                         tokio::select! {
                             _ = ev_cancel.cancelled() => break,
+                            changed = async {
+                                match net_gen.as_mut() {
+                                    Some(rx) => rx.changed().await,
+                                    None => std::future::pending().await,
+                                }
+                            } => {
+                                match changed {
+                                    Ok(()) => {
+                                        let generation = net_gen.as_ref().map(|rx| *rx.borrow());
+                                        tracing::debug!(
+                                            tag = %ev_live.tag,
+                                            generation = ?generation,
+                                            "forwarding host network generation change to tailscale node"
+                                        );
+                                        ev_handle.notify_network_change();
+                                    }
+                                    Err(_) => {
+                                        net_gen = None;
+                                    }
+                                }
+                            }
                             maybe_ev = events_rx.recv() => {
                                 let Some(event) = maybe_ev else { break };
                                 match event {

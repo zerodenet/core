@@ -20,7 +20,7 @@ use crate::key::{DiscoPrivate, DiscoPublic, NodePrivate, NodePublic};
 use crate::netmap::NetMap;
 use crate::routes::RoutePlan;
 use crate::stun::{self, TxId};
-use crate::tailcfg::{ENDPOINT_TYPE_LOCAL, ENDPOINT_TYPE_STUN};
+use crate::tailcfg::{ENDPOINT_TYPE_LOCAL, ENDPOINT_TYPE_PORTMAPPED, ENDPOINT_TYPE_STUN};
 
 pub use peer::PeerStatus;
 pub use types::{
@@ -34,6 +34,16 @@ use peer::PeerEndpointState;
 
 const STUN_PENDING_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// NAT and IPv6 reachability facts inferred from multi-server STUN responses.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NatTelemetry {
+    /// `Some(true)` when distinct IPv4 STUN servers observe different reflexive
+    /// endpoints (symmetric / hard NAT); `Some(false)` when they agree.
+    pub mapping_varies_by_dest_ip: Option<bool>,
+    /// `Some(true)` when at least one IPv6 STUN server responded.
+    pub working_ipv6: Option<bool>,
+}
+
 /// Sans-IO Magicsock state machine owning WireGuard sessions, disco discovery, and DERP routing.
 pub struct Magicsock {
     wg: DynamicDevice,
@@ -44,7 +54,10 @@ pub struct Magicsock {
     addr_to_node: HashMap<SocketAddr, NodePublic>,
     home_derp: u16,
     local_endpoints: Vec<SocketAddr>,
+    portmap_endpoint: Option<SocketAddr>,
     stun_endpoints: Vec<SocketAddr>,
+    stun_observations_v4: HashMap<SocketAddr, SocketAddr>,
+    stun_observations_v6: HashMap<SocketAddr, SocketAddr>,
     last_advertised: Vec<(SocketAddr, u32)>,
     last_stun: Option<Instant>,
     last_stun_request: Option<Instant>,
@@ -71,7 +84,10 @@ impl Magicsock {
             addr_to_node: HashMap::new(),
             home_derp: 0,
             local_endpoints: Vec::new(),
+            portmap_endpoint: None,
             stun_endpoints: Vec::new(),
+            stun_observations_v4: HashMap::new(),
+            stun_observations_v6: HashMap::new(),
             last_advertised: Vec::new(),
             last_stun: None,
             last_stun_request: None,
@@ -113,6 +129,42 @@ impl Magicsock {
         }
         self.local_endpoints = deduped;
         self.refresh_advertised_endpoints()
+    }
+
+    /// Sets or clears the router-provisioned port-mapped external UDP endpoint
+    /// (PCP / NAT-PMP / UPnP IGD) and emits [`MagicAction::EndpointsChanged`] if
+    /// the advertised endpoint list changed.
+    pub fn set_portmap_endpoint(&mut self, addr: Option<SocketAddr>) -> Option<MagicAction> {
+        let valid = addr.filter(|a| a.port() != 0 && !a.ip().is_unspecified());
+        if self.portmap_endpoint == valid {
+            return None;
+        }
+        self.portmap_endpoint = valid;
+        self.refresh_advertised_endpoints()
+    }
+
+    /// Returns NAT symmetry and IPv6 reachability inferred from STUN responses.
+    pub fn nat_telemetry(&self) -> NatTelemetry {
+        let mapping_varies_by_dest_ip = if self.stun_observations_v4.len() >= 2 {
+            let mut vals = self.stun_observations_v4.values();
+            let first = vals.next().copied();
+            Some(vals.any(|addr| Some(*addr) != first))
+        } else {
+            None
+        };
+        let working_ipv6 = (!self.stun_observations_v6.is_empty()).then_some(true);
+        NatTelemetry {
+            mapping_varies_by_dest_ip,
+            working_ipv6,
+        }
+    }
+
+    /// Returns the currently advertised endpoints formatted as strings.
+    pub fn advertised_endpoints(&self) -> Vec<String> {
+        self.compute_advertised_pairs()
+            .into_iter()
+            .map(|(addr, _)| addr.to_string())
+            .collect()
     }
 
     /// Builds a fresh 40-byte Tailscale STUN Binding Request and tracks its `TxId`.
@@ -234,6 +286,11 @@ impl Magicsock {
             if let Ok((tx_id, reflexive)) = stun::parse_binding_response(datagram) {
                 if self.pending_stun.remove(&tx_id).is_some() {
                     self.last_stun = Some(now);
+                    if source.is_ipv4() {
+                        self.stun_observations_v4.insert(source, reflexive);
+                    } else {
+                        self.stun_observations_v6.insert(source, reflexive);
+                    }
                     if !self.stun_endpoints.contains(&reflexive) {
                         self.stun_endpoints.push(reflexive);
                     }
@@ -352,6 +409,48 @@ impl Magicsock {
                 state.derp_route = None;
             }
         }
+    }
+
+    /// Invalidates stale NAT/direct-UDP path assumptions after a host network
+    /// change or sleep/wake transition, triggering fresh STUN and Disco discovery.
+    pub fn handle_network_change(&mut self, now: Instant) -> Vec<MagicAction> {
+        self.last_now = Some(now);
+        let mut actions = Vec::new();
+        self.pending_stun.clear();
+        self.stun_observations_v4.clear();
+        self.stun_observations_v6.clear();
+        let had_dynamic = !self.stun_endpoints.is_empty() || self.portmap_endpoint.is_some();
+        self.stun_endpoints.clear();
+        self.portmap_endpoint = None;
+        if had_dynamic {
+            if let Some(action) = self.refresh_advertised_endpoints() {
+                actions.push(action);
+            }
+        }
+
+        let mut active_peers = Vec::new();
+        for (&peer_key, peer) in &mut self.peers {
+            peer.trust_best_addr_until = None;
+            peer.pending_pings.clear();
+            for cand in peer.candidates.values_mut() {
+                cand.last_ping_sent = None;
+            }
+            if !peer.is_wireguard_only
+                && peer.disco_key.is_some()
+                && peer
+                    .last_send
+                    .is_some_and(|t| now.saturating_duration_since(t) < SESSION_ACTIVE_DURATION)
+            {
+                peer.last_full_ping = Some(now);
+                active_peers.push(peer_key);
+            }
+        }
+
+        for peer_key in active_peers {
+            self.send_disco_pings_and_cmm(now, peer_key, &mut actions);
+        }
+        actions.push(MagicAction::NeedStunProbe);
+        actions
     }
 
     /// Advances WireGuard timers, disco heartbeats, upgrade probes, and idle DERP reaping.
@@ -477,7 +576,9 @@ impl Magicsock {
             .map(|peer| PeerStatus {
                 node_key: peer.node_key,
                 home_derp: peer.home_derp,
+                effective_derp: peer.effective_derp(),
                 best_addr: peer.best_addr,
+                best_addr_latency: peer.best_addr_latency,
                 trusted_direct: peer.is_trusted(now),
                 last_handshake_age: self.wg.time_since_last_handshake(peer.node_key.as_bytes()),
             })
@@ -494,8 +595,17 @@ impl Magicsock {
     }
 
     fn compute_advertised_pairs(&self) -> Vec<(SocketAddr, u32)> {
-        let mut pairs = Vec::with_capacity(self.stun_endpoints.len() + self.local_endpoints.len());
+        let mut pairs = Vec::with_capacity(
+            self.stun_endpoints.len()
+                + self.local_endpoints.len()
+                + usize::from(self.portmap_endpoint.is_some()),
+        );
         let mut seen = HashSet::new();
+        if let Some(addr) = self.portmap_endpoint {
+            if seen.insert(addr) {
+                pairs.push((addr, ENDPOINT_TYPE_PORTMAPPED));
+            }
+        }
         for &addr in &self.stun_endpoints {
             if seen.insert(addr) {
                 pairs.push((addr, ENDPOINT_TYPE_STUN));

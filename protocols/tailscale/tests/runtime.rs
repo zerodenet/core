@@ -33,7 +33,8 @@ use tailscale::runtime::{
 use tailscale::stun::{build_binding_response, parse_binding_request};
 use tailscale::tailcfg::{
     DerpMap, DerpNode, DerpRegion, DnsConfig, DnsResolver, FilterRule, KeyResponse, MapRequest,
-    MapResponse, NetPortRange, Node, PeerChange, PortRange, RegisterRequest, RegisterResponse,
+    MapResponse, NetInfo, NetPortRange, Node, PeerChange, PortRange, RegisterRequest,
+    RegisterResponse, ENDPOINT_TYPE_PORTMAPPED,
 };
 use tailscale::validation::{parse_control_url, DEFAULT_MTU};
 use tailscale::CAPABILITY_VERSION;
@@ -338,7 +339,10 @@ struct ControlNodeRecord {
     node_key: NodePublic,
     disco_key: Option<DiscoPublic>,
     endpoints: Vec<String>,
+    endpoint_types: Vec<u32>,
     home_derp: u16,
+    derp_latency: BTreeMap<String, f64>,
+    last_net_info: Option<NetInfo>,
     stream_tx: Option<mpsc::UnboundedSender<MapResponse>>,
 }
 
@@ -391,6 +395,81 @@ impl MockControlServer {
 
     fn set_derp_map(&self, derp_map: DerpMap) {
         self.state.lock().unwrap().derp_map = derp_map;
+    }
+
+    fn push_derp_map(&self, derp_map: DerpMap) {
+        let mut state = self.state.lock().unwrap();
+        state.derp_map = derp_map.clone();
+        for rec in state.nodes.values() {
+            if let Some(tx) = &rec.stream_tx {
+                let _ = tx.send(MapResponse {
+                    derp_map: Some(derp_map.clone()),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
+    fn preseed_node_home_derp(&self, node_key: NodePublic, hostname: &str, home_derp: u16) {
+        let mut state = self.state.lock().unwrap();
+        let id = state.next_id;
+        state.next_id += 1;
+        state.nodes.insert(
+            node_key,
+            ControlNodeRecord {
+                id,
+                hostname: hostname.to_string(),
+                ip: Ipv4Addr::new(100, 64, 0, id as u8),
+                ip6: None,
+                node_key,
+                disco_key: None,
+                endpoints: Vec::new(),
+                endpoint_types: Vec::new(),
+                home_derp,
+                derp_latency: BTreeMap::new(),
+                last_net_info: None,
+                stream_tx: None,
+            },
+        );
+    }
+
+    fn node_net_info(&self, key: NodePublic) -> Option<NetInfo> {
+        self.state
+            .lock()
+            .unwrap()
+            .nodes
+            .get(&key)
+            .and_then(|r| r.last_net_info.clone())
+    }
+
+    fn node_endpoint_types(&self, key: NodePublic) -> Vec<u32> {
+        self.state
+            .lock()
+            .unwrap()
+            .nodes
+            .get(&key)
+            .map(|r| r.endpoint_types.clone())
+            .unwrap_or_default()
+    }
+
+    fn node_home_derp(&self, key: NodePublic) -> u16 {
+        self.state
+            .lock()
+            .unwrap()
+            .nodes
+            .get(&key)
+            .map(|r| r.home_derp)
+            .unwrap_or(0)
+    }
+
+    fn node_derp_latencies(&self, key: NodePublic) -> BTreeMap<String, f64> {
+        self.state
+            .lock()
+            .unwrap()
+            .nodes
+            .get(&key)
+            .map(|r| r.derp_latency.clone())
+            .unwrap_or_default()
     }
 
     fn set_dns_config(&self, dns_config: DnsConfig) {
@@ -593,7 +672,10 @@ impl MockControlServer {
                             node_key: parsed.node_key,
                             disco_key: None,
                             endpoints: Vec::new(),
+                            endpoint_types: Vec::new(),
                             home_derp: 1,
+                            derp_latency: BTreeMap::new(),
+                            last_net_info: None,
                             stream_tx: None,
                         },
                     );
@@ -624,15 +706,17 @@ impl MockControlServer {
                     if let Some(rec) = state.nodes.get_mut(&parsed.node_key) {
                         if !parsed.endpoints.is_empty() {
                             rec.endpoints = parsed.endpoints;
+                            rec.endpoint_types = parsed.endpoint_types;
                         }
-                        if let Some(derp) = parsed
-                            .hostinfo
-                            .as_ref()
-                            .and_then(|h| h.net_info.as_ref())
-                            .map(|n| n.preferred_derp)
+                        if let Some(net_info) =
+                            parsed.hostinfo.as_ref().and_then(|h| h.net_info.as_ref())
                         {
-                            if derp != 0 {
-                                rec.home_derp = derp;
+                            rec.last_net_info = Some(net_info.clone());
+                            if net_info.preferred_derp != 0 {
+                                rec.home_derp = net_info.preferred_derp;
+                            }
+                            if !net_info.derp_latency.is_empty() {
+                                rec.derp_latency = net_info.derp_latency.clone();
                             }
                         }
                     }
@@ -844,10 +928,31 @@ impl MockControlAndDerpNetwork {
             .insert((host.to_ascii_lowercase(), port), handler);
     }
 
+    fn register_tls_handler(&self, host: &str, port: u16, handler: MockStreamHandler) {
+        self.tls_handlers
+            .lock()
+            .unwrap()
+            .insert((host.to_ascii_lowercase(), port), handler);
+    }
+
     fn transport_for_node(self: &Arc<Self>, udp_addr: SocketAddr) -> Arc<dyn NodeTransport> {
         Arc::new(MockNodeTransport {
             net: Arc::clone(self),
             udp_addr,
+            gateway: None,
+            primary_udp_bound: AtomicBool::new(false),
+        })
+    }
+
+    fn transport_for_node_with_gateway(
+        self: &Arc<Self>,
+        udp_addr: SocketAddr,
+        gateway: Ipv4Addr,
+    ) -> Arc<dyn NodeTransport> {
+        Arc::new(MockNodeTransport {
+            net: Arc::clone(self),
+            udp_addr,
+            gateway: Some(gateway),
             primary_udp_bound: AtomicBool::new(false),
         })
     }
@@ -860,6 +965,7 @@ impl MockControlAndDerpNetwork {
 struct MockNodeTransport {
     net: Arc<MockControlAndDerpNetwork>,
     udp_addr: SocketAddr,
+    gateway: Option<Ipv4Addr>,
     primary_udp_bound: AtomicBool,
 }
 
@@ -903,17 +1009,19 @@ impl NodeTransport for MockNodeTransport {
         _verify_cert: bool,
         _cert_pin_sha256: Option<[u8; 32]>,
     ) -> BoxFuture<'a, io::Result<BoxNodeStream>> {
+        let host_key = host.to_ascii_lowercase();
         let target = if !sni.is_empty() { sni } else { host }.to_string();
         let net = Arc::clone(&self.net);
         Box::pin(async move {
             let (client, server) = tokio::io::duplex(128 * 1024);
-            if let Some(handler) = net
-                .tls_handlers
-                .lock()
-                .unwrap()
-                .get(&(target.to_ascii_lowercase(), port))
-                .cloned()
-            {
+            let handler = {
+                let guard = net.tls_handlers.lock().unwrap();
+                guard
+                    .get(&(host_key, port))
+                    .or_else(|| guard.get(&(target.to_ascii_lowercase(), port)))
+                    .cloned()
+            };
+            if let Some(handler) = handler {
                 handler(server);
                 return Ok(Box::pin(client) as BoxNodeStream);
             }
@@ -949,6 +1057,10 @@ impl NodeTransport for MockNodeTransport {
 
     fn local_interface_ips(&self) -> Vec<IpAddr> {
         vec![self.udp_addr.ip()]
+    }
+
+    fn default_gateway(&self) -> Option<Ipv4Addr> {
+        self.gateway
     }
 
     fn resolve_host<'a>(
@@ -2061,6 +2173,7 @@ async fn udp_rx_survives_transient_connection_reset() {
         inner: MockNodeTransport {
             net: Arc::clone(&net),
             udp_addr,
+            gateway: None,
             primary_udp_bound: AtomicBool::new(false),
         },
         received_after_error: Arc::clone(&received_after_error),
@@ -2107,6 +2220,896 @@ async fn udp_rx_survives_transient_connection_reset() {
 
     wait_for("UDP RX continues after ConnectionReset", || {
         received_after_error.load(Ordering::SeqCst) >= payload.len()
+    })
+    .await;
+
+    handle.request_shutdown();
+    spawner.assert_all_finished(Duration::from_secs(2)).await;
+    net.shutdown();
+}
+
+fn build_two_region_derp_map(
+    r1_avoid: bool,
+    include_r1: bool,
+    stun_ip_903: &str,
+    stun_ip_904: &str,
+) -> DerpMap {
+    let mut regions = BTreeMap::new();
+    if include_r1 {
+        regions.insert(
+            903,
+            Some(DerpRegion {
+                region_id: 903,
+                region_code: "derp903".to_string(),
+                region_name: "Custom DERP 903".to_string(),
+                avoid: r1_avoid,
+                nodes: vec![DerpNode {
+                    name: "903a".to_string(),
+                    region_id: 903,
+                    host_name: "derp903.example".to_string(),
+                    ipv4: stun_ip_903.to_string(),
+                    stun_port: 3478,
+                    derp_port: 443,
+                    insecure_for_tests: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        );
+    } else {
+        regions.insert(903, None);
+    }
+    regions.insert(
+        904,
+        Some(DerpRegion {
+            region_id: 904,
+            region_code: "derp904".to_string(),
+            region_name: "Custom DERP 904".to_string(),
+            nodes: vec![DerpNode {
+                name: "904a".to_string(),
+                region_id: 904,
+                host_name: "derp904.example".to_string(),
+                ipv4: stun_ip_904.to_string(),
+                stun_port: 3478,
+                derp_port: 443,
+                insecure_for_tests: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+    );
+    DerpMap {
+        regions: Some(regions),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn stale_state_home_derp_903_offline_fails_over_to_904_and_updates_control() {
+    let net = MockControlAndDerpNetwork::new();
+    let derp_904 = MockDerpServer::new(net.shutdown.clone());
+    let d904 = Arc::clone(&derp_904);
+    net.register_tls_handler(
+        "derp904.example",
+        443,
+        Arc::new(move |stream| d904.accept(stream)),
+    );
+    // Region 903 is intentionally offline (unregistered -> ConnectionRefused).
+    net.control
+        .set_derp_map(build_two_region_derp_map(false, true, "", ""));
+
+    // Persist an existing state file and pre-seed control with stale home_derp = 903.
+    let tmp_dir =
+        std::env::temp_dir().join(format!("zero-ts-failover-903-904-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let state_path = tmp_dir.join("state.json");
+    let (preexisting_state, _) = tailscale::state::NodeState::load_or_create(&state_path).unwrap();
+    let node_pub = preexisting_state.node_private.public();
+    net.control
+        .preseed_node_home_derp(node_pub, "mac-home", 903);
+
+    let spawner = TrackingSpawner::new();
+    let cancel = CancellationToken::new();
+    let udp_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 93)), 41693);
+    let cfg = NodeConfig {
+        control_url: parse_control_url("https://control.example").unwrap(),
+        auth_key: Some("tskey-auth-stale-state".to_string()),
+        hostname: "mac-home".to_string(),
+        state_path: Some(state_path.clone()),
+        ephemeral: false,
+        exit_node: None,
+        exit_node_allow_lan_access: false,
+        accept_routes: false,
+        advertise_routes: Vec::new(),
+        advertise_exit_node: false,
+        accept_dns: true,
+        mtu: DEFAULT_MTU,
+        udp_port: 0,
+    };
+
+    let (handle, _events) = TailscaleNode::start(
+        cfg,
+        net.transport_for_node(udp_addr),
+        Arc::clone(&spawner) as Arc<dyn NodeTaskSpawner>,
+        cancel.clone(),
+    )
+    .expect("start node with stale home_derp=903 state");
+
+    wait_for("node fails over from offline 903 to healthy 904", || {
+        let snap = handle.snapshot();
+        snap.home_derp == 904
+            && snap.connected_derp_regions == vec![904]
+            && net.control.node_home_derp(node_pub) == 904
+    })
+    .await;
+
+    // A subsequent NetMap delta must not revert the healthy 904 home back to offline 903.
+    net.control
+        .push_derp_map(build_two_region_derp_map(false, true, "", ""));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let snap = handle.snapshot();
+    assert_eq!(snap.home_derp, 904);
+    assert_eq!(snap.connected_derp_regions, vec![904]);
+
+    handle.request_shutdown();
+    spawner.assert_all_finished(Duration::from_secs(2)).await;
+    net.shutdown();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn netcheck_selects_faster_healthy_derp_and_reports_latencies() {
+    struct LatencyAwareTransport {
+        inner: MockNodeTransport,
+        slow_host: String,
+        slow_delay: Duration,
+    }
+
+    impl NodeTransport for LatencyAwareTransport {
+        fn dial_tcp<'a>(
+            &'a self,
+            host: &'a str,
+            port: u16,
+        ) -> BoxFuture<'a, io::Result<BoxNodeStream>> {
+            self.inner.dial_tcp(host, port)
+        }
+
+        fn dial_tls<'a>(
+            &'a self,
+            host: &'a str,
+            port: u16,
+            sni: &'a str,
+            verify_cert: bool,
+            cert_pin_sha256: Option<[u8; 32]>,
+        ) -> BoxFuture<'a, io::Result<BoxNodeStream>> {
+            let target = if !sni.is_empty() { sni } else { host };
+            let delay = if target.eq_ignore_ascii_case(&self.slow_host) {
+                Some(self.slow_delay)
+            } else {
+                None
+            };
+            let fut = self
+                .inner
+                .dial_tls(host, port, sni, verify_cert, cert_pin_sha256);
+            Box::pin(async move {
+                if let Some(delay) = delay {
+                    tokio::time::sleep(delay).await;
+                }
+                fut.await
+            })
+        }
+
+        fn open_udp<'a>(
+            &'a self,
+            bind_port: u16,
+        ) -> BoxFuture<'a, io::Result<Arc<dyn NodeUdpSocket>>> {
+            self.inner.open_udp(bind_port)
+        }
+
+        fn local_interface_ips(&self) -> Vec<IpAddr> {
+            self.inner.local_interface_ips()
+        }
+
+        fn resolve_host<'a>(
+            &'a self,
+            host: &'a str,
+            port: u16,
+        ) -> BoxFuture<'a, io::Result<Vec<SocketAddr>>> {
+            self.inner.resolve_host(host, port)
+        }
+    }
+
+    let net = MockControlAndDerpNetwork::new();
+    let derp_903 = MockDerpServer::new(net.shutdown.clone());
+    let derp_904 = MockDerpServer::new(net.shutdown.clone());
+    let d903 = Arc::clone(&derp_903);
+    let d904 = Arc::clone(&derp_904);
+    net.register_tls_handler(
+        "derp903.example",
+        443,
+        Arc::new(move |stream| d903.accept(stream)),
+    );
+    net.register_tls_handler(
+        "derp904.example",
+        443,
+        Arc::new(move |stream| d904.accept(stream)),
+    );
+    net.control
+        .set_derp_map(build_two_region_derp_map(false, true, "", ""));
+
+    let spawner = TrackingSpawner::new();
+    let cancel = CancellationToken::new();
+    let udp_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 94)), 41694);
+    let transport = Arc::new(LatencyAwareTransport {
+        inner: MockNodeTransport {
+            net: Arc::clone(&net),
+            udp_addr,
+            gateway: None,
+            primary_udp_bound: AtomicBool::new(false),
+        },
+        slow_host: "derp903.example".to_string(),
+        slow_delay: Duration::from_millis(120),
+    });
+
+    let cfg = NodeConfig {
+        control_url: parse_control_url("https://control.example").unwrap(),
+        auth_key: Some("tskey-auth-netcheck".to_string()),
+        hostname: "netcheck-node".to_string(),
+        state_path: None,
+        ephemeral: true,
+        exit_node: None,
+        exit_node_allow_lan_access: false,
+        accept_routes: false,
+        advertise_routes: Vec::new(),
+        advertise_exit_node: false,
+        accept_dns: true,
+        mtu: DEFAULT_MTU,
+        udp_port: 0,
+    };
+
+    let (handle, _events) = TailscaleNode::start(
+        cfg,
+        transport,
+        Arc::clone(&spawner) as Arc<dyn NodeTaskSpawner>,
+        cancel.clone(),
+    )
+    .expect("start netcheck node");
+
+    let node_key = handle.snapshot().self_node_key;
+    wait_for(
+        "netcheck switches home DERP to faster 904 and reports latencies",
+        || {
+            let snap = handle.snapshot();
+            let latencies = net.control.node_derp_latencies(node_key);
+            snap.home_derp == 904
+                && snap.connected_derp_regions.contains(&904)
+                && net.control.node_home_derp(node_key) == 904
+                && latencies.contains_key("904-v4")
+        },
+    )
+    .await;
+
+    handle.request_shutdown();
+    spawner.assert_all_finished(Duration::from_secs(2)).await;
+    net.shutdown();
+}
+
+#[tokio::test]
+async fn derp_map_avoid_and_removal_reselects_home_derp() {
+    let net = MockControlAndDerpNetwork::new();
+    let derp_903 = MockDerpServer::new(net.shutdown.clone());
+    let derp_904 = MockDerpServer::new(net.shutdown.clone());
+    let d903 = Arc::clone(&derp_903);
+    let d904 = Arc::clone(&derp_904);
+    net.register_tls_handler(
+        "derp903.example",
+        443,
+        Arc::new(move |stream| d903.accept(stream)),
+    );
+    net.register_tls_handler(
+        "derp904.example",
+        443,
+        Arc::new(move |stream| d904.accept(stream)),
+    );
+    net.control
+        .set_derp_map(build_two_region_derp_map(false, true, "", ""));
+
+    let spawner = TrackingSpawner::new();
+    let cancel = CancellationToken::new();
+    let udp_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 95)), 41695);
+    let cfg = NodeConfig {
+        control_url: parse_control_url("https://control.example").unwrap(),
+        auth_key: Some("tskey-auth-avoid".to_string()),
+        hostname: "avoid-node".to_string(),
+        state_path: None,
+        ephemeral: true,
+        exit_node: None,
+        exit_node_allow_lan_access: false,
+        accept_routes: false,
+        advertise_routes: Vec::new(),
+        advertise_exit_node: false,
+        accept_dns: true,
+        mtu: DEFAULT_MTU,
+        udp_port: 0,
+    };
+
+    let (handle, _events) = TailscaleNode::start(
+        cfg,
+        net.transport_for_node(udp_addr),
+        Arc::clone(&spawner) as Arc<dyn NodeTaskSpawner>,
+        cancel.clone(),
+    )
+    .expect("start node");
+
+    let node_key = handle.snapshot().self_node_key;
+    wait_for("node connects initially to 903", || {
+        let snap = handle.snapshot();
+        snap.home_derp == 903 && snap.connected_derp_regions.contains(&903)
+    })
+    .await;
+
+    // Mark 903 as avoid=true -> must switch to 904 immediately.
+    net.control
+        .push_derp_map(build_two_region_derp_map(true, true, "", ""));
+    wait_for(
+        "node switches away from avoid=true region 903 to 904",
+        || {
+            let snap = handle.snapshot();
+            snap.home_derp == 904
+                && snap.connected_derp_regions.contains(&904)
+                && net.control.node_home_derp(node_key) == 904
+        },
+    )
+    .await;
+
+    // Remove 903 completely -> pool prunes 903 and keeps 904.
+    net.control
+        .push_derp_map(build_two_region_derp_map(false, false, "", ""));
+    wait_for(
+        "removed region 903 is pruned from connected regions",
+        || {
+            let snap = handle.snapshot();
+            snap.home_derp == 904 && snap.connected_derp_regions == vec![904]
+        },
+    )
+    .await;
+
+    handle.request_shutdown();
+    spawner.assert_all_finished(Duration::from_secs(2)).await;
+    net.shutdown();
+}
+
+#[tokio::test]
+async fn multi_region_stun_fallback_discovers_reflexive_endpoint_when_home_stun_is_dead() {
+    let net = MockControlAndDerpNetwork::new();
+    let derp_904 = MockDerpServer::new(net.shutdown.clone());
+    let d904 = Arc::clone(&derp_904);
+    net.register_tls_handler(
+        "derp904.example",
+        443,
+        Arc::new(move |stream| d904.accept(stream)),
+    );
+
+    // 903 has an unreachable STUN IP (198.51.100.203:3478); 904 has a live mock STUN server.
+    let stun_904_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 204)), 3478);
+    let reflexive_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 94)), 54321);
+    let stun_sock = net.udp.bind(stun_904_addr);
+    let stun_cancel = net.shutdown.clone();
+    let stun_task = tokio::spawn(async move {
+        let mut buf = [0u8; 1024];
+        loop {
+            let next = stun_cancel
+                .run_until_cancelled(stun_sock.recv_from(&mut buf))
+                .await;
+            let Some(Ok((n, src))) = next else { break };
+            if let Ok(tx_id) = parse_binding_request(&buf[..n]) {
+                let resp = build_binding_response(tx_id, reflexive_addr);
+                let _ = stun_sock.send_to(&resp, src).await;
+            }
+        }
+    });
+
+    net.control.set_derp_map(build_two_region_derp_map(
+        false,
+        true,
+        "198.51.100.203",
+        "198.51.100.204",
+    ));
+
+    let spawner = TrackingSpawner::new();
+    let cancel = CancellationToken::new();
+    let udp_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 96)), 41696);
+    let cfg = NodeConfig {
+        control_url: parse_control_url("https://control.example").unwrap(),
+        auth_key: Some("tskey-auth-stun-fallback".to_string()),
+        hostname: "stun-fallback-node".to_string(),
+        state_path: None,
+        ephemeral: true,
+        exit_node: None,
+        exit_node_allow_lan_access: false,
+        accept_routes: false,
+        advertise_routes: Vec::new(),
+        advertise_exit_node: false,
+        accept_dns: true,
+        mtu: DEFAULT_MTU,
+        udp_port: 0,
+    };
+
+    let (handle, _events) = TailscaleNode::start(
+        cfg,
+        net.transport_for_node(udp_addr),
+        Arc::clone(&spawner) as Arc<dyn NodeTaskSpawner>,
+        cancel.clone(),
+    )
+    .expect("start stun fallback node");
+
+    let node_key = handle.snapshot().self_node_key;
+    wait_for(
+        "reflexive endpoint discovered via backup region 904 STUN",
+        || {
+            net.control
+                .node_endpoints(node_key)
+                .contains(&reflexive_addr.to_string())
+        },
+    )
+    .await;
+
+    handle.request_shutdown();
+    spawner.assert_all_finished(Duration::from_secs(2)).await;
+    net.shutdown();
+    let _ = stun_task.await;
+}
+
+#[tokio::test]
+async fn host_network_change_refreshes_local_ips_and_reconnects_derp() {
+    struct SwitchingNetworkTransport {
+        inner: MockNodeTransport,
+        local_ip: Mutex<IpAddr>,
+        derp_dials: Arc<AtomicUsize>,
+    }
+
+    impl NodeTransport for SwitchingNetworkTransport {
+        fn dial_tcp<'a>(
+            &'a self,
+            host: &'a str,
+            port: u16,
+        ) -> BoxFuture<'a, io::Result<BoxNodeStream>> {
+            self.inner.dial_tcp(host, port)
+        }
+
+        fn dial_tls<'a>(
+            &'a self,
+            host: &'a str,
+            port: u16,
+            sni: &'a str,
+            verify_cert: bool,
+            cert_pin_sha256: Option<[u8; 32]>,
+        ) -> BoxFuture<'a, io::Result<BoxNodeStream>> {
+            let target = if !sni.is_empty() { sni } else { host };
+            if target == "derp1.example" {
+                self.derp_dials.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner
+                .dial_tls(host, port, sni, verify_cert, cert_pin_sha256)
+        }
+
+        fn open_udp<'a>(
+            &'a self,
+            bind_port: u16,
+        ) -> BoxFuture<'a, io::Result<Arc<dyn NodeUdpSocket>>> {
+            self.inner.open_udp(bind_port)
+        }
+
+        fn local_interface_ips(&self) -> Vec<IpAddr> {
+            vec![*self.local_ip.lock().unwrap()]
+        }
+
+        fn resolve_host<'a>(
+            &'a self,
+            host: &'a str,
+            port: u16,
+        ) -> BoxFuture<'a, io::Result<Vec<SocketAddr>>> {
+            self.inner.resolve_host(host, port)
+        }
+    }
+
+    let net = MockControlAndDerpNetwork::new();
+    let spawner = TrackingSpawner::new();
+    let cancel = CancellationToken::new();
+    let udp_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 97)), 41697);
+    let derp_dials = Arc::new(AtomicUsize::new(0));
+    let transport = Arc::new(SwitchingNetworkTransport {
+        inner: MockNodeTransport {
+            net: Arc::clone(&net),
+            udp_addr,
+            gateway: None,
+            primary_udp_bound: AtomicBool::new(false),
+        },
+        local_ip: Mutex::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10))),
+        derp_dials: Arc::clone(&derp_dials),
+    });
+
+    let cfg = NodeConfig {
+        control_url: parse_control_url("https://control.example").unwrap(),
+        auth_key: Some("tskey-auth-netchange".to_string()),
+        hostname: "netchange-node".to_string(),
+        state_path: None,
+        ephemeral: true,
+        exit_node: None,
+        exit_node_allow_lan_access: false,
+        accept_routes: false,
+        advertise_routes: Vec::new(),
+        advertise_exit_node: false,
+        accept_dns: true,
+        mtu: DEFAULT_MTU,
+        udp_port: 0,
+    };
+
+    let (handle, _events) = TailscaleNode::start(
+        cfg,
+        Arc::clone(&transport) as Arc<dyn NodeTransport>,
+        Arc::clone(&spawner) as Arc<dyn NodeTaskSpawner>,
+        cancel.clone(),
+    )
+    .expect("start netchange node");
+
+    let node_key = handle.snapshot().self_node_key;
+    wait_for("initial local IP advertised and DERP connected", || {
+        let snap = handle.snapshot();
+        snap.connected_derp_regions == vec![1]
+            && net
+                .control
+                .node_endpoints(node_key)
+                .contains(&"198.51.100.10:41697".to_string())
+    })
+    .await;
+
+    let dials_before = derp_dials.load(Ordering::SeqCst);
+    *transport.local_ip.lock().unwrap() = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20));
+    handle.notify_network_change();
+
+    wait_for(
+        "network change refreshes local IP and reconnects DERP",
+        || {
+            let snap = handle.snapshot();
+            derp_dials.load(Ordering::SeqCst) > dials_before
+                && snap.connected_derp_regions == vec![1]
+                && net
+                    .control
+                    .node_endpoints(node_key)
+                    .contains(&"198.51.100.20:41697".to_string())
+        },
+    )
+    .await;
+
+    handle.request_shutdown();
+    spawner.assert_all_finished(Duration::from_secs(2)).await;
+    net.shutdown();
+}
+
+#[tokio::test]
+async fn all_derp_regions_offline_backs_off_and_recovers_when_backup_returns() {
+    let net = MockControlAndDerpNetwork::new();
+    let derp_904 = MockDerpServer::new(net.shutdown.clone());
+    // Both 903 and 904 start offline (unregistered in tls_handlers).
+    net.control
+        .set_derp_map(build_two_region_derp_map(false, true, "", ""));
+
+    let spawner = TrackingSpawner::new();
+    let cancel = CancellationToken::new();
+    let udp_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 98)), 41698);
+    let cfg = NodeConfig {
+        control_url: parse_control_url("https://control.example").unwrap(),
+        auth_key: Some("tskey-auth-all-offline".to_string()),
+        hostname: "all-offline-node".to_string(),
+        state_path: None,
+        ephemeral: true,
+        exit_node: None,
+        exit_node_allow_lan_access: false,
+        accept_routes: false,
+        advertise_routes: Vec::new(),
+        advertise_exit_node: false,
+        accept_dns: true,
+        mtu: DEFAULT_MTU,
+        udp_port: 0,
+    };
+
+    let (handle, _events) = TailscaleNode::start(
+        cfg,
+        net.transport_for_node(udp_addr),
+        Arc::clone(&spawner) as Arc<dyn NodeTaskSpawner>,
+        cancel.clone(),
+    )
+    .expect("start node with all DERPs offline");
+
+    wait_for("node enters Running with no connected DERP yet", || {
+        let snap = handle.snapshot();
+        snap.phase == NodePhase::Running && snap.connected_derp_regions.is_empty()
+    })
+    .await;
+
+    // Bring backup region 904 online -> rotating retry picks it up automatically.
+    let d904 = Arc::clone(&derp_904);
+    net.register_tls_handler(
+        "derp904.example",
+        443,
+        Arc::new(move |stream| d904.accept(stream)),
+    );
+
+    let node_key = handle.snapshot().self_node_key;
+    wait_for("node recovers onto 904 once 904 comes back online", || {
+        let snap = handle.snapshot();
+        snap.home_derp == 904
+            && snap.connected_derp_regions == vec![904]
+            && net.control.node_home_derp(node_key) == 904
+    })
+    .await;
+
+    handle.request_shutdown();
+    spawner.assert_all_finished(Duration::from_secs(2)).await;
+    net.shutdown();
+}
+
+#[tokio::test]
+async fn pcp_portmap_advertises_external_endpoint_and_reports_netinfo_and_snapshot() {
+    let net = MockControlAndDerpNetwork::new();
+    let gateway_ip = Ipv4Addr::new(192, 168, 50, 1);
+    let pcp_sock = net.udp.bind(SocketAddr::new(IpAddr::V4(gateway_ip), 5351));
+    let mapped_ext = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 211)), 54321);
+
+    let pcp_cancel = net.shutdown.child_token();
+    let pcp_task = tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        loop {
+            let next = pcp_cancel
+                .run_until_cancelled(pcp_sock.recv_from(&mut buf))
+                .await;
+            let Some(Ok((n, src))) = next else { break };
+            if n >= 60 && buf[0] == 2 && buf[1] == 1 {
+                let mut resp = [0u8; 60];
+                resp[0] = 2;
+                resp[1] = 0x81;
+                resp[3] = 0; // SUCCESS
+                resp[4..8].copy_from_slice(&7200u32.to_be_bytes());
+                resp[24..36].copy_from_slice(&buf[24..36]); // echo nonce
+                resp[36] = 17;
+                resp[40..42].copy_from_slice(&buf[40..42]);
+                resp[42..44].copy_from_slice(&mapped_ext.port().to_be_bytes());
+                if let IpAddr::V4(v4) = mapped_ext.ip() {
+                    resp[44..60].copy_from_slice(&v4.to_ipv6_mapped().octets());
+                }
+                let _ = pcp_sock.send_to(&resp, src).await;
+            }
+        }
+    });
+
+    let spawner = TrackingSpawner::new();
+    let cancel = CancellationToken::new();
+    let udp_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 50, 10)), 41641);
+    let cfg = NodeConfig {
+        control_url: parse_control_url("https://control.example").unwrap(),
+        auth_key: Some("tskey-auth-pcp".to_string()),
+        hostname: "pcp-node".to_string(),
+        state_path: None,
+        ephemeral: true,
+        exit_node: None,
+        exit_node_allow_lan_access: false,
+        accept_routes: false,
+        advertise_routes: Vec::new(),
+        advertise_exit_node: false,
+        accept_dns: true,
+        mtu: DEFAULT_MTU,
+        udp_port: 0,
+    };
+
+    let (handle, _events) = TailscaleNode::start(
+        cfg,
+        net.transport_for_node_with_gateway(udp_addr, gateway_ip),
+        Arc::clone(&spawner) as Arc<dyn NodeTaskSpawner>,
+        cancel.clone(),
+    )
+    .expect("start node with PCP gateway");
+
+    let node_key = handle.snapshot().self_node_key;
+    wait_for(
+        "PCP mapping updates snapshot, endpoints, and NetInfo",
+        || {
+            let snap = handle.snapshot();
+            let ctrl_eps = net.control.node_endpoints(node_key);
+            let ctrl_types = net.control.node_endpoint_types(node_key);
+            let ctrl_netinfo = net.control.node_net_info(node_key);
+            snap.portmap_protocol == Some("pcp")
+                && snap.portmap_external_addr == Some(mapped_ext)
+                && snap.advertised_endpoints.contains(&mapped_ext.to_string())
+                && ctrl_eps.contains(&mapped_ext.to_string())
+                && ctrl_types.contains(&ENDPOINT_TYPE_PORTMAPPED)
+                && ctrl_netinfo.and_then(|ni| ni.pcp) == Some(true)
+        },
+    )
+    .await;
+
+    handle.request_shutdown();
+    spawner.assert_all_finished(Duration::from_secs(2)).await;
+    net.shutdown();
+    let _ = pcp_task.await;
+}
+
+#[tokio::test]
+async fn symmetric_nat_detection_reports_mapping_varies_by_dest_ip_to_control_and_snapshot() {
+    let net = MockControlAndDerpNetwork::new();
+    let derp_903 = MockDerpServer::new(net.shutdown.clone());
+    let derp_904 = MockDerpServer::new(net.shutdown.clone());
+
+    let stun_a_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 31)), 3478);
+    let stun_b_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 32)), 3478);
+    let stun_a = net.udp.bind(stun_a_addr);
+    let stun_b = net.udp.bind(stun_b_addr);
+
+    // Two distinct STUN servers return DIFFERENT external ports (symmetric NAT).
+    let cancel_a = net.shutdown.child_token();
+    let task_a = tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        loop {
+            let next = cancel_a
+                .run_until_cancelled(stun_a.recv_from(&mut buf))
+                .await;
+            let Some(Ok((n, src))) = next else { break };
+            if let Ok(tx_id) = parse_binding_request(&buf[..n]) {
+                let mapped = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 55)), 41001);
+                let _ = stun_a
+                    .send_to(&build_binding_response(tx_id, mapped), src)
+                    .await;
+            }
+        }
+    });
+    let cancel_b = net.shutdown.child_token();
+    let task_b = tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        loop {
+            let next = cancel_b
+                .run_until_cancelled(stun_b.recv_from(&mut buf))
+                .await;
+            let Some(Ok((n, src))) = next else { break };
+            if let Ok(tx_id) = parse_binding_request(&buf[..n]) {
+                let mapped = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 55)), 49002);
+                let _ = stun_b
+                    .send_to(&build_binding_response(tx_id, mapped), src)
+                    .await;
+            }
+        }
+    });
+
+    net.control.set_derp_map(build_two_region_derp_map(
+        false,
+        true,
+        "198.51.100.31",
+        "198.51.100.32",
+    ));
+    let d903 = Arc::clone(&derp_903);
+    net.register_tls_handler(
+        "derp903.example",
+        443,
+        Arc::new(move |stream| d903.accept(stream)),
+    );
+    let d904 = Arc::clone(&derp_904);
+    net.register_tls_handler(
+        "derp904.example",
+        443,
+        Arc::new(move |stream| d904.accept(stream)),
+    );
+
+    let spawner = TrackingSpawner::new();
+    let cancel = CancellationToken::new();
+    let udp_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 60, 10)), 41660);
+    let cfg = NodeConfig {
+        control_url: parse_control_url("https://control.example").unwrap(),
+        auth_key: Some("tskey-auth-symnat".to_string()),
+        hostname: "symnat-node".to_string(),
+        state_path: None,
+        ephemeral: true,
+        exit_node: None,
+        exit_node_allow_lan_access: false,
+        accept_routes: false,
+        advertise_routes: Vec::new(),
+        advertise_exit_node: false,
+        accept_dns: true,
+        mtu: DEFAULT_MTU,
+        udp_port: 0,
+    };
+
+    let (handle, _events) = TailscaleNode::start(
+        cfg,
+        net.transport_for_node(udp_addr),
+        Arc::clone(&spawner) as Arc<dyn NodeTaskSpawner>,
+        cancel.clone(),
+    )
+    .expect("start node for symmetric NAT detection");
+
+    let node_key = handle.snapshot().self_node_key;
+    wait_for("symmetric NAT detected and reported to control", || {
+        let snap = handle.snapshot();
+        let ctrl_netinfo = net.control.node_net_info(node_key);
+        snap.mapping_varies_by_dest_ip == Some(true)
+            && ctrl_netinfo.and_then(|ni| ni.mapping_varies_by_dest_ip) == Some(true)
+            && !snap.derp_latencies_ms.is_empty()
+    })
+    .await;
+
+    handle.request_shutdown();
+    spawner.assert_all_finished(Duration::from_secs(2)).await;
+    net.shutdown();
+    let _ = task_a.await;
+    let _ = task_b.await;
+}
+
+#[tokio::test]
+async fn derp_node_falls_back_from_broken_ipv4_to_working_ipv6() {
+    let net = MockControlAndDerpNetwork::new();
+    let derp_v6 = MockDerpServer::new(net.shutdown.clone());
+
+    let mut regions = BTreeMap::new();
+    regions.insert(
+        904,
+        Some(DerpRegion {
+            region_id: 904,
+            region_code: "dual".to_string(),
+            region_name: "Dual Stack DERP".to_string(),
+            nodes: vec![DerpNode {
+                name: "904a".to_string(),
+                region_id: 904,
+                host_name: "derp904-dual.example".to_string(),
+                ipv4: "198.51.100.250".to_string(),
+                ipv6: "2001:db8::904".to_string(),
+                derp_port: 443,
+                insecure_for_tests: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+    );
+    net.control.set_derp_map(DerpMap {
+        regions: Some(regions),
+        ..Default::default()
+    });
+
+    // Only IPv6 answers; IPv4 ("198.51.100.250") is unregistered -> connection refused.
+    let dv6 = Arc::clone(&derp_v6);
+    net.register_tls_handler(
+        "2001:db8::904",
+        443,
+        Arc::new(move |stream| dv6.accept(stream)),
+    );
+
+    let spawner = TrackingSpawner::new();
+    let cancel = CancellationToken::new();
+    let udp_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 70, 10)), 41670);
+    let cfg = NodeConfig {
+        control_url: parse_control_url("https://control.example").unwrap(),
+        auth_key: Some("tskey-auth-v6fallback".to_string()),
+        hostname: "v6-fallback-node".to_string(),
+        state_path: None,
+        ephemeral: true,
+        exit_node: None,
+        exit_node_allow_lan_access: false,
+        accept_routes: false,
+        advertise_routes: Vec::new(),
+        advertise_exit_node: false,
+        accept_dns: true,
+        mtu: DEFAULT_MTU,
+        udp_port: 0,
+    };
+
+    let (handle, _events) = TailscaleNode::start(
+        cfg,
+        net.transport_for_node(udp_addr),
+        Arc::clone(&spawner) as Arc<dyn NodeTaskSpawner>,
+        cancel.clone(),
+    )
+    .expect("start node with dual-stack DERP");
+
+    wait_for("DERP connects by falling back from IPv4 to IPv6", || {
+        let snap = handle.snapshot();
+        snap.home_derp == 904 && snap.connected_derp_regions == vec![904]
     })
     .await;
 

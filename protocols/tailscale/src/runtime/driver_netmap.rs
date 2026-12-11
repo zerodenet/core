@@ -1,22 +1,27 @@
 //! NetMap reconciliation, node-key rotation, and DERP/STUN selection helpers for [`NodeDriver`].
 
 use std::net::{IpAddr, SocketAddr};
+use std::time::Instant;
 
 use tokio::sync::mpsc;
+use zero_platform_tokio::contract::CancellationToken;
 
 use crate::dns::MagicDnsTable;
 use crate::filter::PacketFilter;
 use crate::key::NodePrivate;
 use crate::magicsock::Magicsock;
-use crate::netmap::NetMap;
 use crate::routes::{RouteOptions, RoutePlan};
 use crate::tailcfg::{DerpMap, FilterRule, MapResponse};
 use crate::validation::IpPrefix;
 
 use super::control_loop::ControlUpdate;
 use super::derp_pool::DerpPool;
+use super::derp_selector::DerpProbeOutcome;
 use super::driver::NodeDriver;
 use super::{NodeConfig, NodeEvent, NodePhase};
+
+const MAX_STUN_REGIONS: usize = 3;
+const MAX_STUN_ENDPOINTS: usize = 6;
 
 impl NodeDriver {
     pub(crate) async fn handle_map_response(
@@ -24,6 +29,8 @@ impl NodeDriver {
         resp: MapResponse,
         derp_pool: &mut DerpPool,
         control_update_tx: &mpsc::Sender<ControlUpdate>,
+        child_cancel: &CancellationToken,
+        probe_tx: &mpsc::Sender<Vec<DerpProbeOutcome>>,
     ) {
         let delta = match self.netmap.apply(resp) {
             Ok(delta) => delta,
@@ -64,14 +71,29 @@ impl NodeDriver {
         let new_dns = MagicDnsTable::from_netmap(&self.netmap, plan.selected_exit_node);
         *self.dns_table.write().unwrap_or_else(|e| e.into_inner()) = new_dns;
 
-        if self.magicsock.home_derp() == 0 {
-            if let Some(region_id) = choose_home_derp(&self.netmap) {
-                self.magicsock.set_home_derp(region_id);
-                derp_pool.set_home_derp(region_id);
-                let _ = control_update_tx.try_send(ControlUpdate::HomeDerp(region_id));
-            }
-        } else if delta.derp_map_changed {
+        let now = Instant::now();
+        let self_home_hint = self
+            .netmap
+            .self_node()
+            .map_or(0, |self_node| self_node.home_derp);
+        if let Some(next_home) = self.derp_selector.reconcile_derp_map(
+            self.netmap.derp_map(),
+            now,
+            self.magicsock.home_derp(),
+            self_home_hint,
+        ) {
+            self.switch_home_derp(
+                next_home,
+                "derp_map_reconcile",
+                derp_pool,
+                control_update_tx,
+            );
+        } else if delta.derp_map_changed && self.magicsock.home_derp() != 0 {
             derp_pool.ensure_region(self.magicsock.home_derp());
+        }
+
+        if delta.derp_map_changed {
+            self.maybe_spawn_derp_probe(child_cancel, probe_tx);
         }
 
         let has_derp_map = self
@@ -176,38 +198,6 @@ pub(crate) fn effective_advertised_routes(config: &NodeConfig) -> Vec<IpPrefix> 
     routes
 }
 
-pub(crate) fn choose_home_derp(netmap: &NetMap) -> Option<u16> {
-    let regions = netmap.derp_map().regions.as_ref()?;
-
-    if let Some(self_node) = netmap.self_node() {
-        if self_node.home_derp != 0 {
-            if let Some(Some(region)) = regions.get(&self_node.home_derp) {
-                if region.nodes.iter().any(|n| !n.stun_only) {
-                    return Some(region.region_id);
-                }
-            }
-        }
-    }
-
-    for (&id, maybe_region) in regions {
-        if let Some(region) = maybe_region {
-            if id != 0 && !region.avoid && region.nodes.iter().any(|n| !n.stun_only) {
-                return Some(id);
-            }
-        }
-    }
-
-    for (&id, maybe_region) in regions {
-        if let Some(region) = maybe_region {
-            if id != 0 && region.nodes.iter().any(|n| !n.stun_only) {
-                return Some(id);
-            }
-        }
-    }
-
-    None
-}
-
 /// Literal and domain-only STUN endpoints extracted from a [`DerpMap`].
 #[derive(Debug, Default)]
 pub(crate) struct StunTargets {
@@ -215,58 +205,68 @@ pub(crate) struct StunTargets {
     pub domains: Vec<(String, u16)>,
 }
 
-pub(crate) fn collect_stun_targets(derp_map: &DerpMap, home_derp: u16) -> StunTargets {
+pub(crate) fn collect_stun_targets(derp_map: &DerpMap, region_order: &[u16]) -> StunTargets {
     let mut targets = StunTargets::default();
     let Some(regions) = derp_map.regions.as_ref() else {
         return targets;
     };
-    let region = if home_derp != 0 {
-        regions
-            .get(&home_derp)
-            .and_then(|r| r.as_ref())
-            .or_else(|| regions.values().find_map(|r| r.as_ref()))
-    } else {
-        regions.values().find_map(|r| r.as_ref())
-    };
-    let Some(region) = region else {
-        return targets;
-    };
 
-    for node in &region.nodes {
-        let Some(stun_port) = node.effective_stun_port() else {
+    let mut probed_regions = 0usize;
+    for &region_id in region_order {
+        if probed_regions >= MAX_STUN_REGIONS
+            || targets.addrs.len() + targets.domains.len() >= MAX_STUN_ENDPOINTS
+        {
+            break;
+        }
+        let Some(Some(region)) = regions.get(&region_id) else {
             continue;
         };
-        let mut node_has_ip = false;
-        if let Some(ip) = parse_derp_ip(&node.ipv4) {
-            let addr = SocketAddr::new(ip, stun_port);
-            if !targets.addrs.contains(&addr) {
-                targets.addrs.push(addr);
+
+        let before = targets.addrs.len() + targets.domains.len();
+        for node in &region.nodes {
+            if targets.addrs.len() + targets.domains.len() >= MAX_STUN_ENDPOINTS {
+                break;
             }
-            node_has_ip = true;
-        }
-        if let Some(ip) = parse_derp_ip(&node.ipv6) {
-            let addr = SocketAddr::new(ip, stun_port);
-            if !targets.addrs.contains(&addr) {
-                targets.addrs.push(addr);
-            }
-            node_has_ip = true;
-        }
-        if !node_has_ip {
-            let host = node.host_name.trim();
-            if host.is_empty() {
+            let Some(stun_port) = node.effective_stun_port() else {
                 continue;
-            }
-            if let Ok(ip) = host.parse::<IpAddr>() {
+            };
+            let mut node_has_ip = false;
+            if let Some(ip) = parse_derp_ip(&node.ipv4) {
                 let addr = SocketAddr::new(ip, stun_port);
                 if !targets.addrs.contains(&addr) {
                     targets.addrs.push(addr);
                 }
-            } else {
-                let candidate = (host.to_string(), stun_port);
-                if !targets.domains.contains(&candidate) {
-                    targets.domains.push(candidate);
+                node_has_ip = true;
+            }
+            if targets.addrs.len() + targets.domains.len() < MAX_STUN_ENDPOINTS {
+                if let Some(ip) = parse_derp_ip(&node.ipv6) {
+                    let addr = SocketAddr::new(ip, stun_port);
+                    if !targets.addrs.contains(&addr) {
+                        targets.addrs.push(addr);
+                    }
+                    node_has_ip = true;
                 }
             }
+            if !node_has_ip && targets.addrs.len() + targets.domains.len() < MAX_STUN_ENDPOINTS {
+                let host = node.host_name.trim();
+                if host.is_empty() {
+                    continue;
+                }
+                if let Ok(ip) = host.parse::<IpAddr>() {
+                    let addr = SocketAddr::new(ip, stun_port);
+                    if !targets.addrs.contains(&addr) {
+                        targets.addrs.push(addr);
+                    }
+                } else {
+                    let candidate = (host.to_string(), stun_port);
+                    if !targets.domains.contains(&candidate) {
+                        targets.domains.push(candidate);
+                    }
+                }
+            }
+        }
+        if targets.addrs.len() + targets.domains.len() > before {
+            probed_regions += 1;
         }
     }
     targets

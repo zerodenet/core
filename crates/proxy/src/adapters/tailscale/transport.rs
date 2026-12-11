@@ -6,7 +6,7 @@
 use std::{
     future::Future,
     io,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     pin::Pin,
     sync::{Arc, Mutex},
 };
@@ -53,6 +53,33 @@ impl HostNodeTransport {
     async fn resolve_host_addrs(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
         if let Ok(ip) = host.parse::<IpAddr>() {
             return Ok(vec![SocketAddr::new(ip, port)]);
+        }
+        if let Some(resolver) = self.network.as_ref().and_then(|net| net.node_resolver()) {
+            let resolved = tokio::select! {
+                _ = self.cancel.cancelled() => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "tailscale transport cancelled during node DNS lookup",
+                    ));
+                }
+                res = resolver.resolve_node(host) => res,
+            };
+            if let Ok(ips) = resolved {
+                let addrs: Vec<SocketAddr> = ips
+                    .into_iter()
+                    .map(|ip| match ip {
+                        zero_traits::IpAddress::V4(octets) => {
+                            SocketAddr::new(IpAddr::V4(Ipv4Addr::from(octets)), port)
+                        }
+                        zero_traits::IpAddress::V6(octets) => {
+                            SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::from(octets)), port)
+                        }
+                    })
+                    .collect();
+                if !addrs.is_empty() {
+                    return Ok(addrs);
+                }
+            }
         }
         let resolved = tokio::select! {
             _ = self.cancel.cancelled() => {
@@ -175,24 +202,16 @@ impl NodeTransport for HostNodeTransport {
 
     fn local_interface_ips(&self) -> Vec<IpAddr> {
         let mut ips = Vec::new();
-        for probe in ["192.0.2.1:80", "[2001:db8::1]:80"] {
-            let bind_addr = if probe.starts_with('[') {
-                "[::]:0"
-            } else {
-                "0.0.0.0:0"
-            };
-            if let Ok(sock) = std::net::UdpSocket::bind(bind_addr) {
-                if sock.connect(probe).is_ok() {
-                    if let Ok(local) = sock.local_addr() {
-                        let ip = local.ip();
-                        if is_advertisable_local_ip(ip) && !ips.contains(&ip) {
-                            ips.push(ip);
-                        }
-                    }
-                }
+        for ip in zero_platform_tokio::host_interface_ips() {
+            if is_advertisable_local_ip(ip) && !ips.contains(&ip) {
+                ips.push(ip);
             }
         }
         ips
+    }
+
+    fn default_gateway(&self) -> Option<Ipv4Addr> {
+        zero_platform_tokio::default_ipv4_gateway()
     }
 }
 

@@ -75,6 +75,8 @@ pub use dial::validate_dial_policy;
 
 mod cpu;
 pub use cpu::{cpu_topology, CpuTopology};
+mod local_interfaces;
+pub use local_interfaces::{default_ipv4_gateway, host_interface_ips};
 
 mod egress;
 mod process;

@@ -25,6 +25,9 @@ mod disco;
 #[path = "../stun.rs"]
 mod stun;
 
+#[path = "../portmap.rs"]
+mod portmap;
+
 #[path = "../routes.rs"]
 mod routes;
 

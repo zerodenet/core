@@ -6,7 +6,7 @@
 
 use std::future::Future;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -63,6 +63,12 @@ pub trait NodeTransport: Send + Sync + 'static {
 
     /// Returns candidate local interface IP addresses for endpoint advertisement.
     fn local_interface_ips(&self) -> Vec<IpAddr>;
+
+    /// Returns the host's default IPv4 gateway address for LAN port mapping
+    /// (PCP / NAT-PMP / UPnP IGD), if known.
+    fn default_gateway(&self) -> Option<Ipv4Addr> {
+        None
+    }
 
     /// Resolves `host` to socket addresses on `port`.
     fn resolve_host<'a>(

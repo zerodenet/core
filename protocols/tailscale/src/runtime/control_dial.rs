@@ -235,7 +235,12 @@ pub(crate) fn build_hostinfo(
         net_info: Some(NetInfo {
             preferred_derp: dynamic.home_derp,
             working_udp: dynamic.working_udp,
-            ..Default::default()
+            working_ipv6: dynamic.working_ipv6,
+            mapping_varies_by_dest_ip: dynamic.mapping_varies_by_dest_ip,
+            upnp: dynamic.upnp,
+            pmp: dynamic.pmp,
+            pcp: dynamic.pcp,
+            derp_latency: dynamic.derp_latency.clone(),
         }),
         routable_ips,
         exit_node_id: dynamic.exit_node_id.clone(),

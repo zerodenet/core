@@ -7,7 +7,7 @@ enum EndpointProtocolRows {
     #[cfg(feature = "wireguard")]
     Wireguard(super::super::wireguard::EndpointObservationRows),
     #[cfg(feature = "tailscale")]
-    Tailscale(super::super::tailscale::TailscaleObservationRows),
+    Tailscale(Box<super::super::tailscale::TailscaleObservationRows>),
     #[cfg(not(any(feature = "wireguard", feature = "tailscale")))]
     #[allow(dead_code)]
     None,
@@ -57,7 +57,7 @@ impl Devices {
                 return Ok(Some(EndpointDeviceRows {
                     state: facts.state,
                     health: facts.health,
-                    protocol: EndpointProtocolRows::Tailscale(facts),
+                    protocol: EndpointProtocolRows::Tailscale(Box::new(facts)),
                 }));
             }
         }

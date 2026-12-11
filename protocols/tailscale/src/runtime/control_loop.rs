@@ -4,7 +4,7 @@
 //! spawning (`"tailscale-h2"`), streaming zstd `/machine/map` polling with a
 //! 120 s watchdog, `PingRequest` HEAD replies, lite map updates, and backoff.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -25,6 +25,7 @@ use super::{NodeConfig, NodePhase, NodeSnapshot};
 
 const MAP_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(120);
 const CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+const NETWORK_CHANGE_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const MAX_SEEN_PING_URLS: usize = 64;
@@ -43,7 +44,13 @@ pub(crate) struct ControlDynamicState {
     pub endpoint_types: Vec<u32>,
     pub home_derp: u16,
     pub working_udp: Option<bool>,
+    pub working_ipv6: Option<bool>,
+    pub mapping_varies_by_dest_ip: Option<bool>,
+    pub upnp: Option<bool>,
+    pub pmp: Option<bool>,
+    pub pcp: Option<bool>,
     pub exit_node_id: Option<String>,
+    pub derp_latency: BTreeMap<String, f64>,
 }
 
 /// Incremental update message sent from the driver to trigger a lite `/machine/map` POST.
@@ -54,11 +61,20 @@ pub(crate) enum ControlUpdate {
         endpoint_types: Vec<u32>,
     },
     HomeDerp(u16),
+    DerpLatencies(BTreeMap<String, f64>),
+    NatInfo {
+        working_ipv6: Option<bool>,
+        mapping_varies_by_dest_ip: Option<bool>,
+        upnp: Option<bool>,
+        pmp: Option<bool>,
+        pcp: Option<bool>,
+    },
     ExitNodeId(Option<String>),
+    NetworkChanged,
 }
 
 impl ControlDynamicState {
-    fn apply(&mut self, update: ControlUpdate) {
+    fn apply(&mut self, update: ControlUpdate) -> bool {
         match update {
             ControlUpdate::Endpoints {
                 endpoints,
@@ -66,13 +82,35 @@ impl ControlDynamicState {
             } => {
                 self.endpoints = endpoints;
                 self.endpoint_types = endpoint_types;
+                false
             }
             ControlUpdate::HomeDerp(region_id) => {
                 self.home_derp = region_id;
+                false
+            }
+            ControlUpdate::DerpLatencies(latencies) => {
+                self.derp_latency = latencies;
+                false
+            }
+            ControlUpdate::NatInfo {
+                working_ipv6,
+                mapping_varies_by_dest_ip,
+                upnp,
+                pmp,
+                pcp,
+            } => {
+                self.working_ipv6 = working_ipv6;
+                self.mapping_varies_by_dest_ip = mapping_varies_by_dest_ip;
+                self.upnp = upnp;
+                self.pmp = pmp;
+                self.pcp = pcp;
+                false
             }
             ControlUpdate::ExitNodeId(stable_id) => {
                 self.exit_node_id = stable_id;
+                false
             }
+            ControlUpdate::NetworkChanged => true,
         }
     }
 }
@@ -229,8 +267,8 @@ async fn run_single_session(
                 let Some(first) = maybe_upd else {
                     return Ok(());
                 };
-                args.dynamic.apply(first);
-                drain_pending_updates(&mut args.update_rx, &mut args.dynamic);
+                let mut network_changed = args.dynamic.apply(first);
+                network_changed |= drain_pending_updates(&mut args.update_rx, &mut args.dynamic);
 
                 let lite_req = build_map_request(
                     &args.config,
@@ -239,22 +277,38 @@ async fn run_single_session(
                     &args.dynamic,
                     false,
                 );
+                let rpc_timeout = if network_changed {
+                    NETWORK_CHANGE_RPC_TIMEOUT
+                } else {
+                    CONTROL_RPC_TIMEOUT
+                };
                 match args
                     .cancel
                     .run_until_cancelled(tokio::time::timeout(
-                        CONTROL_RPC_TIMEOUT,
+                        rpc_timeout,
                         client.send_map_update(&lite_req),
                     ))
                     .await
                 {
                     None => return Ok(()),
+                    Some(Err(_)) if network_changed => {
+                        *backoff = INITIAL_BACKOFF;
+                        return Err("network changed; control map update timed out".to_string());
+                    }
                     Some(Err(_)) => tracing::warn!("lite map update timed out"),
                     Some(Ok(Ok(()))) => {}
                     Some(Ok(Err(ControlError::NodeNotFound))) => {
                         return Err("control returned 404 on lite map update".to_string());
                     }
                     Some(Ok(Err(ControlError::H2(err)))) => {
+                        if network_changed {
+                            *backoff = INITIAL_BACKOFF;
+                        }
                         return Err(format!("HTTP/2 error during lite map update: {err}"));
+                    }
+                    Some(Ok(Err(err))) if network_changed => {
+                        *backoff = INITIAL_BACKOFF;
+                        return Err(format!("network changed; control map update failed: {err}"));
                     }
                     Some(Ok(Err(err))) => {
                         tracing::warn!(%err, "lite map update failed");
@@ -364,10 +418,12 @@ async fn handle_ping_request(
 fn drain_pending_updates(
     rx: &mut mpsc::Receiver<ControlUpdate>,
     dynamic: &mut ControlDynamicState,
-) {
+) -> bool {
+    let mut network_changed = false;
     while let Ok(upd) = rx.try_recv() {
-        dynamic.apply(upd);
+        network_changed |= dynamic.apply(upd);
     }
+    network_changed
 }
 
 fn set_phase(snapshot: &RwLock<NodeSnapshot>, phase: NodePhase) {

@@ -1,6 +1,6 @@
 //! Tailscale endpoint observation (`zero.endpoint.tailscale.v1`) and health rows.
 
-use std::{io, net::IpAddr};
+use std::{collections::BTreeMap, io, net::IpAddr};
 
 use ::tailscale::{
     magicsock::PeerStatus,
@@ -28,7 +28,10 @@ pub(crate) const SCHEMA_VERSION: u32 = 1;
 pub(crate) struct TailscalePeerRow {
     pub(crate) public_key: String,
     pub(crate) home_derp: u16,
+    pub(crate) effective_derp: Option<u16>,
+    pub(crate) active_path: &'static str,
     pub(crate) best_addr: Option<String>,
+    pub(crate) best_addr_latency_ms: Option<u64>,
     pub(crate) trusted_direct: bool,
     pub(crate) last_handshake_age_ms: Option<u64>,
 }
@@ -43,6 +46,12 @@ pub(crate) struct TailscaleObservationRows {
     pub(crate) selected_exit_node: Option<String>,
     pub(crate) magic_dns_suffix: Option<String>,
     pub(crate) connected_derp_regions: Vec<u16>,
+    pub(crate) derp_latencies_ms: BTreeMap<u16, u64>,
+    pub(crate) mapping_varies_by_dest_ip: Option<bool>,
+    pub(crate) working_ipv6: Option<bool>,
+    pub(crate) portmap_protocol: Option<&'static str>,
+    pub(crate) portmap_external_addr: Option<String>,
+    pub(crate) advertised_endpoints: Vec<String>,
     pub(crate) last_error: Option<String>,
     pub(crate) peers: Vec<TailscalePeerRow>,
 }
@@ -81,11 +90,24 @@ fn classify_snapshot(
     }
 }
 
+fn peer_active_path(peer: &PeerStatus) -> &'static str {
+    if peer.trusted_direct && peer.best_addr.is_some() {
+        "direct"
+    } else if peer.effective_derp.is_some() {
+        "derp"
+    } else {
+        "none"
+    }
+}
+
 fn peer_row(peer: &PeerStatus) -> TailscalePeerRow {
     TailscalePeerRow {
         public_key: peer.node_key.to_string(),
         home_derp: peer.home_derp,
+        effective_derp: peer.effective_derp,
+        active_path: peer_active_path(peer),
         best_addr: peer.best_addr.map(|addr| addr.to_string()),
+        best_addr_latency_ms: peer.best_addr_latency.map(|lat| lat.as_millis() as u64),
         trusted_direct: peer.trusted_direct,
         last_handshake_age_ms: peer.last_handshake_age.map(|age| age.as_millis() as u64),
     }
@@ -163,7 +185,10 @@ impl EndpointObservationCapability for TailscaleAdapter {
                         json!({
                             "public_key": peer.node_key.to_string(),
                             "home_derp": peer.home_derp,
+                            "effective_derp": peer.effective_derp,
+                            "active_path": peer_active_path(peer),
                             "best_addr": peer.best_addr.map(|addr| addr.to_string()),
+                            "best_addr_latency_ms": peer.best_addr_latency.map(|lat| lat.as_millis() as u64),
                             "trusted_direct": peer.trusted_direct,
                             "last_handshake_age_ms": peer.last_handshake_age.map(|age| age.as_millis() as u64),
                         })
@@ -177,6 +202,12 @@ impl EndpointObservationCapability for TailscaleAdapter {
                     "selected_exit_node": snap.selected_exit_node,
                     "magic_dns_suffix": snap.magic_dns_suffix,
                     "connected_derp_regions": snap.connected_derp_regions,
+                    "derp_latencies_ms": snap.derp_latencies_ms,
+                    "mapping_varies_by_dest_ip": snap.mapping_varies_by_dest_ip,
+                    "working_ipv6": snap.working_ipv6,
+                    "portmap_protocol": snap.portmap_protocol,
+                    "portmap_external_addr": snap.portmap_external_addr.map(|addr| addr.to_string()),
+                    "advertised_endpoints": snap.advertised_endpoints,
                     "last_error": snap.last_error,
                     "peers": peers,
                 })
@@ -189,6 +220,12 @@ impl EndpointObservationCapability for TailscaleAdapter {
                 "selected_exit_node": null,
                 "magic_dns_suffix": null,
                 "connected_derp_regions": [],
+                "derp_latencies_ms": {},
+                "mapping_varies_by_dest_ip": null,
+                "working_ipv6": null,
+                "portmap_protocol": null,
+                "portmap_external_addr": null,
+                "advertised_endpoints": [],
                 "last_error": null,
                 "peers": [],
             }),
@@ -239,6 +276,12 @@ impl TailscaleAdapter {
                 selected_exit_node: None,
                 magic_dns_suffix: None,
                 connected_derp_regions: Vec::new(),
+                derp_latencies_ms: BTreeMap::new(),
+                mapping_varies_by_dest_ip: None,
+                working_ipv6: None,
+                portmap_protocol: None,
+                portmap_external_addr: None,
+                advertised_endpoints: Vec::new(),
                 last_error: None,
                 peers: Vec::new(),
             });
@@ -269,6 +312,12 @@ impl TailscaleAdapter {
             selected_exit_node: snap.selected_exit_node,
             magic_dns_suffix: snap.magic_dns_suffix,
             connected_derp_regions: snap.connected_derp_regions,
+            derp_latencies_ms: snap.derp_latencies_ms,
+            mapping_varies_by_dest_ip: snap.mapping_varies_by_dest_ip,
+            working_ipv6: snap.working_ipv6,
+            portmap_protocol: snap.portmap_protocol,
+            portmap_external_addr: snap.portmap_external_addr.map(|addr| addr.to_string()),
+            advertised_endpoints: snap.advertised_endpoints,
             last_error: snap.last_error,
             peers,
         })
