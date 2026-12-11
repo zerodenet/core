@@ -262,6 +262,88 @@ async fn a_real_pending_or_failed_tcp_close_does_not_pin_another_closed_udp_rese
         .unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn empty_owner_arms_no_deadline_and_first_retirement_wakes_the_waiter() {
+    use std::{
+        future::Future,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc as StdArc,
+        },
+        task::{Context, Wake, Waker},
+        time::Duration,
+    };
+    #[derive(Default)]
+    struct WakeCount(AtomicUsize);
+    impl Wake for WakeCount {
+        fn wake(self: StdArc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        fn wake_by_ref(self: &StdArc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let owner = owner(1);
+    let wakes = StdArc::new(WakeCount::default());
+    let waker = Waker::from(wakes.clone());
+    let mut waiting = Box::pin(owner.wait_for_retirement());
+    assert!(waiting
+        .as_mut()
+        .poll(&mut Context::from_waker(&waker))
+        .is_pending());
+    // An owner with no retiring original must register no progress deadline at
+    // all: the supervisor's notification-only wait cannot wake an idle loop.
+    wakes.0.store(0, Ordering::SeqCst);
+    tokio::time::advance(Duration::from_secs(60)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        wakes.0.load(Ordering::SeqCst),
+        0,
+        "an empty retirement owner must not arm a 5s progress deadline"
+    );
+
+    // First actual retirement: the same registered waiter is woken by this
+    // owner's own notification, never by a timer.
+    let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let socket = TokioDatagramSocket::bind("127.0.0.1:0").await.unwrap();
+    let local = socket.local_addr().unwrap();
+    let channel = socket.into_fixed_datagram_session(
+        AssociationId(71),
+        peer.local_addr().unwrap(),
+        CancellationToken::new(),
+    );
+    let lease = owner.reserve().unwrap().adopt(channel.control);
+    assert!(waiting
+        .as_mut()
+        .poll(&mut Context::from_waker(&waker))
+        .is_pending());
+    // The drop synchronously retires this original and notifies the same
+    // registered waiter. Assert the actual wake before polling again, so a
+    // manual poll can never stand in for the owner's notification.
+    wakes.0.store(0, Ordering::SeqCst);
+    drop(lease);
+    assert!(
+        wakes.0.load(Ordering::SeqCst) > 0,
+        "the first retirement must wake the already registered waiter"
+    );
+    assert!(
+        waiting
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_ready(),
+        "the woken waiter must observe the retirement on its next poll"
+    );
+    let report = owner.progress_retired(deadline()).await.unwrap();
+    assert!(report.is_complete());
+    assert_eq!(report.closed_io.len(), 1);
+    TokioDatagramSocket::bind_addr(local)
+        .await
+        .unwrap()
+        .close()
+        .unwrap();
+}
+
 #[path = "datagram_retirement/reentry.rs"]
 mod reentry;
 #[path = "datagram_retirement/returns.rs"]

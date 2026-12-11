@@ -63,7 +63,7 @@ impl<P: QuicPoolProtocol> QuicPoolGeneration<P> {
     ) -> Result<Arc<Entry<P>>, ChannelError> {
         let _turn = self.entry_admission.lock().await;
         loop {
-            let changed = self.entry_released.notified();
+            let changed = self.entry_changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
             if let Some(entry) = self.try_admit_entry(key, end)? {
@@ -94,7 +94,12 @@ impl<P: QuicPoolProtocol> QuicPoolGeneration<P> {
             touched: Mutex::new(Instant::now()),
             protocol_wait: Default::default(),
         });
+        let was_empty = entries.is_empty();
         entries.insert(key.clone(), entry.clone());
+        drop(entries);
+        if was_empty {
+            self.entry_changed.notify_waiters();
+        }
         Ok(Some(entry))
     }
 

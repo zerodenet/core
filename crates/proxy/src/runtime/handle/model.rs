@@ -179,17 +179,22 @@ impl ProxyHandle {
             ));
         }
 
+        let policy = zero_traits::DialPolicy::default();
         let mut last_error = None;
         for addr in candidates {
-            let selection = self.proxy.egress_interface.select_for_peer(addr);
-            if let Err(error) = selection.ensure_connectable() {
-                last_error = Some(error);
-                continue;
-            }
+            let selection = match self
+                .proxy
+                .egress_interface
+                .select_for_peer_with_policy(addr, &policy)
+            {
+                Ok(selection) => selection,
+                Err(error) => {
+                    last_error = Some(error);
+                    continue;
+                }
+            };
             match zero_platform_tokio::TokioSocket::connect_addr_with_policy(
-                addr,
-                &zero_traits::DialPolicy::default(),
-                &selection,
+                addr, &policy, &selection,
             )
             .await
             {

@@ -38,6 +38,19 @@ async fn system_mode_resolves_top_level_hosts_across_all_paths_and_wildcards() {
         dns.resolve_direct("app.internal").await.unwrap(),
         expected_dual
     );
+    let (first, early) = tokio::sync::oneshot::channel();
+    let staged = dns
+        .resolve_direct_staged("APP.INTERNAL.", first)
+        .await
+        .unwrap();
+    assert!(
+        early.await.is_err(),
+        "static hosts complete without wire staging"
+    );
+    assert_eq!(staged.selection_source, DnsSelectionSource::Hosts);
+    assert_eq!(staged.query_role, DnsQueryRole::Direct);
+    assert_eq!(staged.resolved_addresses, expected_dual);
+    assert!(staged.attempts.is_empty());
     assert_eq!(
         dns.resolve_node("app.internal").await.unwrap(),
         expected_dual
@@ -151,4 +164,34 @@ async fn system_mode_hot_reloads_hosts_in_place() {
         dns.resolve("second.zero.invalid").await.unwrap(),
         vec![IpAddress::V4([10, 0, 0, 3])]
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn staged_direct_does_not_bypass_the_system_dns_protector_gate() {
+    use std::{io, sync::Arc};
+    use zero_platform_tokio::{EgressInterfaceControl, RawSocketDescriptor, SocketProtector};
+
+    struct Reject;
+    impl SocketProtector for Reject {
+        fn protect_fd(&self, _: RawSocketDescriptor) -> io::Result<()> {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "test protector",
+            ))
+        }
+    }
+    let egress = EgressInterfaceControl::default();
+    egress.set_socket_protector(Some(Arc::new(Reject))).unwrap();
+    let dns = DnsSystem::build_with_egress(None, egress).unwrap();
+    let (first, early) = tokio::sync::oneshot::channel();
+    let trace = dns
+        .resolve_direct_staged("guarded.invalid", first)
+        .await
+        .unwrap();
+    assert!(early.await.is_err());
+    assert_eq!(trace.selection_source, DnsSelectionSource::System);
+    assert_eq!(trace.error_code, Some("refused"));
+    assert!(trace.error.unwrap().contains("SocketProtector"));
+    assert!(trace.attempts.is_empty());
 }

@@ -232,5 +232,229 @@ async fn response_failure_preserves_the_original_typed_carrier_source_and_identi
     ));
 }
 
+/// One real TCP exchange: the client sends `request`, the server runs the
+/// production inbound accept path with `token`, answers any typed accept error
+/// on the wire, and returns whether the command was accepted plus every byte
+/// the proxy wrote back.
+async fn auth_exchange(request: &'static [u8], token: Option<&'static [u8]>) -> (bool, Vec<u8>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (io, _) = listener.accept().await.unwrap();
+        let mut io = zero_platform_tokio::TokioSocket::new(io);
+        let result = crate::HttpConnectInbound
+            .accept_next_command_with_auth(&mut io, token)
+            .await;
+        let accepted = matches!(&result, Ok(Some(_)));
+        if let Err(error) = result {
+            let handled = crate::HttpConnectInbound
+                .send_accept_error_response(&mut io, &error)
+                .await
+                .unwrap();
+            assert!(handled, "typed accept errors must be answered on the wire");
+        }
+        accepted
+    });
+    let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+    client.write_all(request).await.unwrap();
+    client.shutdown().await.unwrap();
+    let mut response = Vec::new();
+    client.read_to_end(&mut response).await.unwrap();
+    (server.await.unwrap(), response)
+}
+
+const BASIC_TOKEN: &str = "dXNlcjpwYXNzLXRva2Vu";
+
+fn assert_auth_required(response: &[u8]) {
+    let response = std::str::from_utf8(response).unwrap();
+    assert!(
+        response.starts_with("HTTP/1.1 407 Proxy Authentication Required\r\n"),
+        "{response}"
+    );
+    assert!(
+        response.contains("Proxy-Authenticate: Basic realm=\"Zero\"\r\n"),
+        "{response}"
+    );
+    assert!(response.contains("Connection: close\r\n"), "{response}");
+    assert!(
+        !response.contains(BASIC_TOKEN),
+        "407 must not echo the credential"
+    );
+}
+
+#[tokio::test]
+async fn basic_token_inbound_rejects_missing_wrong_length_and_forward_credentials() {
+    for request in [
+        concat!(
+            "CONNECT 127.0.0.1:321 HTTP/1.1\r\n",
+            "Host: 127.0.0.1:321\r\n\r\n"
+        ),
+        concat!(
+            "CONNECT 127.0.0.1:321 HTTP/1.1\r\n",
+            "Proxy-Authorization: Basic d3JvbmctdG9rZW4tYWJj\r\n\r\n"
+        ),
+        // Same fixed prefix but a longer token still fails the length gate.
+        concat!(
+            "CONNECT 127.0.0.1:321 HTTP/1.1\r\n",
+            "Proxy-Authorization: Basic dXNlcjpwYXNzLXRva2VuWA==\r\n\r\n"
+        ),
+        // Forward (GET) requests go through the same credential check.
+        concat!(
+            "GET http://127.0.0.1:321/ HTTP/1.1\r\n",
+            "Host: 127.0.0.1:321\r\n\r\n"
+        ),
+    ] {
+        let (accepted, response) =
+            auth_exchange(request.as_bytes(), Some(BASIC_TOKEN.as_bytes())).await;
+        assert!(!accepted, "unauthenticated request accepted: {request}");
+        assert_auth_required(&response);
+    }
+}
+
+#[tokio::test]
+async fn duplicate_proxy_authorization_headers_are_rejected_even_when_one_matches() {
+    let request = concat!(
+        "CONNECT 127.0.0.1:321 HTTP/1.1\r\n",
+        "Proxy-Authorization: Basic dXNlcjpwYXNzLXRva2Vu\r\n",
+        "Proxy-Authorization: Basic dXNlcjpwYXNzLXRva2Vu\r\n\r\n"
+    );
+    let (accepted, response) =
+        auth_exchange(request.as_bytes(), Some(BASIC_TOKEN.as_bytes())).await;
+    assert!(
+        !accepted,
+        "a request with two credentials must not pick one to trust"
+    );
+    assert_auth_required(&response);
+}
+
+#[tokio::test]
+async fn matching_basic_token_accepts_the_command_without_writing_a_reply() {
+    for request in [
+        concat!(
+            "CONNECT 127.0.0.1:321 HTTP/1.1\r\n",
+            "Proxy-Authorization: Basic dXNlcjpwYXNzLXRva2Vu\r\n\r\n"
+        ),
+        // The auth scheme is case-insensitive per RFC 7235 and the exact token
+        // bytes are compared.
+        concat!(
+            "CONNECT 127.0.0.1:321 HTTP/1.1\r\n",
+            "proxy-authorization: bAsIc dXNlcjpwYXNzLXRva2Vu\r\n\r\n"
+        ),
+    ] {
+        let (accepted, response) =
+            auth_exchange(request.as_bytes(), Some(BASIC_TOKEN.as_bytes())).await;
+        assert!(accepted, "valid credential rejected: {request}");
+        assert!(
+            response.is_empty(),
+            "the CONNECT reply is written by the accepted stream, not the accept path"
+        );
+    }
+}
+
+#[tokio::test]
+async fn plain_http_inbound_ignores_credentials() {
+    let request = concat!(
+        "CONNECT 127.0.0.1:321 HTTP/1.1\r\n",
+        "Proxy-Authorization: Basic d3JvbmctdG9rZW4tYWJj\r\n\r\n"
+    );
+    let (accepted, response) = auth_exchange(request.as_bytes(), None).await;
+    assert!(accepted);
+    assert!(response.is_empty());
+}
+
+#[tokio::test]
+async fn rotated_basic_token_source_rejects_the_previous_credential() {
+    let old = concat!(
+        "CONNECT 127.0.0.1:321 HTTP/1.1\r\n",
+        "Proxy-Authorization: Basic dXNlcjpwYXNzLXRva2V1\r\n\r\n"
+    );
+    let (accepted, response) = auth_exchange(old.as_bytes(), Some(BASIC_TOKEN.as_bytes())).await;
+    assert!(
+        !accepted,
+        "the retired credential must not survive a rebuild"
+    );
+    assert_auth_required(&response);
+
+    let current = concat!(
+        "CONNECT 127.0.0.1:321 HTTP/1.1\r\n",
+        "Proxy-Authorization: Basic dXNlcjpwYXNzLXRva2Vu\r\n\r\n"
+    );
+    let (accepted, _) = auth_exchange(current.as_bytes(), Some(BASIC_TOKEN.as_bytes())).await;
+    assert!(accepted);
+}
+
+#[test]
+fn basic_token_changes_the_hashed_static_identity_without_exposing_the_secret() {
+    use std::num::NonZeroUsize;
+    use zero_platform_tokio::contract::component::{AcceptedTcpLimits, ComponentFactory};
+
+    let listen = Destination::new(Address::Ipv4([127, 0, 0, 1]), 8080);
+    let accepted = AcceptedTcpLimits {
+        max_sockets: NonZeroUsize::new(16).unwrap(),
+        max_tasks_per_socket: NonZeroUsize::new(1).unwrap(),
+        max_resources_per_socket: 0,
+    };
+    let attempts = NonZeroUsize::new(1).unwrap();
+    let plain = InboundOptions::new(listen.clone(), accepted, attempts).unwrap();
+    let first = InboundOptions::with_basic_token(
+        listen.clone(),
+        accepted,
+        attempts,
+        Some("Zmlyc3QtdG9rZW4tMTZieXRlcw=="),
+    )
+    .unwrap();
+    let second = InboundOptions::with_basic_token(
+        listen,
+        accepted,
+        attempts,
+        Some("c2Vjb25kLXRva2VuLTE2Ynl0ZXM="),
+    )
+    .unwrap();
+
+    let describe = |options: &InboundOptions| crate::component::InboundFactory.describe(options);
+    let plain = describe(&plain);
+    let first = describe(&first);
+    let second = describe(&second);
+    assert_ne!(plain.static_identity, first.static_identity);
+    assert_ne!(first.static_identity, second.static_identity);
+    for (spec, token) in [
+        (&first, "Zmlyc3QtdG9rZW4tMTZieXRlcw=="),
+        (&second, "c2Vjb25kLXRva2VuLTE2Ynl0ZXM="),
+    ] {
+        assert!(!spec
+            .static_identity
+            .windows(token.len())
+            .any(|window| window == token.as_bytes()));
+    }
+}
+
+#[test]
+fn invalid_basic_token_options_are_rejected_before_construction() {
+    use std::num::NonZeroUsize;
+    use zero_platform_tokio::contract::component::AcceptedTcpLimits;
+
+    let listen = Destination::new(Address::Ipv4([127, 0, 0, 1]), 8080);
+    let accepted = AcceptedTcpLimits {
+        max_sockets: NonZeroUsize::new(16).unwrap(),
+        max_tasks_per_socket: NonZeroUsize::new(1).unwrap(),
+        max_resources_per_socket: 0,
+    };
+    let attempts = NonZeroUsize::new(1).unwrap();
+    // Library callers cannot bypass the config validator: the same pure
+    // validator runs before any listener options exist.
+    for token in [
+        "",
+        "short",
+        "dXNlcjpwYXNzLXRva2VuLTEyIQ!",
+        "dXNlcjpwYXNzLXRva2VuLTEyLQ-_",
+    ] {
+        assert!(
+            InboundOptions::with_basic_token(listen.clone(), accepted, attempts, Some(token))
+                .is_err(),
+            "token must be rejected: {token:?}"
+        );
+    }
+}
+
 #[path = "requests.rs"]
 mod requests;

@@ -2,7 +2,6 @@
 use super::*;
 use crate::packet_output::PacketSender;
 use std::{
-    collections::HashMap,
     future::Future,
     sync::atomic::AtomicUsize,
     task::{Context, Poll, Wake, Waker},
@@ -14,7 +13,7 @@ use tokio::{
 use zero_packet_memory::{PacketMemoryLimit, PacketReturnTotals};
 use zero_traits::TcpStack;
 struct CheckUnlocked {
-    connections: Arc<Mutex<HashMap<ConnKey, Conn>>>,
+    connections: Arc<Mutex<super::stack::InboundConnections>>,
     stream: Arc<UserTcpStream>,
     calls: AtomicUsize,
 }

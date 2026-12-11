@@ -371,25 +371,42 @@ fn ffi_protectors_are_instance_owned_and_do_not_leak_across_shutdown() {
         let json = unsafe { read_owned_string(zero_execute(handle.0, command.as_ptr())) };
         serde_json::from_str::<serde_json::Value>(&json).unwrap()
     };
-    assert_eq!(probe(&first)["Ok"]["result"]["reachable"], true);
-    let (peer, _) = listener
-        .accept()
-        .expect("allowing instance reached the real listener");
-    drop(peer);
+    let assert_allowed = |phase: &str| {
+        let response = probe(&first);
+        let accepted = listener.accept();
+        assert_eq!(
+            response["Ok"]["result"]["reachable"],
+            true,
+            "{phase}: {response}; listener={accepted:?}; allow calls={}; deny calls={}",
+            allow.calls.load(Ordering::SeqCst),
+            deny.calls.load(Ordering::SeqCst),
+        );
+        let (mut peer, _) = accepted.expect("allowing instance reached the real listener");
+        peer.set_nonblocking(false).unwrap();
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .unwrap();
+        assert_eq!(
+            std::io::Read::read(&mut peer, &mut [0; 1])
+                .expect("probe ACK must follow original TCP close"),
+            0,
+            "the probe is connect-only and the original must have closed",
+        );
+    };
+    assert_allowed("first instance while denying instance is live");
     assert!(allow.calls.load(Ordering::SeqCst) > 0);
     assert_eq!(deny.calls.load(Ordering::SeqCst), 0);
-    assert_eq!(probe(&second)["Ok"]["result"]["reachable"], false);
+    let rejected = probe(&second);
+    assert_eq!(
+        rejected["Ok"]["result"]["reachable"], false,
+        "denying instance: {rejected}"
+    );
     assert!(deny.calls.load(Ordering::SeqCst) > 0);
     assert!(
         matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
     );
     drop(second);
     let before = allow.calls.load(Ordering::SeqCst);
-    assert_eq!(probe(&first)["Ok"]["result"]["reachable"], true);
+    assert_allowed("first instance after denying instance shutdown");
     assert!(allow.calls.load(Ordering::SeqCst) > before);
-    let (peer, _) = listener
-        .accept()
-        .expect("remaining instance retains its protector");
-    drop(peer);
     drop(first);
 }

@@ -8,6 +8,19 @@ pub struct PacketTransmitCredit {
     pub(super) credit: credit::Credit,
     header: PacketMetadataCredit,
 }
+/// Keep a maximum-size native packet's control admission available.
+/// This is carved out of the existing TX ceiling, not an additional pool.
+/// Tiny explicit budgets retain their exact historical capacity.
+pub(super) fn outbound_limit(limit: PacketMemoryLimit) -> PacketMemoryLimit {
+    if limit.frames < 16 || limit.bytes < 128 * 1024 {
+        return limit;
+    }
+    PacketMemoryLimit {
+        frames: limit.frames - 2,
+        bytes: limit.bytes - 64 * 1024,
+    }
+}
+
 impl PacketReturnTotals {
     pub fn transmit(&self) -> PacketMemorySnapshot {
         self.state().transmit
@@ -29,7 +42,7 @@ impl PacketReturnTotals {
         // allocation during a full-root handshake/ACK operation.
         let read_metadata = self.reserve_driver_metadata(read::header::slot_layout()?)?;
         let anchor = PacketMemoryLimit { frames: 1, bytes };
-        let envelope = self.reserve_envelope_with_anchor(0, 0, anchor)?;
+        let envelope = self.reserve_envelope_with_anchor(0, 0, anchor, false)?;
         let credit = credit::Credit {
             root: self.clone(),
             lane: Lane::Transmit,
@@ -47,7 +60,10 @@ impl PacketReturnTotals {
         lengths: &[usize],
     ) -> Result<Vec<PacketTransmitCredit>, PacketMemoryError> {
         let layout = NativePacketCredit::header_layout();
-        let mut metadata = self.reserve_driver_metadata(layout.repeated(lengths.len())?)?;
+        let mut metadata = self.metadata.reserve_tx(
+            layout.repeated(lengths.len())?,
+            std::task::Waker::from(self.clone()),
+        )?;
         self.reserve(Lane::Transmit, lengths).map(|credits| {
             credits
                 .into_iter()
@@ -76,6 +92,7 @@ impl PacketReturnTotals {
                 frames: 0,
                 bytes: 0,
             },
+            true,
         )
     }
     fn reserve_envelope_with_anchor(
@@ -83,6 +100,7 @@ impl PacketReturnTotals {
         frames: usize,
         bytes: usize,
         anchor: PacketMemoryLimit,
+        preserve_rx_headroom: bool,
     ) -> Result<PacketTransmitEnvelope, PacketMemoryError> {
         let total_frames = frames
             .checked_add(anchor.frames)
@@ -92,32 +110,30 @@ impl PacketReturnTotals {
             .ok_or(PacketMemoryError::Overflow)?;
         let layout = PacketTransmitEnvelope::layout(frames.max(anchor.frames))?;
         let mut state = self.state();
-        if total_frames > state.transmit.limit.frames || total_bytes > state.transmit.limit.bytes {
+        let limit = if preserve_rx_headroom {
+            outbound_limit(state.transmit.limit)
+        } else {
+            state.transmit.limit
+        };
+        if total_frames > limit.frames || total_bytes > limit.bytes {
             return Err(PacketMemoryError::Capacity);
         }
         if state.paused || state.metadata_pauses != 0 {
             return Err(PacketMemoryError::Paused);
         }
-        if total_frames
-            > state
-                .transmit
-                .limit
-                .frames
-                .saturating_sub(state.transmit.occupied.frames)
-            || total_bytes
-                > state
-                    .transmit
-                    .limit
-                    .bytes
-                    .saturating_sub(state.transmit.occupied.bytes)
+        if total_frames > limit.frames.saturating_sub(state.transmit.occupied.frames)
+            || total_bytes > limit.bytes.saturating_sub(state.transmit.occupied.bytes)
         {
             return Err(PacketMemoryError::Busy);
         }
         // Actual Arc<Mutex<Reservation>> and its private credit-attachment Arc
         // are reserved before any TX counter/security state or allocation.
-        let metadata = self
-            .metadata
-            .reserve(layout, std::task::Waker::from(self.clone()))?;
+        let wake = std::task::Waker::from(self.clone());
+        let metadata = if preserve_rx_headroom {
+            self.metadata.reserve_tx(layout, wake)?
+        } else {
+            self.metadata.reserve(layout, wake)?
+        };
         state.transmit.occupied.frames += total_frames;
         state.transmit.occupied.bytes += total_bytes;
         drop(state);
@@ -209,9 +225,12 @@ impl NativePacketCredit {
             return Err(PacketMemoryError::Stopped);
         }
         let mut state = credit.root.state();
-        if required_frames > state.transmit.limit.frames
-            || required_bytes > state.transmit.limit.bytes
-        {
+        let limit = if was_native {
+            state.transmit.limit
+        } else {
+            outbound_limit(state.transmit.limit)
+        };
+        if required_frames > limit.frames || required_bytes > limit.bytes {
             return Err(PacketMemoryError::Capacity);
         }
         if state.paused {
@@ -219,18 +238,8 @@ impl NativePacketCredit {
         }
         let add_frames = frames + usize::from(was_native);
         let add_bytes = bytes + if was_native { credit.bytes } else { 0 };
-        if add_frames
-            > state
-                .transmit
-                .limit
-                .frames
-                .saturating_sub(state.transmit.occupied.frames)
-            || add_bytes
-                > state
-                    .transmit
-                    .limit
-                    .bytes
-                    .saturating_sub(state.transmit.occupied.bytes)
+        if add_frames > limit.frames.saturating_sub(state.transmit.occupied.frames)
+            || add_bytes > limit.bytes.saturating_sub(state.transmit.occupied.bytes)
         {
             return Err(PacketMemoryError::Busy);
         }
@@ -240,7 +249,11 @@ impl NativePacketCredit {
         let header_count = usize::from(recycled.is_some());
         let extra_layout = NativePacketCredit::header_layout().repeated(header_count)?;
         let layout = PacketTransmitEnvelope::layout(frames)?.checked_add(extra_layout)?;
-        let mut metadata = credit.root.metadata.reserve(layout, reserve_wake)?;
+        let mut metadata = if was_native {
+            credit.root.metadata.reserve(layout, reserve_wake)?
+        } else {
+            credit.root.metadata.reserve_tx(layout, reserve_wake)?
+        };
         let emptied = if let Some(slot) = slot.as_ref() {
             let extra = metadata
                 .split_prepared(extra_layout, split_wake)

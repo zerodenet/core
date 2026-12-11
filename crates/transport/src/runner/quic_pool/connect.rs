@@ -213,13 +213,18 @@ impl<P: QuicPoolProtocol> QuicPoolGeneration<P> {
             &P::profile_masks(options),
         )
         .map_err(|source| error(Stage::Prepare, Reason::Capacity).with_source(source))?;
-        let (peer, grant) = state.candidates.as_ref().unwrap().open_metadata(
-            index,
-            port,
-            state.permit.as_ref().unwrap(),
-            state.caller.as_ref().unwrap(),
-            end,
-        )?;
+        let (peer, grant) = state
+            .candidates
+            .as_ref()
+            .unwrap()
+            .open_metadata_async(
+                index,
+                port,
+                state.permit.as_ref().unwrap(),
+                state.caller.as_ref().unwrap(),
+                end,
+            )
+            .await?;
         state.unbound = Some(grant);
         state.logical = Some(logical);
         state.next_hop =

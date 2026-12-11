@@ -263,7 +263,13 @@ fn freeze<'a>(scope: &'a TrafficScope, entry: &'a CounterSet) -> TrafficRow<'a> 
     let started = now();
     let values = entry.capture();
     let planes = std::array::from_fn(|i| {
-        FrozenPlane::new(i, &entry.planes[i], values[i], period.baseline[i], scope)
+        FrozenPlane::new(
+            i,
+            entry.plane(i),
+            values[i],
+            period.baseline_plane(i),
+            scope,
+        )
     });
     let present = |value| if value == 0 { None } else { Some(value) };
     TrafficRow {

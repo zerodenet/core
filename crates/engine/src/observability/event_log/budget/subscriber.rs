@@ -88,6 +88,7 @@ impl PreparedSubscriber {
         if !self.original.fits(limits) {
             return Err(totals::capacity());
         }
+        let first = entries.is_empty();
         entries.entries.push(Subscriber {
             tx,
             #[cfg(test)]
@@ -96,7 +97,11 @@ impl PreparedSubscriber {
             stats_limit: limits.stats,
             limits,
         });
+        let activity = first.then(|| entries.activity.clone());
         drop(entries);
+        if let Some(activity) = activity {
+            activity.send_replace(());
+        }
         Ok(SubscriberRegistration {
             original: self.original.clone(),
             registry: self.registry.clone(),

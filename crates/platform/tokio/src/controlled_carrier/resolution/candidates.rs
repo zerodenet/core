@@ -144,13 +144,75 @@ impl CarrierCandidates {
         ),
         ChannelError,
     > {
+        let candidate = self.metadata_candidate(index, port)?;
+        let peer = candidate.peer;
+        let grant = permit.open_candidate(query, candidate, self.metadata_deadline(end), || {
+            self.opener(index).map(|_| ())
+        })?;
+        Ok((peer, grant))
+    }
+
+    /// Async counterpart to [`Self::open_metadata`] using asynchronous socket
+    /// protection (`SocketProtector::protect_fd_async`).
+    pub async fn open_metadata_async(
+        &self,
+        index: usize,
+        port: Option<u16>,
+        permit: &crate::controlled_datagram::metadata_pool::MetadataPoolPermit,
+        query: &crate::contract::scope::TaskJoinWitness,
+        end: tokio::time::Instant,
+    ) -> Result<
+        (
+            SocketAddr,
+            crate::contract::component::GrantedMetadataListener,
+        ),
+        ChannelError,
+    > {
+        self.open_metadata_with_deadline_async(index, port, permit, query, Some(end))
+            .await
+    }
+
+    /// Async counterpart to [`Self::open_metadata_with_deadline`] using
+    /// asynchronous socket protection (`SocketProtector::protect_fd_async`).
+    pub async fn open_metadata_with_deadline_async(
+        &self,
+        index: usize,
+        port: Option<u16>,
+        permit: &crate::controlled_datagram::metadata_pool::MetadataPoolPermit,
+        query: &crate::contract::scope::TaskJoinWitness,
+        end: Option<tokio::time::Instant>,
+    ) -> Result<
+        (
+            SocketAddr,
+            crate::contract::component::GrantedMetadataListener,
+        ),
+        ChannelError,
+    > {
+        let candidate = self.metadata_candidate(index, port)?;
+        let peer = candidate.peer;
+        let grant = permit
+            .open_candidate_async(
+                query,
+                candidate,
+                self.metadata_deadline(end),
+                Some(&self.context.cancel),
+                || self.opener(index).map(|_| ()),
+            )
+            .await?;
+        Ok((peer, grant))
+    }
+    fn metadata_candidate(
+        &self,
+        index: usize,
+        port: Option<u16>,
+    ) -> Result<crate::controlled_datagram::metadata_pool::MetadataCandidate<'_>, ChannelError>
+    {
         self.opener(index)?;
         let mut peer = self.peers[index];
         if let Some(port) = port {
             peer.set_port(port);
         }
-        let grant = permit.open_candidate(
-            query,
+        Ok(
             crate::controlled_datagram::metadata_pool::MetadataCandidate {
                 instance: self.source.grantee,
                 binding: &self.source.binding,
@@ -160,10 +222,13 @@ impl CarrierCandidates {
                 egress: &self.source.egress,
                 observer: self.source.observer.clone(),
             },
-            end,
-            || self.opener(index).map(|_| ()),
-        )?;
-        Ok((peer, grant))
+        )
+    }
+    fn metadata_deadline(&self, end: Option<tokio::time::Instant>) -> Option<tokio::time::Instant> {
+        match (self.context.deadline, end) {
+            (Some(caller), Some(end)) => Some(caller.min(end)),
+            (caller, end) => caller.or(end),
+        }
     }
     fn check_grant(&self, grant: &CarrierGrant) -> Result<(), ChannelError> {
         if grant

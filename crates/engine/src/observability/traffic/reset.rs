@@ -67,7 +67,7 @@ impl TrafficRegistry {
         for target in &request.targets {
             let entry = &entries[&target.scope];
             let mut period = entry.period.lock().unwrap_or_else(|e| e.into_inner());
-            period.baseline = entry.capture();
+            period.set_baseline(entry.capture());
             period.epoch = epoch();
             period.started = now();
             snapshots.push(project(&target.scope, entry, &period, core));

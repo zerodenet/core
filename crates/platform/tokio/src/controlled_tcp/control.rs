@@ -53,7 +53,7 @@ impl ControlledTcpCloseObserver {
             disposition_unknown: (!state.polling && !state.closing)
                 .then(|| state.unknown.clone())
                 .flatten(),
-            operation_pending: state.polling || state.closing,
+            operation_pending: state.polling || state.closing || state.protecting,
         })
     }
 }
@@ -67,6 +67,7 @@ impl ControlledTcpCloseObserver {
 enum CloseAction<'a> {
     Closed,
     Unfinished,
+    Protecting,
     Fault(Arc<io::Error>),
     Original(Socket, CloseInFlight<'a>),
     Retry(Arc<io::Error>, CloseInFlight<'a>),
@@ -106,6 +107,13 @@ impl Shared {
         }
         if state.polling {
             return CloseAction::Unfinished;
+        }
+        if state.protecting {
+            return if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                CloseAction::Unfinished
+            } else {
+                CloseAction::Protecting
+            };
         }
         if state.closing {
             return CloseAction::Unfinished;
@@ -224,6 +232,9 @@ impl ControlledTcpControl {
     ) -> Result<bool, ChannelError> {
         self.cancel(CloseReason::Shutdown);
         loop {
+            let protect_done = self.shared.protect_done.notified();
+            tokio::pin!(protect_done);
+            protect_done.as_mut().enable();
             match self.shared.close_action(deadline) {
                 CloseAction::Closed => {
                     if let Some(fault) = self.shared.unreceived_close_fault() {
@@ -232,6 +243,13 @@ impl ControlledTcpControl {
                     return Ok(true);
                 }
                 CloseAction::Unfinished => return Ok(false),
+                CloseAction::Protecting => {
+                    tokio::select! {
+                        biased;
+                        _ = &mut protect_done => continue,
+                        _ = sleep_until(deadline) => return Ok(false),
+                    }
+                }
                 CloseAction::Fault(source) => {
                     return Err(self.shared.close_fault(source));
                 }

@@ -47,16 +47,36 @@ async fn blocked(bytes: u32, max_received: usize, event_count: u64, keep_outbox:
     api.dispatcher.outbox_min_free_bytes = u64::MAX;
     api.dispatcher.retry_initial_delay_ms = 200;
     api.dispatcher.retry_max_delay_ms = 200;
-    let first = spawn_event_dispatcher(source.clone(), api.clone(), None, options())
+    let mut first = spawn_event_dispatcher(source.clone(), api.clone(), None, options())
         .unwrap()
         .unwrap();
+    // This case measures live-bridge admission, not startup history replay.
+    // Publish only after the original subscription and source worker are ready.
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), first.wait_ready())
+            .await
+            .unwrap()
+            .unwrap()
+    );
     let mut initial = sequenced_event("pressure-1", event_type::FLOW_COMPLETED, 1);
     initial.payload = json!({"padding":"x".repeat(1024)});
-    source.emit(initial);
+    // History replay can race live admission even after Ready. Keep the first
+    // fact live-only until the real bridge has admitted it and persistence
+    // has blocked; then retain that same identity for reload recovery.
+    source.emit_live(initial.clone());
     wait_for_sink_status(&first.status_handle(), "receiver", |status| {
-        status.outbox_storage.is_some_and(|s| s.write_blocked)
+        // The outbox's free-space check can already report blocked before
+        // processing a fact. Also require this payload's actual admission.
+        source.received() == 1
+            && status.outbox_storage.is_some_and(|s| s.write_blocked)
+            && status.source_buffer.is_some_and(|buffer| {
+                buffer.high_water_bytes >= u64::from(bytes.min(1024))
+                    && (bytes != 256 || buffer.oversized_events > 0)
+            })
     })
     .await;
+    assert_eq!(source.received(), 1);
+    source.retain(initial);
     for sequence in 2..=event_count {
         let mut event = sequenced_event(
             &format!("pressure-{sequence}"),

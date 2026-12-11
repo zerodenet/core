@@ -184,6 +184,7 @@ impl PendingUnixConnect {
                 unknown: None,
                 closing: false,
                 polling: false,
+                protecting: false,
                 metadata: None,
             }),
             cancel: parent.child_token(),
@@ -192,6 +193,7 @@ impl PendingUnixConnect {
             observations: Arc::new(observation::Capture::default()),
             wakes: IoRelays::new(),
             close_failures: Default::default(),
+            protect_done: tokio::sync::Notify::new(),
         });
         Ok((
             Self {
@@ -270,6 +272,7 @@ impl PendingUnixAccept {
                 unknown: None,
                 closing: false,
                 polling: false,
+                protecting: false,
                 metadata: None,
             }),
             cancel: parent.child_token(),
@@ -278,6 +281,7 @@ impl PendingUnixAccept {
             observations: Arc::new(observation::Capture::default()),
             wakes: IoRelays::new(),
             close_failures: Default::default(),
+            protect_done: tokio::sync::Notify::new(),
         });
         let pending = PendingUnixConnect {
             waiter: shared.wakes.write.waiter(),

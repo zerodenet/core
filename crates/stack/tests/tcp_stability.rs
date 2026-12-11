@@ -1105,3 +1105,295 @@ async fn client_tcp_advertises_and_negotiates_sack_and_timestamps() {
         &[(80_101, 80_111)]
     );
 }
+
+#[cfg(feature = "packet-memory")]
+#[tokio::test]
+async fn tun_rx_ack_and_fin_progress_across_60_saturated_transmit_rounds() {
+    use zero_packet_memory::{PacketMemoryLimit, PacketMetadataLayout, PacketReturnTotals};
+    use zero_stack::packet_output::{memory::PacketWireMemory, PacketSender};
+    use zero_traits::{PacketBuffer, PacketDeriveError};
+
+    // Tight shared transmit + metadata caps (no global cap relaxation):
+    // 96 transmit frames / 128 KiB payload, 256 metadata allocs / 256 KiB.
+    // A single 1440-byte MSS segment reserves ~33 frames (incl. PMTU fragment
+    // envelope) so 2-3 inflight segments completely saturate the TX share.
+    let root = Arc::new(
+        PacketReturnTotals::new_with_metadata(
+            PacketMemoryLimit {
+                frames: 32,
+                bytes: 64 * 1024,
+            },
+            PacketMemoryLimit {
+                frames: 32,
+                bytes: 512 * 1024,
+            },
+            PacketMemoryLimit {
+                frames: 96,
+                bytes: 128 * 1024,
+            },
+            PacketMetadataLayout::new(256, 256 * 1024),
+        )
+        .unwrap(),
+    );
+    let read_grant = root.native_grant(1500).unwrap();
+    let view = read_grant.memory_view().unwrap();
+
+    let (tx, mut rx) = mpsc::channel::<PacketBuffer>(32);
+    let sender = PacketSender::from(tx)
+        .with_packet_memory_view(view.clone(), PacketWireMemory::Native)
+        .unwrap();
+    let (tcp, _) = UserNetworkStack::new_with_packet_output(sender, 1440).into_parts();
+
+    // Exact replica of tun/source/driver.rs + driver/admission.rs RX admission:
+    // NativeReadGrant::try_buffer -> into_packet -> prepare_transmit(0, 0).
+    let admit_tun_rx = |raw: &[u8]| -> Result<PacketBuffer, PacketDeriveError> {
+        let mut buf = read_grant
+            .try_buffer()
+            .map_err(|_| PacketDeriveError::Busy)?;
+        buf.as_mut_bytes()[..raw.len()].copy_from_slice(raw);
+        let mut pkt = buf.into_packet(raw.len()).ok().unwrap();
+        match pkt.prepare_transmit(0, 0) {
+            Ok(()) => Ok(pkt),
+            Err(PacketDeriveError::Busy) => Err(PacketDeriveError::Busy),
+            Err(other) => Err(other),
+        }
+    };
+
+    // 1. 3-way handshake through the TUN RX admission gate.
+    let client_isn = 10_000_u32;
+    let syn = admit_tun_rx(&client_seg(
+        packet::tcp_flags::SYN,
+        client_isn,
+        0,
+        65_535,
+        &[],
+    ))
+    .expect("SYN must be admitted");
+    tcp.feed(&syn).await;
+    drop(syn);
+
+    let syn_ack_buf = rx.recv().await.expect("SYN-ACK");
+    let syn_ack = packet::parse_tcp(&syn_ack_buf).expect("parse SYN-ACK");
+    let mut server_nxt = syn_ack.seq.wrapping_add(1);
+    drop(syn_ack_buf);
+
+    let hs_ack = admit_tun_rx(&client_seg(
+        packet::tcp_flags::ACK,
+        client_isn.wrapping_add(1),
+        server_nxt,
+        65_535,
+        &[],
+    ))
+    .expect("handshake ACK must be admitted");
+    tcp.feed(&hs_ack).await;
+    drop(hs_ack);
+
+    let (mut stream, _, _) = tcp.accept().await.expect("accepted TUN TCP stream");
+
+    // 2. Drive continuous downstream TX across 60 rounds where TX
+    // repeatedly saturates its full credit budget before the peer ACKs.
+    let total_target_bytes = 60 * 16 * 1024;
+    let writer = tokio::spawn(async move {
+        let chunk = vec![0xAB_u8; 4096];
+        let mut written = 0usize;
+        while written < total_target_bytes {
+            let remaining = total_target_bytes - written;
+            let n = stream
+                .write(&chunk[..remaining.min(chunk.len())])
+                .await
+                .expect("stream write");
+            written += n;
+        }
+        stream
+    });
+
+    let mut total_received = 0usize;
+    for second in 0..60_u64 {
+        let round_target = ((second as usize) + 1) * 16 * 1024;
+        while total_received < round_target {
+            // Drain all currently queued TX packets from tun0 write side so
+            // UserTcpStream's retransmission queue fills the shared credit pool.
+            let mut got_data = false;
+            for _ in 0..32 {
+                tokio::task::yield_now().await;
+                match rx.try_recv() {
+                    Ok(pkt) => {
+                        if let Some(seg) = packet::parse_tcp(&pkt) {
+                            if !seg.payload.is_empty() && seg.seq == server_nxt {
+                                server_nxt = server_nxt.wrapping_add(seg.payload.len() as u32);
+                                total_received += seg.payload.len();
+                                got_data = true;
+                            }
+                        }
+                        drop(pkt);
+                    }
+                    Err(_) => {
+                        if got_data {
+                            break;
+                        }
+                    }
+                }
+            }
+            if !got_data {
+                let pkt = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!(
+                            "TUN TX stalled waiting for next segment at round={second}, received={total_received}"
+                        );
+                    })
+                    .expect("TX channel open");
+                if let Some(seg) = packet::parse_tcp(&pkt) {
+                    if !seg.payload.is_empty() && seg.seq == server_nxt {
+                        server_nxt = server_nxt.wrapping_add(seg.payload.len() as u32);
+                        total_received += seg.payload.len();
+                    }
+                }
+                drop(pkt);
+            }
+
+            // Peer now sends ACK while TX has saturated its shared credit.
+            // Without RX reserved credit, admit_tun_rx returns Busy -> deadlock!
+            let ack_raw = client_seg(
+                packet::tcp_flags::ACK,
+                client_isn.wrapping_add(1),
+                server_nxt,
+                65_535,
+                &[],
+            );
+            let ack_pkt = match admit_tun_rx(&ack_raw) {
+                Ok(pkt) => pkt,
+                Err(err) => {
+                    panic!(
+                        "RX ACK admission blocked ({err:?}) while TX filled shared credit: round={second}, received={total_received}, tx={:?}, meta={:?}",
+                        root.transmit(),
+                        root.driver_metadata()
+                    );
+                }
+            };
+            tcp.feed(&ack_pkt).await;
+            drop(ack_pkt);
+        }
+    }
+
+    let mut stream = tokio::time::timeout(Duration::from_secs(5), writer)
+        .await
+        .expect("writer finished without deadlock")
+        .expect("writer task ok");
+    assert_eq!(total_received, total_target_bytes);
+
+    // 3. Peer sends FIN|ACK while shared pool is hot -> must be admitted and
+    // answered with an ACK immediately (no FIN-WAIT-1 retrans:4!).
+    let fin_raw = client_seg(
+        packet::tcp_flags::FIN | packet::tcp_flags::ACK,
+        client_isn.wrapping_add(1),
+        server_nxt,
+        65_535,
+        &[],
+    );
+    let fin_pkt = admit_tun_rx(&fin_raw).expect("FIN|ACK must be admitted without stall");
+    tcp.feed(&fin_pkt).await;
+    drop(fin_pkt);
+
+    let fin_ack_reply = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let pkt = rx.recv().await.expect("TX open");
+            if let Some(seg) = packet::parse_tcp(&pkt) {
+                if seg.ack_flag && seg.ack == client_isn.wrapping_add(2) {
+                    return seg.ack;
+                }
+            }
+        }
+    })
+    .await
+    .expect("UserTcpStack must ACK peer FIN promptly");
+    assert_eq!(fin_ack_reply, client_isn.wrapping_add(2));
+
+    let mut eof_buf = [0u8; 16];
+    assert_eq!(stream.read(&mut eof_buf).await.unwrap(), 0);
+    drop(stream);
+
+    assert_eq!(
+        root.transmit().limit.frames,
+        96,
+        "global transmit frame cap unchanged"
+    );
+    assert_eq!(
+        root.transmit().limit.bytes,
+        128 * 1024,
+        "global transmit byte cap unchanged"
+    );
+}
+
+#[cfg(feature = "packet-memory")]
+#[tokio::test]
+async fn tun_rx_ack_never_deadlocks_when_tx_saturates_metadata_allocations() {
+    use zero_packet_memory::{PacketMemoryLimit, PacketMetadataLayout, PacketReturnTotals};
+    use zero_traits::{PacketBuffer, PacketDeriveError};
+
+    // Large transmit frame/byte cap, tight metadata allocation cap (128 allocs):
+    // TX saturates metadata well before transmit frames/bytes, yet RX ACK
+    // admission must still succeed via the bounded metadata RX reserve.
+    let root = Arc::new(
+        PacketReturnTotals::new_with_metadata(
+            PacketMemoryLimit {
+                frames: 32,
+                bytes: 64 * 1024,
+            },
+            PacketMemoryLimit {
+                frames: 32,
+                bytes: 512 * 1024,
+            },
+            PacketMemoryLimit {
+                frames: 512,
+                bytes: 512 * 1024,
+            },
+            PacketMetadataLayout::new(128, 256 * 1024),
+        )
+        .unwrap(),
+    );
+    let read_grant = root.native_grant(1500).unwrap();
+    let view = read_grant.memory_view().unwrap();
+
+    // Fill TX metadata allocations until TX hits Busy.
+    let mut tx_held = Vec::new();
+    loop {
+        match view.transmit_packet(128, 0, 0) {
+            Ok(pkt) => tx_held.push(pkt),
+            Err(zero_packet_memory::PacketMemoryError::Busy) => break,
+            Err(other) => panic!("unexpected TX allocation error: {other:?}"),
+        }
+    }
+    assert!(
+        !tx_held.is_empty(),
+        "TX should allocate up to its ordinary metadata share"
+    );
+    let meta_after_tx = root.driver_metadata();
+    assert!(
+        meta_after_tx.occupied.allocations() <= 128 - 4,
+        "TX must leave control metadata headroom for RX: {meta_after_tx:?}"
+    );
+
+    // Native RX admission (prepare_transmit(0, 0)) must succeed immediately
+    // even while TX is completely blocked on metadata Busy!
+    let mut rx_buf = read_grant.try_buffer().expect("native read slot available");
+    rx_buf.as_mut_bytes()[..40].fill(0x45);
+    let mut rx_pkt: PacketBuffer = rx_buf.into_packet(40).ok().unwrap();
+    assert_eq!(
+        rx_pkt.prepare_transmit(0, 0),
+        Ok(()),
+        "RX admission must succeed while TX is metadata-saturated"
+    );
+    assert!(
+        root.driver_metadata().occupied.allocations() <= 128,
+        "total metadata must never exceed global cap"
+    );
+    drop(rx_pkt);
+    drop(tx_held);
+    assert_eq!(
+        view.transmit_packet(128, 0, 0).map(|_| ()),
+        Ok(()),
+        "TX resumes cleanly after release"
+    );
+    let _ = PacketDeriveError::Busy;
+}

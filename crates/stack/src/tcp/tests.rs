@@ -71,6 +71,70 @@ fn client_packet(flags: u8, seq: u32, ack: u32, payload: &[u8]) -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn half_open_count_matches_scan_across_mixed_operations() {
+    use super::stack::WorkerConnections;
+
+    let (stack, mut output) = new_stack();
+    let mut random = 0x5142_9237_u32;
+    for step in 0..1024 {
+        random ^= random << 13;
+        random ^= random >> 17;
+        random ^= random << 5;
+        let port = CLIENT_PORT + (random as u16 & 15);
+        let key = (CLIENT_IP, port, SERVER_IP, SERVER_PORT);
+        let state = stack.connections.lock().await.get(&key).map(|conn| {
+            (
+                conn.id,
+                conn.rcv_nxt.load(Ordering::Relaxed),
+                conn.snd_nxt.load(Ordering::Relaxed),
+            )
+        });
+        let send = |flags, seq, ack| {
+            packet::build_tcp(
+                CLIENT_IP,
+                SERVER_IP,
+                port,
+                SERVER_PORT,
+                seq,
+                ack,
+                flags,
+                &[],
+            )
+        };
+        match (random >> 16) % 16 {
+            0..=9 => stack.feed(&send(tcp_flags::SYN, random, 0)).await,
+            10 if state.is_some() => {
+                let (_, seq, ack) = state.unwrap();
+                stack.feed(&send(tcp_flags::ACK, seq, ack)).await;
+            }
+            11 if state.is_some() => {
+                let (_, seq, _) = state.unwrap();
+                stack.feed(&send(tcp_flags::RST, seq, 0)).await;
+            }
+            12 if state.is_some() => {
+                let (id, _, _) = state.unwrap();
+                let mut table = stack.connections.lock().await;
+                table.retire_if_current(&key, id.wrapping_add(1));
+                assert!(table.contains_key(&key));
+                table.retire_if_current(&key, id);
+            }
+            13 => stack.cleanup_idle(std::time::Duration::ZERO).await,
+            _ => {}
+        }
+        while output.try_recv().is_ok() {}
+        let table = stack.connections.lock().await;
+        assert_eq!(
+            table.half_open_count(),
+            table
+                .values()
+                .filter(|conn| conn.state == TcpState::SynReceived)
+                .count(),
+            "step {step}",
+        );
+    }
+}
+
+#[tokio::test]
 async fn handshake_syn_ack_established() {
     let (stack, mut rx) = new_stack();
 

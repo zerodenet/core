@@ -173,13 +173,16 @@ impl DirectUdpSockets {
                 .as_ref()
                 .expect("legacy mode")
                 .egress_control();
-            let acquired = owner.acquire_with_egress(
-                target,
-                preferred,
-                &policy.dial_policy,
-                &selection,
-                Some(egress),
-            );
+            let acquired = owner
+                .acquire_with_egress_async(
+                    target,
+                    preferred,
+                    &policy.dial_policy,
+                    &selection,
+                    Some(egress),
+                    None,
+                )
+                .await;
             self.close.collect_controlled(owner.take_report());
             native::DirectDatagramIo::Controlled(
                 acquired.map_err(|source| EngineError::Io(std::io::Error::other(source)))?,

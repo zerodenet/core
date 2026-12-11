@@ -99,6 +99,59 @@ impl MetadataOwner {
             })?;
         self.initialize(socket, Some(peer), egress.cloned())
     }
+
+    pub async fn acquire_with_egress_async(
+        &mut self,
+        peer: SocketAddr,
+        policy: &zero_traits::DialPolicy,
+        selection: &crate::EgressSelection,
+        egress: Option<&crate::EgressInterfaceControl>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<GrantedMetadataDatagram, DatagramAcquisitionError> {
+        self.prepare_acquisition()?;
+        let socket = self
+            .main
+            .acquire_raw_with_egress_async(peer, None, policy, selection, egress, deadline)
+            .await
+            .inspect_err(|source| {
+                self.capture_acquisition(source);
+            })?;
+        self.initialize(socket, Some(peer), egress.cloned())
+    }
+
+    pub(in crate::controlled_datagram) fn prepare_async_with_egress(
+        &mut self,
+        peer: SocketAddr,
+        policy: &zero_traits::DialPolicy,
+        selection: &crate::EgressSelection,
+        egress: Option<&crate::EgressInterfaceControl>,
+    ) -> Result<super::super::acquire::PreparedRawDatagram, DatagramAcquisitionError> {
+        self.prepare_acquisition()?;
+        self.main
+            .prepare_raw_with_egress_async(peer, None, policy, selection, egress)
+            .inspect_err(|source| {
+                self.capture_acquisition(source);
+            })
+    }
+
+    pub(in crate::controlled_datagram) fn finish_async_with_egress(
+        &mut self,
+        socket: ControlledDatagramSocket,
+        peer: SocketAddr,
+        egress: Option<crate::EgressInterfaceControl>,
+    ) -> Result<GrantedMetadataDatagram, DatagramAcquisitionError> {
+        self.initialize(socket, Some(peer), egress)
+    }
+
+    pub(in crate::controlled_datagram) fn fail_async_with_egress(
+        &mut self,
+        prepared: super::super::acquire::PreparedRawDatagram,
+        source: Arc<std_io::Error>,
+    ) -> DatagramAcquisitionError {
+        let error = self.main.finish_failed_raw_async(prepared, source);
+        self.capture_acquisition(&error);
+        error
+    }
     fn prepare_acquisition(&mut self) -> Result<(), DatagramAcquisitionError> {
         if self.pending_main.is_some() || self.pending_probes.is_some() {
             return Err(self.main.acquisition_error(

@@ -4,7 +4,8 @@ use zero_engine::{OutboundIdentity, ResolvedLeafOutbound};
 pub(super) fn inbound_protocol_name(config: &InboundProtocolConfig) -> &'static str {
     match config {
         InboundProtocolConfig::Socks5 { .. } => "socks5",
-        InboundProtocolConfig::HttpConnect => "http",
+        InboundProtocolConfig::HttpConnect
+        | InboundProtocolConfig::HttpConnectAuthenticated { .. } => "http",
         InboundProtocolConfig::Mixed { .. } => "mixed",
         InboundProtocolConfig::Vless { .. } => "vless",
         InboundProtocolConfig::Hysteria2 { .. } => "hysteria2",
@@ -65,6 +66,10 @@ pub(super) fn compiled_in_inbound_configs() -> Vec<InboundProtocolConfig> {
     });
     #[cfg(feature = "http")]
     configs.push(InboundProtocolConfig::HttpConnect);
+    #[cfg(feature = "http")]
+    configs.push(InboundProtocolConfig::HttpConnectAuthenticated {
+        basic_token: zero_config::HttpProxyBasicToken("Y2xpZW50OnNlY3JldA==".into()),
+    });
     #[cfg(feature = "mixed")]
     configs.push(InboundProtocolConfig::Mixed {
         socks5_users: Vec::new(),

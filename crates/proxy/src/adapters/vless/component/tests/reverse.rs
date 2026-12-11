@@ -151,6 +151,7 @@ async fn reverse_unique_loan_return_does_not_claim_original_source_close() {
         peer.read_exact(&mut bytes).await.unwrap();
         assert_eq!(&bytes, b"loan");
         let original = loan.owner.original().clone();
+        assert!(fixture::has_live_original(&provider));
         assert!(observed
             .lock()
             .unwrap()
@@ -207,10 +208,19 @@ async fn reverse_unique_loan_return_does_not_claim_original_source_close() {
             provider.returned().is_none(),
             "worker/native receipts do not retire its factory generation"
         );
+        assert!(provider
+            .originals()
+            .iter()
+            .any(|row| row.same_original(&original)));
+        let ready_after_close = fixture::has_live_original(&provider);
         running.shutdown().await.unwrap();
         bridge_running.shutdown().await.unwrap();
         assert!(provider.returned().is_some());
         assert!(original.closed().unwrap().matches(&original));
+        assert!(
+            !ready_after_close,
+            "a retained close receipt is not a live bridge"
+        );
     })
     .await
     .unwrap();

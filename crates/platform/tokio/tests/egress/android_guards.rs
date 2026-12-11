@@ -652,7 +652,23 @@ async fn b5_round4_guarded_metadata_udp_socket_per_syscall_send_and_rotation() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn b5_round4_icmp_connect_and_send_are_mutually_exclusive_across_peer_switch() {
-    use std::sync::atomic::AtomicBool;
+    use std::{net::Ipv6Addr, num::NonZeroU16, sync::atomic::AtomicBool, time::Duration};
+    use tokio::time::timeout;
+
+    fn dual_stack_udp() -> tokio::net::UdpSocket {
+        let socket = socket2::Socket::new(
+            socket2::Domain::IPV6,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )
+        .unwrap();
+        socket.set_only_v6(false).unwrap();
+        socket
+            .bind(&SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0).into())
+            .unwrap();
+        socket.set_nonblocking(true).unwrap();
+        tokio::net::UdpSocket::from_std(socket.into()).unwrap()
+    }
 
     let egress = EgressInterfaceControl::default();
     let p1 = CountingProtector::new();
@@ -660,15 +676,18 @@ async fn b5_round4_icmp_connect_and_send_are_mutually_exclusive_across_peer_swit
     egress.set_socket_protector(Some(p1.clone())).unwrap();
     let h1 = SocketProtectorHandle::new(p1.clone());
 
-    let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
-    let remote = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
-
-    let raw_udp = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
+    let loopback = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    // Exercise the non-loopback policy branch without transmitting off-host.
+    // The dual-stack receiver owns one nonzero port on both real paths.
+    let remote = IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped());
+    assert!(!remote.is_loopback());
+    let sink = dual_stack_udp();
+    let port = NonZeroU16::new(sink.local_addr().unwrap().port()).unwrap();
     let icmp = Arc::new(crate::IcmpSocket::from_test_udp(
-        raw_udp,
-        Some(egress.clone()),
-        Some(h1),
-        true,
+        dual_stack_udp(),
+        port,
+        egress.clone(),
+        h1,
     ));
 
     // 1. Connect to loopback while p1 is active.
@@ -678,9 +697,28 @@ async fn b5_round4_icmp_connect_and_send_are_mutually_exclusive_across_peer_swit
     // 2. Rotate protector to p2: switching connect to non-loopback must fail
     //    closed and keep the previously connected loopback peer intact.
     egress.set_socket_protector(Some(p2.clone())).unwrap();
-    let err = icmp
-        .connect(remote)
+    let (entered, release, send_blocked) = icmp.test_connect_and_send_gate();
+    let connecting = icmp.clone();
+    let connector = tokio::spawn(async move { connecting.connect(remote).await });
+    timeout(Duration::from_secs(3), entered)
         .await
+        .unwrap()
+        .unwrap();
+    let sending = icmp.clone();
+    let sender = tokio::spawn(async move { sending.send(b"original peer").await });
+    timeout(Duration::from_secs(3), send_blocked)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !sender.is_finished(),
+        "send cannot inspect the peer while connect holds write access"
+    );
+    release.send(()).unwrap();
+    let err = timeout(Duration::from_secs(3), connector)
+        .await
+        .unwrap()
+        .unwrap()
         .expect_err("connect to non-loopback must fail after protector rotation");
     assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     assert_eq!(
@@ -688,24 +726,42 @@ async fn b5_round4_icmp_connect_and_send_are_mutually_exclusive_across_peer_swit
         Some(loopback),
         "failed connect must not overwrite recorded connected_peer"
     );
+    assert_eq!(
+        timeout(Duration::from_secs(3), sender)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        b"original peer".len()
+    );
+    let mut bytes = [0; 32];
+    let (len, _) = timeout(Duration::from_secs(3), sink.recv_from(&mut bytes))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&bytes[..len], b"original peer");
 
-    // 3. On a fresh 0.0.0.0-bound socket, connect to remote under p1, then
+    // 3. On a fresh wildcard-bound socket, connect to remote under p1, then
     //    rotate to p2: send(&self) MUST observe the new remote peer and reject
     //    with PermissionDenied (never pass as an earlier loopback peer).
     egress.set_socket_protector(Some(p1.clone())).unwrap();
     let h1_remote = SocketProtectorHandle::new(p1.clone());
-    let raw_udp_remote = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
-    let icmp_remote = crate::IcmpSocket::from_test_udp(
-        raw_udp_remote,
-        Some(egress.clone()),
-        Some(h1_remote),
-        true,
-    );
+    let icmp_remote =
+        crate::IcmpSocket::from_test_udp(dual_stack_udp(), port, egress.clone(), h1_remote);
     icmp_remote
         .connect(remote)
         .await
-        .expect("connect fresh 0.0.0.0 socket to non-loopback under matching protector");
+        .expect("connect fresh wildcard socket to mapped peer under matching protector");
     assert_eq!(icmp_remote.recorded_connected_peer(), Some(remote));
+    assert_eq!(
+        icmp_remote.send(b"mapped peer").await.unwrap(),
+        b"mapped peer".len()
+    );
+    let (len, _) = timeout(Duration::from_secs(3), sink.recv_from(&mut bytes))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&bytes[..len], b"mapped peer");
     egress.set_socket_protector(Some(p2.clone())).unwrap();
     let err = icmp_remote
         .send(b"must-be-blocked")
@@ -713,21 +769,9 @@ async fn b5_round4_icmp_connect_and_send_are_mutually_exclusive_across_peer_swit
         .expect_err("send on remote-connected IcmpSocket must fail after rotation");
     assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
 
-    // Also exercise a real OS IcmpSocket when the host kernel permits ICMP sockets.
-    egress.set_socket_protector(Some(p1.clone())).unwrap();
-    if let Ok(real_icmp) =
-        crate::IcmpSocket::bind_with_egress(IpAddr::V4(Ipv4Addr::UNSPECIFIED), None, Some(&egress))
-    {
-        if real_icmp.connect(remote).await.is_ok() {
-            assert_eq!(real_icmp.recorded_connected_peer(), Some(remote));
-            egress.set_socket_protector(Some(p2.clone())).unwrap();
-            let err = real_icmp
-                .send(b"must-be-blocked")
-                .await
-                .expect_err("send on real remote-connected IcmpSocket must fail after rotation");
-            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
-        }
-    }
+    icmp_remote
+        .close_test_udp()
+        .expect("actual UDP original close");
 
     // 4. Hammer concurrent connect(loopback <-> remote), send(&self), and
     //    set_socket_protector: zero deadlocks and no stale peer bypass.
@@ -758,19 +802,26 @@ async fn b5_round4_icmp_connect_and_send_are_mutually_exclusive_across_peer_swit
         }
     });
 
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    let result = timeout(Duration::from_secs(5), async {
         for _ in 0..80 {
             let _ = icmp.send(b"ping").await;
             let _ = icmp.send_to(b"ping", loopback).await;
             tokio::task::yield_now().await;
         }
     })
-    .await
-    .expect("concurrent IcmpSocket connect/send/protector rotation must not deadlock");
+    .await;
 
     stop.store(true, Ordering::Relaxed);
     connector.await.unwrap();
     rotator.join().unwrap();
+    result.expect("concurrent IcmpSocket connect/send/protector rotation must not deadlock");
+    Arc::try_unwrap(icmp)
+        .ok()
+        .expect("all worker views returned")
+        .close_test_udp()
+        .expect("actual original close after worker joins");
+    crate::datagram::native_close(sink.into_std().unwrap())
+        .expect("actual receiving original close");
 }
 
 #[cfg(unix)]

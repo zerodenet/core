@@ -41,13 +41,20 @@ impl TokioDatagramSocket {
         selection: &EgressSelection,
         egress_control: Option<&crate::EgressInterfaceControl>,
     ) -> io::Result<Self> {
-        Self::bind_for_peer_with_policy_preserving_port_sync_with_egress(
-            peer,
-            preferred_port,
-            policy,
-            selection,
-            egress_control,
+        let (dial, source, v6_only) = prepare_udp(peer, preferred_port, policy, selection)?;
+        let original = crate::socket_protector::new_udp_socket(source)
+            .map_err(|error| phase("create_socket", error))?;
+        crate::socket_protector::protect_socket_async(
+            &original,
+            selection.socket_protector_ref(),
+            None,
         )
+        .await
+        .map_err(|error| phase("protect_socket", error))?;
+        let (socket, source) =
+            crate::socket_protector::bind_udp_socket(original, source, v6_only, preferred_port)
+                .map_err(|error| phase("bind_source", error))?;
+        Self::finish_policy_bind(dial, socket, source, selection, egress_control)
     }
     /// Synchronous native acquisition with no observer callbacks or hidden job.
     /// A grant owner must reserve its attempt before calling this and install
@@ -76,17 +83,7 @@ impl TokioDatagramSocket {
         selection: &EgressSelection,
         egress_control: Option<&crate::EgressInterfaceControl>,
     ) -> io::Result<Self> {
-        let dial = prepare(peer, policy, selection)
-            .map_err(|error| phase("validate_dial_policy", error))?;
-        let mut source = match dial.source {
-            Some(source) => source,
-            None => datagram_bind_address(dial.peer, dial.interface.as_ref())
-                .map_err(|error| phase("select_source", error))?,
-        };
-        source.set_port(preferred_port.unwrap_or(0));
-        let v6_only = policy
-            .effective_family()
-            .is_ok_and(|family| family == AddressFamily::OnlyIpv6);
+        let (dial, source, v6_only) = prepare_udp(peer, preferred_port, policy, selection)?;
         let (socket, source) = crate::socket_protector::create_and_bind_udp_socket(
             source,
             v6_only,
@@ -94,6 +91,16 @@ impl TokioDatagramSocket {
             selection.socket_protector_ref(),
         )
         .map_err(|error| phase("bind_source", error))?;
+        Self::finish_policy_bind(dial, socket, source, selection, egress_control)
+    }
+
+    fn finish_policy_bind(
+        dial: super::PreparedDial,
+        socket: std::net::UdpSocket,
+        source: SocketAddr,
+        selection: &EgressSelection,
+        egress_control: Option<&crate::EgressInterfaceControl>,
+    ) -> io::Result<Self> {
         if let Some(interface) = &dial.interface {
             bind_udp_to_interface(&socket, source, interface)
                 .map_err(|error| phase("bind_interface", error))?;
@@ -119,6 +126,26 @@ impl TokioDatagramSocket {
             })
             .map_err(|error| phase("configure_socket", error))
     }
+}
+
+fn prepare_udp(
+    peer: SocketAddr,
+    preferred_port: Option<u16>,
+    policy: &DialPolicy,
+    selection: &EgressSelection,
+) -> io::Result<(super::PreparedDial, SocketAddr, bool)> {
+    let dial =
+        prepare(peer, policy, selection).map_err(|error| phase("validate_dial_policy", error))?;
+    let mut source = match dial.source {
+        Some(source) => source,
+        None => datagram_bind_address(dial.peer, dial.interface.as_ref())
+            .map_err(|error| phase("select_source", error))?,
+    };
+    source.set_port(preferred_port.unwrap_or(0));
+    let v6_only = policy
+        .effective_family()
+        .is_ok_and(|family| family == AddressFamily::OnlyIpv6);
+    Ok((dial, source, v6_only))
 }
 fn phase(stage: &'static str, error: io::Error) -> io::Error {
     // The outer error adds context, so its raw_os_error() may be None. Keep the

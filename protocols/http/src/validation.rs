@@ -2,6 +2,18 @@
 
 use alloc::string::String;
 
+/// Validate an opaque, pre-encoded inbound Basic credential without exposing it.
+pub fn validate_basic_token(token: &str) -> Result<(), &'static str> {
+    if !(16..=1024).contains(&token.len())
+        || !token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"+/=".contains(&byte))
+    {
+        return Err("invalid HTTP Basic proxy token");
+    }
+    Ok(())
+}
+
 /// Returns `true` if `name` is a non-empty RFC 9110 field name (`1*tchar`).
 pub fn is_valid_header_name(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(crate::wire::is_tchar)

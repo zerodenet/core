@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 use zero_core::component::NetworkGeneration;
+use zero_platform_tokio::contract::lifecycle::ChannelControl;
 use zero_platform_tokio::contract::network::CarrierContext;
 use zero_platform_tokio::contract::service::{NetworkService, TcpNetworkRequest};
 use zero_platform_tokio::contract::CancellationToken;
@@ -205,17 +206,26 @@ async fn tcp_outbound_paths_protect_before_connect_and_fail_closed() {
         .unwrap_err();
     assert_eq!(err2.kind(), io::ErrorKind::PermissionDenied);
 
-    let err3 = PendingTcpConnect::prepare(
+    let (mut pending, mut control) = PendingTcpConnect::prepare(
         peer,
         &DialPolicy::default(),
         &fail_selection,
         CancellationToken::new(),
         None,
     )
-    .err()
-    .expect("PendingTcpConnect::prepare must fail closed");
+    .unwrap();
+    let end = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let err3 = pending
+        .connect(end)
+        .await
+        .err()
+        .expect("controlled connect must fail closed");
     assert_eq!(err3.stage(), "protect_socket");
     assert_eq!(err3.error().kind(), io::ErrorKind::PermissionDenied);
+    let report = control.wait_closed(end).await.unwrap();
+    assert!(report.is_complete());
+    assert_eq!(report.closed_io.len(), 1);
+    assert!(pending.local_addr().is_err());
 
     let err4 = egress
         .open_tcp(
@@ -335,10 +345,9 @@ async fn udp_outbound_paths_protect_before_bind_and_fail_closed() {
         .kind(),
         io::ErrorKind::PermissionDenied
     );
-    let err = owner
-        .acquire(peer, None, &DialPolicy::default(), &fail_selection)
-        .err()
-        .expect("ControlledDatagramOwner must fail closed");
+    let Err(err) = owner.acquire(peer, None, &DialPolicy::default(), &fail_selection) else {
+        panic!("ControlledDatagramOwner must fail closed");
+    };
     assert!(
         matches!(err.outcome, AcquisitionOutcome::Closed(_)),
         "failed protect_fd must immediately close the raw UDP socket with a receipt"
@@ -801,4 +810,273 @@ async fn android_public_socket_connect_and_resolver_fail_closed() {
         .expect_err("Android TokioResolver must reject non-literal hostnames");
     assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     assert!(!resolver.resolve("localhost").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn default_network_binder_exempts_only_single_peer_loopback_tcp() {
+    struct UnavailableNetwork(AtomicUsize);
+    impl SocketProtector for UnavailableNetwork {
+        fn protect_fd(&self, _fd: RawSocketDescriptor) -> io::Result<()> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
+
+        fn requires_loopback_tcp_protection(&self) -> bool {
+            false
+        }
+    }
+
+    let binder = Arc::new(UnavailableNetwork(AtomicUsize::new(0)));
+    let egress = EgressInterfaceControl::default();
+    egress.set_socket_protector(Some(binder.clone())).unwrap();
+    let policy = DialPolicy::default();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer = listener.local_addr().unwrap();
+    let selection = egress.select_for_peer_with_policy(peer, &policy).unwrap();
+    let client = TokioSocket::connect_addr_with_policy(peer, &policy, &selection)
+        .await
+        .unwrap();
+    assert!(client.socket_protector().is_none());
+    let (mut pending, mut control) =
+        PendingTcpConnect::prepare(peer, &policy, &selection, CancellationToken::new(), None)
+            .unwrap();
+    let end = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    let view = pending.connect(end).await.unwrap();
+    for _ in 0..2 {
+        tokio::time::timeout_at(end, listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert!(control.wait_closed(end).await.unwrap().is_complete());
+    drop(view);
+    drop(client);
+    drop(control);
+    assert_eq!(binder.0.load(Ordering::SeqCst), 0);
+
+    // A public IP, an unspecified marker, and explicitly bound loopback all
+    // fail at protection, without attempting any connect syscall.
+    for (peer, policy) in [
+        ("192.0.2.1:443".parse().unwrap(), policy.clone()),
+        ("0.0.0.0:443".parse().unwrap(), policy.clone()),
+        (
+            peer,
+            DialPolicy {
+                source_ip: Some(peer.ip()),
+                ..policy
+            },
+        ),
+    ] {
+        let selection = egress.select_for_peer_with_policy(peer, &policy).unwrap();
+        let (mut pending, mut control) =
+            PendingTcpConnect::prepare(peer, &policy, &selection, CancellationToken::new(), None)
+                .unwrap();
+        let failure = pending
+            .connect(end)
+            .await
+            .err()
+            .expect("binder rejection must fail before connect");
+        assert_eq!(failure.stage(), "protect_socket");
+        assert_eq!(failure.error().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(control.wait_closed(end).await.unwrap().closed_io.len(), 1);
+    }
+    let failed_udp =
+        bind_std_datagram_socket_for_peer_with_protector(peer, None, Some(binder.as_ref()));
+    assert_eq!(
+        failed_udp.unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(binder.0.load(Ordering::SeqCst), 4);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn metadata_datagram_acquire_async_uses_async_protector_and_fail_closes() {
+    use std::num::NonZeroUsize;
+    use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
+    use std::pin::Pin;
+    use std::sync::atomic::AtomicUsize;
+    use zero_platform_tokio::controlled_datagram::metadata::{MetadataLimits, MetadataOwner};
+
+    struct AsyncOnlyProtector {
+        async_calls: AtomicUsize,
+        fail: bool,
+    }
+    impl SocketProtector for AsyncOnlyProtector {
+        fn protect_fd(&self, _fd: RawFd) -> io::Result<()> {
+            Err(io::Error::other(
+                "unexpected synchronous protect_fd on async metadata datagram",
+            ))
+        }
+        fn protect_fd_async<'a>(
+            &'a self,
+            fd: BorrowedFd<'a>,
+            _deadline: Option<tokio::time::Instant>,
+        ) -> Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send + 'a>> {
+            Box::pin(async move {
+                assert!(fd.as_raw_fd() >= 0);
+                self.async_calls.fetch_add(1, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                if self.fail {
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "async metadata protect rejected",
+                    ))
+                } else {
+                    Ok(())
+                }
+            })
+        }
+    }
+
+    let peer: SocketAddr = "127.0.0.1:5353".parse().unwrap();
+    let limits = MetadataLimits {
+        main_sockets: NonZeroUsize::new(2).unwrap(),
+        probe_sockets: NonZeroUsize::new(1).unwrap(),
+        probe_attempts_per_initialization: NonZeroUsize::new(2).unwrap(),
+        concurrent_send_calls: NonZeroUsize::new(1).unwrap(),
+        write_pollers: NonZeroUsize::new(1).unwrap(),
+    };
+
+    // 1. Success path must invoke protect_fd_async, never sync protect_fd.
+    let egress = EgressInterfaceControl::default();
+    let ok_protector = Arc::new(AsyncOnlyProtector {
+        async_calls: AtomicUsize::new(0),
+        fail: false,
+    });
+    egress
+        .set_socket_protector(Some(ok_protector.clone()))
+        .unwrap();
+    let selection = egress
+        .select_for_peer_with_policy(peer, &DialPolicy::default())
+        .unwrap();
+    let mut owner = MetadataOwner::new(limits).unwrap();
+    let granted = owner
+        .acquire_with_egress_async(
+            peer,
+            &DialPolicy::default(),
+            &selection,
+            Some(&egress),
+            Some(tokio::time::Instant::now() + std::time::Duration::from_secs(2)),
+        )
+        .await
+        .expect("async metadata datagram acquire must succeed");
+    assert_eq!(ok_protector.async_calls.load(Ordering::SeqCst), 1);
+    let report = owner.close_all();
+    assert!(report.is_complete());
+    assert_eq!(report.main.confirmed_closed, 1);
+    assert!(granted.tx.local_addr().is_err());
+    drop(granted);
+    drop(owner);
+
+    // 2. Rejection must fail closed via protect_fd_async.
+    let fail_protector = Arc::new(AsyncOnlyProtector {
+        async_calls: AtomicUsize::new(0),
+        fail: true,
+    });
+    egress
+        .set_socket_protector(Some(fail_protector.clone()))
+        .unwrap();
+    let fail_selection = egress
+        .select_for_peer_with_policy(peer, &DialPolicy::default())
+        .unwrap();
+    let mut owner = MetadataOwner::new(limits).unwrap();
+    let err = owner
+        .acquire_with_egress_async(
+            peer,
+            &DialPolicy::default(),
+            &fail_selection,
+            Some(&egress),
+            Some(tokio::time::Instant::now() + std::time::Duration::from_secs(2)),
+        )
+        .await
+        .err()
+        .expect("rejected async metadata datagram must fail closed");
+    assert_eq!(fail_protector.async_calls.load(Ordering::SeqCst), 1);
+    let AcquisitionOutcome::Closed(receipt) = err.outcome else {
+        panic!("protection rejection must return the actual native close receipt");
+    };
+    assert_eq!(err.reservation, Some(receipt.reservation()));
+    assert!(
+        err.source.to_string().contains("protect_socket"),
+        "unexpected error: {}",
+        err.source
+    );
+    let report = owner.close_all();
+    assert!(report.is_complete());
+    assert_eq!(report.main.confirmed_closed, 1);
+}
+
+#[tokio::test]
+async fn udp_protection_timeout_retires_the_same_unbound_native_original() {
+    use std::future::Future;
+    use std::num::NonZeroUsize;
+    use std::os::fd::{AsRawFd, BorrowedFd};
+    use std::pin::{pin, Pin};
+    use std::task::Context;
+    use tokio::time::{Duration, Instant};
+
+    struct PendingProtector(Instant, AtomicBool);
+    impl SocketProtector for PendingProtector {
+        fn protect_fd(&self, _fd: RawSocketDescriptor) -> io::Result<()> {
+            panic!("controlled async acquire invoked the synchronous protector");
+        }
+        fn protect_fd_async<'a>(
+            &'a self,
+            fd: BorrowedFd<'a>,
+            end: Option<Instant>,
+        ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+            Box::pin(async move {
+                assert_eq!(end, Some(self.0));
+                assert!(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) } >= 0);
+                assert_eq!(
+                    socket2::SockRef::from(&fd)
+                        .local_addr()?
+                        .as_socket()
+                        .unwrap()
+                        .port(),
+                    0
+                );
+                self.1.store(true, Ordering::Release);
+                std::future::pending().await
+            })
+        }
+    }
+
+    let peer: SocketAddr = "127.0.0.1:6789".parse().unwrap();
+    let end = Instant::now() + Duration::from_millis(250);
+    let protector = Arc::new(PendingProtector(end, AtomicBool::new(false)));
+    let egress = EgressInterfaceControl::default();
+    egress
+        .set_socket_protector(Some(protector.clone()))
+        .unwrap();
+    let policy = DialPolicy::default();
+    let selection = egress.select_for_peer_with_policy(peer, &policy).unwrap();
+    let mut owner = ControlledDatagramOwner::new(NonZeroUsize::new(1).unwrap());
+    let err = {
+        let mut attempt = pin!(owner.acquire_with_egress_async(
+            peer,
+            None,
+            &policy,
+            &selection,
+            Some(&egress),
+            Some(end)
+        ));
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(attempt.as_mut().poll(&mut cx).is_pending());
+        assert!(
+            protector.1.load(Ordering::Acquire),
+            "protection must actually be suspended"
+        );
+        attempt.await.unwrap_err()
+    };
+    assert_eq!(err.source.kind(), io::ErrorKind::TimedOut);
+    let AcquisitionOutcome::Closed(receipt) = err.outcome else {
+        panic!("timeout must explicitly close the original");
+    };
+    assert_eq!(err.reservation, Some(receipt.reservation()));
+    let report = owner.take_report();
+    assert!(report.is_complete());
+    assert_eq!(report.confirmed_closed, 1);
+    assert_eq!(owner.occupied(), 0);
 }

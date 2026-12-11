@@ -4780,16 +4780,53 @@ fn packet_device_domain_has_no_claim_or_dynamic_lifecycle_registry() {
 fn packet_device_replacement_keeps_original_cleanup_outcomes_and_never_uses_grace_as_evidence() {
     let raw = read_module(&proxy_src().join("runtime/raw_ip/pool.rs"));
     assert!(raw.contains("VecDeque<Arc<SharedRawIpDevice>>"));
-    assert!(raw.contains("original.wait_closed().await?"));
     assert!(!raw.contains("RETIRE_GRACE"));
     assert!(!raw.contains("compatibility_retiring:"));
     assert!(!raw.contains("entry.compatibility"));
+    let retirement = read(&proxy_src().join("runtime/raw_ip/pool/retirement.rs"));
+    let drain = retirement
+        .split_once("async fn drain_retired(")
+        .unwrap()
+        .1
+        .split_once("pub(crate) fn request_shutdown(")
+        .unwrap()
+        .0;
+    let (await_originals, collect_outcomes) = drain
+        .split_once("while let Some((original, result)) = closing.next().await")
+        .unwrap();
+    assert!(await_originals.contains("let result = original.wait_closed().await;"));
+    assert!(await_originals.contains("(original, result)"));
     assert!(
-        raw.find("original.wait_closed().await?").unwrap()
-            < raw.find("state.retiring.pop_front()").unwrap()
+        !await_originals.contains(".retiring.pop") && !await_originals.contains(".retiring.clear")
+    );
+    let (acknowledged, failed) = collect_outcomes.split_once("Err(error) =>").unwrap();
+    assert!(
+        acknowledged.find("Ok(()) =>").unwrap()
+            < acknowledged
+                .find(".retain(|pending| !Arc::ptr_eq(pending, &original))")
+                .unwrap(),
+        "only a successful receipt removes that exact original"
+    );
+    assert!(
+        !failed.contains(".retiring"),
+        "failure must retain the original for retry"
+    );
+    assert!(
+        failed.find("first_failure.get_or_insert(error)").unwrap()
+            < failed.find("return Err(error)").unwrap(),
+        "the drain must propagate an original cleanup error"
     );
     let raw_device = read_module(&proxy_src().join("runtime/raw_ip/device.rs"));
     assert!(!raw_device.contains("fn wait_stopped"));
+    let completion = read(&proxy_src().join("runtime/raw_ip/device/completion.rs"));
+    let wait_closed = completion.split_once("async fn wait_closed(").unwrap().1;
+    assert!(
+        wait_closed
+            .find("self.wait_workers_stopped().await")
+            .unwrap()
+            < wait_closed.find("carrier.close_native().await").unwrap()
+    );
+    assert!(wait_closed.contains("workers.and(native)"));
     let reconcile = read(&proxy_src().join("runtime/orchestration/reconcile.rs"));
     let cancelled = reconcile
         .split(".stage_device_publication(")

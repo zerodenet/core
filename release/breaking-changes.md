@@ -1,5 +1,11 @@
 # 控制面兼容性与破坏性变更
 
+### Unreleased: 按读者需求采样遥测
+
+- 没有实时事件订阅者时，统计采样器暂停周期性的 `stats.sampled`、`flow.updated`、Endpoint 与主机接口采样。普通会话仍直接累计业务计数，统计查询按需计算速率。
+- `events_since` 历史轮询及断开的 SSE 客户端不算实时读者。暂停期间不生成上述采样事件，SSE 的 `Last-Event-ID` 重放也不会补造这些样本；实时 SSE 与 connector dispatcher 的有效订阅会恢复采样。需要连续采样历史的消费者必须保持实时订阅。
+- 长时间无读者后，首次按需速率使用自上次采样以来的累计窗口，而非补造过去每秒的速率。累计字节数和原事件顺序不变。
+
 ### Unreleased: Mobile FFI ABI 3
 
 - `ZERO_FFI_ABI_VERSION` 升级为 `3`。`ZeroHostCallbacks` 删除未实现的 `log` 字段及 `zero_log_fn` / `ZeroLogFn` 类型，不保留占位回调或旧布局兼容入口。

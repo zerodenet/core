@@ -205,7 +205,7 @@ impl CarrierGrants {
             }
             let report = super::owner::close_slot(&slot, deadline).await?;
             if report.is_complete() {
-                self.0.state().confirmed.append(report);
+                self.0.state().record_confirmed(report);
                 retired += 1;
             }
         }
@@ -238,7 +238,7 @@ impl CarrierGrants {
             }
             let report = super::owner::try_close_slot(&slot)?;
             if report.is_complete() {
-                self.0.state().confirmed.append(report);
+                self.0.state().record_confirmed(report);
                 retired += 1;
             }
         }

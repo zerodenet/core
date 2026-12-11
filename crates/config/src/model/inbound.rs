@@ -74,6 +74,8 @@ pub enum InboundProtocolConfig {
     },
     #[serde(rename = "http")]
     HttpConnect,
+    #[serde(rename = "http_basic")]
+    HttpConnectAuthenticated { basic_token: HttpProxyBasicToken },
     #[serde(rename = "mixed")]
     Mixed {
         #[serde(default)]
@@ -324,6 +326,17 @@ pub enum InboundProtocolConfig {
     },
 }
 
+/// Encoded proxy credential. Diagnostics must never expose its contents.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct HttpProxyBasicToken(pub String);
+
+impl std::fmt::Debug for HttpProxyBasicToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HttpProxyBasicToken([redacted])")
+    }
+}
+
 const fn default_wireguard_inbound_mtu() -> u16 {
     ::wireguard::validation::DEFAULT_MTU
 }
@@ -336,7 +349,7 @@ impl InboundProtocolConfig {
     pub fn protocol_name(&self) -> &'static str {
         match self {
             Self::Socks5 { .. } => "socks5",
-            Self::HttpConnect => "http",
+            Self::HttpConnect | Self::HttpConnectAuthenticated { .. } => "http",
             Self::Mixed { .. } => "mixed",
             Self::Vless { .. } => "vless",
             Self::Hysteria2 { .. } => "hysteria2",
@@ -454,6 +467,7 @@ impl InboundProtocolConfig {
             Self::Socks5 { users } => users,
             Self::Mixed { socks5_users } => socks5_users,
             Self::HttpConnect
+            | Self::HttpConnectAuthenticated { .. }
             | Self::Direct { .. }
             | Self::Tproxy { .. }
             | Self::Redirect
@@ -572,7 +586,10 @@ impl InboundProtocolConfig {
     pub fn auth_requirement(&self) -> crate::auth::AuthRequirement {
         use crate::auth::AuthRequirement::*;
         match self {
-            Self::Socks5 { .. } | Self::Mixed { .. } | Self::Mieru { .. } => UsernamePassword,
+            Self::Socks5 { .. }
+            | Self::Mixed { .. }
+            | Self::Mieru { .. }
+            | Self::HttpConnectAuthenticated { .. } => UsernamePassword,
             Self::Hysteria2 { .. }
             | Self::Shadowsocks { .. }
             | Self::Trojan { .. }
@@ -603,6 +620,7 @@ impl InboundProtocolConfig {
                 }
             }
             Self::HttpConnect
+            | Self::HttpConnectAuthenticated { .. }
             | Self::Vless { .. }
             | Self::Hysteria2 { .. }
             | Self::Shadowsocks { .. }

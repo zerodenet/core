@@ -75,7 +75,7 @@ impl NetworkService for EgressInterfaceControl {
             let end = context.deadline.map_or(end, |caller| caller.min(end));
             let opened = tokio::select! { biased;
                 _=context.cancel.cancelled()=>return Err(NetworkFailure {stage:Stage::Dial,delivery:DeliveryState::Unknown,..fail(Reason::Cancelled,"cancelled",io::Error::new(io::ErrorKind::Interrupted,"TCP open cancelled"))}),
-                result=with_deadline(Some(end),TokioSocket::connect_addr_with_policy_observed(request.peer,&request.dial,&selection))=>result,
+                result=with_deadline(Some(end),TokioSocket::connect_addr_with_policy_observed_until(request.peer,&request.dial,&selection,Some(end),Some(self)))=>result,
             };
             let socket = opened
                 .map_err(|source| NetworkFailure {
@@ -92,7 +92,11 @@ impl NetworkService for EgressInterfaceControl {
                     local: source.local_addr(),
                     interface_bound: source.interface_bound(),
                     stage: Stage::Dial,
-                    reason: Reason::Io,
+                    reason: match (source.stage(), source.error().kind()) {
+                        ("select_egress", io::ErrorKind::NotConnected) => Reason::StalePlan,
+                        (_, io::ErrorKind::TimedOut) => Reason::Timeout,
+                        _ => Reason::Io,
+                    },
                     delivery: DeliveryState::Unknown,
                     source: source.into_inner(),
                 })?;

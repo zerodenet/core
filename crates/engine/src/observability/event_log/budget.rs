@@ -8,7 +8,8 @@ pub(super) const SUBSCRIBER_STATS_BYTES: usize = 1024 * 1024;
 fn stats_size(event: &RawApiEvent) -> usize {
     if !matches!(
         event.event_type.as_str(),
-        event_type::STATS_SCOPES_SAMPLED
+        event_type::STATS_SAMPLED
+            | event_type::STATS_SCOPES_SAMPLED
             | event_type::STATS_HOST_INTERFACES_SAMPLED
             | event_type::DEVICE_LOAD_SAMPLED
             | event_type::STATS_RESET

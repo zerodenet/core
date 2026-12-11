@@ -6,7 +6,10 @@ pub(super) async fn reject_connect(
     source: Arc<crate::TcpConnectError>,
     end: Instant,
 ) -> ChannelError {
-    let native_rejection = source.stage() == "connect_socket";
+    let native_rejection = matches!(
+        source.stage(),
+        "connect_socket" | "protect_socket" | "bind_source" | "bind_interface" | "configure_mark"
+    );
     let mut failure = connect_error(slot.instance, peer, source);
     if !native_rejection || failure.reason != Reason::Io {
         return failure;

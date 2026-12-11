@@ -87,7 +87,23 @@ impl Engine {
     }
 
     pub fn stats_snapshot(&self) -> zero_api::StatsSnapshot {
+        self.stats.sample_throughput_on_query();
         self.stats.snapshot()
+    }
+
+    /// Original notification source for the on-demand runtime sampler. Register
+    /// the subscription before checking [`Self::has_telemetry_readers`], then
+    /// recheck after every wakeup so an install between the two is not missed.
+    pub fn telemetry_reader_activity(&self) -> tokio::sync::watch::Receiver<()> {
+        self.event_log.reader_activity()
+    }
+
+    pub fn has_telemetry_readers(&self) -> bool {
+        self.event_log.has_readers()
+    }
+
+    pub fn sample_telemetry_rates(&self) {
+        self.stats.sample_throughput();
     }
 
     pub fn active_sessions(&self) -> Vec<ActiveSession> {
@@ -149,8 +165,8 @@ impl Engine {
     }
 
     pub fn push_stats_sampled(&self) {
-        self.stats.sample_throughput();
-        self.event_log.push_stats_sampled(&self.stats_snapshot());
+        self.sample_telemetry_rates();
+        self.event_log.push_stats_sampled(&self.stats.snapshot());
         self.push_traffic_stats_sampled();
     }
 

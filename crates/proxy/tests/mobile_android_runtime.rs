@@ -1,6 +1,9 @@
 #[cfg(unix)]
 use std::io;
-#[cfg(unix)]
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    feature = "udp-runtime"
+))]
 use std::net::SocketAddr;
 #[cfg(unix)]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

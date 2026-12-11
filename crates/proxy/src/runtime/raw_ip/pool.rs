@@ -16,6 +16,7 @@ pub(crate) const MAX_RAW_IP_DEVICES: usize = 128;
 #[derive(Default)]
 pub(crate) struct RawIpDevicePool {
     state: Arc<Mutex<PoolState>>,
+    retirement: tokio::sync::Mutex<()>,
 }
 
 #[derive(Default)]

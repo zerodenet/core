@@ -111,6 +111,7 @@ impl ConfigurationSource {
             let previous = slot.replace(StorageEntry::Owned(storage.clone()));
             drop(slot);
             drop(previous);
+            self.quota.changed.notify_waiters();
             if let Some(tasks) = self.quota.tasks.get() {
                 storage.execution.bind_kernel(tasks.clone())?;
             }

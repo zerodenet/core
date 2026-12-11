@@ -117,26 +117,40 @@ impl EndpointOwner {
         state.tasks.spawn(future);
         Ok(())
     }
-    pub(super) fn setup(
+    pub(super) async fn setup(
         self: &Arc<Self>,
         peer: std::net::SocketAddr,
         client: quinn::ClientConfig,
         egress: &zero_platform_tokio::EgressInterfaceControl,
     ) -> io::Result<()> {
+        // Pin this setup as an actual user until the still-local descriptor
+        // either drops or moves into the endpoint. Never hold the setup gate
+        // over the host callback: close must be able to fence and cancel it.
+        let _user = self.query_user()?;
+        let selection = egress.select_for_peer(peer);
+        selection.ensure_connectable()?;
+        let protection = selection.bound_fd_protection();
+        let protector = selection.socket_protector();
+        let socket = tokio::select! { biased;
+            _ = self.status.cancel.cancelled() => {
+                self.status.check()?;
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "DoQ setup cancelled"));
+            }
+            socket = zero_platform_tokio::bind_std_datagram_socket_for_peer_async(
+                peer, selection.interface(), None, protector.as_deref(),
+            ) => socket?,
+        };
         // Endpoint::new synchronously calls Runtime::spawn. The separate setup
         // gate lets that registration take state without reentrant locking,
         // while shutdown cannot confirm an empty owner and permit late setup.
         let _setup = self.setup.lock().expect("DoQ setup gate poisoned");
         self.ensure_open()?;
-        let selection = egress.select_for_peer(peer);
-        selection.ensure_connectable()?;
-        let protection = selection.bound_fd_protection();
-        let protector = selection.socket_protector();
-        let socket = zero_platform_tokio::bind_std_datagram_socket_for_peer_with_protector(
-            peer,
-            selection.interface(),
-            protector.as_deref(),
-        )?;
+        if selection.generation() != egress.generation() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "DoQ egress changed during socket setup",
+            ));
+        }
         let runtime = Arc::new(runtime::OwnedRuntime {
             owner: Arc::downgrade(self),
             status: self.status.clone(),

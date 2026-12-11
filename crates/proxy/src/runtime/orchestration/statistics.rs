@@ -34,7 +34,7 @@ impl std::fmt::Debug for Sampler {
 struct State {
     engine: zero_engine::Engine,
     scope: TaskScope,
-    tick: tokio::time::Interval,
+    next_sample: Option<tokio::time::Instant>,
     seconds: u64,
     endpoint_offset: Arc<AtomicUsize>,
     device_baseline: Arc<Mutex<device_load::Baseline>>,
@@ -85,12 +85,10 @@ impl Sampler {
         scope
             .bind_task_budget(self.task_budget.clone())
             .map_err(io::Error::other)?;
-        let mut tick = tokio::time::interval(TICK_INTERVAL);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         *state = Some(State {
             engine,
             scope,
-            tick,
+            next_sample: None,
             seconds: 0,
             endpoint_offset: Arc::default(),
             device_baseline: Arc::default(),
@@ -138,7 +136,7 @@ impl Sampler {
         loop {
             tokio::select! {
                 result = &mut operation => return result,
-                sample = self.next_sample(), if sampling => {
+                sample = self.sample(false), if sampling => {
                     if let Err(error) = sample {
                         // Actual worker failures already retain their original
                         // Arc. Preserve any registration error source as well.
@@ -167,7 +165,12 @@ impl Sampler {
             changed.await;
         }
     }
-    pub(super) async fn next_sample(&self) -> io::Result<()> {
+    #[cfg(test)]
+    async fn next_sample(&self) -> io::Result<()> {
+        self.sample(true).await
+    }
+
+    async fn sample(&self, manual: bool) -> io::Result<()> {
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
@@ -182,13 +185,38 @@ impl Sampler {
                 changed.await;
                 continue;
             }
-            let state = state.as_mut().expect("started statistics Scope");
-            if state.pending.is_none() {
+            if state.as_ref().unwrap().pending.is_none() {
+                let engine = state.as_ref().unwrap().engine.clone();
+                let mut readers = engine.telemetry_reader_activity();
+                if !manual && !engine.has_telemetry_readers() {
+                    // Active sessions update atomic counters inline and
+                    // `stats_snapshot()` computes rates on demand; skip 1 Hz
+                    // periodic aggregation when no telemetry readers exist.
+                    let owner = state.as_mut().unwrap();
+                    owner.next_sample = None;
+                    drop(state);
+                    tokio::select! {
+                        _ = &mut changed => {},
+                        _ = readers.changed() => {},
+                    }
+                    continue;
+                }
+                let state = state.as_mut().unwrap();
+                let due = *state
+                    .next_sample
+                    .get_or_insert_with(tokio::time::Instant::now);
                 let tick_at = tokio::select! {
                     _ = &mut changed => continue,
-                    tick_at = state.tick.tick() => tick_at.into_std(),
+                    _ = readers.changed() => continue,
+                    _ = tokio::time::sleep_until(due) => {
+                        due.into_std()
+                    }
                 };
                 if self.stopping.load(Ordering::Acquire) {
+                    continue;
+                }
+                let has_readers = manual || engine.has_telemetry_readers();
+                if !has_readers {
                     continue;
                 }
                 let now = Instant::now();
@@ -199,6 +227,7 @@ impl Sampler {
                 } else {
                     tick_at
                 };
+                state.next_sample = Some(tokio::time::Instant::from_std(tick_at) + TICK_INTERVAL);
                 let engine = state.engine.clone();
                 let endpoint_due = state.seconds.is_multiple_of(10);
                 let offset = state.endpoint_offset.clone();
@@ -208,6 +237,7 @@ impl Sampler {
                     .effective_device_load_sample_interval_seconds();
                 let device_interval = Duration::from_secs(device_interval_secs);
                 let device_due = device_interval_secs > 0
+                    && has_readers
                     && zero_platform_tokio::device_load::SUPPORTED
                     && state
                         .last_device_sample
@@ -216,6 +246,8 @@ impl Sampler {
                 let host_due = cfg!(feature = "host-network-stats")
                     && zero_platform_tokio::network_statistics::SUPPORTED;
                 let registered = state.register(move || {
+                    let has_readers = manual || engine.has_telemetry_readers();
+                    let device_due = device_due && has_readers;
                     if host_due || device_due {
                         let resources = device_due.then(zero_platform_tokio::device_load::read);
                         let interfaces = if host_due {
@@ -231,7 +263,9 @@ impl Sampler {
                                 interfaces.as_deref(),
                                 sampled_at_unix_ms,
                             );
-                            engine.push_host_traffic_stats_sampled();
+                            if has_readers {
+                                engine.push_host_traffic_stats_sampled();
+                            }
                         }
                         if let Some((baseline, resources)) = device_baseline.zip(resources) {
                             baseline
@@ -247,12 +281,16 @@ impl Sampler {
                                 );
                         }
                     }
-                    engine.push_stats_sampled();
-                    engine.push_flow_updates();
-                    if endpoint_due {
-                        let next =
-                            engine.push_endpoint_stats_sampled_page(offset.load(Ordering::Acquire));
-                        offset.store(next, Ordering::Release);
+                    if has_readers {
+                        engine.push_stats_sampled();
+                        engine.push_flow_updates();
+                        if endpoint_due {
+                            let next = engine
+                                .push_endpoint_stats_sampled_page(offset.load(Ordering::Acquire));
+                            offset.store(next, Ordering::Release);
+                        }
+                    } else {
+                        engine.sample_telemetry_rates();
                     }
                     Ok(())
                 });
@@ -274,6 +312,7 @@ impl Sampler {
                 }
                 state.seconds = state.seconds.wrapping_add(1);
             }
+            let state = state.as_mut().expect("started statistics Scope");
             let exit = tokio::select! {
                 _ = &mut changed => continue,
                 exit = state.scope.next_exit() => exit,

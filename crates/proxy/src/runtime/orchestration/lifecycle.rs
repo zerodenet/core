@@ -157,9 +157,19 @@ where
             failure = proxy.host.apply().observe_failure() => {
                 return Err(io::Error::other(failure).into());
             }
-            retired = proxy.retired_datagrams.progress_retired(
-                tokio::time::Instant::now() + crate::component::datagram_retirement::PROGRESS_BUDGET
-            ) => {
+            retired = async {
+                // Notification-only while this owner has no retiring original,
+                // so the idle supervisor arms no progress deadline; the finite
+                // budget starts only once actual retirement work exists.
+                proxy.retired_datagrams.wait_for_retirement().await;
+                proxy
+                    .retired_datagrams
+                    .progress_retired(
+                        tokio::time::Instant::now()
+                            + crate::component::datagram_retirement::PROGRESS_BUDGET,
+                    )
+                    .await
+            } => {
                 // The last UDP caller may already be gone. Advance the same
                 // retained originals here without spawning a second driver.
                 match retired {

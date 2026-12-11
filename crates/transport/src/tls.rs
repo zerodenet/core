@@ -114,9 +114,9 @@ where
             None => TcpRelayStream::new(stream),
         });
     }
-    let config = config::client(tls, base_dir, false)?;
+    let config = config::client_arc(tls, base_dir, false, None)?;
 
-    let connector = TlsConnector::from(Arc::new(config));
+    let connector = TlsConnector::from(config);
     let server_name = rustls::pki_types::ServerName::try_from(server_name.as_str())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid tls server_name"))?
         .to_owned();
@@ -196,9 +196,9 @@ where
             None => TcpRelayStream::new(stream),
         });
     }
-    let config = config::client(tls, base_dir, false)?;
+    let config = config::client_arc(tls, base_dir, false, None)?;
 
-    connect_rustls_stream(stream, Arc::new(config), &server_name).await
+    connect_rustls_stream(stream, config, &server_name).await
 }
 
 async fn connect_rustls_stream<S>(

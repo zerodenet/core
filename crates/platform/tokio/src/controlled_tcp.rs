@@ -46,6 +46,7 @@ struct State {
     unknown: Option<Arc<io::Error>>,
     closing: bool,
     polling: bool,
+    protecting: bool,
     metadata: Option<Metadata>,
 }
 pub(crate) struct Shared {
@@ -56,6 +57,7 @@ pub(crate) struct Shared {
     observations: Arc<observation::Capture>,
     pub(crate) wakes: IoRelays,
     close_failures: control::failures::CloseFailures,
+    protect_done: tokio::sync::Notify,
 }
 
 impl Shared {
@@ -186,6 +188,7 @@ impl ControlledTcpStream {
                 unknown: None,
                 closing: false,
                 polling: false,
+                protecting: false,
                 metadata: None,
             }),
             cancel,
@@ -193,6 +196,7 @@ impl ControlledTcpStream {
             observations,
             wakes: IoRelays::new(),
             close_failures: Default::default(),
+            protect_done: tokio::sync::Notify::new(),
         });
         (
             Self::from_shared(shared.clone()),

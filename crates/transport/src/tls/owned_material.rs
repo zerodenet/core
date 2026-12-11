@@ -45,10 +45,7 @@ impl OwnedPreparedClient {
                 ca_pem,
             )?)
         } else {
-            Backend::Rustls(Arc::new(match ca_pem {
-                Some(bytes) => config::client_with_ca_pem(profile, base_dir, false, bytes)?,
-                None => config::client(profile, base_dir, false)?,
-            }))
+            Backend::Rustls(config::client_arc(profile, base_dir, false, ca_pem)?)
         };
         Ok(Self {
             backend,

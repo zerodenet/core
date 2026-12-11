@@ -257,14 +257,19 @@ impl PacketReturnTotals {
             Lane::Transmit => &state.transmit,
             Lane::RequestedRing => unreachable!("ring requests use their exact scalar admission"),
         };
-        if frames > current.limit.frames || bytes > current.limit.bytes {
+        let limit = if matches!(lane, Lane::Transmit) {
+            transmit::outbound_limit(current.limit)
+        } else {
+            current.limit
+        };
+        if frames > limit.frames || bytes > limit.bytes {
             return Err(PacketMemoryError::Capacity);
         }
         if state.paused {
             return Err(PacketMemoryError::Paused);
         }
-        if frames > current.limit.frames.saturating_sub(current.occupied.frames)
-            || bytes > current.limit.bytes.saturating_sub(current.occupied.bytes)
+        if frames > limit.frames.saturating_sub(current.occupied.frames)
+            || bytes > limit.bytes.saturating_sub(current.occupied.bytes)
         {
             return Err(PacketMemoryError::Busy);
         }

@@ -16,6 +16,10 @@ use crate::{
     resolve_snapshot_type_uncached, DnsQueryAttempt, DnsQueryRole, DnsSystem, ResolveSnapshot,
 };
 
+mod staged;
+pub use staged::DirectDnsCandidates;
+use staged::FirstFamily;
+
 /// Record type filter for traced DNS lookups.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DnsLookupRecordType {
@@ -180,6 +184,17 @@ impl DnsSystem {
         role: DnsQueryRole,
         record_type: Option<DnsLookupRecordType>,
     ) -> io::Result<DnsLookupTrace> {
+        self.resolve_traced_inner(domain, role, record_type, None)
+            .await
+    }
+
+    async fn resolve_traced_inner(
+        &self,
+        domain: &str,
+        role: DnsQueryRole,
+        record_type: Option<DnsLookupRecordType>,
+        mut first_family: Option<FirstFamily>,
+    ) -> io::Result<DnsLookupTrace> {
         let started = std::time::Instant::now();
         self.query_coordinator.ensure_local_open()?;
         let normalized = message::normalize_domain(domain)?;
@@ -189,6 +204,9 @@ impl DnsSystem {
             .unwrap_or("A/AAAA")
             .to_owned();
         let (snapshot, hosts, config_generation) = self.snapshot_with_hosts_and_generation();
+        if let Some(first) = &first_family {
+            first.check_current(self)?;
+        }
         let Some(mut snapshot) = snapshot else {
             return self
                 .resolve_traced_system(
@@ -323,14 +341,21 @@ impl DnsSystem {
                 resolve_snapshot_type_traced(&normalized, *only, role, snapshot.clone()).await?,
             ],
             [first, second] => {
-                let (left, right) = tokio::join!(
-                    resolve_snapshot_type_traced(&normalized, *first, role, snapshot.clone()),
-                    resolve_snapshot_type_traced(&normalized, *second, role, snapshot.clone()),
-                );
-                vec![left?, right?]
+                let left =
+                    resolve_snapshot_type_traced(&normalized, *first, role, snapshot.clone());
+                let right = resolve_snapshot_type_traced(&normalized, *second, role, snapshot);
+                if let Some(first_family) = &mut first_family {
+                    first_family.resolve_pair(self, *first, left, right).await?
+                } else {
+                    let (left, right) = tokio::join!(left, right);
+                    vec![left?, right?]
+                }
             }
             _ => Vec::new(),
         };
+        if let Some(first) = &first_family {
+            first.check_current(self)?;
+        }
 
         let trace = combine_traced_types(
             requested_hostname,

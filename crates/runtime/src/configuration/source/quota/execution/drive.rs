@@ -193,7 +193,13 @@ impl OwnedQuotaStorage {
             state.ready_at = None;
         }
         match actor.launch(self, producer, gate, cell, stopping) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                // Arm HostedScope exit waking immediately for the newly
+                // launched blocking job so the driver wakes on completion
+                // without relying on a background polling interval.
+                actor.progress(self, cx)?;
+                Ok(())
+            }
             Err((error, cell)) => {
                 let returned = {
                     let mut state = self
@@ -228,65 +234,130 @@ impl OwnedQuotaStorage {
         }
     }
 }
+#[derive(Default)]
+struct WriterWake {
+    woken: std::sync::atomic::AtomicBool,
+    notify: tokio::sync::Notify,
+}
+impl std::task::Wake for WriterWake {
+    fn wake(self: Arc<Self>) {
+        self.woken.store(true, std::sync::atomic::Ordering::Release);
+        self.notify.notify_waiters();
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.woken.store(true, std::sync::atomic::Ordering::Release);
+        self.notify.notify_waiters();
+    }
+}
+
 impl ConfigurationSource {
     /// Inline progress only: this future never spawns a monitor or owns a
     /// second Scope/Host. It continues through startup/reload/shutdown awaits.
     pub async fn drive_quota_writer<T>(&self, operation: impl Future<Output = T>) -> T {
         tokio::pin!(operation);
-        let mut tick = tokio::time::interval(Duration::from_millis(50));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut scope_wake: Option<Arc<WriterWake>> = None;
         loop {
+            let slot_changed = self.quota.changed.notified();
+            tokio::pin!(slot_changed);
+            slot_changed.as_mut().enable();
             let storage = self
                 .quota
                 .current
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
-            if let Some(owned::StorageEntry::Owned(storage)) = &storage {
-                let result = std::future::poll_fn(|cx| {
-                    let result = storage.poll_writer(cx);
-                    Poll::Ready(result)
-                })
-                .await;
-                if let Err(error) = result {
-                    storage.execution.receive_driver_failure(error);
+            let Some(owned::StorageEntry::Owned(storage)) = storage else {
+                // No Owned quota storage: do not create any timer or interval;
+                // wake only when the driven operation progresses or storage is installed.
+                tokio::select! { biased;
+                    result = &mut operation => return result,
+                    _ = &mut slot_changed => continue,
                 }
-            }
-            let ready_at = match &storage {
-                Some(owned::StorageEntry::Owned(storage)) => {
-                    let state = storage
-                        .execution
-                        .state
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner());
-                    if state.standard.is_none()
-                        && state.scoped.as_ref().is_some_and(scoped::Actor::idle)
-                        && state.pending
-                        && !state.stopping
-                        && state.terminal.is_none()
-                    {
-                        state.ready_at
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
             };
+            let wake = scope_wake.get_or_insert_with(|| Arc::new(WriterWake::default()));
+            // Arm notifications before polling so concurrent state/exit updates
+            // cannot race between poll_writer and the select wait.
+            let changed = storage.execution.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let scope_notified = wake.notify.notified();
+            tokio::pin!(scope_notified);
+            scope_notified.as_mut().enable();
+            wake.woken
+                .store(false, std::sync::atomic::Ordering::Release);
+
+            let poll_result = {
+                let waker = std::task::Waker::from(wake.clone());
+                let mut local_cx = Context::from_waker(&waker);
+                storage.poll_writer(&mut local_cx)
+            };
+            if let Err(error) = poll_result {
+                storage.execution.receive_driver_failure(error);
+            }
+            if wake.woken.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                continue;
+            }
+
+            let (ready_at, needs_recheck) = {
+                let state = storage
+                    .execution
+                    .state
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let ready_at = if state.standard.is_none()
+                    && state.scoped.as_ref().is_some_and(scoped::Actor::idle)
+                    && state.pending
+                    && !state.stopping
+                    && state.terminal.is_none()
+                {
+                    state.ready_at
+                } else {
+                    None
+                };
+                // Only arm a short bounded recheck during transient retirement
+                // windows that do not have an async wake source (OS thread join
+                // or post-exit header release). Idle storage arms no timer.
+                let std_migrating =
+                    state.standard.is_some() && (state.tasks.is_some() || state.stopping);
+                let scoped_retiring = state
+                    .scoped
+                    .as_ref()
+                    .is_some_and(scoped::Actor::needs_retirement_recheck);
+                let stopping_pending = state.stopping
+                    && !state.final_done
+                    && state.terminal.is_none()
+                    && state.standard.is_none()
+                    && state.scoped.as_ref().is_some_and(scoped::Actor::idle);
+                (
+                    ready_at,
+                    std_migrating || scoped_retiring || stopping_pending,
+                )
+            };
+
+            let wake_at = match (ready_at, needs_recheck) {
+                (Some(at), true) => {
+                    let at = tokio::time::Instant::from_std(at);
+                    let recheck = tokio::time::Instant::now() + Duration::from_millis(10);
+                    Some(at.min(recheck))
+                }
+                (Some(at), false) => Some(tokio::time::Instant::from_std(at)),
+                (None, true) => Some(tokio::time::Instant::now() + Duration::from_millis(10)),
+                (None, false) => None,
+            };
+
             tokio::select! { biased;
                 _ = async {
-                    match ready_at {
-                        Some(at) => tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await,
+                    match wake_at {
+                        Some(at) => {
+                            tokio::time::sleep_until(at).await;
+                        }
                         None => std::future::pending::<()>().await,
                     }
                 } => {},
                 result = &mut operation => return result,
-                _ = tick.tick() => {},
-                _ = async {
-                    match &storage {
-                        Some(owned::StorageEntry::Owned(storage)) => storage.execution.changed.notified().await,
-                        _ => std::future::pending::<()>().await,
-                    }
-                } => {},
+                _ = &mut changed => {},
+                _ = &mut scope_notified => {},
+                _ = &mut slot_changed => {},
             }
         }
     }

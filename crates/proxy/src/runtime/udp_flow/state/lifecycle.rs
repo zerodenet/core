@@ -30,9 +30,18 @@ impl UpstreamUdpPoll<'_> {
             tokio::select! { biased;
                 // Poll retirement first on every rearm. Sustained ready RX
                 // cannot starve actual close progress; no extra task is spawned.
-                retired = self.retired.progress_retired(
-                    TokioInstant::now() + crate::component::datagram_retirement::PROGRESS_BUDGET
-                ) => {
+                retired = async {
+                    // Same-owner notification wait first: a live association with
+                    // nothing retiring must not arm a 5s progress deadline. The
+                    // finite budget still starts once actual retirement exists.
+                    self.retired.wait_for_retirement().await;
+                    self.retired
+                        .progress_retired(
+                            TokioInstant::now()
+                                + crate::component::datagram_retirement::PROGRESS_BUDGET,
+                        )
+                        .await
+                } => {
                     match retired {
                         Ok(report) => {
                             tracing::debug!(closed = report.closed_io.len(), unfinished = report.unfinished.len(), "advanced retired Datagram controllers");

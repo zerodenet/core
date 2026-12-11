@@ -9,6 +9,7 @@ use std::{
 use tokio::{io::unix::AsyncFd, io::ReadBuf};
 use zero_traits::IoObserver;
 struct Original(Mutex<Option<TcpStream>>);
+
 struct Registration(Arc<Original>);
 impl AsRawFd for Registration {
     fn as_raw_fd(&self) -> RawFd {
@@ -28,6 +29,22 @@ pub(in crate::controlled_tcp) struct NativeSocket {
     observer: Option<Arc<dyn IoObserver>>,
 }
 impl NativeSocket {
+    pub(in crate::controlled_tcp) fn with_unregistered_socket<T>(
+        &self,
+        operation: impl FnOnce(&TcpStream) -> io::Result<T>,
+    ) -> io::Result<T> {
+        assert!(self.registration.is_none());
+        let guard = self
+            .original
+            .0
+            .lock()
+            .expect("TCP descriptor owner poisoned");
+        let socket = guard.as_ref().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotConnected, "native TCP original is closed")
+        })?;
+        operation(socket)
+    }
+
     pub(in crate::controlled_tcp) fn new(
         socket: TcpStream,
         interface: Option<crate::EgressInterface>,

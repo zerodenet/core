@@ -125,10 +125,10 @@ pub(super) fn project(
         .iter()
         .copied()
         .map(|plane| {
-            entry.planes[plane as usize].project(
+            entry.plane(plane as usize).project(
                 plane,
                 values[plane as usize],
-                period.baseline[plane as usize],
+                period.baseline_plane(plane as usize),
             )
         })
         .collect::<Vec<_>>();

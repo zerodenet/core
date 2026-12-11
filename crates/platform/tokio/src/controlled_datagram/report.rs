@@ -27,7 +27,11 @@ impl ControlledDatagramOwner {
                     completed.push(entry.id);
                     report.known_no_native += 1;
                 }
-                NativeHandleState::Unknown(source) => {
+                NativeHandleState::Unknown(source)
+                    if !entry
+                        .creation_running
+                        .load(std::sync::atomic::Ordering::Acquire) =>
+                {
                     let acquisition = match entry.acquisition_failure.try_lock() {
                         Ok(source) => source,
                         Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),

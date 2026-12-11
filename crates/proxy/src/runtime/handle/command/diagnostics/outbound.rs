@@ -72,7 +72,13 @@ impl ProxyHandle {
         let completed_at_unix_ms = unix_timestamp_ms();
         let duration_ms = started.elapsed().as_millis() as u64;
         match result {
-            Ok(latency_ms) => {
+            Ok(sample) => {
+                let latency_ms = sample.latency_ms();
+                let latency_kind = if sample.unified_latency_ms.is_some() {
+                    "unified"
+                } else {
+                    "end_to_end"
+                };
                 info!(
                     source = "core",
                     method = "diagnostics.probe_outbound",
@@ -95,6 +101,10 @@ impl ProxyHandle {
                     affects_outbound_health = false,
                     bypasses_outbound_health_quarantine = true,
                     latency_ms,
+                    latency_kind,
+                    cold_latency_ms = sample.cold_latency_ms,
+                    transport_setup_ms = sample.transport_setup_ms,
+                    admission_wait_ms = sample.admission_wait_ms,
                     "outbound diagnostic probe completed"
                 );
                 Ok(zero_api::CommandResponse {
@@ -112,6 +122,10 @@ impl ProxyHandle {
                         "affects_outbound_health": false,
                         "bypasses_outbound_health_quarantine": true,
                         "latency_ms": latency_ms,
+                        "latency_kind": latency_kind,
+                        "cold_latency_ms": sample.cold_latency_ms,
+                        "transport_setup_ms": sample.transport_setup_ms,
+                        "admission_wait_ms": sample.admission_wait_ms,
                         "timeout_ms": timeout_ms,
                         "dns_budget_ms": dns_budget_ms,
                         "transport_budget_ms": transport_budget_ms,
@@ -123,6 +137,10 @@ impl ProxyHandle {
                 })
             }
             Err(error) => {
+                let diagnostics = error.diagnostics();
+                let failure_stage = diagnostics.failure_stage_str();
+                let dial_operation = diagnostics.dial_operation();
+                let dial_io_kind = diagnostics.dial_io_kind();
                 info!(
                     source = "core",
                     method = "diagnostics.probe_outbound",
@@ -146,33 +164,48 @@ impl ProxyHandle {
                     bypasses_outbound_health_quarantine = true,
                     error_code = error.code(),
                     error = error.message(),
+                    failure_stage,
+                    dial_operation,
+                    dial_io_kind,
                     "outbound diagnostic probe completed"
                 );
+                let mut payload = serde_json::json!({
+                    "operation_id": operation_id,
+                    "core_instance_id": core_instance_id,
+                    "operation_kind": "diagnostic_outbound",
+                    "target_tag": target_tag,
+                    "url": url,
+                    "via": "through_proxy",
+                    "reachable": false,
+                    "terminal_status": "failed",
+                    "affects_policy_selection": false,
+                    "affects_outbound_health": false,
+                    "bypasses_outbound_health_quarantine": true,
+                    "latency_ms": null,
+                    "timeout_ms": timeout_ms,
+                    "dns_budget_ms": dns_budget_ms,
+                    "transport_budget_ms": transport_budget_ms,
+                    "deadline_capped": deadline_capped,
+                    "error_code": error.code(),
+                    "error": error.message(),
+                    "started_at_unix_ms": started_at_unix_ms,
+                    "completed_at_unix_ms": completed_at_unix_ms,
+                    "duration_ms": duration_ms,
+                });
+                if let Some(map) = payload.as_object_mut() {
+                    if let Some(stage) = failure_stage {
+                        map.insert("failure_stage".to_owned(), serde_json::json!(stage));
+                    }
+                    if let Some(operation) = dial_operation {
+                        map.insert("dial_operation".to_owned(), serde_json::json!(operation));
+                    }
+                    if let Some(io_kind) = dial_io_kind {
+                        map.insert("dial_io_kind".to_owned(), serde_json::json!(io_kind));
+                    }
+                }
                 Ok(zero_api::CommandResponse {
                     accepted: true,
-                    result: Some(serde_json::json!({
-                        "operation_id": operation_id,
-                        "core_instance_id": core_instance_id,
-                        "operation_kind": "diagnostic_outbound",
-                        "target_tag": target_tag,
-                        "url": url,
-                        "via": "through_proxy",
-                        "reachable": false,
-                        "terminal_status": "failed",
-                        "affects_policy_selection": false,
-                        "affects_outbound_health": false,
-                        "bypasses_outbound_health_quarantine": true,
-                        "latency_ms": null,
-                        "timeout_ms": timeout_ms,
-                        "dns_budget_ms": dns_budget_ms,
-                        "transport_budget_ms": transport_budget_ms,
-                        "deadline_capped": deadline_capped,
-                        "error_code": error.code(),
-                        "error": error.message(),
-                        "started_at_unix_ms": started_at_unix_ms,
-                        "completed_at_unix_ms": completed_at_unix_ms,
-                        "duration_ms": duration_ms,
-                    })),
+                    result: Some(payload),
                 })
             }
         }

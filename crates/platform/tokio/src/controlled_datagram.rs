@@ -240,7 +240,11 @@ impl ControlledDatagramOwner {
             .entries
             .values()
             .find_map(|entry| match &*entry.lock() {
-                NativeHandleState::Unknown(source) => {
+                NativeHandleState::Unknown(source)
+                    if !entry
+                        .creation_running
+                        .load(std::sync::atomic::Ordering::Acquire) =>
+                {
                     Some((entry.id, entry.close_failure_source(source)))
                 }
                 _ => None,
@@ -357,7 +361,16 @@ impl ControlledDatagramOwner {
     /// This reports real OS close outcomes, never a task-exit assertion.
     pub fn close_all(&mut self) -> DatagramOwnerReport {
         for entry in self.entries.values() {
-            let _ = entry.close();
+            if entry
+                .creation_running
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                // The protector may still borrow this raw FD. Revoke first;
+                // the acquisition lease must return it before close.
+                entry.retire_io();
+            } else {
+                let _ = entry.close();
+            }
         }
         self.take_report()
     }

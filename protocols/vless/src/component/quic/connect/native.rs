@@ -189,8 +189,9 @@ async fn initialize(
                 generation,
             )?);
         }
-        let (wire, grant) =
-            candidates.open_metadata_with_deadline(index, port, permit, caller, call.deadline)?;
+        let (wire, grant) = candidates
+            .open_metadata_with_deadline_async(index, port, permit, caller, call.deadline)
+            .await?;
         state.unbound = Some(grant);
         let icmp = match icmp {
             Some(memory) => Some(generation.resources.bind_outbound_icmp(

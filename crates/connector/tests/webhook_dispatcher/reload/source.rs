@@ -20,9 +20,16 @@ impl LiveSource {
     pub(super) fn received(&self) -> usize {
         self.received.load(std::sync::atomic::Ordering::Relaxed)
     }
-    pub(super) fn emit(&self, mut event: RawApiEvent) {
+    pub(super) fn emit(&self, event: RawApiEvent) {
+        self.retain(event.clone());
+        self.emit_live(event);
+    }
+    pub(super) fn retain(&self, mut event: RawApiEvent) {
         event.core_instance_id = Some(self.instance.clone());
-        self.history.lock().unwrap().push(event.clone());
+        self.history.lock().unwrap().push(event);
+    }
+    pub(super) fn emit_live(&self, mut event: RawApiEvent) {
+        event.core_instance_id = Some(self.instance.clone());
         self.subscribers
             .lock()
             .unwrap()

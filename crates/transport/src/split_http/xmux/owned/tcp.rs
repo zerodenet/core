@@ -2,6 +2,7 @@
 //! No per-request worker, default TokioExecutor or second client pool.
 mod driver;
 mod executor;
+mod return_io;
 use super::*;
 use crate::split_http::{body::Body, client::carrier};
 use driver::run;
@@ -40,7 +41,8 @@ struct State {
     runtime: PacketMetadataArc<Runtime>,
     causes: PacketMetadataArc<sources::RequestCauses>,
     delegates: AtomicUsize,
-    retired_h2_shutdown_rejected: AtomicBool,
+    returning: AtomicBool,
+    retired_h2_close_rejected: AtomicBool,
     changed: Notify,
 }
 pub struct PendingXhttpTcp {
@@ -94,7 +96,8 @@ impl PreparedXhttpTcp {
                 runtime: Runtime::prepare(book, memory.clone(), limit)?,
                 causes: sources::RequestCauses::prepare(&memory)?,
                 delegates: AtomicUsize::new(0),
-                retired_h2_shutdown_rejected: AtomicBool::new(false),
+                returning: AtomicBool::new(false),
+                retired_h2_close_rejected: AtomicBool::new(false),
                 changed: Notify::new(),
             },
             header,

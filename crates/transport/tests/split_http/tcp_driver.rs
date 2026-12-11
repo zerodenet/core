@@ -9,6 +9,9 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use zero_platform_tokio::controlled_carrier::CarrierOriginalTotals;
 
+#[path = "tcp_retirement.rs"]
+mod retirement;
+
 #[test]
 fn nested_runtime_io_preserves_the_typed_retired_carrier_rejection() {
     use zero_platform_tokio::contract::DeliveryState;
@@ -25,6 +28,43 @@ fn nested_runtime_io_preserves_the_typed_retired_carrier_rejection() {
     assert!(!unsent_on_retired_carrier(&io::Error::other(
         "Prepare: StalePlan (Component, NotSubmitted)"
     )));
+}
+
+#[test]
+fn deep_relay_error_wrappers_preserve_typed_delivery_without_classifying_retirement() {
+    use zero_platform_tokio::contract::DeliveryState;
+
+    for delivery in [DeliveryState::NotSubmitted, DeliveryState::Unknown] {
+        let mut rejected = ChannelError::new(Stage::Prepare, Reason::StalePlan, Impact::Component);
+        rejected.delivery = delivery;
+        let mut nested = io::Error::other(rejected);
+        for _ in 0..4 {
+            let hop = ChannelError::new(Stage::Receive, Reason::Io, Impact::Component)
+                .with_source(crate::RuntimeError::Io(nested));
+            nested = io::Error::other(crate::RuntimeError::Io(io::Error::other(hop)));
+        }
+        assert_eq!(
+            unsent_on_retired_carrier(&nested),
+            delivery == DeliveryState::NotSubmitted
+        );
+    }
+}
+
+#[test]
+fn nested_rejection_does_not_override_conflicting_typed_failures() {
+    use zero_platform_tokio::contract::DeliveryState;
+
+    for (stage, reason, delivery) in [
+        (Stage::Prepare, Reason::StalePlan, DeliveryState::Unknown),
+        (Stage::Close, Reason::Io, DeliveryState::Unknown),
+        (Stage::Send, Reason::Io, DeliveryState::LocallyAccepted),
+    ] {
+        let mut donor = ChannelError::new(Stage::Prepare, Reason::StalePlan, Impact::Component);
+        donor.delivery = DeliveryState::NotSubmitted;
+        let mut outer = ChannelError::new(stage, reason, Impact::Component).with_source(donor);
+        outer.delivery = delivery;
+        assert!(!unsent_on_retired_carrier(&io::Error::other(outer)));
+    }
 }
 
 struct ObservedTcp {

@@ -18,6 +18,7 @@ use zero_platform_tokio::file::{OriginalFile, OriginalFileClosed};
 #[derive(Default)]
 pub(super) struct QuotaSlot {
     current: Mutex<Option<owned::StorageEntry>>,
+    changed: tokio::sync::Notify,
     memory: Mutex<Option<QuotaMemoryBudget>>,
     tasks: std::sync::OnceLock<Arc<zero_platform_tokio::contract::scope::TaskRegistrationBudget>>,
 }
@@ -171,6 +172,7 @@ impl ConfigurationSource {
             });
             *slot = Some(owned::StorageEntry::Library(storage.clone()));
             drop(slot);
+            self.quota.changed.notify_waiters();
             storage.acquire()?;
             Ok(storage)
         })?

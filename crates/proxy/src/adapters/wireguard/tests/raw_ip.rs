@@ -18,7 +18,10 @@ use zero_platform_tokio::TokioDatagramSocket;
 use zero_stack::packet;
 
 use crate::runtime::{
-    raw_ip::{RawIpAction, RawIpDevicePool, RawIpTunnel, RawIpWireCarrier, SharedRawIpDevice},
+    raw_ip::{
+        DirectRawIpWireCarrier, RawIpAction, RawIpDevicePool, RawIpTunnel, RawIpWireCarrier,
+        SharedRawIpDevice,
+    },
     udp_flow::managed::{packet::PacketUdpFlow, ManagedTupleUdpFlowConnection},
 };
 
@@ -383,12 +386,14 @@ async fn raw_ip_staging_failure_keeps_published_device() {
     let socket = TokioDatagramSocket::bind_addr("127.0.0.1:0".parse().unwrap())
         .await
         .unwrap();
+    let first_endpoint = socket.local_addr().unwrap();
+    let first_original = Arc::new(DirectRawIpWireCarrier::new(socket));
     let pool = RawIpDevicePool::default();
-    let first = SharedRawIpDevice::start(
+    let first = SharedRawIpDevice::start_with_carrier(
         vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
         1_420,
-        "127.0.0.1:51820".parse().unwrap(),
-        socket,
+        first_endpoint,
+        first_original.clone(),
         Box::new(IdleTunnel),
     )
     .unwrap();
@@ -437,11 +442,13 @@ async fn raw_ip_staging_failure_keeps_published_device() {
     let socket = TokioDatagramSocket::bind_addr("127.0.0.1:0".parse().unwrap())
         .await
         .unwrap();
-    let second = SharedRawIpDevice::start(
+    let second_endpoint = socket.local_addr().unwrap();
+    let second_original = Arc::new(DirectRawIpWireCarrier::new(socket));
+    let second = SharedRawIpDevice::start_with_carrier(
         vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
         1_420,
-        "127.0.0.1:51820".parse().unwrap(),
-        socket,
+        second_endpoint,
+        second_original.clone(),
         Box::new(IdleTunnel),
     )
     .unwrap();
@@ -454,12 +461,22 @@ async fn raw_ip_staging_failure_keeps_published_device() {
         .insert("wg".to_owned(), 0, [2; 32], 1, second_cell, true)
         .unwrap();
     drop(candidate);
-    assert!(second.is_closed(), "unpublished candidate is closed");
+    assert!(second.is_closed(), "unpublished candidate is fenced");
     assert!(pool.is_current("wg", 0, [1; 32], 1, &first));
-    assert!(pool.has_unconfirmed_retirement("wg", 0));
+    // Fencing the candidate does not itself close its original socket.
+    second_original
+        .send(b"pending", second_endpoint)
+        .await
+        .unwrap();
     pool.close_discarded().await.unwrap();
-    assert!(!pool.has_unconfirmed_retirement("wg", 0));
-    second.wait_closed().await.unwrap();
+    assert_eq!(
+        second_original
+            .send(b"closed", second_endpoint)
+            .await
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::Interrupted,
+    );
     assert!(
         first.is_usable(),
         "discard cleanup keeps the published device"
@@ -470,8 +487,14 @@ async fn raw_ip_staging_failure_keeps_published_device() {
     pool.retire_changed(&std::collections::HashMap::new())
         .await
         .unwrap();
-    first.wait_closed().await.unwrap();
-    assert!(!pool.has_unconfirmed_retirement("wg", 0));
+    assert_eq!(
+        first_original
+            .send(b"closed", first_endpoint)
+            .await
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::Interrupted,
+    );
     let replacement_socket = TokioDatagramSocket::bind_addr("127.0.0.1:0".parse().unwrap())
         .await
         .unwrap();

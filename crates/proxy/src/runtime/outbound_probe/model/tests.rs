@@ -5,6 +5,75 @@ use zero_engine::EngineError;
 use super::{OutboundProbeError, OutboundProbeRequest};
 
 #[test]
+fn sanitized_failure_stage_reports_the_typed_phase_without_raw_text() {
+    use crate::transport::{attributed_error, TransportFailureOrigin};
+
+    let error = OutboundProbeError::from_engine(
+        attributed_error(
+            TransportFailureOrigin::NameResolution,
+            "resolve_node",
+            io::Error::new(io::ErrorKind::NotFound, "canary-node.invalid"),
+        )
+        .into(),
+    );
+    let diagnostics = error.diagnostics();
+    assert_eq!(diagnostics.failure_stage_str(), Some("resolve_node"));
+    assert_eq!(diagnostics.dial_operation(), None);
+    assert_eq!(diagnostics.dial_io_kind(), Some("not_found"));
+}
+
+#[test]
+fn sanitized_failure_stage_reports_protect_and_the_original_io_kind() {
+    use crate::transport::establishment::EstablishmentFailure;
+
+    let error = OutboundProbeError::from_engine(EstablishmentFailure::wrap(
+        io::Error::new(io::ErrorKind::PermissionDenied, "canary-protect").into(),
+        Some("direct".to_owned()),
+        "direct".to_owned(),
+        None,
+        "protect_socket",
+        None,
+    ));
+    let diagnostics = error.diagnostics();
+    assert_eq!(diagnostics.failure_stage_str(), Some("protect"));
+    assert_eq!(diagnostics.dial_operation(), Some("protect_socket"));
+    assert_eq!(diagnostics.dial_io_kind(), Some("permission_denied"));
+}
+
+#[test]
+fn sanitized_failure_stage_reports_protocol_handshake_from_the_decision_field() {
+    use zero_platform_tokio::contract::{ChannelError, Impact, Reason, Stage};
+
+    for nested in [false, true] {
+        let channel = ChannelError::new(Stage::Handshake, Reason::Protocol, Impact::Session)
+            .with_source(io::Error::other("canary-peer-protocol"));
+        let error = if nested {
+            OutboundProbeError::from_probe_failure(channel)
+        } else {
+            OutboundProbeError::from_engine(EngineError::Io(io::Error::other(channel)))
+        };
+        let diagnostics = error.diagnostics();
+        assert_eq!(diagnostics.failure_stage_str(), Some("protocol"));
+        assert_eq!(diagnostics.dial_operation(), None);
+        assert_eq!(diagnostics.dial_io_kind(), Some("other"));
+    }
+}
+
+#[test]
+fn http_timeout_keeps_the_existing_wire_error_and_only_adds_a_sanitized_stage() {
+    let error = OutboundProbeError::http_timeout(5_000);
+    assert_eq!(error.code(), "probe_timeout");
+    assert_eq!(
+        error.message(),
+        "outbound latency probe timed out after 5000 ms"
+    );
+    let diagnostics = error.diagnostics();
+    assert_eq!(diagnostics.failure_stage_str(), Some("http"));
+    assert_eq!(diagnostics.dial_operation(), None);
+    assert_eq!(diagnostics.dial_io_kind(), Some("timed_out"));
+}
+
+#[test]
 fn probe_preserves_literal_address_and_http_authority() {
     use zero_core::Address;
     for (authority, address, port) in [
@@ -27,6 +96,10 @@ fn probe_preserves_literal_address_and_http_authority() {
         assert!(probe
             .request
             .contains(&format!("\r\nHost: {authority}\r\n")));
+        // The optional same-tunnel HEAD reuses this exact prefix, so the close
+        // header must stay the request's only suffix. Losing it would silently
+        // degrade `unified` back to the cold sample instead of failing.
+        assert!(probe.request.ends_with("Connection: close\r\n\r\n"));
     }
 }
 

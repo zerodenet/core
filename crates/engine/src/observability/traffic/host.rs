@@ -47,7 +47,9 @@ impl TrafficRegistry {
         let Some(samples) = samples else {
             for (scope, counter) in entries.iter() {
                 if matches!(scope, TrafficScope::HostInterface { .. }) {
-                    counter.planes[TrafficPlane::Host as usize].suspend_host();
+                    if let Some(plane) = counter.plane_if_initialized(TrafficPlane::Host as usize) {
+                        plane.suspend_host();
+                    }
                 }
             }
             return;
@@ -82,17 +84,19 @@ impl TrafficRegistry {
                 let counter = Arc::new(CounterSet::new(None));
                 let generation = self.next_source_version.fetch_add(1, Ordering::Relaxed);
                 *counter.generation.lock().unwrap_or_else(|e| e.into_inner()) = Some(generation);
-                counter.planes[TrafficPlane::Host as usize]
+                counter
+                    .plane_or_init(TrafficPlane::Host as usize)
                     .replace_host(&sample.counters, sample.accounting_basis);
                 let mut period = counter.period.lock().unwrap_or_else(|e| e.into_inner());
-                period.baseline = counter.capture();
+                period.set_baseline(counter.capture());
                 period.epoch = epoch();
                 period.started = now();
                 drop(period);
                 entries.insert(scope.clone(), counter);
                 self.revision.fetch_add(1, Ordering::Relaxed);
             } else if let Some(counter) = entries.get(&scope) {
-                counter.planes[TrafficPlane::Host as usize]
+                counter
+                    .plane_or_init(TrafficPlane::Host as usize)
                     .replace_host(&sample.counters, sample.accounting_basis);
             }
             if let Some(counter) = entries.get(&scope) {

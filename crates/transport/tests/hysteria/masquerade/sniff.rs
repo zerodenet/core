@@ -22,6 +22,10 @@ async fn file_extensions_take_precedence_over_sniffing_in_both_cases() {
         // independently of the HTTP serving/sniffing path under test.
         #[cfg(windows)]
         let mime = windows_extension_type(extension).unwrap_or_else(|| mime.to_owned());
+        // Unix MIME tables may override built-ins too (macOS commonly maps
+        // .ico to image/x-icon). Read that host fact independently of serving.
+        #[cfg(unix)]
+        let mime = unix_extension_type(extension).unwrap_or_else(|| mime.to_owned());
         let file = format!("file.{extension}");
         std::fs::write(root.join(&file), b"GIF89a").unwrap();
         let mut exchange = Exchange::default();
@@ -43,6 +47,55 @@ async fn file_extensions_take_precedence_over_sniffing_in_both_cases() {
         assert_eq!(exchange.body, b"GIF89a");
     }
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+fn unix_extension_type(extension: &str) -> Option<String> {
+    // The first available globs database only adds extensions absent from the
+    // built-ins; all registered extensions in this fixture already exist.
+    if ["/usr/local/share/mime/globs2", "/usr/share/mime/globs2"]
+        .iter()
+        .any(|path| std::fs::File::open(path).is_ok())
+    {
+        return None;
+    }
+    let (mut exact, mut folded) = (None, None);
+    for path in [
+        "/etc/mime.types",
+        "/etc/apache2/mime.types",
+        "/etc/apache/mime.types",
+        "/etc/httpd/conf/mime.types",
+    ] {
+        let Ok(table) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        for line in table.lines() {
+            let mut fields = line
+                .split('#')
+                .next()
+                .unwrap_or_default()
+                .split_whitespace();
+            let Some(value) = fields.next() else { continue };
+            let Ok(parsed) = value.parse::<::mime::Mime>() else {
+                continue;
+            };
+            let value =
+                if parsed.type_() == ::mime::TEXT && parsed.get_param(::mime::CHARSET).is_none() {
+                    format!("{parsed}; charset=utf-8")
+                } else {
+                    value.to_owned()
+                };
+            for name in fields {
+                if name == extension {
+                    exact = Some(value.clone());
+                }
+                if name.eq_ignore_ascii_case(extension) {
+                    folded = Some(value.clone());
+                }
+            }
+        }
+    }
+    exact.or(folded)
 }
 
 #[cfg(windows)]

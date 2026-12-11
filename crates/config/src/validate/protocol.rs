@@ -19,6 +19,10 @@ pub(super) fn validate_inbound_protocol(
             validate_socks5_users("mixed inbound socks5", socks5_users)
         }
         InboundProtocolConfig::HttpConnect => Ok(()),
+        InboundProtocolConfig::HttpConnectAuthenticated { basic_token } => {
+            http::validation::validate_basic_token(&basic_token.0)
+                .map_err(|source| ConfigError::InvalidInbound(source.into()))
+        }
         InboundProtocolConfig::Wireguard {
             private_key,
             addresses,

@@ -1,6 +1,5 @@
 //! Same actual connection future and original delegate drain.
 use super::*;
-use crate::split_http::managed_h2::{IoOperation, ObservedIo};
 use std::{
     future::Future,
     pin::Pin,
@@ -78,20 +77,7 @@ pub(super) async fn run(
             builder
                 .keep_alive_interval(period)
                 .keep_alive_timeout(std::time::Duration::from_secs(15));
-            // h2 keeps the I/O kind and display text, so observe the original
-            // structured rejection on this same carrier before h2 converts it.
-            let state_ref = PacketMetadataArc::downgrade(&state);
-            let io = ObservedIo::new(io, move |operation, error| {
-                if let Some(state) = state_ref.upgrade() {
-                    let unsent = operation == IoOperation::Shutdown
-                        && state.runtime.stopped.is_cancelled()
-                        && unsent_on_retired_carrier(&error);
-                    state
-                        .retired_h2_shutdown_rejected
-                        .store(unsent, Ordering::Release);
-                }
-                error
-            });
+            let io = return_io::ReturnIo::new(io, &state);
             let (sender, driver) = builder.handshake::<_, Body>(io).await.map_err(|source| {
                 failure(Stage::Handshake, Reason::Protocol).with_source(source)
             })?;
@@ -127,18 +113,21 @@ pub(super) async fn run(
             _=state.runtime.stopped.cancelled(), if !returning=>{
                 returning = true;
                 state.runtime.ledger.request_logical_return();
+                state.returning.store(true, Ordering::Release);
             },
             result=std::future::poll_fn(|cx| driver.inner.as_mut().expect("live original HTTP driver").poll(cx))=>break result,
             _=state.runtime.run_work()=>return Ok(()),
             _=&mut changed=>{},
         }
     };
-    // A nested carrier can reject a final H2 control write after the local
-    // return has already fenced the donor. With no logical work left, the
-    // rejection belongs to that return, since no frame was submitted.
+    // A packet-up donor may need a new POST to flush this H2 connection's
+    // final control frames. Admission can already be fenced. Allow only the
+    // observed original Shutdown, or a Flush proved to contain just the
+    // local close tail after the previous real carrier flush. The donor's
+    // rejection alone says nothing about earlier outer writes.
     let returned = returning
         && !state.runtime.has_logical_work()
-        && state.retired_h2_shutdown_rejected.load(Ordering::Acquire)
+        && state.retired_h2_close_rejected.load(Ordering::Acquire)
         && result.as_ref().is_err_and(|source| {
             source
                 .get_ref()
@@ -184,15 +173,19 @@ pub(super) async fn run(
     }
 }
 
-fn unsent_on_retired_carrier(error: &io::Error) -> bool {
+pub(super) fn unsent_on_retired_carrier(error: &io::Error) -> bool {
     use std::error::Error;
     use zero_platform_tokio::contract::DeliveryState;
 
     let cause = error
         .get_ref()
         .map(|source| source as &(dyn Error + 'static));
-    std::iter::successors(cause, |source| {
-        if let Some(io) = source.downcast_ref::<io::Error>() {
+    let chain = std::iter::successors(cause, |source| {
+        if let Some(shared) = source.downcast_ref::<Arc<ChannelError>>() {
+            Some(shared.as_ref() as &(dyn Error + 'static))
+        } else if let Some(shared) = source.downcast_ref::<Arc<io::Error>>() {
+            Some(shared.as_ref() as &(dyn Error + 'static))
+        } else if let Some(io) = source.downcast_ref::<io::Error>() {
             io.get_ref().map(|inner| inner as &(dyn Error + 'static))
         } else if let Some(crate::RuntimeError::Io(io)) = source.downcast_ref() {
             // RuntimeError::Io is transparent and its Error::source skips
@@ -201,14 +194,32 @@ fn unsent_on_retired_carrier(error: &io::Error) -> bool {
         } else {
             Error::source(*source)
         }
-    })
-    .take(16)
-    .filter_map(|source| source.downcast_ref::<ChannelError>())
-    .any(|source| {
-        source.stage == Stage::Prepare
-            && source.reason == Reason::StalePlan
-            && source.delivery == DeliveryState::NotSubmitted
-    })
+    });
+    // The host's typed admission rejection itself carries a diagnostic
+    // io::Error. Require the last *typed* cause to be the rejection, and
+    // fail closed if any conflicting evidence or an unexamined suffix exists.
+    let mut rejected = false;
+    for (depth, source) in chain.enumerate() {
+        // RequestCauses::source exposes only its preferred direction. A
+        // composite cannot prove that the other direction had no failure.
+        if depth == 64 || source.is::<RequestCauses>() {
+            return false;
+        }
+        if let Some(source) = source.downcast_ref::<ChannelError>() {
+            if source.cleanup_failure_receipt().is_some() {
+                return false;
+            }
+            match (source.stage, source.reason, source.delivery) {
+                (Stage::Prepare, Reason::StalePlan, DeliveryState::NotSubmitted) => {
+                    rejected = true;
+                }
+                (Stage::Receive | Stage::Send, Reason::Io, DeliveryState::Unknown) if !rejected => {
+                }
+                _ => return false,
+            }
+        }
+    }
+    rejected
 }
 
 #[cfg(test)]

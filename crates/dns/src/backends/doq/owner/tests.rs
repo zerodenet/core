@@ -134,7 +134,6 @@ async fn doq_recorded_socket_try_send_rejects_rotated_protector_and_records_stat
 #[tokio::test]
 async fn doq_recorded_socket_roundtrips_via_per_syscall_guarded_metadata_socket() {
     use std::io::IoSliceMut;
-    use std::net::SocketAddr;
     use zero_platform_tokio::{EgressInterfaceControl, RawSocketDescriptor, SocketProtector};
 
     struct NoopProtector;

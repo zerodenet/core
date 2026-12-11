@@ -22,6 +22,94 @@ fn udp_server(port: u16, detour: Option<&str>) -> DnsServerConfig {
     }
 }
 
+#[tokio::test]
+async fn staged_direct_delivers_preferred_a_early_and_fences_generations() {
+    use std::io::ErrorKind;
+    use tokio::sync::oneshot;
+    use zero_dns::{udp, DnsSystem};
+    use zero_platform_tokio::EgressInterfaceControl;
+
+    let v4 = IpAddress::V4([198, 51, 100, 11]);
+    let v6 = IpAddress::V6([
+        0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, 198, 51, 100, 11,
+    ]);
+    for change in [None, Some("egress"), Some("config")] {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let port = socket.local_addr().unwrap().port();
+            let config = DnsConfig {
+                servers: BTreeMap::from([("primary".into(), udp_server(port, None))]),
+                default_server: "primary".into(),
+                dispatch: Vec::new(),
+                hosts: BTreeMap::new(),
+                answer: DnsAnswerConfig::Real,
+                cache: None,
+                reverse_mapping: None,
+                policy: DnsPolicyConfig {
+                    timeout_ms: 10_000,
+                    address_family: DnsAddressFamilyPolicy::PreferIpv4,
+                    ..Default::default()
+                },
+            };
+            let egress = EgressInterfaceControl::default();
+            let dns =
+                Arc::new(DnsSystem::build_with_egress(Some(&config), egress.clone()).unwrap());
+            let (first, early) = oneshot::channel();
+            let lookup = tokio::spawn({
+                let dns = dns.clone();
+                async move { dns.resolve_direct_staged("staged.example", first).await }
+            });
+
+            // Both real requests have reached the server. Answer only A and
+            // retain the actual AAAA transaction until after early delivery.
+            let mut aaaa = None;
+            for _ in 0..2 {
+                let mut query = [0; 512];
+                let (len, peer) = socket.recv_from(&mut query).await.unwrap();
+                let query = &query[..len];
+                match udp::parse_dns_question(query).unwrap().query_type {
+                    1 => {
+                        let response = udp::build_dns_response(query, &[v4]);
+                        socket.send_to(&response, peer).await.unwrap();
+                    }
+                    28 => aaaa = Some((udp::build_dns_response(query, &[v6]), peer)),
+                    other => panic!("unexpected record type {other}"),
+                }
+            }
+            let first = early.await.unwrap();
+            assert_eq!(first.record_type, DnsLookupRecordType::A);
+            assert_eq!(first.addresses, vec![v4]);
+            assert_eq!(first.selected_server.as_deref(), Some("primary"));
+            assert_eq!(first.effective_outbound.as_deref(), Some("direct"));
+            assert!(first.is_current(&dns));
+            assert!(!lookup.is_finished());
+
+            match change {
+                Some("egress") => assert!(egress.invalidate_generation(egress.generation())),
+                Some("config") => dns
+                    .reload_with_hosts(None, &BTreeMap::new())
+                    .expect("retire configured resolver"),
+                _ => {}
+            }
+            let (answer, peer) = aaaa.unwrap();
+            socket.send_to(&answer, peer).await.unwrap();
+            let result = lookup.await.unwrap();
+            if change.is_some() {
+                assert!(!first.is_current(&dns));
+                assert_eq!(result.unwrap_err().kind(), ErrorKind::Interrupted);
+            } else {
+                let trace = result.unwrap();
+                assert_eq!(trace.resolved_addresses, vec![v4, v6]);
+                assert_eq!(trace.selected_server.as_deref(), Some("primary"));
+                assert_eq!(trace.attempts.len(), 2);
+                assert!(trace.attempts.iter().all(|attempt| attempt.success));
+            }
+        })
+        .await
+        .expect("staged lookup did not progress");
+    }
+}
+
 async fn spawn_udp_responder(
     count: usize,
     answers: Vec<IpAddress>,

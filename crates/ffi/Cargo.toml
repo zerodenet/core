@@ -27,7 +27,15 @@ mobile = [
     "zero-proxy/wireguard",
     "zero-proxy/dns",
 ]
-full = ["mobile", "zero-proxy/mieru"]
+full = [
+    "mobile",
+    "zero-proxy/mieru",
+    "zero-proxy/tailscale",
+    "zero-proxy/anytls",
+    "zero-proxy/tuic",
+    "zero-proxy/masque",
+    "zero-proxy/shadowtls",
+]
 
 [dependencies]
 serde.workspace = true

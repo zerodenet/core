@@ -1,9 +1,9 @@
 //! Platform outbound socket protection hook (e.g. Android `VpnService.protect(fd)`).
 //!
-//! Every real outbound IP socket created by Zero Core invokes the registered
-//! `SocketProtector` immediately after OS socket creation and strictly before
-//! `bind`, `connect`, or `send_to`. If protection fails, the socket MUST be
-//! closed immediately and the error propagated (fail-closed) so outbound
+//! Outbound IP sockets invoke the registered `SocketProtector` immediately
+//! after creation and before `bind`, `connect`, or `send_to`, except for an
+//! explicitly opted-in, single-peer loopback TCP connect. If protection fails,
+//! the socket cannot transfer I/O and its owner must retire it so outbound
 //! traffic can never loop back into an active TUN interface.
 
 use std::fmt;
@@ -27,10 +27,44 @@ pub const SOCKET_PROTECTOR_EFFECTIVE: bool = cfg!(unix);
 /// routing table (for example Android `VpnService.protect(int fd)`).
 ///
 /// Implementations must be thread-safe and non-panicking. Returning `Err(_)`
-/// triggers fail-closed rejection: the socket is closed immediately with zero
-/// network I/O performed.
+/// triggers fail-closed rejection with zero network I/O performed.
 pub trait SocketProtector: Send + Sync {
     fn protect_fd(&self, fd: RawSocketDescriptor) -> io::Result<()>;
+
+    /// Protect a still-owned socket before any network I/O. The borrow ties
+    /// protection to the lifetime of the caller's original descriptor, which
+    /// may close as soon as this future is dropped. Do not move a copied raw FD
+    /// into detached work or keep using it after cancellation. `deadline` is
+    /// absolute and includes any queueing inside the protector.
+    #[cfg(unix)]
+    fn protect_fd_async<'a>(
+        &'a self,
+        fd: std::os::fd::BorrowedFd<'a>,
+        _deadline: Option<tokio::time::Instant>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send + 'a>> {
+        use std::os::fd::AsRawFd;
+        Box::pin(async move { self.protect_fd(fd.as_raw_fd()) })
+    }
+
+    /// A default-network binder can opt out for a TCP socket used only to
+    /// connect to a concrete loopback peer. VPN protectors retain the default.
+    /// This does not apply to UDP/ICMP or to any explicit interface, source
+    /// bind or routing mark.
+    fn requires_loopback_tcp_protection(&self) -> bool {
+        true
+    }
+}
+
+pub(crate) fn tcp_protector(
+    protector: Option<&dyn SocketProtector>,
+    peer: SocketAddr,
+    has_explicit_binding: bool,
+) -> Option<&dyn SocketProtector> {
+    protector.filter(|protector| {
+        !peer.ip().is_loopback()
+            || has_explicit_binding
+            || protector.requires_loopback_tcp_protection()
+    })
 }
 
 /// Internal `Eq + Debug` wrapper around `Arc<dyn SocketProtector>` so
@@ -88,6 +122,60 @@ pub(crate) fn protect_socket<T>(
     Ok(())
 }
 
+#[cfg(unix)]
+pub(crate) async fn protect_socket_async(
+    socket: &impl std::os::fd::AsFd,
+    protector: Option<&dyn SocketProtector>,
+    deadline: Option<tokio::time::Instant>,
+) -> io::Result<()> {
+    use tokio::time::{sleep_until, Instant};
+
+    let timeout = || {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "socket protection deadline elapsed",
+        )
+    };
+    if deadline.is_some_and(|end| Instant::now() >= end) {
+        return Err(timeout());
+    }
+    if let Some(protector) = protector {
+        let protect = protector.protect_fd_async(socket.as_fd(), deadline);
+        if let Some(end) = deadline {
+            tokio::select! { biased;
+                _ = sleep_until(end) => return Err(timeout()),
+                result = protect => result?,
+            }
+            if Instant::now() >= end {
+                return Err(timeout());
+            }
+        } else {
+            protect.await?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(crate) async fn protect_socket_async<T>(
+    socket: &T,
+    protector: Option<&dyn SocketProtector>,
+    deadline: Option<tokio::time::Instant>,
+) -> io::Result<()> {
+    if deadline.is_some_and(|end| tokio::time::Instant::now() >= end) {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "socket protection deadline elapsed",
+        ));
+    }
+    protect_socket(socket, protector)
+}
+
+pub(crate) fn new_udp_socket(source: SocketAddr) -> io::Result<socket2::Socket> {
+    let domain = socket2::Domain::for_address(source);
+    socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
+}
+
 /// Create a UDP socket, invoke `SocketProtector::protect_fd` strictly BEFORE
 /// `bind`, apply platform options, and bind to `source` (with optional
 /// preferred-port fallback).
@@ -97,14 +185,18 @@ pub(crate) fn create_and_bind_udp_socket(
     preferred_port: Option<u16>,
     protector: Option<&dyn SocketProtector>,
 ) -> io::Result<(std::net::UdpSocket, SocketAddr)> {
-    let domain = if source.is_ipv4() {
-        socket2::Domain::IPV4
-    } else {
-        socket2::Domain::IPV6
-    };
-    let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+    let socket = new_udp_socket(source)?;
     // Fail-closed: protect BEFORE bind or any I/O; dropping `socket` on error closes the FD.
     protect_socket(&socket, protector)?;
+    bind_udp_socket(socket, source, v6_only, preferred_port)
+}
+
+pub(crate) fn bind_udp_socket(
+    socket: socket2::Socket,
+    source: SocketAddr,
+    v6_only: bool,
+    preferred_port: Option<u16>,
+) -> io::Result<(std::net::UdpSocket, SocketAddr)> {
     let sock_ref = socket2::SockRef::from(&socket);
     #[cfg(windows)]
     crate::windows_socket::disable_udp_connreset(&sock_ref)?;

@@ -23,6 +23,7 @@ pub(crate) struct SubscriberRegistry {
     books: Vec<OriginalBook>,
     pub(super) limits: SubscriberLimits,
     pub(super) root: Arc<Totals>,
+    pub(crate) activity: tokio::sync::watch::Sender<()>,
     // Fields above release their actual vector buffers before this permission.
     workspace: Storage,
 }
@@ -31,6 +32,7 @@ impl Default for SubscriberRegistry {
         let root = Arc::new(Totals::default());
         Self {
             entries: Vec::new(),
+            activity: tokio::sync::watch::channel(()).0,
             books: Vec::new(),
             limits: Default::default(),
             workspace: Storage::new(root.clone()),
@@ -154,10 +156,12 @@ impl SubscriberRegistry {
             entry.stats_limit = limits.stats;
         }
     }
-    pub(crate) fn send(&mut self, event: &Arc<zero_api::RawApiEvent>, bytes: usize) {
+    pub(crate) fn send(&mut self, event: &Arc<zero_api::RawApiEvent>, bytes: usize) -> bool {
         // These concrete fields contain only std channel metadata, the immutable
         // JSON event/filter and atomic counters; no native close or user waker.
+        let had_readers = !self.entries.is_empty();
         self.entries.retain(|entry| entry.send(event, bytes));
+        had_readers && self.entries.is_empty()
     }
     pub(super) fn remove(&mut self, original: &Arc<Book>) -> Option<Subscriber> {
         let index = self
@@ -183,10 +187,16 @@ impl SubscriberRegistration {
 impl Drop for SubscriberRegistration {
     fn drop(&mut self) {
         let removed = self.registry.upgrade().and_then(|registry| {
-            let removed = registry
+            let mut registry = registry
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&self.original);
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let removed = registry.remove(&self.original);
+            let changed =
+                (removed.is_some() && registry.is_empty()).then(|| registry.activity.clone());
+            drop(registry);
+            if let Some(changed) = changed {
+                changed.send_replace(());
+            }
             removed
         });
         // Original Sender and Book destruction may release channel waiters.

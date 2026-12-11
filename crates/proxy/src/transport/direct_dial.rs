@@ -6,10 +6,16 @@ mod service;
 #[cfg(test)]
 pub(crate) use service::open_service_candidates;
 pub(crate) use service::open_service_candidates_using;
+use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
+use tokio::time::Instant;
 use zero_core::component::NetworkGeneration;
+use zero_platform_tokio::contract::{
+    dns::{DnsGeneration, DnsService},
+    BoxFuture,
+};
 /// Minted only by this candidate scheduler after real selection. It describes
 /// this attempt; it cannot grant native I/O or business admission by itself.
 pub(crate) struct DirectCandidate {
@@ -123,18 +129,55 @@ pub(super) async fn dial_tcp_candidates_with_delay<D: CandidateOpener>(
     candidate_delay: Option<Duration>,
     opener: &D,
 ) -> Result<TcpDialSuccess<D::Socket>, Box<TcpDialFailure>> {
+    dial_tcp_candidates_with_input(candidates, egress, policy, candidate_delay, opener, None).await
+}
+
+pub(super) struct CandidateUpdates<'a> {
+    pub(super) late: Option<BoxFuture<'a, Vec<SocketAddr>>>,
+    pub(super) epoch: CandidateEpoch<'a>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct CandidateEpoch<'a> {
+    resolver: &'a zero_dns::DnsSystem,
+    dns: DnsGeneration,
+    egress: u64,
+}
+
+impl<'a> CandidateEpoch<'a> {
+    pub(super) fn capture(
+        resolver: &'a zero_dns::DnsSystem,
+        egress: &EgressInterfaceControl,
+    ) -> Self {
+        Self {
+            resolver,
+            dns: resolver.generation(),
+            egress: egress.generation(),
+        }
+    }
+
+    pub(super) fn is_current(self, egress: &EgressInterfaceControl) -> bool {
+        self.resolver.generation() == self.dns && egress.generation() == self.egress
+    }
+}
+
+pub(super) async fn dial_tcp_candidates_with_input<D: CandidateOpener>(
+    candidates: Vec<SocketAddr>,
+    egress: &EgressInterfaceControl,
+    policy: &zero_traits::DialPolicy,
+    candidate_delay: Option<Duration>,
+    opener: &D,
+    updates: Option<CandidateUpdates<'_>>,
+) -> Result<TcpDialSuccess<D::Socket>, Box<TcpDialFailure>> {
     let resolved_candidates = interleave_address_families(candidates);
     dial_tcp_candidates_with_history(
-        resolved_candidates.clone(),
+        resolved_candidates,
         egress,
         policy,
         candidate_delay,
-        CandidateHistory {
-            offset: 0,
-            resolved_candidates,
-            attempts: Vec::new(),
-        },
+        CandidateHistory::default(),
         opener,
+        updates,
     )
     .await
 }
@@ -179,7 +222,7 @@ pub(super) async fn dial_tcp_fallback_with_delay<D: CandidateOpener>(
     candidate_delay: Option<Duration>,
     opener: &D,
 ) -> Result<TcpDialSuccess<D::Socket>, Box<TcpDialFailure>> {
-    let mut resolved_candidates = previous.resolved_candidates.clone();
+    let resolved_candidates = previous.resolved_candidates.clone();
     let fallback_candidates = interleave_address_families(candidates)
         .into_iter()
         .filter(|candidate| !resolved_candidates.contains(candidate))
@@ -188,25 +231,23 @@ pub(super) async fn dial_tcp_fallback_with_delay<D: CandidateOpener>(
         return Err(previous);
     }
 
-    let candidate_index_offset = resolved_candidates.len();
-    resolved_candidates.extend(fallback_candidates.iter().copied());
     dial_tcp_candidates_with_history(
         fallback_candidates,
         egress,
         policy,
         candidate_delay,
         CandidateHistory {
-            offset: candidate_index_offset,
             resolved_candidates,
             attempts: previous.attempts,
         },
         opener,
+        None,
     )
     .await
 }
 
+#[derive(Default)]
 struct CandidateHistory {
-    offset: usize,
     resolved_candidates: Vec<SocketAddr>,
     attempts: Vec<TcpDialAttempt>,
 }
@@ -217,112 +258,64 @@ async fn dial_tcp_candidates_with_history<D: CandidateOpener>(
     candidate_delay: Option<Duration>,
     history: CandidateHistory,
     opener: &D,
+    updates: Option<CandidateUpdates<'_>>,
 ) -> Result<TcpDialSuccess<D::Socket>, Box<TcpDialFailure>> {
     let CandidateHistory {
-        offset: candidate_index_offset,
-        resolved_candidates,
+        mut resolved_candidates,
         attempts: mut completed_attempts,
     } = history;
-    let mut next_candidate = candidates
-        .iter()
-        .copied()
-        .enumerate()
-        .map(|(index, candidate)| (candidate_index_offset + index, candidate));
-    let (first_index, first) = next_candidate
-        .next()
-        .expect("dial candidates are non-empty");
+    let epoch = updates.as_ref().map(|updates| updates.epoch);
+    let mut late = updates.and_then(|updates| updates.late);
+    let mut remaining = VecDeque::from(candidates);
+    let delay = candidate_delay.filter(|delay| !delay.is_zero());
     let mut attempts = FuturesUnordered::new();
-    attempts.push(dial_tcp_candidate(
-        first_index,
-        first,
-        egress.clone(),
-        policy.clone(),
-        opener,
-    ));
+    let mut launch_at = None;
+    let mut advance = true;
     let mut last_failure = None;
 
     loop {
-        if let Some((candidate_index, candidate)) = next_candidate.next() {
-            if let Some(delay) = candidate_delay {
-                tokio::select! {
-                    result = attempts.next() => {
-                        match result.expect("at least one dial attempt is active") {
-                            Ok(success) => {
-                                return Ok(complete_success(
-                                    success,
-                                    resolved_candidates,
-                                    completed_attempts,
-                                ));
-                            }
-                            Err(failure) => {
-                                completed_attempts.push(failure.observation());
-                                last_failure = Some(failure);
-                                attempts.push(dial_tcp_candidate(
-                                    candidate_index,
-                                    candidate,
-                                    egress.clone(),
-                                    policy.clone(),
-                                    opener,
-                                ));
-                            }
-                        }
-                    }
-                    _ = tokio::time::sleep(delay) => {
-                        attempts.push(dial_tcp_candidate(
-                            candidate_index,
-                            candidate,
-                            egress.clone(),
-                            policy.clone(),
-                            opener,
-                        ));
-                    }
-                }
-            } else {
-                match attempts
-                    .next()
-                    .await
-                    .expect("at least one dial attempt is active")
-                {
-                    Ok(success) => {
-                        return Ok(complete_success(
-                            success,
-                            resolved_candidates,
-                            completed_attempts,
-                        ));
-                    }
-                    Err(failure) => {
-                        completed_attempts.push(failure.observation());
-                        last_failure = Some(failure);
-                        attempts.push(dial_tcp_candidate(
-                            candidate_index,
-                            candidate,
-                            egress.clone(),
-                            policy.clone(),
-                            opener,
-                        ));
-                    }
-                }
-            }
-            continue;
-        }
-
-        match attempts.next().await {
-            Some(Ok(success)) => {
-                return Ok(complete_success(
-                    success,
-                    resolved_candidates,
-                    completed_attempts,
+        if attempts.is_empty() || (delay.is_some() && advance) {
+            if let Some(candidate) = remaining.pop_front() {
+                let index = resolved_candidates.len();
+                resolved_candidates.push(candidate);
+                attempts.push(dial_tcp_candidate(
+                    index, candidate, egress, policy, opener, epoch,
                 ));
+                launch_at = delay.and_then(|delay| Instant::now().checked_add(delay));
+                advance = false;
             }
-            Some(Err(failure)) => {
-                completed_attempts.push(failure.observation());
-                last_failure = Some(failure);
-            }
-            None => {
-                let mut failure = last_failure.expect("at least one dial candidate was attempted");
-                failure.resolved_candidates = resolved_candidates;
-                failure.attempts = bounded_attempts(completed_attempts, failure.candidate_index);
-                return Err(failure);
+        }
+        if attempts.is_empty() && late.is_none() {
+            let mut failure: Box<TcpDialFailure> =
+                last_failure.expect("non-empty Direct candidates");
+            failure.resolved_candidates = resolved_candidates;
+            failure.attempts = bounded_attempts(completed_attempts, failure.candidate_index);
+            return Err(failure);
+        }
+        tokio::select! { biased;
+            result = attempts.next(), if !attempts.is_empty() => match result.expect("active Direct attempt") {
+                Ok(success) => {
+                    resolved_candidates.extend(remaining);
+                    return Ok(complete_success(success, resolved_candidates, completed_attempts));
+                }
+                Err(failure) => {
+                    completed_attempts.push(failure.observation());
+                    last_failure = Some(failure);
+                    advance = true;
+                }
+            },
+            additions = async { late.as_mut().expect("pending DNS update").await }, if late.is_some() => {
+                late = None;
+                // Do not reorder or retry anything already launched. If the
+                // alternate family arrived late, prefer it for the next slot.
+                let prefer_ipv6 = resolved_candidates.last().is_some_and(SocketAddr::is_ipv4);
+                if !additions.is_empty() {
+                    let candidates = remaining.into_iter().chain(additions.into_iter().filter(|peer| !resolved_candidates.contains(peer))).collect();
+                    remaining = zero_platform_tokio::dial::sort_candidates_rfc8305(candidates, prefer_ipv6).into();
+                }
+            },
+            _ = async { tokio::time::sleep_until(launch_at.expect("stagger deadline")).await }, if launch_at.is_some() && !remaining.is_empty() => {
+                advance = true;
             }
         }
     }
@@ -331,20 +324,35 @@ async fn dial_tcp_candidates_with_history<D: CandidateOpener>(
 async fn dial_tcp_candidate<D: CandidateOpener>(
     candidate_index: usize,
     remote: SocketAddr,
-    egress: EgressInterfaceControl,
-    policy: zero_traits::DialPolicy,
+    egress: &EgressInterfaceControl,
+    policy: &zero_traits::DialPolicy,
     opener: &D,
+    epoch: Option<CandidateEpoch<'_>>,
 ) -> Result<TcpDialSuccess<D::Socket>, Box<TcpDialFailure>> {
-    let (selection, selection_error) = match egress.select_for_peer_with_policy(remote, &policy) {
+    let (selection, selection_error) = match egress.select_for_peer_with_policy(remote, policy) {
         Ok(selection) => (selection, None),
         Err(error) => (egress.select_for_peer(remote), Some(error)),
     };
-    if let Some(error) = selection_error.or_else(|| selection.ensure_connectable().err()) {
+    let stale = epoch
+        .is_some_and(|epoch| selection.generation() != epoch.egress || !epoch.is_current(egress));
+    if let Some(error) = selection_error
+        .or_else(|| selection.ensure_connectable().err())
+        .or_else(|| {
+            stale.then(|| {
+                io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Direct candidate has obsolete DNS or egress generation",
+                )
+            })
+        })
+    {
         return Err(Box::new(TcpDialFailure {
             remote,
             resolved_candidates: Vec::new(),
             selection,
-            stage: if policy == zero_traits::DialPolicy::default() {
+            stage: if stale {
+                "resolve_direct_target"
+            } else if policy == &zero_traits::DialPolicy::default() {
                 "select_egress"
             } else {
                 "select_dial_policy"
@@ -364,9 +372,9 @@ async fn dial_tcp_candidate<D: CandidateOpener>(
                 peer: remote,
                 generation: NetworkGeneration(selection.generation()),
             },
-            &egress,
+            egress,
             &selection,
-            &policy,
+            policy,
         )
         .await
     {

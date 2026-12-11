@@ -100,9 +100,20 @@ impl InboundTargetNativeOwner {
             }
         }
         let socket = state.slots[&index].raw.as_ref().unwrap();
+        #[cfg(unix)]
+        let protector = crate::socket_protector::tcp_protector(
+            selection.socket_protector_ref(),
+            dial.peer,
+            dial.source.is_some() || dial.interface.is_some() || dial.routing_mark.is_some(),
+        )
+        .and_then(|_| selection.socket_protector_handle());
         let configured = (|| {
-            crate::socket_protector::protect_socket(socket, selection.socket_protector_ref())
-                .map_err(|source| error("protect_socket", source))?;
+            #[cfg(unix)]
+            if protector.is_some() {
+                // Configure only in PendingTcpConnect::connect, after the actual
+                // controller is installed and without holding this owner's gate.
+                return Ok(());
+            }
             if let Some(source) = dial.source {
                 socket
                     .bind(source)
@@ -112,6 +123,8 @@ impl InboundTargetNativeOwner {
                 crate::egress::bind_tcp_to_interface(socket, dial.peer, interface)
                     .map_err(|source| error("bind_interface", source))?;
             }
+            crate::dial::apply_routing_mark(&socket2::SockRef::from(socket), dial.routing_mark)
+                .map_err(|source| error("configure_mark", source))?;
             Ok::<_, Arc<TcpConnectError>>(())
         })();
         // No observer/await exists in this exclusive raw->controller move. The
@@ -124,6 +137,14 @@ impl InboundTargetNativeOwner {
             self.0.stop.clone(),
             None,
         );
+        #[cfg(unix)]
+        let pending = {
+            let mut pending = pending;
+            if let Some(protector) = protector {
+                pending.defer_protection(dial.source, dial.routing_mark, protector);
+            }
+            pending
+        };
         let shared = control.shared.clone();
         state.slots.get_mut(&index).unwrap().control = Some(control);
         drop(state);

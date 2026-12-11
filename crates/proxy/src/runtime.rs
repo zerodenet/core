@@ -644,6 +644,7 @@ impl Proxy {
             outbound_probe::OutboundProbeRuntime::new(proxy.tcp_runtime_services())
                 .probe_target_tag(&target_tag, &request)
                 .await
+                .map(outbound_probe::ProbeMeasurement::latency_ms)
                 .map_err(|error| EngineError::Io(std::io::Error::other(error)))
         })
         .await?

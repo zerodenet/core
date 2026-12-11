@@ -9,13 +9,16 @@ pub struct TrafficMeter(pub(super) Arc<CounterSet>);
 impl TrafficMeter {
     /// Declare an observed execution role when the source is prepared.
     pub fn observes_role(&self, plane: TrafficPlane, outbound: bool) {
-        self.0.planes[plane as usize]
+        self.0
+            .plane_or_init(plane as usize)
             .roles
             .fetch_or(1 << outbound as usize, Ordering::Release);
     }
     /// Set by the owning source at preparation, never on individual I/O calls.
     pub fn accounting_basis(&self, plane: TrafficPlane, basis: &'static str) {
-        *self.0.planes[plane as usize]
+        *self
+            .0
+            .plane_or_init(plane as usize)
             .basis
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(basis);
@@ -24,7 +27,7 @@ impl TrafficMeter {
         Arc::ptr_eq(&self.0, &other.0)
     }
     pub fn enable(&self, plane: TrafficPlane, metrics: &[TrafficMetric]) {
-        self.0.planes[plane as usize].enable(metrics);
+        self.0.plane_or_init(plane as usize).enable(metrics);
     }
     /// Permanently exclude metrics that cannot cover every carrier used in
     /// this resource lifetime (for example packet counts after stream I/O).
@@ -32,12 +35,13 @@ impl TrafficMeter {
         let mask = metrics
             .iter()
             .fold(0, |mask, metric| mask | (1 << (*metric as usize)));
-        self.0.planes[plane as usize]
+        self.0
+            .plane_or_init(plane as usize)
             .unobservable
             .fetch_or(mask, Ordering::Release);
     }
     pub fn record(&self, plane: TrafficPlane, metric: TrafficMetric, amount: u64) {
-        self.0.planes[plane as usize].add(metric, amount);
+        self.0.plane_or_init(plane as usize).add(metric, amount);
     }
     pub fn received(&self, plane: TrafficPlane, bytes: usize) {
         self.record(plane, TrafficMetric::RxBytes, bytes as u64);
@@ -60,7 +64,9 @@ impl TrafficMeter {
         reason: zero_api::TrafficDropReason,
         amount: u64,
     ) {
-        self.0.planes[plane as usize].dropped_reason(reason, amount);
+        self.0
+            .plane_or_init(plane as usize)
+            .dropped_reason(reason, amount);
     }
     pub fn error(&self, plane: TrafficPlane) {
         self.record(plane, TrafficMetric::Errors, 1);

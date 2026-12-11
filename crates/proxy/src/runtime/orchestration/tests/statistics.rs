@@ -9,6 +9,47 @@ fn engine() -> zero_engine::Engine {
     .unwrap()
 }
 
+#[tokio::test(start_paused = true)]
+async fn no_statistics_deadline_with_no_sessions_or_readers() {
+    use std::task::{Context, Wake, Waker};
+    #[derive(Default)]
+    struct WakeCount(AtomicUsize);
+    impl Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let owner = Sampler::default();
+    let engine = engine();
+    for running in [false, true] {
+        if running {
+            owner.start(engine.clone()).await.unwrap();
+        }
+        let count = Arc::new(WakeCount::default());
+        let waker = Waker::from(count.clone());
+        let mut poll = Box::pin(owner.sample(false));
+        assert!(poll
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending());
+        tokio::time::advance(Duration::from_secs(60)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(count.0.load(Ordering::Relaxed), 0);
+        if running {
+            let state = owner.state.lock().await;
+            let state = state.as_ref().unwrap();
+            assert!(state.next_sample.is_none());
+            assert_eq!(state.seconds, 0);
+            assert!(state.pending.is_none());
+        }
+    }
+    owner.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn cold_statistics_poll_waits_for_the_actual_owner_start_notification() {
     let owner = Sampler::default();
@@ -59,6 +100,45 @@ async fn statistics_drive_keeps_real_periodic_panel_events_running_while_the_ope
         }))
         .await;
     assert!(owner.state.lock().await.as_ref().unwrap().closed);
+}
+
+#[tokio::test]
+async fn last_reader_drop_parks_the_sampler_instead_of_sampling_forever() {
+    let filter = zero_api::EventFilter {
+        event_types: vec![zero_api::event_type::STATS_SAMPLED.into()],
+        ..Default::default()
+    };
+    let sampled = |engine: &zero_engine::Engine| engine.events_snapshot(&filter).len();
+
+    let owner = Sampler::default();
+    let engine = engine();
+    owner.start(engine.clone()).await.unwrap();
+    let subscriber = engine.subscribe(filter.clone()).unwrap();
+    assert_eq!(sampled(&engine), 0);
+    assert!(engine.has_telemetry_readers());
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        owner.drive(Box::pin(async {
+            // An installed reader starts the periodic aggregate; the first
+            // sample is due immediately because no deadline is retained while
+            // the sampler is parked.
+            while subscriber.try_recv().is_none() {
+                tokio::task::yield_now().await;
+            }
+            drop(subscriber);
+            assert!(!engine.has_telemetry_readers());
+            // Let the sampler observe the last drop and park before counting.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let parked = sampled(&engine);
+            // A parked sampler must not keep publishing 1 Hz aggregates.
+            tokio::time::sleep(Duration::from_millis(1300)).await;
+            assert_eq!(sampled(&engine), parked);
+        })),
+    )
+    .await
+    .expect("reader-gated sampling timed out");
+    owner.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -474,7 +554,7 @@ async fn device_load_uses_the_committed_interval_on_the_next_original_tick() {
             let mut state = owner.state.lock().await;
             let state = state.as_mut().unwrap();
             state.last_device_sample = Some(previous);
-            state.tick.reset_immediately();
+            state.next_sample = Some(tokio::time::Instant::now());
         }
         owner.next_sample().await.unwrap();
     };
@@ -501,5 +581,203 @@ async fn device_load_uses_the_committed_interval_on_the_next_original_tick() {
         events.try_recv().is_none(),
         "longer committed interval defers the next sample"
     );
+    owner.shutdown().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn proxy_run_until_has_zero_wakes_over_60s_when_idle_and_storage_is_none() {
+    use std::task::{Context, Wake, Waker};
+    #[derive(Default)]
+    struct WakeCount(AtomicUsize);
+    impl Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let config =
+        zero_config::RuntimeConfig::parse(r#"{"route":{"final":{"type":"direct"}}}"#).unwrap();
+    let proxy = crate::runtime::Proxy::new(config).unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut run = Box::pin(proxy.run_until(async move {
+        let _ = shutdown_rx.await;
+    }));
+
+    // Drive startup to its real idle boundary. `statistics.start()` runs only
+    // after the whole startup transaction (including its 5s component-start
+    // watchdog) returned, so observing that live Scope proves every startup
+    // timer is already retired. A round that both has no pending wake and has
+    // that Scope is therefore quiescent; a still-armed startup timer would
+    // otherwise fire inside the measured window and look like an idle wake.
+    let wakes = Arc::new(WakeCount::default());
+    let waker = Waker::from(wakes.clone());
+    let mut settled = false;
+    for _ in 0..64 {
+        wakes.0.store(0, Ordering::SeqCst);
+        let polled = run.as_mut().poll(&mut Context::from_waker(&waker));
+        assert!(
+            polled.is_pending(),
+            "idle Proxy::run_until exited early: {polled:?}"
+        );
+        tokio::task::yield_now().await;
+        let started = proxy
+            .statistics
+            .state
+            .try_lock()
+            .is_ok_and(|state| state.as_ref().is_some_and(|state| !state.closed));
+        settled = started && wakes.0.load(Ordering::SeqCst) == 0;
+        if settled {
+            break;
+        }
+    }
+    assert!(
+        settled,
+        "Proxy::run_until never reached a started, wake-free orchestration loop"
+    );
+
+    // Over 60s of paused idle time with quota storage == None, neither
+    // drive_quota_writer nor statistics::Sampler may fire any timer wake.
+    wakes.0.store(0, Ordering::SeqCst);
+    tokio::time::advance(Duration::from_secs(60)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        wakes.0.load(Ordering::SeqCst),
+        0,
+        "idle Proxy::run_until must wake 0 times over 60s when quota storage is None"
+    );
+
+    let _ = shutdown_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .expect("Proxy::run_until shutdown timed out")
+        .expect("Proxy::run_until shutdown failed");
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_statistics_drive_arms_no_deadline_and_takes_no_timer_wake() {
+    use std::task::{Context, Wake, Waker};
+    #[derive(Default)]
+    struct WakeCount(AtomicUsize);
+    impl Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let owner = Sampler::default();
+    let engine = engine();
+    owner.start(engine.clone()).await.unwrap();
+    assert!(!engine.has_telemetry_readers());
+
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let wakes = Arc::new(WakeCount::default());
+    let waker = Waker::from(wakes.clone());
+    let mut driven = Box::pin(owner.drive(Box::pin(async move {
+        let _ = stopped.await;
+    })));
+    assert!(driven
+        .as_mut()
+        .poll(&mut Context::from_waker(&waker))
+        .is_pending());
+    tokio::task::yield_now().await;
+
+    // The same retained driver used by `Proxy::run_until`: without a telemetry
+    // reader no one observes the 1 Hz aggregate, so it must not arm a deadline
+    // and must not be woken by a timer while sessions stay inactive.
+    wakes.0.store(0, Ordering::Relaxed);
+    tokio::time::advance(Duration::from_secs(60)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        wakes.0.load(Ordering::Relaxed),
+        0,
+        "an idle Sampler::drive must not wake without telemetry readers"
+    );
+    {
+        let state = owner.state.lock().await;
+        let state = state.as_ref().expect("started statistics Scope");
+        assert!(state.next_sample.is_none());
+        assert_eq!(state.seconds, 0);
+        assert!(state.pending.is_none());
+    }
+
+    let _ = stop.send(());
+    assert!(driven
+        .as_mut()
+        .poll(&mut Context::from_waker(&waker))
+        .is_ready());
+    drop(driven);
+    owner.shutdown().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_statistics_1hz_aggregation_with_active_session_and_no_readers() {
+    use std::task::{Context, Wake, Waker};
+    #[derive(Default)]
+    struct WakeCount(AtomicUsize);
+    impl Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let owner = Sampler::default();
+    let engine = engine();
+    owner.start(engine.clone()).await.unwrap();
+
+    // Establish a live session with ongoing byte updates and NO telemetry readers.
+    let mut session = zero_core::Session::new(
+        0,
+        zero_core::Address::Ipv4([1, 1, 1, 1]),
+        443,
+        zero_core::Network::Tcp,
+        zero_core::ProtocolType::UNKNOWN,
+    );
+    engine.prepare_session(&mut session, "tun").unwrap();
+    assert!(!engine.has_telemetry_readers());
+    engine.record_session_upload(session.id, 1024);
+    engine.record_session_download(session.id, 4096);
+
+    let wakes = Arc::new(WakeCount::default());
+    let waker = Waker::from(wakes.clone());
+    let mut poll = Box::pin(owner.sample(false));
+    assert!(poll
+        .as_mut()
+        .poll(&mut Context::from_waker(&waker))
+        .is_pending());
+
+    // Advance 60s: with active sessions but zero readers, Sampler must NOT run
+    // 1 Hz periodic aggregation (0 wakes, 0 ticks).
+    tokio::time::advance(Duration::from_secs(60)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        wakes.0.load(Ordering::Relaxed),
+        0,
+        "Sampler must not fire 1 Hz ticks when active sessions exist without telemetry readers"
+    );
+    {
+        let state = owner.state.lock().await;
+        let state = state.as_ref().unwrap();
+        assert!(state.next_sample.is_none());
+        assert_eq!(state.seconds, 0);
+        assert!(state.pending.is_none());
+    }
+
+    // Live counters remain directly queryable on demand.
+    let snap = engine.stats_snapshot();
+    assert_eq!(snap.active_sessions, 1);
+    assert_eq!(snap.bytes_up, 1024);
+    assert_eq!(snap.bytes_down, 4096);
+
+    drop(poll);
+    engine.finish_session(session.id, zero_engine::SessionOutcome::DirectRelayed);
     owner.shutdown().await.unwrap();
 }

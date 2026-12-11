@@ -11,7 +11,7 @@ use std::{io, sync::Arc};
 #[derive(Debug)]
 pub(super) struct Verifier {
     signatures: crate::certificate_verifier::InsecureServerVerifier,
-    roots: Arc<RootCertStore>,
+    webpki: Option<Result<Arc<WebPkiServerVerifier>, String>>,
     pins: Vec<[u8; 32]>,
     names: Vec<ServerName<'static>>,
     insecure: bool,
@@ -19,24 +19,33 @@ pub(super) struct Verifier {
 impl Verifier {
     pub fn new(
         provider: Arc<rustls::crypto::CryptoProvider>,
-        roots: RootCertStore,
+        roots: Arc<RootCertStore>,
         insecure: bool,
         options: &zero_traits::ClientTlsOptions,
     ) -> io::Result<Self> {
+        let pins = options
+            .pinned_peer_cert_sha256
+            .iter()
+            .map(|p| ztls::settings::certificate_pin(p).map_err(invalid))
+            .collect::<io::Result<Vec<_>>>()?;
+        let names = options
+            .verify_peer_names
+            .iter()
+            .map(|name| ServerName::try_from(name.clone()).map_err(invalid))
+            .collect::<io::Result<Vec<_>>>()?;
+        // Empty roots fail at verification, as before. A pinned intermediate
+        // uses material supplied by this peer and cannot use this verifier.
+        let webpki = (pins.is_empty() && (!insecure || !names.is_empty())).then(|| {
+            WebPkiServerVerifier::builder_with_provider(roots, provider.clone())
+                .build()
+                .map_err(|error| error.to_string())
+        });
         Ok(Self {
             signatures: crate::certificate_verifier::InsecureServerVerifier { provider },
-            roots: Arc::new(roots),
+            webpki,
             insecure,
-            pins: options
-                .pinned_peer_cert_sha256
-                .iter()
-                .map(|p| ztls::settings::certificate_pin(p).map_err(invalid))
-                .collect::<Result<_, _>>()?,
-            names: options
-                .verify_peer_names
-                .iter()
-                .map(|name| ServerName::try_from(name.clone()).map_err(invalid))
-                .collect::<Result<_, _>>()?,
+            pins,
+            names,
         })
     }
     fn pinned(&self, cert: &CertificateDer<'_>) -> bool {
@@ -53,8 +62,8 @@ impl ServerCertVerifier for Verifier {
         ocsp: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        let mut roots = self.roots.clone();
-        if !self.pins.is_empty() {
+        let pinned_verifier;
+        let verifier = if !self.pins.is_empty() {
             if self.pinned(leaf) {
                 return Ok(ServerCertVerified::assertion());
             }
@@ -72,14 +81,22 @@ impl ServerCertVerifier for Verifier {
                 })?;
             let mut pinned_roots = RootCertStore::empty();
             pinned_roots.add(ca.clone())?;
-            roots = Arc::new(pinned_roots);
+            pinned_verifier = WebPkiServerVerifier::builder_with_provider(
+                Arc::new(pinned_roots),
+                self.signatures.provider.clone(),
+            )
+            .build()
+            .map_err(|error| rustls::Error::General(error.to_string()))?;
+            &pinned_verifier
         } else if self.names.is_empty() && self.insecure {
             return Ok(ServerCertVerified::assertion());
-        }
-        let verifier =
-            WebPkiServerVerifier::builder_with_provider(roots, self.signatures.provider.clone())
-                .build()
-                .map_err(|error| rustls::Error::General(error.to_string()))?;
+        } else {
+            self.webpki
+                .as_ref()
+                .expect("non-pinned verification has a WebPKI policy")
+                .as_ref()
+                .map_err(|error| rustls::Error::General(error.clone()))?
+        };
         if self.names.is_empty() {
             return verifier.verify_server_cert(leaf, intermediates, name, ocsp, now);
         }

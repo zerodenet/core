@@ -37,7 +37,7 @@ impl TokioSocket {
                         io::ErrorKind::ConnectionAborted,
                         "TCP dial cancelled",
                     )),
-                    result = Self::connect_addr_with_policy(peer, &policy, &selection) => result,
+                    result = Self::connect_addr_with_policy_observed_until(peer, &policy, &selection, deadline, Some(&egress)) => result.map_err(TcpConnectError::into_inner),
                 }
             }
         })
@@ -58,6 +58,16 @@ impl TokioSocket {
         policy: &DialPolicy,
         selection: &EgressSelection,
     ) -> Result<Self, TcpConnectError> {
+        Self::connect_addr_with_policy_observed_until(peer, policy, selection, None, None).await
+    }
+
+    pub(crate) async fn connect_addr_with_policy_observed_until(
+        peer: SocketAddr,
+        policy: &DialPolicy,
+        selection: &EgressSelection,
+        deadline: Option<Instant>,
+        egress: Option<&EgressInterfaceControl>,
+    ) -> Result<Self, TcpConnectError> {
         let dial = prepare(peer, policy, selection).map_err(|error| TcpConnectError {
             stage: "validate_dial_policy",
             interface_bound: false,
@@ -77,7 +87,13 @@ impl TokioSocket {
             native_closed: false,
             error,
         })?;
-        crate::socket_protector::protect_socket(&socket, selection.socket_protector_ref())
+        let protector = crate::socket_protector::tcp_protector(
+            selection.socket_protector_ref(),
+            dial.peer,
+            dial.source.is_some() || dial.interface.is_some() || dial.routing_mark.is_some(),
+        );
+        crate::socket_protector::protect_socket_async(&socket, protector, deadline)
+            .await
             .map_err(|error| TcpConnectError {
                 stage: "protect_socket",
                 interface_bound: false,
@@ -85,6 +101,18 @@ impl TokioSocket {
                 native_closed: false,
                 error,
             })?;
+        if egress.is_some_and(|egress| egress.generation() != selection.generation()) {
+            return Err(TcpConnectError {
+                stage: "select_egress",
+                interface_bound: false,
+                local_addr: None,
+                native_closed: false,
+                error: io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "TCP egress changed during protection",
+                ),
+            });
+        }
         if let Some(source) = dial.source {
             socket.bind(source).map_err(|error| TcpConnectError {
                 stage: "bind_source",
@@ -138,7 +166,7 @@ impl TokioSocket {
             inner: crate::TcpStorage::Native(stream),
             effective_addresses: None,
             egress_interface: dial.interface,
-            socket_protector: selection.socket_protector_handle(),
+            socket_protector: protector.and_then(|_| selection.socket_protector_handle()),
             observer: None,
         })
     }

@@ -3,11 +3,56 @@ use std::fmt;
 use zero_core::Error as CoreError;
 use zero_engine::EngineError;
 
+/// Coarse, sanitized phase of a failed probe. The set is closed so a reported
+/// stage can never carry a peer address, hostname, credential or raw text.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ProbeFailureStage {
+    ResolveNode,
+    ConnectSocket,
+    Protocol,
+    Http,
+    Protect,
+}
+
+impl ProbeFailureStage {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::ResolveNode => "resolve_node",
+            Self::ConnectSocket => "connect_socket",
+            Self::Protocol => "protocol",
+            Self::Http => "http",
+            Self::Protect => "protect",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ProbeFailureDiagnostics {
+    failure_stage: Option<ProbeFailureStage>,
+    dial_operation: Option<&'static str>,
+    dial_io_kind: Option<&'static str>,
+}
+
+impl ProbeFailureDiagnostics {
+    pub(crate) fn failure_stage_str(self) -> Option<&'static str> {
+        self.failure_stage.map(ProbeFailureStage::as_str)
+    }
+
+    pub(crate) fn dial_operation(self) -> Option<&'static str> {
+        self.dial_operation
+    }
+
+    pub(crate) fn dial_io_kind(self) -> Option<&'static str> {
+        self.dial_io_kind
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct OutboundProbeError {
     code: &'static str,
     message: String,
     source: Option<std::sync::Arc<EngineError>>,
+    diagnostics: ProbeFailureDiagnostics,
 }
 
 impl OutboundProbeError {
@@ -16,6 +61,41 @@ impl OutboundProbeError {
             code,
             message: message.into(),
             source: None,
+            diagnostics: ProbeFailureDiagnostics::default(),
+        }
+    }
+
+    /// A failure in the HTTP exchange itself, after the tunnel was established.
+    pub(super) fn from_http_exchange(error: std::io::Error) -> Self {
+        let kind = error.kind();
+        let engine_error = EngineError::Io(error);
+        let code = match &engine_error {
+            EngineError::Io(io) => wrapped_io_code(io).unwrap_or("probe_io_failed"),
+            _ => "probe_io_failed",
+        };
+        Self {
+            code,
+            message: normalize_engine_error(&engine_error),
+            source: Some(std::sync::Arc::new(engine_error)),
+            diagnostics: ProbeFailureDiagnostics {
+                failure_stage: Some(ProbeFailureStage::Http),
+                dial_operation: None,
+                dial_io_kind: Some(io_error_kind_token(kind)),
+            },
+        }
+    }
+
+    /// The deadline elapsed while the accepted call was in its HTTP phase.
+    pub(super) fn http_timeout(timeout_ms: u128) -> Self {
+        Self {
+            code: "probe_timeout",
+            message: format!("outbound latency probe timed out after {timeout_ms} ms"),
+            source: None,
+            diagnostics: ProbeFailureDiagnostics {
+                failure_stage: Some(ProbeFailureStage::Http),
+                dial_operation: None,
+                dial_io_kind: Some("timed_out"),
+            },
         }
     }
 
@@ -25,6 +105,10 @@ impl OutboundProbeError {
 
     pub(crate) fn message(&self) -> &str {
         &self.message
+    }
+
+    pub(crate) fn diagnostics(&self) -> ProbeFailureDiagnostics {
+        self.diagnostics
     }
 
     pub(crate) fn lacked_local_admission_capacity(&self) -> bool {
@@ -96,11 +180,212 @@ impl OutboundProbeError {
             EngineError::UnhealthyOutbound { .. } => "outbound_unhealthy",
             _ => "probe_failed",
         };
+        let diagnostics = classify_engine_error(&error);
         Self {
             code,
             message: normalize_engine_error(&error),
             source: Some(std::sync::Arc::new(error)),
+            diagnostics,
         }
+    }
+}
+
+/// Classify a failed engine call using only typed fields that already survived
+/// the transport/runtime wrappers. Text normalization below is a fallback for
+/// legacy unattributed errors, never the primary decision.
+fn classify_engine_error(error: &EngineError) -> ProbeFailureDiagnostics {
+    use std::io;
+    use zero_platform_tokio::contract::{Reason, Stage};
+
+    let stage =
+        crate::transport::establishment::establishment_failure(error).map(|failure| failure.stage);
+    let dial_operation = stage.and_then(sanitize_dial_operation);
+    let mut saw_protocol = false;
+    let mut saw_dial_channel = false;
+    let mut saw_handshake_channel = false;
+    let mut first_non_other_io_kind = None;
+    let mut saw_any_io_other = false;
+
+    let mut cursor: &(dyn std::error::Error + 'static) = error;
+    for _ in 0..64 {
+        if matches!(
+            cursor.downcast_ref::<EngineError>(),
+            Some(EngineError::Core(CoreError::Protocol(_)))
+        ) || matches!(
+            cursor.downcast_ref::<CoreError>(),
+            Some(CoreError::Protocol(_))
+        ) {
+            saw_protocol = true;
+        }
+        if let Some(channel) = cursor.downcast_ref::<zero_platform_tokio::contract::ChannelError>()
+        {
+            match channel.stage {
+                Stage::Dial => saw_dial_channel = true,
+                Stage::Handshake => saw_handshake_channel = true,
+                _ => {}
+            }
+            if channel.reason == Reason::Protocol {
+                saw_protocol = true;
+            }
+        }
+        if let Some(io_error) = cursor.downcast_ref::<io::Error>() {
+            if io_error.kind() == io::ErrorKind::Other {
+                saw_any_io_other = true;
+            } else if first_non_other_io_kind.is_none() {
+                first_non_other_io_kind = Some(io_error.kind());
+            }
+        }
+        let Some(next) = next_error_source(cursor) else {
+            break;
+        };
+        cursor = next;
+    }
+
+    let failure_stage =
+        if stage == Some("protect_socket") || dial_operation == Some("protect_socket") {
+            Some(ProbeFailureStage::Protect)
+        } else if matches!(
+            stage,
+            Some("resolve_node" | "resolve_direct_target" | "resolve_target")
+        ) || crate::transport::failure_origin(error)
+            == Some(crate::transport::TransportFailureOrigin::NameResolution)
+        {
+            Some(ProbeFailureStage::ResolveNode)
+        } else if dial_operation.is_some_and(is_connect_socket_operation) || saw_dial_channel {
+            Some(ProbeFailureStage::ConnectSocket)
+        } else if saw_protocol || saw_handshake_channel || stage.is_some_and(is_protocol_stage) {
+            Some(ProbeFailureStage::Protocol)
+        } else {
+            None
+        };
+
+    let dial_io_kind = if failure_stage.is_some() || dial_operation.is_some() {
+        first_non_other_io_kind
+            .or_else(|| saw_any_io_other.then_some(io::ErrorKind::Other))
+            .map(io_error_kind_token)
+    } else {
+        None
+    };
+
+    ProbeFailureDiagnostics {
+        failure_stage,
+        dial_operation,
+        dial_io_kind,
+    }
+}
+
+/// Step into the container types that wrap probe failures without losing the
+/// original source (EngineError/RuntimeError/Arc/io).
+fn next_error_source<'a>(
+    cursor: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a (dyn std::error::Error + 'static)> {
+    use std::error::Error as _;
+
+    if let Some(EngineError::Io(inner)) = cursor.downcast_ref::<EngineError>() {
+        return Some(inner);
+    }
+    if let Some(EngineError::Core(inner)) = cursor.downcast_ref::<EngineError>() {
+        return Some(inner);
+    }
+    if let Some(zero_transport::RuntimeError::Io(inner)) =
+        cursor.downcast_ref::<zero_transport::RuntimeError>()
+    {
+        return Some(inner);
+    }
+    if let Some(zero_transport::RuntimeError::Core(inner)) =
+        cursor.downcast_ref::<zero_transport::RuntimeError>()
+    {
+        return Some(inner);
+    }
+    if let Some(inner) = cursor.downcast_ref::<std::sync::Arc<EngineError>>() {
+        return Some(inner.as_ref());
+    }
+    if let Some(inner) =
+        cursor.downcast_ref::<std::sync::Arc<zero_platform_tokio::contract::ChannelError>>()
+    {
+        return Some(inner.as_ref());
+    }
+    if let Some(inner) = cursor.downcast_ref::<std::sync::Arc<std::io::Error>>() {
+        return Some(inner.as_ref());
+    }
+    if let Some(io_error) = cursor.downcast_ref::<std::io::Error>() {
+        return io_error
+            .get_ref()
+            .map(|inner| inner as &(dyn std::error::Error + 'static))
+            .or_else(|| io_error.source());
+    }
+    cursor.source()
+}
+
+fn sanitize_dial_operation(operation: &'static str) -> Option<&'static str> {
+    match operation {
+        "resolve_node" => Some("resolve_node"),
+        "resolve_direct_target" | "resolve_target" => Some("resolve_direct_target"),
+        "select_egress" => Some("select_egress"),
+        "validate_dial_policy" => Some("validate_dial_policy"),
+        "create_socket" => Some("create_socket"),
+        "protect_socket" => Some("protect_socket"),
+        "bind_source" => Some("bind_source"),
+        "bind_interface" => Some("bind_interface"),
+        "connect_socket" => Some("connect_socket"),
+        "configure_socket" => Some("configure_socket"),
+        "connect_timeout" => Some("connect_timeout"),
+        "target_capacity" => Some("target_capacity"),
+        _ => None,
+    }
+}
+
+fn is_connect_socket_operation(operation: &str) -> bool {
+    matches!(
+        operation,
+        "select_egress"
+            | "validate_dial_policy"
+            | "create_socket"
+            | "bind_source"
+            | "bind_interface"
+            | "connect_socket"
+            | "configure_socket"
+            | "connect_timeout"
+            | "target_capacity"
+    )
+}
+
+/// Legacy protocol connect stages and component-phase stages share one token.
+fn is_protocol_stage(stage: &str) -> bool {
+    matches!(
+        stage,
+        "protocol_handshake"
+            | "connect_component"
+            | "data_plane_route"
+            | "relay_prepare"
+            | "relay_last"
+    ) || stage.starts_with("connect_upstream_")
+}
+
+fn io_error_kind_token(kind: std::io::ErrorKind) -> &'static str {
+    use std::io::ErrorKind;
+    match kind {
+        ErrorKind::ConnectionRefused => "connection_refused",
+        ErrorKind::ConnectionReset => "connection_reset",
+        ErrorKind::ConnectionAborted => "connection_aborted",
+        ErrorKind::NotConnected => "not_connected",
+        ErrorKind::AddrInUse => "addr_in_use",
+        ErrorKind::AddrNotAvailable => "addr_not_available",
+        ErrorKind::BrokenPipe => "broken_pipe",
+        ErrorKind::WouldBlock => "would_block",
+        ErrorKind::InvalidInput => "invalid_input",
+        ErrorKind::InvalidData => "invalid_data",
+        ErrorKind::TimedOut => "timed_out",
+        ErrorKind::Interrupted => "interrupted",
+        ErrorKind::Unsupported => "unsupported",
+        ErrorKind::UnexpectedEof => "unexpected_eof",
+        ErrorKind::PermissionDenied => "permission_denied",
+        ErrorKind::NotFound => "not_found",
+        ErrorKind::AlreadyExists => "already_exists",
+        ErrorKind::HostUnreachable => "host_unreachable",
+        ErrorKind::NetworkUnreachable => "network_unreachable",
+        ErrorKind::NetworkDown => "network_down",
+        _ => "other",
     }
 }
 

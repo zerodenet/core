@@ -17,7 +17,9 @@ mod family;
 mod hosts;
 mod localhost;
 mod lookup_trace;
-pub use lookup_trace::{DnsLookupRecordType, DnsLookupTrace, DnsSelectionSource};
+pub use lookup_trace::{
+    DirectDnsCandidates, DnsLookupRecordType, DnsLookupTrace, DnsSelectionSource,
+};
 mod message;
 pub mod native;
 mod observation;

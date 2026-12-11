@@ -2,6 +2,135 @@
 use super::*;
 
 #[tokio::test]
+async fn native_close_stamp_is_observable_while_full_retirement_waits_for_caller_ack() {
+    use std::{
+        future::{poll_fn, Future},
+        task::{Context, Waker},
+    };
+    use tokio::sync::oneshot;
+
+    let mut fixture = Fixture::new(1).await;
+    let mut caller = TaskScope::suspended_hosted(
+        tokio::runtime::Handle::current(),
+        Some(NonZeroUsize::new(1).unwrap()),
+    );
+    caller.enable_registration().unwrap();
+    let (start, started) = oneshot::channel::<CarrierAdoption>();
+    let (waiting, actor_waiting) = oneshot::channel();
+    let (closed, actor_closed) = oneshot::channel();
+    let (finish, finished) = oneshot::channel();
+    let (_, witness) = caller
+        .registrar()
+        .spawn_tracked(TaskClass::Auxiliary, async move {
+            let adoption = started.await.unwrap();
+            let mut waiting = Some(waiting);
+            let native = adoption.retire_native(deadline());
+            tokio::pin!(native);
+            let native = poll_fn(|cx| {
+                let result = native.as_mut().poll(cx);
+                if result.is_pending() {
+                    if let Some(waiting) = waiting.take() {
+                        waiting.send(()).unwrap();
+                    }
+                }
+                result
+            })
+            .await?;
+            assert!(native.report().is_complete());
+            let receipt = native.closed().unwrap();
+            assert!(receipt.matches(&adoption) && receipt.had_native_acquisition());
+            assert!(closed.send(receipt.clone()).is_ok());
+            finished.await.unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+    let mut grant = fixture.grants.reserve().unwrap();
+    let user = grant.claim_user_view().unwrap();
+    assert!(grant
+        .slot
+        .state()
+        .users
+        .as_mut()
+        .unwrap()
+        .bind(witness.clone()));
+    let adoption = grant.adoption();
+    let carrier = fixture
+        .transport
+        .prepare_controlled_stream(fixture.destination.clone(), context(), grant)
+        .unwrap()
+        .open(deadline())
+        .await
+        .unwrap();
+    let (mut peer, _) = fixture.listener.accept().await.unwrap();
+
+    // Full retirement owns the gate while the physical view is outstanding.
+    // Enter the actual actor's native wait before publishing the close stamp.
+    let mut old = Box::pin(adoption.retire(deadline()));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(old.as_mut().poll(&mut cx).is_pending());
+    assert!(adoption.slot.closing.try_lock().is_err());
+    assert!(adoption.closed().is_none());
+    assert!(start.send(adoption.clone()).is_ok());
+    timeout(Duration::from_secs(2), actor_waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(adoption.closed().is_none());
+    assert_eq!(
+        peer.try_read(&mut [0; 1]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+
+    drop(carrier);
+    drop(user);
+    // Full retirement records the true native close but the same actor still
+    // owes its real exit and Host ACK. It can now observe the stamp from its
+    // already pending native-only wait without acquiring the full close gate.
+    assert!(old.as_mut().poll(&mut cx).is_pending());
+    assert!(adoption.closed().unwrap().had_native_acquisition());
+    assert!(adoption.slot.closing.try_lock().is_err());
+    assert!(adoption.users_closed().is_none());
+    assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
+
+    let receipt = timeout(Duration::from_secs(2), actor_closed)
+        .await
+        .expect("the caller must observe the original native stamp before it can join")
+        .unwrap();
+    assert!(receipt.matches(&adoption));
+    let mut next = Box::pin(adoption.retire(deadline()));
+    assert!(next.as_mut().poll(&mut cx).is_pending());
+    drop(old); // Cancel a concurrent full waiter, not its original receipt.
+    assert_eq!(fixture.owner.retained(), 1);
+
+    finish.send(()).unwrap();
+    let joined = timeout(Duration::from_secs(2), caller.next_receipt())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(witness.matches_joined(joined.joined()));
+    assert!(!joined.joined().registration_released());
+    assert!(next.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(fixture.owner.retained(), 1);
+
+    caller.acknowledge(&joined).unwrap();
+    let (first, second) = tokio::join!(next, adoption.retire(deadline()));
+    let first = first.unwrap();
+    let second = second.unwrap();
+    assert!(first.is_complete() && second.is_complete());
+    assert_eq!(first.closed_io.len() + second.closed_io.len(), 1);
+    assert_eq!(fixture.owner.retained(), 0);
+    assert!(fixture
+        .owner
+        .shutdown(deadline())
+        .await
+        .unwrap()
+        .is_complete());
+    caller.begin_shutdown();
+    assert!(caller.is_drained());
+}
+
+#[tokio::test]
 async fn native_settlement_preserves_pending_caller_and_capacity_until_full_actual_join() {
     timeout(Duration::from_secs(5), async {
         for driver in [false, true] {

@@ -19,7 +19,7 @@ use zero_traits::IoObserver;
 ///
 /// Keep the returned control in a persistent resource owner. Cancellation,
 /// timeout, or dropping `connect` preserves its original socket until explicit
-/// `wait_closed`. This primitive is not wired into production dialing yet.
+/// `wait_closed`.
 /// Windows registration consumes its input even on failure. Such a failure
 /// retains the original source and descriptor identity as permanent unknown;
 /// it never reconstructs a handle or returns a successful close receipt.
@@ -32,6 +32,15 @@ pub struct PendingTcpConnect {
     transferred: bool,
     failure: Option<Arc<TcpConnectError>>,
     waiter: Arc<super::WaitTarget>,
+    #[cfg(unix)]
+    deferred: Option<DeferredProtection>,
+}
+
+#[cfg(unix)]
+struct DeferredProtection {
+    source: Option<SocketAddr>,
+    routing_mark: Option<u32>,
+    protector: crate::socket_protector::SocketProtectorHandle,
 }
 impl PendingTcpConnect {
     /// Actual selected native destination, even before a failed connect.
@@ -65,12 +74,14 @@ impl PendingTcpConnect {
                 unknown: None,
                 closing: false,
                 polling: false,
+                protecting: false,
                 metadata: None,
             }),
             observer: Mutex::new(observer),
             observations,
             wakes: super::IoRelays::new(),
             close_failures: Default::default(),
+            protect_done: tokio::sync::Notify::new(),
         });
         // The same original native owner is installed before external code.
         // No native/state lock is held during the real boundary callback.
@@ -92,6 +103,8 @@ impl PendingTcpConnect {
                 transferred: false,
                 failure: None,
                 waiter: shared.wakes.write.waiter(),
+                #[cfg(unix)]
+                deferred: None,
             },
             ControlledTcpControl {
                 shared,
@@ -101,6 +114,128 @@ impl PendingTcpConnect {
     }
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.shared.local_addr()
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn defer_protection(
+        &mut self,
+        source: Option<SocketAddr>,
+        routing_mark: Option<u32>,
+        protector: crate::socket_protector::SocketProtectorHandle,
+    ) {
+        self.interface_bound = false;
+        self.deferred = Some(DeferredProtection {
+            source,
+            routing_mark,
+            protector,
+        });
+    }
+
+    #[cfg(unix)]
+    async fn protect_original(
+        &mut self,
+        deadline: Instant,
+        egress: Option<(&crate::EgressInterfaceControl, u64)>,
+    ) -> Result<(), Arc<TcpConnectError>> {
+        let Some(deferred) = self.deferred.take() else {
+            return Ok(());
+        };
+        // RAII pin keeping the OS descriptor open while `protect_socket_async`
+        // borrows it, WITHOUT holding `SocketLease` (no `polling`, no fake
+        // `unknown`, and no `wakes.enter()` across the await).
+        struct ProtectionPin<'a>(&'a Shared);
+        impl Drop for ProtectionPin<'_> {
+            fn drop(&mut self) {
+                {
+                    let mut state = self.0.state();
+                    state.protecting = false;
+                }
+                self.0.protect_done.notify_waiters();
+            }
+        }
+        let configure = async {
+            let (raw_fd, pin) = {
+                use std::os::fd::AsRawFd;
+                let mut state = self.shared.state();
+                if state.closed
+                    || state.closing
+                    || state.protecting
+                    || self.shared.cancel.is_cancelled()
+                {
+                    return Err(("protect_socket", super::closed()));
+                }
+                let Some(Socket::Native(socket)) = state.socket.as_ref() else {
+                    return Err(("protect_socket", super::closed()));
+                };
+                let raw_fd = socket
+                    .with_unregistered_socket(|original| Ok(original.as_raw_fd()))
+                    .map_err(|source| ("protect_socket", source))?;
+                state.protecting = true;
+                (raw_fd, ProtectionPin(&self.shared))
+            };
+            let protect_result = {
+                // SAFETY: the pin prevents close and all native leases until
+                // this borrow and the protector future have been dropped.
+                let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(raw_fd) };
+                crate::socket_protector::protect_socket_async(
+                    &borrowed,
+                    Some(deferred.protector.as_dyn()),
+                    Some(deadline),
+                )
+                .await
+            };
+            drop(pin);
+            protect_result.map_err(|source| ("protect_socket", source))?;
+            if self.shared.cancel.is_cancelled() {
+                return Err(("protect_socket", super::closed()));
+            }
+            if egress.is_some_and(|(egress, generation)| egress.generation() != generation) {
+                return Err((
+                    "select_egress",
+                    io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        "TCP egress changed during protection",
+                    ),
+                ));
+            }
+            // Reacquire the same original if it has not been closed meanwhile.
+            let Some(lease) = self.shared.lease() else {
+                return Err(("protect_socket", super::closed()));
+            };
+            let Socket::Native(socket) = &*lease else {
+                return Err(("protect_socket", super::closed()));
+            };
+            socket
+                .with_unregistered_socket(|original| {
+                    if let Some(source) = deferred.source {
+                        socket2::SockRef::from(original)
+                            .bind(&source.into())
+                            .map_err(|source| io::Error::new(source.kind(), source))?;
+                    }
+                    Ok(())
+                })
+                .map_err(|source| ("bind_source", source))?;
+            if let Some(interface) = &socket.interface {
+                socket
+                    .with_unregistered_socket(|original| {
+                        crate::egress::bind_tcp_to_interface(original, self.peer, interface)
+                    })
+                    .map_err(|source| ("bind_interface", source))?;
+                self.interface_bound = true;
+            }
+            socket
+                .with_unregistered_socket(|original| {
+                    crate::dial::apply_routing_mark(
+                        &socket2::SockRef::from(original),
+                        deferred.routing_mark,
+                    )
+                })
+                .map_err(|source| ("configure_mark", source))?;
+            Ok(())
+        };
+        configure
+            .await
+            .map_err(|(stage, source)| self.error(stage, source))
     }
     fn error(&self, stage: &'static str, error: io::Error) -> Arc<TcpConnectError> {
         let state = self.shared.state();
@@ -118,9 +253,18 @@ impl PendingTcpConnect {
     }
     /// One connect attempt. A dropped attempt is terminal; retained native I/O
     /// must be explicitly closed rather than retried or reconstructed.
-    pub async fn connect(
+    pub fn connect(
         &mut self,
         deadline: Instant,
+    ) -> impl std::future::Future<Output = Result<ControlledTcpStream, Arc<TcpConnectError>>> + '_
+    {
+        self.connect_checked(deadline, None)
+    }
+
+    pub(crate) async fn connect_checked(
+        &mut self,
+        deadline: Instant,
+        _egress: Option<(&crate::EgressInterfaceControl, u64)>,
     ) -> Result<ControlledTcpStream, Arc<TcpConnectError>> {
         if let Some(source) = &self.failure {
             return Err(source.clone());
@@ -139,7 +283,20 @@ impl PendingTcpConnect {
             owner: self,
             armed: true,
         };
+        let connect = async {
+            #[cfg(unix)]
+            if attempt.owner.deferred.is_some() {
+                let protect = attempt.owner.protect_original(deadline, _egress);
+                // The retained native lease must not grow each nested
+                // unoptimized protocol's poll frame on a default stack.
+                #[cfg(debug_assertions)]
+                let protect = Box::pin(protect);
+                protect.await?;
+            }
+            poll_fn(|cx| attempt.owner.poll_connect(cx)).await
+        };
         let result = if Instant::now() >= deadline {
+            drop(connect);
             Err(attempt.owner.error(
                 "connect_socket",
                 io::Error::new(io::ErrorKind::TimedOut, "TCP connect deadline expired"),
@@ -148,7 +305,7 @@ impl PendingTcpConnect {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(attempt.owner.error("connect_socket", super::closed())),
-                result = tokio::time::timeout_at(deadline, poll_fn(|cx| attempt.owner.poll_connect(cx))) => match result {
+                result = tokio::time::timeout_at(deadline, connect) => match result {
                     Ok(result) => result,
                     Err(_) => Err(attempt.owner.error("connect_socket", io::Error::new(io::ErrorKind::TimedOut, "TCP connect deadline expired"))),
                 }

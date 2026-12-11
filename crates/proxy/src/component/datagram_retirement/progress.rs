@@ -2,6 +2,31 @@
 use super::*;
 use tokio::time::{timeout_at, Instant};
 impl RetiredDatagrams {
+    /// True while an original controller still has to be retired.
+    fn has_retirable(&self) -> bool {
+        self.entries().iter().any(|(_, entry)| {
+            let state = entry.lock().expect("Datagram entry poisoned");
+            !state.reserved && !state.active
+        })
+    }
+    /// Notification-only wait for the first retirable original.
+    ///
+    /// The supervisor awaits this before it composes its finite progress
+    /// deadline, so an owner with nothing to retire registers no timer and
+    /// cannot wake an idle orchestration loop. Cancellation only drops this
+    /// waiter: `entries`, returns and receipts stay owned, and the next waiter
+    /// observes the same `changed` notification.
+    pub(crate) async fn wait_for_retirement(&self) {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self.has_retirable() {
+                return;
+            }
+            changed.await;
+        }
+    }
     pub(crate) async fn progress_retired(
         &self,
         deadline: Instant,
@@ -10,11 +35,7 @@ impl RetiredDatagrams {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            let available = self.entries().iter().any(|(_, entry)| {
-                let state = entry.lock().expect("Datagram entry poisoned");
-                !state.reserved && !state.active
-            });
-            if available {
+            if self.has_retirable() {
                 break;
             }
             if timeout_at(deadline, changed).await.is_err() {

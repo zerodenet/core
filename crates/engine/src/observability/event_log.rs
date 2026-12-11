@@ -51,6 +51,22 @@ impl Default for EngineEventLog {
 }
 
 impl EngineEventLog {
+    pub(crate) fn has_readers(&self) -> bool {
+        !self
+            .subscribers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    }
+
+    pub(crate) fn reader_activity(&self) -> tokio::sync::watch::Receiver<()> {
+        self.subscribers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .activity
+            .subscribe()
+    }
+
     pub(crate) fn flow_snapshot_basis(&self) -> SnapshotBasis<'_> {
         SnapshotBasis {
             epoch: self.event_epoch,
@@ -623,10 +639,16 @@ impl EngineEventLog {
         events.push(event.clone(), bytes, self.capacity.load(Ordering::Relaxed));
         // Preserve sequence order for live delivery as well as replay. All sends
         // are nonblocking; only observation/control producers take this lock.
-        self.subscribers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .send(&event, bytes);
+        let changed = {
+            let mut subscribers = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+            subscribers
+                .send(&event, bytes)
+                .then(|| subscribers.activity.clone())
+        };
+        drop(events);
+        if let Some(changed) = changed {
+            changed.send_replace(());
+        }
     }
 }
 

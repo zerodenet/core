@@ -22,5 +22,10 @@ mod traffic_lifecycle;
 #[path = "../traffic_roles.rs"]
 mod traffic_roles;
 
+#[path = "../telemetry_sampling.rs"]
+mod telemetry_sampling;
+#[path = "../traffic_lazy_planes.rs"]
+mod traffic_lazy_planes;
+
 #[path = "../traffic_loss.rs"]
 mod traffic_loss;

@@ -26,6 +26,53 @@ pub(super) struct TcpAcceptQueue {
     pub(super) pending: Option<ReadyConn>,
 }
 
+#[derive(Default)]
+pub(super) struct InboundConnections {
+    entries: HashMap<ConnKey, Conn>,
+    half_open: usize,
+}
+
+impl std::ops::Deref for InboundConnections {
+    type Target = HashMap<ConnKey, Conn>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+impl InboundConnections {
+    pub(super) fn half_open_count(&self) -> usize {
+        self.half_open
+    }
+
+    pub(super) fn insert_syn(&mut self, key: ConnKey, conn: Conn) {
+        let std::collections::hash_map::Entry::Vacant(slot) = self.entries.entry(key) else {
+            unreachable!("new SYN must have a vacant tuple");
+        };
+        debug_assert!(conn.state == TcpState::SynReceived);
+        slot.insert(conn);
+        self.half_open += 1;
+    }
+
+    pub(super) fn get_for_feed(&mut self, key: &ConnKey) -> Option<(&mut Conn, &mut usize)> {
+        Some((self.entries.get_mut(key)?, &mut self.half_open))
+    }
+
+    pub(super) fn remove(&mut self, key: &ConnKey) -> Option<Conn> {
+        let conn = self.entries.remove(key)?;
+        self.half_open -= usize::from(conn.state == TcpState::SynReceived);
+        Some(conn)
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&mut Conn) -> bool) {
+        self.entries.retain(|_, conn| {
+            let keep = keep(conn);
+            self.half_open -= usize::from(!keep && conn.state == TcpState::SynReceived);
+            keep
+        });
+    }
+}
+
 /// User-space TCP termination stack.
 ///
 /// Implements [`TcpStack`].  Feed raw IP packets; accept established
@@ -33,7 +80,7 @@ pub(super) struct TcpAcceptQueue {
 /// and emits response packets (SYN-ACK, ACK, FIN, RST) through an
 /// internal outbound channel.
 pub struct UserTcpStack {
-    pub(super) connections: Arc<Mutex<HashMap<ConnKey, Conn>>>,
+    pub(super) connections: Arc<Mutex<InboundConnections>>,
     pub(super) accept_tx: mpsc::Sender<ReadyConn>,
     // The sole accept consumer may wait without holding the actual queue data
     // lock. Source pause must still observe that real queue while accept is Pending.
@@ -73,7 +120,7 @@ impl UserTcpStack {
         let control_packets =
             TcpControlPackets::new_with_tasks(outbound.clone(), task_spawner.clone());
         Self {
-            connections: Arc::new(Mutex::new(HashMap::new())),
+            connections: Arc::new(Mutex::new(InboundConnections::default())),
             accept_tx: tx,
             accept_consumer: Mutex::new(()),
             accept_wake: accept_wake::AcceptWake::default(),
@@ -100,7 +147,7 @@ impl UserTcpStack {
         #[cfg(feature = "packet-memory")]
         let _memory_notifications = self.outbound.defer_memory_notifications();
         let mut conns = locked;
-        conns.retain(|_, conn| {
+        conns.retain(|conn| {
             let keep = conn.last_active.elapsed() < timeout;
             if !keep {
                 conn.send_control.expire();
@@ -110,8 +157,28 @@ impl UserTcpStack {
     }
 }
 
+pub(super) trait WorkerConnections: Send {
+    fn retire_if_current(&mut self, key: &ConnKey, id: u64);
+}
+
+impl WorkerConnections for InboundConnections {
+    fn retire_if_current(&mut self, key: &ConnKey, id: u64) {
+        if self.get(key).is_some_and(|conn| conn.id == id) {
+            self.remove(key);
+        }
+    }
+}
+
+impl WorkerConnections for HashMap<ConnKey, Conn> {
+    fn retire_if_current(&mut self, key: &ConnKey, id: u64) {
+        if self.get(key).is_some_and(|conn| conn.id == id) {
+            self.remove(key);
+        }
+    }
+}
+
 pub(super) async fn run_retransmission_worker(
-    connections: std::sync::Weak<Mutex<HashMap<ConnKey, Conn>>>,
+    connections: std::sync::Weak<Mutex<impl WorkerConnections>>,
     key: ConnKey,
     connection_id: u64,
     send_control: Arc<TcpSendControl>,
@@ -127,13 +194,10 @@ pub(super) async fn run_retransmission_worker(
                 // so late payload cannot keep an abandoned receive buffer alive.
                 // Never remove a replacement connection with the same tuple.
                 if let Some(connections) = connections.upgrade() {
-                    let mut connections = connections.lock().await;
-                    if connections
-                        .get(&key)
-                        .is_some_and(|connection| connection.id == connection_id)
-                    {
-                        connections.remove(&key);
-                    }
+                    connections
+                        .lock()
+                        .await
+                        .retire_if_current(&key, connection_id);
                 }
                 return;
             }
@@ -153,6 +217,12 @@ pub(super) async fn run_retransmission_worker(
 
         let Some(outbound) = outbound.upgrade() else {
             send_control.stop();
+            if let Some(connections) = connections.upgrade() {
+                connections
+                    .lock()
+                    .await
+                    .retire_if_current(&key, connection_id);
+            }
             return;
         };
         if matches!(
@@ -167,13 +237,10 @@ pub(super) async fn run_retransmission_worker(
                 "user TCP retransmission failed"
             );
             if let Some(connections) = connections.upgrade() {
-                let mut connections = connections.lock().await;
-                if connections
-                    .get(&key)
-                    .is_some_and(|connection| connection.id == connection_id)
-                {
-                    connections.remove(&key);
-                }
+                connections
+                    .lock()
+                    .await
+                    .retire_if_current(&key, connection_id);
             }
             return;
         }

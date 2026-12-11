@@ -803,20 +803,6 @@ impl TcpSendControl {
                     .store(SEND_FAILURE_TIMED_OUT, Ordering::Release);
                 return RetransmissionResult::Failed;
             }
-            if !is_fast_retransmit && segment.retransmissions == 0 {
-                let end = retransmission
-                    .segments
-                    .back()
-                    .expect("nonempty flight")
-                    .sequence_end;
-                let outstanding = end.wrapping_sub(self.snd_una.load(Ordering::Acquire));
-                let (threshold, next_cwnd) = retransmission
-                    .cubic
-                    .on_timeout(outstanding, self.segment_size);
-                self.slow_start_threshold
-                    .store(threshold, Ordering::Release);
-                self.congestion_window.store(next_cwnd, Ordering::Release);
-            }
         }
         let packet = match retransmission.segments[target_idx]
             .packet
@@ -852,6 +838,22 @@ impl TcpSendControl {
                         retransmission.fast_retransmit_pending = false;
                     }
                 } else {
+                    // Local queue/storage pressure is not evidence of network
+                    // loss. Reduce cwnd only after an RTO packet is submitted.
+                    if retransmission.segments[target_idx].retransmissions == 0 {
+                        let end = retransmission
+                            .segments
+                            .back()
+                            .expect("nonempty flight")
+                            .sequence_end;
+                        let outstanding = end.wrapping_sub(self.snd_una.load(Ordering::Acquire));
+                        let (threshold, next_cwnd) = retransmission
+                            .cubic
+                            .on_timeout(outstanding, self.segment_size);
+                        self.slow_start_threshold
+                            .store(threshold, Ordering::Release);
+                        self.congestion_window.store(next_cwnd, Ordering::Release);
+                    }
                     // RFC 2018 §5 / RFC 6675 §5.1: RTO clears SACK scoreboard in case
                     // the peer reneged on SACKed data.
                     retransmission.recovery_point = None;

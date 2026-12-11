@@ -1,5 +1,7 @@
 #[path = "config_parse/dispatcher_capacity.rs"]
 mod dispatcher_capacity;
+#[path = "config_parse/http_basic.rs"]
+mod http_basic;
 use std::fs;
 use zero_runtime::configuration::RuntimeConfigPreparation;
 #[path = "config_parse/owner_budgets.rs"]

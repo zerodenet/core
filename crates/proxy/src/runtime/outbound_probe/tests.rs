@@ -1,6 +1,6 @@
 use super::{
-    probe_deadline_for_dns, OutboundProbeDeadline, OutboundProbeError, ProbeKey, ProbeOriginal,
-    SharedProbeEntry, SharedProbeWaiter, OUTBOUND_PROBE_TRANSPORT_TIMEOUT_MS,
+    probe_deadline_for_dns, OutboundProbeDeadline, OutboundProbeError, ProbeKey, ProbeMeasurement,
+    ProbeOriginal, SharedProbeEntry, SharedProbeWaiter, OUTBOUND_PROBE_TRANSPORT_TIMEOUT_MS,
 };
 use crate::runtime::tcp_dispatch::TcpDispatchIntent;
 use futures_util::FutureExt;
@@ -43,7 +43,16 @@ fn dropping_the_last_shared_probe_waiter_removes_the_pending_entry() {
         intent: TcpDispatchIntent::DiagnosticProbe,
         deadline_cap: None,
     };
-    let future = async { Ok::<u64, OutboundProbeError>(1) }.boxed().shared();
+    let future = async {
+        Ok::<_, OutboundProbeError>(ProbeMeasurement {
+            admission_wait_ms: 0,
+            transport_setup_ms: 0,
+            cold_latency_ms: 1,
+            unified_latency_ms: None,
+        })
+    }
+    .boxed()
+    .shared();
     let original = Arc::new(ProbeOriginal::default());
     let probes = Arc::new(Mutex::new(HashMap::from([(
         key.clone(),

@@ -7,7 +7,6 @@ mod evidence;
 mod executor;
 mod failure;
 mod observed_io;
-pub(super) use observed_io::ObservedIo;
 mod receiver;
 pub use receiver::LocalTaskReceiver;
 mod sender;

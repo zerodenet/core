@@ -2,6 +2,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, RwLock};
 
+#[cfg(windows)]
 use tokio::net::TcpSocket;
 mod dial;
 mod dns;
@@ -983,11 +984,10 @@ fn bump_generation(interfaces: &mut EgressInterfaces) {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn bind_tcp_to_interface(
-    socket: &TcpSocket,
+    socket: &impl std::os::fd::AsRawFd,
     _peer: SocketAddr,
     interface: &EgressInterface,
 ) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
     bind_fd_to_interface(socket.as_raw_fd(), interface)
 }
 
@@ -1048,11 +1048,10 @@ fn set_socket_mark(fd: std::os::fd::RawFd, mark: u32) -> io::Result<()> {
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub(crate) fn bind_tcp_to_interface(
-    socket: &TcpSocket,
+    socket: &impl std::os::fd::AsRawFd,
     peer: SocketAddr,
     interface: &EgressInterface,
 ) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
     bind_fd_to_index(socket.as_raw_fd(), peer.is_ipv6(), interface.index())
 }
 
@@ -1263,15 +1262,30 @@ fn wildcard_address(peer: SocketAddr) -> SocketAddr {
     }
 }
 
-#[cfg(not(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "macos",
-    target_os = "ios",
-    windows
-)))]
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        windows
+    ))
+))]
 pub(crate) fn bind_tcp_to_interface(
-    _socket: &TcpSocket,
+    _socket: &impl std::os::fd::AsRawFd,
+    _peer: SocketAddr,
+    _interface: &EgressInterface,
+) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "egress interface binding is unsupported on this platform",
+    ))
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn bind_tcp_to_interface(
+    _socket: &tokio::net::TcpSocket,
     _peer: SocketAddr,
     _interface: &EgressInterface,
 ) -> io::Result<()> {

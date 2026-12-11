@@ -3,6 +3,9 @@ use crate::{dial, EgressSelection};
 use std::net::SocketAddr;
 use zero_traits::{AddressFamily, DialPolicy};
 
+mod pending;
+pub(super) use pending::PreparedRawDatagram;
+
 #[derive(Debug)]
 struct PhaseError {
     stage: &'static str,
@@ -60,26 +63,11 @@ impl ControlledDatagramOwner {
         egress_control: Option<&crate::EgressInterfaceControl>,
     ) -> Result<ControlledDatagramSocket, DatagramAcquisitionError> {
         let (entry, acquiring) = self.reserve()?;
-        let prepared = (|| {
-            let dial = dial::prepare(peer, policy, selection)?;
-            let mut source = match dial.source {
-                Some(source) => source,
-                None => crate::egress::datagram_bind_address(dial.peer, dial.interface.as_ref())?,
+        let (source, interface, v6_only, routing_mark) =
+            match prepare_native(peer, preferred_port, policy, selection) {
+                Ok(prepared) => prepared,
+                Err(source) => return Err(self.no_native(&entry, phase("prepare", source))),
             };
-            source.set_port(preferred_port.unwrap_or(0));
-            Ok::<_, std_io::Error>((
-                source,
-                dial.interface,
-                policy
-                    .effective_family()
-                    .is_ok_and(|family| family == AddressFamily::OnlyIpv6),
-                dial.routing_mark,
-            ))
-        })();
-        let (source, interface, v6_only, routing_mark) = match prepared {
-            Ok(prepared) => prepared,
-            Err(source) => return Err(self.no_native(&entry, phase("prepare", source))),
-        };
         let bound_protector = selection
             .socket_protector_handle()
             .filter(|_| crate::socket_protector::SOCKET_PROTECTOR_EFFECTIVE);
@@ -196,29 +184,11 @@ impl ControlledDatagramOwner {
         // A create panic/unknown return cannot leave a Reserved sentinel that
         // retirement could misread as known-no-native after the guard drops.
         *entry.lock() = NativeHandleState::Unknown(entry.uncertain.clone());
-        #[cfg(not(windows))]
-        let original = {
-            let domain = if source.is_ipv4() {
-                socket2::Domain::IPV4
-            } else {
-                socket2::Domain::IPV6
-            };
-            socket2::Socket::new_raw(
-                domain,
-                super::flags::creation_type(),
-                Some(socket2::Protocol::UDP),
-            )
-        };
-        #[cfg(windows)]
-        let original = {
-            use windows_sys::Win32::Networking::WinSock::{IPPROTO_UDP, SOCK_DGRAM};
-            crate::windows_socket::new(source.is_ipv4(), SOCK_DGRAM, IPPROTO_UDP)
-        };
-        let original = match original {
+        let original = match create_native(source) {
             Ok(socket) => socket,
             Err(source) => return Err(self.no_native(&entry, phase("create_socket", source))),
         };
-        *entry.lock() = NativeHandleState::Raw(original.into());
+        *entry.lock() = NativeHandleState::Raw(original);
         let configured = {
             let native = entry.lock();
             let NativeHandleState::Raw(original) = &*native else {
@@ -236,18 +206,7 @@ impl ControlledDatagramOwner {
             )
         };
         if let Err(source) = configured {
-            let source = Arc::new(source);
-            *entry
-                .acquisition_failure
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(source.clone());
-            let outcome = match entry.close() {
-                Ok(receipt) => AcquisitionOutcome::Closed(receipt),
-                Err(_) => AcquisitionOutcome::Unknown(entry.id),
-            };
-            self.reap_confirmed(); // Persist actual confirmation before return.
-            entry.source_failed_return();
-            return Err(self.acquisition_error(Some(entry.id), outcome, source));
+            return Err(self.failed_configuration(&entry, Arc::new(source)));
         }
         let protected_at_bind = crate::socket_protector::SOCKET_PROTECTOR_EFFECTIVE
             && (protector.is_some() || bound_protector.is_some());
@@ -262,6 +221,23 @@ impl ControlledDatagramOwner {
             protected_at_bind,
             acquiring: Some(acquiring),
         })
+    }
+    fn failed_configuration(
+        &mut self,
+        entry: &Arc<Entry>,
+        source: Arc<std_io::Error>,
+    ) -> DatagramAcquisitionError {
+        *entry
+            .acquisition_failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(source.clone());
+        let outcome = match entry.close() {
+            Ok(receipt) => AcquisitionOutcome::Closed(receipt),
+            Err(_) => AcquisitionOutcome::Unknown(entry.id),
+        };
+        self.reap_confirmed(); // Persist actual confirmation before return.
+        entry.source_failed_return();
+        self.acquisition_error(Some(entry.id), outcome, source)
     }
     /// Typed internal registration. The original stays in its entry before
     /// metadata setup and across this consuming runtime boundary.
@@ -328,6 +304,43 @@ impl ControlledDatagramOwner {
         self.acquisition_error(Some(entry.id), AcquisitionOutcome::KnownNoNative, source)
     }
 }
+type NativePreparation = (SocketAddr, Option<EgressInterface>, bool, Option<u32>);
+
+fn prepare_native(
+    peer: SocketAddr,
+    preferred_port: Option<u16>,
+    policy: &DialPolicy,
+    selection: &EgressSelection,
+) -> std_io::Result<NativePreparation> {
+    let dial = dial::prepare(peer, policy, selection)?;
+    let mut source = match dial.source {
+        Some(source) => source,
+        None => crate::egress::datagram_bind_address(dial.peer, dial.interface.as_ref())?,
+    };
+    source.set_port(preferred_port.unwrap_or(0));
+    let v6_only = policy
+        .effective_family()
+        .is_ok_and(|family| family == AddressFamily::OnlyIpv6);
+    Ok((source, dial.interface, v6_only, dial.routing_mark))
+}
+
+fn create_native(source: SocketAddr) -> std_io::Result<std::net::UdpSocket> {
+    #[cfg(not(windows))]
+    let original = socket2::Socket::new_raw(
+        socket2::Domain::for_address(source),
+        super::flags::creation_type(),
+        Some(socket2::Protocol::UDP),
+    );
+    #[cfg(windows)]
+    let original = {
+        use windows_sys::Win32::Networking::WinSock::{IPPROTO_UDP, SOCK_DGRAM};
+        crate::windows_socket::new(source.is_ipv4(), SOCK_DGRAM, IPPROTO_UDP)
+    };
+    original.map(Into::into)
+}
+
+// Keep the independent native bind/protection flags explicit at this boundary.
+#[allow(clippy::too_many_arguments)]
 fn configure(
     original: &std::net::UdpSocket,
     source: SocketAddr,

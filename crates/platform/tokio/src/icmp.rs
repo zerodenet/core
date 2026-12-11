@@ -8,6 +8,9 @@ use std::{
     sync::RwLock,
     task::Poll,
 };
+#[cfg(all(test, unix))]
+mod test_udp;
+
 pub struct IcmpSocket {
     socket: tokio::net::UdpSocket,
     ipv6: bool,
@@ -19,6 +22,8 @@ pub struct IcmpSocket {
     /// `connect` holds write access across OS `connect` + peer update;
     /// `send` holds read access across peer verification + single send syscall.
     connected_peer: RwLock<Option<IpAddr>>,
+    #[cfg(all(test, unix))]
+    test_udp: Option<test_udp::Fixture>,
 }
 impl IcmpSocket {
     pub fn bind(address: IpAddr, egress: Option<&EgressInterface>) -> io::Result<Self> {
@@ -108,6 +113,8 @@ impl IcmpSocket {
             bound_protector,
             protected_at_bind,
             connected_peer: RwLock::new(None),
+            #[cfg(all(test, unix))]
+            test_udp: None,
         })
     }
 
@@ -151,34 +158,12 @@ impl IcmpSocket {
             Ok(sent_identifier)
         }
     }
-    #[cfg(test)]
-    pub(crate) fn from_test_udp(
-        socket: tokio::net::UdpSocket,
-        egress_control: Option<EgressInterfaceControl>,
-        bound_protector: Option<crate::socket_protector::SocketProtectorHandle>,
-        protected_at_bind: bool,
-    ) -> Self {
-        let ipv6 = socket
-            .local_addr()
-            .map(|addr| addr.is_ipv6())
-            .unwrap_or(false);
-        Self {
-            socket,
-            ipv6,
-            ping_datagram: true,
-            egress_control,
-            bound_protector,
-            protected_at_bind,
-            connected_peer: RwLock::new(None),
+    fn target(&self, peer: IpAddr) -> SocketAddr {
+        #[cfg(all(test, unix))]
+        if let Some(fixture) = &self.test_udp {
+            return SocketAddr::new(peer, fixture.port.get());
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn recorded_connected_peer(&self) -> Option<IpAddr> {
-        *self
-            .connected_peer
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        SocketAddr::new(peer, 0)
     }
 
     pub fn local_addr(&self) -> io::Result<IpAddr> {
@@ -200,8 +185,10 @@ impl IcmpSocket {
                 .connected_peer
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            #[cfg(all(test, unix))]
+            self.pause_test_connect_under_peer_lock();
             let _send_guard = self.guard_peer_send(peer)?;
-            socket2::SockRef::from(&self.socket).connect(&SocketAddr::new(peer, 0).into())?;
+            socket2::SockRef::from(&self.socket).connect(&self.target(peer).into())?;
             *connected_peer = Some(peer);
         }
         self.local_addr()
@@ -216,6 +203,8 @@ impl IcmpSocket {
             }
             let send_result = {
                 // Strict lock order: `connected_peer.read()` -> `_send_guard`.
+                #[cfg(all(test, unix))]
+                self.observe_test_send_waiting_for_peer_lock();
                 let connected_peer = self
                     .connected_peer
                     .read()
@@ -254,7 +243,7 @@ impl IcmpSocket {
                 "ICMP address family mismatch",
             ));
         }
-        let target = SocketAddr::new(peer, 0);
+        let target = self.target(peer);
         poll_fn(|cx| loop {
             // Wait for writable readiness outside `_send_guard`.
             match self.socket.poll_send_ready(cx) {

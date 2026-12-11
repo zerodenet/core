@@ -2,7 +2,64 @@
 
 use super::*;
 
+#[cfg(test)]
+#[path = "maintain/tests.rs"]
+mod tests;
+
 impl<P: QuicPoolProtocol> QuicPoolGeneration<P> {
+    pub(super) fn maintenance_loop(
+        self: &Arc<Self>,
+    ) -> impl std::future::Future<Output = Result<(), ChannelError>> + Send + 'static {
+        let weak = Arc::downgrade(self);
+        let stop = self.cancel.clone();
+        let entry_changed = self.entry_changed.clone();
+        async move {
+            let mut immediate = false;
+            loop {
+                // Arm before checking the map so first admission cannot
+                // race an empty pool to sleep. Do not hold the generation
+                // alive while waiting, and schedule no timer when empty.
+                let changed = entry_changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                let Some(generation) = weak.upgrade() else {
+                    return Ok(());
+                };
+                let empty = generation.entries.lock().unwrap().is_empty();
+                drop(generation);
+                if empty {
+                    immediate = false;
+                    tokio::select! {
+                        biased;
+                        _ = stop.cancelled() => return Ok(()),
+                        _ = &mut changed => continue,
+                    }
+                }
+                if immediate {
+                    tokio::select! {
+                        biased;
+                        _ = stop.cancelled() => return Ok(()),
+                        _ = tokio::task::yield_now() => {}
+                    }
+                } else {
+                    tokio::select! {
+                        biased;
+                        _ = stop.cancelled() => return Ok(()),
+                        _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                    }
+                }
+                let Some(generation) = weak.upgrade() else {
+                    return Ok(());
+                };
+                immediate = tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => return Ok(()),
+                    result = generation.maintain(Instant::now() + Duration::from_secs(5)) => result?,
+                };
+            }
+        }
+    }
+
     pub(super) async fn maintain(self: &Arc<Self>, end: Instant) -> Result<bool, ChannelError> {
         let mut entries = self
             .entries
@@ -159,7 +216,7 @@ impl<P: QuicPoolProtocol> QuicPoolGeneration<P> {
             .candidates
             .as_ref()
             .ok_or_else(|| error(Stage::Prepare, Reason::StalePlan))?
-            .open_metadata(
+            .open_metadata_async(
                 state
                     .selected_candidate
                     .ok_or_else(|| error(Stage::Prepare, Reason::StalePlan))?,
@@ -167,7 +224,8 @@ impl<P: QuicPoolProtocol> QuicPoolGeneration<P> {
                 state.permit.as_ref().unwrap(),
                 state.caller.as_ref().unwrap(),
                 end,
-            )?;
+            )
+            .await?;
         state.unbound = Some(grant);
         let queues = state
             .queues

@@ -4,10 +4,12 @@
 use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "raw-ip-runtime")]
 use zero_engine::EngineError;
 use zero_platform_tokio::EgressInterface;
 
 use super::ProxyHandle;
+#[cfg(feature = "raw-ip-runtime")]
 use crate::TunInterfaceOptions;
 
 /// Result returned by [`ProxyHandle::trim_memory`] for host diagnostics.

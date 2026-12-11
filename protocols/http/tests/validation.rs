@@ -1,5 +1,6 @@
 use http::validation::{
-    is_valid_header_name, is_valid_header_value, validate_basic_credentials, validate_headers,
+    is_valid_header_name, is_valid_header_value, validate_basic_credentials, validate_basic_token,
+    validate_headers,
 };
 
 #[test]
@@ -74,4 +75,33 @@ fn validates_basic_credentials() {
     assert!(validate_basic_credentials(Some("alice"), Some("s\rec")).is_err());
     assert!(validate_basic_credentials(Some("alice"), Some("s\nec")).is_err());
     assert!(validate_basic_credentials(Some("alice"), Some("s\0ec")).is_err());
+}
+
+#[test]
+fn validates_basic_token_length_boundaries_and_base64_alphabet() {
+    // 16 encoded bytes is the shortest accepted credential and 1024 the
+    // longest, so an over-long config value fails before a listener is built.
+    assert_eq!(validate_basic_token(&"A".repeat(16)), Ok(()));
+    assert!(validate_basic_token(&"A".repeat(15)).is_err());
+    assert_eq!(validate_basic_token(&"A".repeat(1024)), Ok(()));
+    assert!(validate_basic_token(&"A".repeat(1025)).is_err());
+
+    // Only the standard base64 alphabet (alphanumeric plus `+`, `/`, padding)
+    // is accepted; the credential is opaque and never re-encoded here.
+    for token in [
+        "dXNlcjpwYXNzLXRva2Vu+/==",
+        "dXNlcjpwYXNzLXRva2VuLTE2Ynl0ZXM=",
+    ] {
+        assert_eq!(validate_basic_token(token), Ok(()), "{token}");
+    }
+    for token in [
+        "",
+        "short",
+        "dXNlcjpwYXNzLXRva2Vu LXRva2Vu",
+        "dXNlcjpwYXNzLXRva2VuLTEyIQ!",
+        "dXNlcjpwYXNzLXRva2VuLTEyLQ!",
+        "dXNlcjpwYXNzLXRva2VuLTEyLQ-_",
+    ] {
+        assert!(validate_basic_token(token).is_err(), "{token}");
+    }
 }

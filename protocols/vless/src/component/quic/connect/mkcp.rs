@@ -39,8 +39,9 @@ pub(super) async fn native(
             return Err(error(Stage::Prepare, Reason::Cancelled));
         }
         state.native_origin = Some(permit.origin());
-        let (wire, grant) =
-            candidates.open_metadata_with_deadline(index, None, permit, caller, call.deadline)?;
+        let (wire, grant) = candidates
+            .open_metadata_with_deadline_async(index, None, permit, caller, call.deadline)
+            .await?;
         state.unbound = Some(grant);
         let icmp = match icmp {
             Some(memory) => Some(generation.resources.bind_outbound_icmp(

@@ -165,11 +165,19 @@ impl PreparedCarrier {
             }
         };
         let peer = self.pending.selected_peer();
+        let slot_cancel = self.slot.cancel.clone();
+        let connect = self
+            .pending
+            .connect_checked(end, Some((&self.egress, self.generation.0)));
+        // Nested debug protocol drivers still use the default native stack.
+        #[cfg(debug_assertions)]
+        let connect = Box::pin(connect);
         let socket = tokio::select! {biased;
             _ = cancelled => return Err(error(self.slot.instance, Stage::Dial, Reason::Cancelled, DeliveryState::Unknown)),
             _ = revoked => return Err(error(self.slot.instance, Stage::Dial, Reason::Revoked, DeliveryState::Unknown)),
             _ = self.cancel.cancelled() => return Err(error(self.slot.instance, Stage::Dial, Reason::Cancelled, DeliveryState::Unknown)),
-            result = self.pending.connect(end) => match result {
+            _ = slot_cancel.cancelled() => return Err(error(self.slot.instance, Stage::Dial, Reason::Revoked, DeliveryState::Unknown)),
+            result = connect => match result {
                 Ok(socket) => socket,
                 Err(source) => return Err(rejection::reject_connect(&self.slot, peer, source, end).await),
             },

@@ -1,11 +1,15 @@
+#[cfg(feature = "socks5")]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use tokio::net::TcpListener;
+use tokio::io::AsyncReadExt;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
+use tokio::time::{timeout_at, Instant};
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::WebSocketStream;
 use zero_api::RawResponse;
 use zero_config::RuntimeConfig;
 use zero_engine::{Engine, EngineHandle};
@@ -13,6 +17,51 @@ use zero_proxy::{Proxy, ProxyHandle};
 
 use super::super::control_link::{build_control_link_transports, ProxyControlLinkDialer};
 use super::ApplicationServices;
+
+async fn before<T>(end: Instant, step: &str, work: impl std::future::Future<Output = T>) -> T {
+    timeout_at(end, work)
+        .await
+        .unwrap_or_else(|_| panic!("reverse control-link timed out: {step}"))
+}
+
+async fn accept_panel(
+    listener: TcpListener,
+    end: Instant,
+    panel: &str,
+) -> WebSocketStream<TcpStream> {
+    let step = format!("{panel} TCP accept");
+    let (tcp, _) = before(end, &step, listener.accept()).await.unwrap();
+    let step = format!("{panel} WebSocket upgrade");
+    before(end, &step, tokio_tungstenite::accept_async(tcp))
+        .await
+        .unwrap()
+}
+
+async fn receive_ack(ws: &mut WebSocketStream<TcpStream>, end: Instant, id: &str) -> RawResponse {
+    let step = format!("{id} command acknowledgement");
+    let Message::Text(text) = before(end, &step, ws.next()).await.unwrap().unwrap() else {
+        panic!("expected text response to {id}");
+    };
+    let response: RawResponse = serde_json::from_str(&text).unwrap();
+    assert_eq!(response.id, Some(serde_json::json!(id)));
+    assert!(response.ok, "{id} failed: {:?}", response.error);
+    response
+}
+
+async fn confirm_peer_closed(mut ws: WebSocketStream<TcpStream>, end: Instant, panel: &str) {
+    let step = format!("{panel} WebSocket close");
+    assert!(matches!(
+        before(end, &step, ws.next()).await,
+        Some(Ok(Message::Close(_)))
+    ));
+    let step = format!("{panel} original TCP EOF");
+    assert_eq!(
+        before(end, &step, ws.get_mut().read(&mut [0; 1]))
+            .await
+            .unwrap(),
+        0
+    );
+}
 
 #[tokio::test]
 async fn reverse_control_link_survives_unrelated_config_apply_and_rotates_on_connect_change() {
@@ -67,8 +116,7 @@ async fn reverse_control_link_survives_unrelated_config_apply_and_rotates_on_con
     services.install_control_link(link.clone()).unwrap();
     link.start(handle.clone()).await.unwrap();
 
-    let accepts_on_1 = Arc::new(AtomicUsize::new(0));
-    let accepts_on_1_clone = accepts_on_1.clone();
+    let end = Instant::now() + Duration::from_secs(10);
     let (done2_tx, done2_rx) = oneshot::channel::<()>();
 
     let updated_hosts_cfg = serde_json::json!({
@@ -106,10 +154,7 @@ async fn reverse_control_link_survives_unrelated_config_apply_and_rotates_on_con
     });
 
     let server1 = tokio::spawn(async move {
-        let (tcp, _) = listener1.accept().await.unwrap();
-        accepts_on_1_clone.fetch_add(1, Ordering::AcqRel);
-        let ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
-        let (mut tx, mut rx) = ws.split();
+        let mut ws = accept_panel(listener1, end, "initial panel").await;
 
         // 1. Apply config changing only `hosts` — connection must stay open.
         let apply_req = serde_json::json!({
@@ -118,13 +163,8 @@ async fn reverse_control_link_survives_unrelated_config_apply_and_rotates_on_con
             "method": "config.apply_runtime",
             "params": { "config": updated_hosts_cfg }
         });
-        tx.send(Message::Text(apply_req.to_string())).await.unwrap();
-        let apply_resp: RawResponse = match rx.next().await.unwrap().unwrap() {
-            Message::Text(t) => serde_json::from_str(&t).unwrap(),
-            other => panic!("expected apply response, got {other:?}"),
-        };
-        assert!(apply_resp.ok, "hosts apply failed: {:?}", apply_resp.error);
-        assert_eq!(apply_resp.id, Some(serde_json::json!("apply-hosts")));
+        ws.send(Message::Text(apply_req.to_string())).await.unwrap();
+        receive_ack(&mut ws, end, "apply-hosts").await;
 
         // 2. Verify new host resolves over the exact same WebSocket connection.
         let lookup_req = serde_json::json!({
@@ -133,14 +173,10 @@ async fn reverse_control_link_survives_unrelated_config_apply_and_rotates_on_con
             "method": "diagnostics.dns_lookup",
             "params": { "hostname": "panel-added.internal" }
         });
-        tx.send(Message::Text(lookup_req.to_string()))
+        ws.send(Message::Text(lookup_req.to_string()))
             .await
             .unwrap();
-        let lookup_resp: RawResponse = match rx.next().await.unwrap().unwrap() {
-            Message::Text(t) => serde_json::from_str(&t).unwrap(),
-            other => panic!("expected lookup response, got {other:?}"),
-        };
-        assert!(lookup_resp.ok);
+        let lookup_resp = receive_ack(&mut ws, end, "lookup-1").await;
         let lookup_result = lookup_resp.result.unwrap();
         assert_eq!(lookup_result["result"]["selection_source"], "hosts");
         assert_eq!(
@@ -155,52 +191,30 @@ async fn reverse_control_link_survives_unrelated_config_apply_and_rotates_on_con
             "method": "config.apply_runtime",
             "params": { "config": rotated_cfg }
         });
-        tx.send(Message::Text(rotate_req.to_string()))
+        ws.send(Message::Text(rotate_req.to_string()))
             .await
             .unwrap();
-        let rotate_resp: RawResponse = match rx.next().await.unwrap().unwrap() {
-            Message::Text(t) => serde_json::from_str(&t).unwrap(),
-            other => panic!("expected rotate response on old link, got {other:?}"),
-        };
-        assert!(
-            rotate_resp.ok,
-            "rotate apply failed: {:?}",
-            rotate_resp.error
-        );
-        assert_eq!(rotate_resp.id, Some(serde_json::json!("rotate-url")));
+        receive_ack(&mut ws, end, "rotate-url").await;
+        confirm_peer_closed(ws, end, "initial panel").await;
     });
 
     let server2 = tokio::spawn(async move {
-        let (tcp, _) = listener2.accept().await.unwrap();
-        let ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
-        let (mut tx, mut rx) = ws.split();
-        tx.send(Message::Text(r#"{"type":"ping","id":"on-2"}"#.to_owned()))
+        let mut ws = accept_panel(listener2, end, "replacement panel").await;
+        ws.send(Message::Text(r#"{"type":"ping","id":"on-2"}"#.to_owned()))
             .await
             .unwrap();
-        let pong: RawResponse = match rx.next().await.unwrap().unwrap() {
-            Message::Text(t) => serde_json::from_str(&t).unwrap(),
-            other => panic!("expected pong on server2, got {other:?}"),
-        };
-        assert!(pong.ok);
-        assert_eq!(pong.id, Some(serde_json::json!("on-2")));
-        let _ = done2_tx.send(());
+        receive_ack(&mut ws, end, "on-2").await;
+        done2_tx.send(()).unwrap();
+        confirm_peer_closed(ws, end, "replacement panel").await;
     });
 
-    tokio::time::timeout(Duration::from_secs(10), async {
-        server1.await.unwrap();
-        done2_rx.await.unwrap();
-        server2.await.unwrap();
-    })
-    .await
-    .expect("reverse control-link live apply & rotate timed out");
-
-    assert_eq!(
-        accepts_on_1.load(Ordering::Acquire),
-        1,
-        "unrelated config.apply must not drop or reconnect the active control link"
-    );
+    server1.await.unwrap();
+    before(end, "replacement panel ping response", done2_rx)
+        .await
+        .unwrap();
 
     services.shutdown_control().await.unwrap();
+    server2.await.unwrap();
     assert!(services.control_retirement_complete());
     running.shutdown().await.unwrap();
     services.shutdown_status_monitor().await.unwrap();

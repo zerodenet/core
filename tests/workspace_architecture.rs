@@ -32,6 +32,65 @@ fn read(path: &Path) -> String {
     fs::read_to_string(path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
 }
 
+#[test]
+fn mobile_ffi_uses_an_explicit_protocol_allowlist_not_cli_full_defaults() {
+    let manifest = read(&workspace_root().join("crates/ffi/Cargo.toml"));
+    let mobile = manifest
+        .split("mobile = [")
+        .nth(1)
+        .unwrap()
+        .split(']')
+        .next()
+        .unwrap();
+    let mut actual: Vec<_> = mobile
+        .lines()
+        .filter_map(|line| {
+            line.trim()
+                .strip_prefix('"')
+                .and_then(|line| line.strip_suffix("\","))
+        })
+        .collect();
+    actual.sort_unstable();
+    let mut expected = vec![
+        "zero-proxy/socks5",
+        "zero-proxy/http",
+        "zero-proxy/mixed",
+        "zero-proxy/vless",
+        "zero-proxy/shadowsocks",
+        "zero-proxy/trojan",
+        "zero-proxy/vmess",
+        "zero-proxy/hysteria2",
+        "zero-proxy/wireguard",
+        "zero-proxy/dns",
+    ];
+    expected.sort_unstable();
+    assert_eq!(
+        actual, expected,
+        "mobile protocol additions require an explicit size review"
+    );
+    assert!(manifest.contains("zero-proxy = { path = \"../proxy\", default-features = false }"));
+    let script = read(&workspace_root().join("bindings/android/scripts/build-android.sh"));
+    assert!(script.contains("-p zero-ffi --no-default-features --features"));
+}
+
+#[test]
+fn ffi_full_explicitly_exposes_new_protocols_without_expanding_mobile() {
+    let manifest = read(&workspace_root().join("crates/ffi/Cargo.toml"));
+    let full = manifest
+        .split("full = [")
+        .nth(1)
+        .unwrap()
+        .split(']')
+        .next()
+        .unwrap();
+    for protocol in ["tailscale", "anytls", "tuic", "masque", "shadowtls"] {
+        assert!(
+            full.contains(&format!("\"zero-proxy/{protocol}\"")),
+            "{protocol}"
+        );
+    }
+}
+
 // These ownership checks cover executable production sources. Config fixtures
 // exercise real protocol options and may name those ADTs without dispatching them.
 fn is_test_source(path: &Path) -> bool {

@@ -43,6 +43,16 @@ impl RuntimeConfig {
             validate_inbound_protocol(&inbound.protocol).map_err(|e| {
                 ConfigError::InvalidInbound(format!("inbounds[{i}] `{}`: {e}", inbound.tag))
             })?;
+            if matches!(
+                inbound.protocol,
+                crate::InboundProtocolConfig::HttpConnectAuthenticated { .. }
+            ) && inbound.listen.address != "127.0.0.1"
+            {
+                return Err(ConfigError::InvalidInbound(format!(
+                    "inbounds[{i}] `{}`: HTTP Basic proxy requires IPv4 loopback",
+                    inbound.tag,
+                )));
+            }
         }
         listeners::validate_auxiliary_listeners(self)?;
         if let Some(tun) = &self.runtime.tun {

@@ -143,8 +143,10 @@ impl Engine {
         .then(|| registry.query_guard());
         let completed = matches!(kind, Kind::Runtime | Kind::Recent(_) | Kind::Flow { .. })
             .then(|| history.query_guard());
-        let stats = matches!(kind, Kind::Runtime | Kind::Stats | Kind::Diagnostics)
-            .then(|| stats.query_guard(!matches!(kind, Kind::Diagnostics)));
+        let stats = matches!(kind, Kind::Runtime | Kind::Stats | Kind::Diagnostics).then(|| {
+            stats.sample_throughput_on_query();
+            stats.query_guard(!matches!(kind, Kind::Diagnostics))
+        });
         let sinks = matches!(kind, Kind::Sinks).then(|| self.query_sink_status());
         let packets =
             matches!(kind, Kind::PacketList | Kind::Packet).then(|| self.packet_query(request));
