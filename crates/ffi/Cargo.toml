@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "zero-ffi"
 version.workspace = true
 edition.workspace = true
@@ -8,12 +9,46 @@ repository.workspace = true
 homepage.workspace = true
 
 [lib]
-crate-type = ["cdylib", "staticlib"]
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[features]
+default = ["mobile"]
+# Mobile-ready protocol bundle covering standard client/tunnel protocols without
+# pulling optional server-only/gRPC/desktop control planes.
+mobile = [
+    "zero-proxy/socks5",
+    "zero-proxy/http",
+    "zero-proxy/mixed",
+    "zero-proxy/vless",
+    "zero-proxy/shadowsocks",
+    "zero-proxy/trojan",
+    "zero-proxy/vmess",
+    "zero-proxy/hysteria2",
+    "zero-proxy/wireguard",
+    "zero-proxy/dns",
+]
+full = ["mobile", "zero-proxy/mieru"]
 
 [dependencies]
+serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 zero-api = { path = "../api" }
 zero-config = { path = "../config" }
 zero-engine = { path = "../engine" }
+zero-platform-tokio = { path = "../platform/tokio" }
+zero-proxy = { path = "../proxy", default-features = false }
+zero-tun = { path = "../tun" }
+
+[dev-dependencies]
+zero-stack = { path = "../stack" }
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+libc = "0.2"
+
+# Integration suites are explicit; scripts/check-test-layout.py guards coverage.
+
+[[test]]
+name = "mobile_ffi"
+path = "tests/mobile_ffi.rs"

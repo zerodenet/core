@@ -3,6 +3,9 @@ use super::*;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeOptionsConfig {
+    /// Optional resource-budget preset (`"default"`, `"mobile"`, `"mobile_ios"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<RuntimeProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_ip_max_tcp_connections: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

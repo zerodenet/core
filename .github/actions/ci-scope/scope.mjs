@@ -37,6 +37,7 @@ export function selectScope(paths) {
   const compatibility = buildChanged || relevant.some(path => startsWithAny(path, [
     'vendor/', 'protocols/', 'crates/platform/', 'crates/tun/',
     'crates/transport/', 'crates/runtime/', 'crates/ztls/',
+    'crates/ffi/', 'bindings/',
     'src/application/inspect.rs', 'crates/proxy/src/validation.rs',
     'crates/proxy/src/adapters/wireguard',
     'crates/proxy/src/runtime/inbound_operation/raw_ip',

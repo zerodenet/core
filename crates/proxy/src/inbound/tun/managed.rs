@@ -16,6 +16,7 @@ pub(super) struct Start {
     pub dns_hijacked_queries: Arc<AtomicU64>,
     pub external_fd: Option<zero_platform_tokio::contract::component::ExternalPacketFd>,
     pub protector_pin: Option<Arc<zero_platform_tokio::SocketProtectorPin>>,
+    pub binding_override: Option<PacketDeviceBinding>,
 }
 impl Proxy {
     pub(super) async fn prepare_live_tun_network(
@@ -62,6 +63,7 @@ impl Proxy {
             .iter()
             .map(|address| (address.address, address.netmask))
             .collect::<Vec<_>>();
+        let creates_native_device = start.external_fd.is_none() && start.binding_override.is_none();
         let actual_tasks =
             crate::runtime::inbound_operation::raw_ip::RawIpSourceLimits::from_runtime(
                 &config.runtime,
@@ -74,10 +76,14 @@ impl Proxy {
                 tasks.checked_add({
                     #[cfg(target_os = "macos")]
                     {
-                        usize::from(zero_tun::macos_utun_create_needs_helper_worker())
+                        usize::from(
+                            creates_native_device
+                                && zero_tun::macos_utun_create_needs_helper_worker(),
+                        )
                     }
                     #[cfg(not(target_os = "macos"))]
                     {
+                        let _ = creates_native_device;
                         0
                     }
                 })
@@ -95,11 +101,14 @@ impl Proxy {
                     .unwrap_or_else(|| "tun0".to_owned())
                     .into(),
             },
-            None => PacketDeviceBinding::Create {
-                name: start.name.clone().map(Into::into),
-                addresses: address_pairs.clone(),
-                mtu: start.mtu,
-            },
+            None => start
+                .binding_override
+                .clone()
+                .unwrap_or_else(|| PacketDeviceBinding::Create {
+                    name: start.name.clone().map(Into::into),
+                    addresses: address_pairs.clone(),
+                    mtu: start.mtu,
+                }),
         };
         let source = source::SystemTunSourceOptions::new(
             "system.tun.original".into(),
@@ -202,7 +211,7 @@ impl Proxy {
             routes.clone(),
             metadata.clone(),
         );
-        if start.external_fd.is_none() {
+        if creates_native_device {
             completion.install_restart(Arc::new(start.clone()));
         }
         // Same exact native/Scope owner and cleanup path are durable before
@@ -225,7 +234,7 @@ impl Proxy {
         };
         let result=async {
             #[cfg(target_os="macos")]
-            if start.external_fd.is_none() {
+            if creates_native_device {
                 metadata.install_macos_helper(lease.prepare_macos_helper(config.runtime.effective_file_read_max_bytes(),helper_request_capacity)?)
                     .map_err(std::io::Error::other)?;
             }

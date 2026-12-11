@@ -19,11 +19,29 @@ type TunPacketReceiver = tokio::sync::mpsc::Receiver<Vec<u8>>;
 
 #[cfg(all(
     feature = "device",
-    any(target_os = "linux", target_os = "android", target_os = "macos")
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    )
 ))]
 mod adopt;
 #[cfg(feature = "device")]
 mod channels;
+#[cfg(feature = "device")]
+mod host_bridge;
+#[cfg(feature = "device")]
+pub use host_bridge::{
+    drop_host_packet_bridge, register_host_packet_bridge, take_host_packet_bridge, HostBridgeIo,
+    HostBridgeOwner, HostPacketBridge, HostPacketDevice, HostPacketEndpoint, HostPacketError,
+    HostPacketStats, OutboundPacketCallback, DEFAULT_BRIDGE_RX_CAPACITY,
+    DEFAULT_BRIDGE_TX_CAPACITY,
+};
+#[cfg(all(feature = "device", target_os = "ios"))]
+mod ios;
+#[cfg(all(feature = "device", target_os = "ios"))]
+pub use ios::IosUtun;
 #[cfg(feature = "device")]
 mod owned;
 #[cfg(feature = "device")]
@@ -34,19 +52,34 @@ pub use owned_channels::OwnedTunChannels;
 pub use zero_packet_memory as packet_memory;
 #[cfg(all(
     feature = "device",
-    any(target_os = "linux", target_os = "android", target_os = "macos")
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    )
 ))]
 mod owned_adopt;
 #[cfg(all(
     feature = "device",
-    any(target_os = "linux", target_os = "android", target_os = "macos")
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    )
 ))]
 pub use adopt::adopt;
 #[cfg(feature = "device")]
 pub use owned::{OwnedTunClosed, OwnedTunDevice, OwnedTunIdentity, TunCloseReceipt};
 #[cfg(all(
     feature = "device",
-    any(target_os = "linux", target_os = "android", target_os = "macos")
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    )
 ))]
 pub use owned_adopt::{AdoptedTunIo, AdoptedTunOwner, TunAcquisitionError, TunAcquisitionOutcome};
 #[cfg(feature = "device")]

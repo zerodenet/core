@@ -15,29 +15,40 @@ pub(in crate::component) use macos_helper::original_failure_branches;
 pub(super) struct Original {
     #[cfg(target_os = "macos")]
     macos: Mutex<macos_helper::MacosState>,
-    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    ))]
     owner: Arc<zero_tun::AdoptedTunOwner>,
     #[cfg(target_os = "windows")]
     owner: Arc<zero_tun::OwnedWintunOwner>,
+    host_bridge: Option<Arc<zero_tun::HostBridgeOwner>>,
     issued: Mutex<Option<OwnedTunIdentity>>,
 }
 impl Original {
+    pub(super) fn is_host_bridge(&self) -> bool {
+        self.host_bridge.is_some()
+    }
+
     #[cfg(windows)]
     pub(super) fn read_control(&self) -> Option<zero_tun::OwnedWintunReadControl> {
+        if self.is_host_bridge() {
+            return None;
+        }
         self.owner.read_control()
     }
 
     pub(super) fn new(binding: &PacketDeviceBinding) -> Result<Self, &'static str> {
         let valid = match binding {
             PacketDeviceBinding::Descriptor { fd, interface } => {
-                cfg!(any(target_os = "linux", target_os = "macos"))
-                    && *fd >= 0
-                    && !interface.is_empty()
-                    && !interface.contains('\0')
-            }
-            PacketDeviceBinding::ExternalPacketFd { fd, interface } => {
-                cfg!(any(target_os = "linux", target_os = "android"))
-                    && fd.peek_raw_fd().is_some_and(|raw| raw >= 3)
+                cfg!(any(
+                    target_os = "linux",
+                    target_os = "android",
+                    target_os = "macos",
+                    target_os = "ios"
+                )) && *fd >= 0
                     && !interface.is_empty()
                     && !interface.contains('\0')
             }
@@ -59,6 +70,12 @@ impl Original {
                         .all(|(address, mask)| address.is_ipv4() == mask.is_ipv4())
                     && *mtu > 0
             }
+            PacketDeviceBinding::ExternalPacketFd { fd, interface } => {
+                cfg!(any(target_os = "linux", target_os = "android"))
+                    && fd.peek_raw_fd().is_some_and(|fd| fd >= 3)
+                    && !interface.is_empty()
+                    && !interface.contains('\0')
+            }
             PacketDeviceBinding::ExistingWindows {
                 interface,
                 addresses,
@@ -70,17 +87,30 @@ impl Original {
                     && !addresses.is_empty()
                     && *mtu > 0
             }
+            PacketDeviceBinding::HostBridge {
+                bridge_id,
+                interface,
+                mtu,
+            } => *bridge_id > 0 && !interface.is_empty() && !interface.contains('\0') && *mtu > 0,
         };
         if !valid {
             return Err("invalid or unavailable concrete Packet device binding");
         }
+        let host_bridge = matches!(binding, PacketDeviceBinding::HostBridge { .. })
+            .then(zero_tun::HostBridgeOwner::new);
         Ok(Self {
             #[cfg(target_os = "macos")]
             macos: Mutex::default(),
-            #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "macos",
+                target_os = "ios"
+            ))]
             owner: zero_tun::AdoptedTunOwner::new(),
             #[cfg(target_os = "windows")]
             owner: zero_tun::OwnedWintunOwner::new(),
+            host_bridge,
             issued: Mutex::new(None),
         })
     }
@@ -112,10 +142,16 @@ impl Original {
     }
     #[cfg(windows)]
     pub(super) fn ring_request_finished(&self) -> bool {
+        if self.is_host_bridge() {
+            return true;
+        }
         self.owner.ring_request_finished()
     }
     #[cfg(windows)]
     pub(super) fn session_allocation_returned(&self) -> bool {
+        if self.is_host_bridge() {
+            return true;
+        }
         self.owner.session_allocation_returned()
     }
     #[cfg(target_os = "macos")]
@@ -127,6 +163,10 @@ impl Original {
         self.owner.prepare_macos_workspaces(read, write)
     }
     pub(super) fn stop_reader(&self) {
+        if let Some(bridge) = &self.host_bridge {
+            bridge.stop();
+            return;
+        }
         #[cfg(target_os = "macos")]
         {
             self.stop_macos();
@@ -140,45 +180,79 @@ impl Original {
         binding: &PacketDeviceBinding,
         component: ComponentId,
     ) -> Result<NativeView, ChannelError> {
+        if let (Some(bridge), PacketDeviceBinding::HostBridge { bridge_id, .. }) =
+            (&self.host_bridge, binding)
+        {
+            let io = bridge.acquire(*bridge_id).map_err(|source| {
+                error(
+                    component,
+                    Reason::Io,
+                    "host packet bridge acquisition failed",
+                )
+                .with_source(source)
+            })?;
+            *self
+                .issued
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(io.owned_identity().clone());
+            return self.configure_and_wrap(io, binding, component);
+        }
         #[cfg(target_os = "macos")]
         {
             return self.acquire_macos(binding, component).await;
         }
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "ios"))]
         {
             let acquired = match binding {
                 PacketDeviceBinding::Descriptor { fd, interface } => {
                     #[cfg(target_os = "android")]
-                    {
-                        let _ = (fd, interface);
-                        return Err(error(
-                            component,
-                            Reason::Unsupported,
-                            "raw Descriptor binding is unsupported on Android; use start_tun_with_fd",
-                        ));
-                    }
+                    return Err(error(
+                        component,
+                        Reason::Unsupported,
+                        "raw Descriptor binding is unsupported on Android; use start_tun_with_fd",
+                    ));
                     #[cfg(not(target_os = "android"))]
                     self.owner.acquire(*fd, interface)
                 }
                 PacketDeviceBinding::ExternalPacketFd { fd, interface } => {
-                    use std::os::fd::AsRawFd;
-                    let Some(owned) = fd.take() else {
-                        return Err(error(
-                            component,
-                            Reason::Revoked,
-                            "external Packet FD was already consumed or closed",
-                        ));
-                    };
-                    let acquired = self.owner.acquire_external_fd(owned.as_raw_fd(), interface);
-                    drop(owned);
-                    acquired
-                }
-                PacketDeviceBinding::Create { name, .. } => self.owner.create(name.as_deref()),
-                PacketDeviceBinding::ExistingWindows { .. } => {
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    {
+                        use std::os::fd::AsRawFd;
+                        let owned = fd.take().ok_or_else(|| {
+                            error(
+                                component,
+                                Reason::Revoked,
+                                "external Packet FD was already consumed or closed",
+                            )
+                        })?;
+                        let acquired = self.owner.acquire_external_fd(owned.as_raw_fd(), interface);
+                        drop(owned);
+                        acquired
+                    }
+                    #[cfg(target_os = "ios")]
                     return Err(error(
                         component,
                         Reason::Unsupported,
-                        "Windows original unavailable on this platform",
+                        "raw-IP external FD unavailable on iOS",
+                    ));
+                }
+                #[cfg(target_os = "linux")]
+                PacketDeviceBinding::Create { name, .. } => self.owner.create(name.as_deref()),
+                #[cfg(not(target_os = "linux"))]
+                PacketDeviceBinding::Create { .. } => {
+                    return Err(error(
+                        component,
+                        Reason::Unsupported,
+                        "TUN creation unavailable on this mobile platform; use Descriptor or HostBridge",
+                    ));
+                }
+                PacketDeviceBinding::ExistingWindows { .. }
+                | PacketDeviceBinding::HostBridge { .. } => {
+                    return Err(error(
+                        component,
+                        Reason::Unsupported,
+                        "requested Packet device binding unavailable on this platform",
                     ));
                 }
             };
@@ -224,7 +298,8 @@ impl Original {
                     mtu: *mtu,
                 },
                 PacketDeviceBinding::Descriptor { .. }
-                | PacketDeviceBinding::ExternalPacketFd { .. } => {
+                | PacketDeviceBinding::ExternalPacketFd { .. }
+                | PacketDeviceBinding::HostBridge { .. } => {
                     return Err(error(
                         component,
                         Reason::Unsupported,
@@ -259,6 +334,7 @@ impl Original {
             target_os = "linux",
             target_os = "android",
             target_os = "macos",
+            target_os = "ios",
             target_os = "windows"
         )))]
         {
@@ -299,7 +375,20 @@ impl Original {
         })
     }
     pub(super) fn physical_confirmed(&self, issued: Option<&OwnedTunIdentity>) -> bool {
-        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+        if let Some(bridge) = &self.host_bridge {
+            if bridge.is_known_no_native() {
+                return issued.is_none();
+            }
+            return bridge.closed_receipt().is_some_and(|receipt| {
+                issued.is_none_or(|issued| receipt.identity().same_owner(issued))
+            });
+        }
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        ))]
         {
             #[cfg(target_os = "macos")]
             if !self.helper_closed() {
@@ -329,6 +418,7 @@ impl Original {
             target_os = "linux",
             target_os = "android",
             target_os = "macos",
+            target_os = "ios",
             target_os = "windows"
         )))]
         {
@@ -337,7 +427,15 @@ impl Original {
         }
     }
     pub(super) fn receipt(&self) -> Option<Arc<TunCloseReceipt>> {
-        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+        if let Some(bridge) = &self.host_bridge {
+            return bridge.closed_receipt();
+        }
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        ))]
         {
             match self.owner.outcome() {
                 zero_tun::TunAcquisitionOutcome::Closed(receipt) => Some(receipt),
@@ -352,12 +450,21 @@ impl Original {
             target_os = "linux",
             target_os = "android",
             target_os = "macos",
+            target_os = "ios",
             target_os = "windows"
         )))]
         None
     }
     pub(super) async fn close(&self) -> Result<Option<Arc<TunCloseReceipt>>, Arc<std::io::Error>> {
-        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+        if let Some(bridge) = &self.host_bridge {
+            return Ok(bridge.close());
+        }
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        ))]
         {
             match self.owner.outcome() {
                 zero_tun::TunAcquisitionOutcome::KnownNoNative => Ok(None),
@@ -373,6 +480,7 @@ impl Original {
             target_os = "linux",
             target_os = "android",
             target_os = "macos",
+            target_os = "ios",
             target_os = "windows"
         )))]
         Err(Arc::new(std::io::Error::new(

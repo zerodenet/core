@@ -495,6 +495,24 @@ impl DnsSystem {
         matches!(&*guard, DnsSystemInner::Configured { cache: Some(_), .. })
     }
 
+    /// Clear all cached DNS answers and reclaim entry capacity (used on
+    /// mobile network handoffs and low-memory warnings).
+    pub async fn clear_cache(&self) -> usize {
+        let cache = {
+            let guard = self.inner.read().expect("dns system lock poisoned");
+            match &*guard {
+                DnsSystemInner::Configured {
+                    cache: Some(cache), ..
+                } => Some(cache.clone()),
+                _ => None,
+            }
+        };
+        match cache {
+            Some(cache) => cache.clear().await,
+            None => 0,
+        }
+    }
+
     /// Whether fake-IP allocation is configured.
     pub fn fake_ip_enabled(&self) -> bool {
         let guard = self.inner.read().expect("dns system lock poisoned");

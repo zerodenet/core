@@ -4,6 +4,7 @@ use super::*;
 impl Default for RuntimeOptionsConfig {
     fn default() -> Self {
         Self {
+            profile: None,
             raw_ip_max_tcp_connections: None,
             raw_ip_max_udp_associations: None,
             raw_ip_max_dns_queries: None,

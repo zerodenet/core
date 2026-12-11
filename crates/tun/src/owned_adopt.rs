@@ -11,6 +11,8 @@ type Backend = crate::LinuxTun;
 type Backend = crate::AndroidTun;
 #[cfg(target_os = "macos")]
 type Backend = crate::Utun;
+#[cfg(target_os = "ios")]
+type Backend = crate::IosUtun;
 mod create;
 mod io_view;
 #[cfg(target_os = "macos")]
@@ -113,7 +115,7 @@ impl AdoptedTunOwner {
         {
             self.acquire_external_fd(fd, expected)
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
         {
             self.acquire_with(
                 fd,
@@ -285,7 +287,7 @@ impl AdoptedTunOwner {
         name: String,
         identity: OwnedTunIdentity,
     ) -> Result<Backend, (OwnedFd, io::Error)> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "ios"))]
         {
             Backend::register_adopted_retained(fd, name, identity)
         }

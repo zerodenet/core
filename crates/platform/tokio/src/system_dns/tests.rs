@@ -25,6 +25,28 @@ fn upstream_filter_rejects_local_and_non_routable_addresses() {
     assert!(usable_upstream("2001:4860:4860::8888".parse().unwrap()));
 }
 
+#[test]
+fn host_system_dns_override_filters_local_addresses_and_deduplicates() {
+    let previous = super::set_system_dns_override(Some(vec![
+        "127.0.0.1".parse().unwrap(),
+        "8.8.8.8".parse().unwrap(),
+        "1.1.1.1".parse().unwrap(),
+        "8.8.8.8".parse().unwrap(),
+        "fe80::1".parse().unwrap(),
+        "2606:4700:4700::1111".parse().unwrap(),
+    ]));
+    let discovered = super::system_dns_servers().expect("override supplies valid upstreams");
+    super::set_system_dns_override(previous);
+    assert_eq!(
+        discovered,
+        vec![
+            "1.1.1.1".parse::<std::net::IpAddr>().unwrap(),
+            "8.8.8.8".parse().unwrap(),
+            "2606:4700:4700::1111".parse().unwrap(),
+        ]
+    );
+}
+
 #[cfg(windows)]
 #[test]
 #[ignore = "requires an active non-local Windows DNS configuration"]

@@ -8,7 +8,7 @@ impl AdoptedTunOwner {
         self: &Arc<Self>,
         name: Option<&str>,
     ) -> Result<AdoptedTunIo, TunAcquisitionError> {
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         {
             let _ = name;
             let mut state = self.lock();
@@ -51,7 +51,7 @@ impl AdoptedTunOwner {
             )
         }
     }
-    #[cfg_attr(target_os = "android", allow(dead_code))]
+    #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
     pub(super) fn create_with(
         self: &Arc<Self>,
         name: Option<&str>,

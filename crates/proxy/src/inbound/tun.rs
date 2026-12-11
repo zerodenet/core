@@ -9,6 +9,8 @@ pub(crate) mod exit;
 mod lifecycle;
 #[cfg(feature = "raw-ip-runtime")]
 mod managed;
+#[cfg(feature = "raw-ip-runtime")]
+mod mobile;
 #[cfg(all(test, feature = "raw-ip-runtime"))]
 mod packet;
 #[cfg(feature = "raw-ip-runtime")]
@@ -96,6 +98,7 @@ struct TunStartSpec<'a> {
     prepared_network: Option<PreparedTunNetwork>,
     external_fd: Option<zero_platform_tokio::contract::component::ExternalPacketFd>,
     protector_pin: Option<Arc<zero_platform_tokio::SocketProtectorPin>>,
+    binding_override: Option<zero_platform_tokio::contract::component::PacketDeviceBinding>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -161,6 +164,7 @@ impl Proxy {
             prepared_network: None,
             external_fd: None,
             protector_pin: None,
+            binding_override: None,
         })
         .await
     }
@@ -223,6 +227,7 @@ impl Proxy {
             prepared_network: None,
             external_fd: Some(external_fd),
             protector_pin: Some(protector_pin),
+            binding_override: None,
         })
         .await
     }
@@ -252,6 +257,7 @@ impl Proxy {
             prepared_network,
             external_fd,
             protector_pin,
+            binding_override,
         } = spec;
         let TunRuntimeOptions {
             auto_route,
@@ -269,6 +275,7 @@ impl Proxy {
             dns_hijack,
             external_fd,
             protector_pin,
+            binding_override,
         );
         if (!include_cidrs.is_empty() || !exclude_cidrs.is_empty()) && !auto_route {
             return Err(EngineError::Io(io::Error::new(
@@ -513,6 +520,7 @@ impl Proxy {
                     dns_hijacked_queries: Arc::new(AtomicU64::new(0)),
                     external_fd,
                     protector_pin,
+                    binding_override,
                 },
                 prepared
                     .config

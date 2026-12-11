@@ -31,4 +31,8 @@ pub fn adopt(fd: i32, expected_interface: &str) -> io::Result<impl crate::OwnedT
     {
         crate::Utun::adopt(duplicate(fd)?, expected_interface)
     }
+    #[cfg(target_os = "ios")]
+    {
+        crate::IosUtun::adopt(duplicate(fd)?, expected_interface)
+    }
 }

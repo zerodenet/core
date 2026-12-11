@@ -71,10 +71,23 @@ impl Memory {
                 return Ok(read);
             }
         }
+        let host_bridge = original.is_host_bridge();
         #[cfg(windows)]
-        self.prepare_ring(component)?;
+        if !host_bridge {
+            self.prepare_ring(component)?;
+        }
         #[cfg(target_os = "macos")]
-        let (reads, macos_write) = {
+        let (reads, macos_write) = if host_bridge {
+            let grant = self.roots.packet.native_grant(65_536).map_err(|source| {
+                error(
+                    component,
+                    Reason::Capacity,
+                    "host bridge read workspace cannot fit before acquisition",
+                )
+                .with_source(source)
+            })?;
+            ([Some(grant), None, None], None)
+        } else {
             // Utun's four-byte AF prefix needs its original fixed backend
             // read/write workspaces in addition to the Source's raw-IP read.
             // One lock prepays both actual lanes before any FD/helper attempt.
@@ -92,7 +105,10 @@ impl Memory {
                 })?;
             let write = work.control.expect("same prepaid utun write workspace");
             let [first, second] = work.reads;
-            ([Some(first), Some(second), Some(write.clone())], write)
+            (
+                [Some(first), Some(second), Some(write.clone())],
+                Some(write),
+            )
         };
         #[cfg(not(target_os = "macos"))]
         let reads = {
@@ -104,7 +120,7 @@ impl Memory {
                 )
                 .with_source(source)
             };
-            if cfg!(target_os = "windows") && self.tasks.is_some() {
+            if cfg!(target_os = "windows") && !host_bridge && self.tasks.is_some() {
                 let work = self
                     .roots
                     .packet
@@ -124,10 +140,7 @@ impl Memory {
         #[cfg(target_os = "windows")]
         let sdk = reads[1].clone();
         #[cfg(target_os = "macos")]
-        let macos_read = reads[1]
-            .as_ref()
-            .expect("same actual utun prefix read")
-            .clone();
+        let macos_read = reads[1].clone();
         let mut held = self
             .reads
             .lock()
@@ -142,16 +155,18 @@ impl Memory {
         held.values = Some(reads);
         drop(held);
         #[cfg(target_os = "macos")]
-        original
-            .prepare_macos_workspaces(macos_read, macos_write)
-            .map_err(|source| {
-                error(
-                    component,
-                    Reason::Io,
-                    "same utun workspace installation failed",
-                )
-                .with_source(source)
-            })?;
+        if let (Some(macos_read), Some(macos_write)) = (macos_read, macos_write) {
+            original
+                .prepare_macos_workspaces(macos_read, macos_write)
+                .map_err(|source| {
+                    error(
+                        component,
+                        Reason::Io,
+                        "same utun workspace installation failed",
+                    )
+                    .with_source(source)
+                })?;
+        }
         #[cfg(target_os = "windows")]
         if let Some(grant) = sdk {
             // The actual SDK reader needs its local AND Host-global launch
