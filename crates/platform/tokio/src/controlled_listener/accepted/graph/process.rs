@@ -153,11 +153,15 @@ impl Users {
         original: Arc<LocalProcessLookup>,
     ) -> Result<(), ChannelError> {
         self.reap_process_lookups();
-        let mut fault = self
-            .task_failures
-            .get()
-            .map(AcceptedTaskFailures::reserve)
-            .transpose()?;
+        let prepaid = self.first_lookup.lock().unwrap().take();
+        let mut fault = match prepaid {
+            Some(cell) => Some(cell),
+            None => self
+                .task_failures
+                .get()
+                .map(AcceptedTaskFailures::reserve)
+                .transpose()?,
+        };
         let (caller_id, witness) = caller.task.get().ok_or_else(gone)?;
         {
             let mut state = self.state();

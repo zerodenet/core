@@ -67,6 +67,15 @@ fn all_canonical_legacy_directions_details_and_page_wire_match_genuine_owned_que
                 serde_json::to_value(view.body()).unwrap(),
                 actual.as_object().unwrap().values().next().unwrap().clone()
             );
+            if matches!(request, QueryRequest::Endpoints(_)) {
+                for endpoint in actual["endpoints"]["endpoints"].as_array().unwrap() {
+                    assert!(endpoint["supported"]["operations"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|operation| operation == "diagnose"));
+                }
+            }
             if matches!(request, QueryRequest::EndpointDetails(_)) {
                 let peer = &actual["endpoint_details"]["details"]["peers"][0];
                 assert!(peer["peer_id"].as_str().unwrap().starts_with("wireguard:"));

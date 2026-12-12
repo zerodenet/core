@@ -264,6 +264,17 @@ async fn handed_off_failures_reclaim_budget_and_unblock_waiting_and_sibling_list
         assert!(cap_health.capacity_waiting);
         assert!(cap_health.capacity_wait_count >= 1);
 
+        // Cancelling and re-polling the same source cannot pay a new admission.
+        drop(wait_a);
+        assert_eq!(receiver_a.capacity_health().unwrap(), cap_health);
+        let mut wait_a = Box::pin(io_a.accept_owned_wait());
+        poll_fn(|cx| {
+            assert!(wait_a.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        assert_eq!(receiver_a.capacity_health().unwrap(), cap_health);
+
         // Now explicitly hand off all 4 confirmed-closed failures on Listener A.
         let mut handed_off = 0usize;
         for (claim, closed) in closed_claims {

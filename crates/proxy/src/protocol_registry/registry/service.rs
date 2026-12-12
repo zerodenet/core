@@ -1,12 +1,14 @@
 use super::ProtocolRegistry;
+#[cfg(feature = "inbound-service-registration-runtime")]
 use crate::protocol_registry::InboundServiceCapability;
 use crate::runtime::inbound_service::NativeServiceOperation;
+#[cfg(feature = "inbound-service-registration-runtime")]
 use std::sync::Arc;
 use zero_config::RuntimeConfig;
 use zero_engine::EngineError;
 
 impl ProtocolRegistry {
-    #[cfg_attr(not(any(test, feature = "vless")), allow(dead_code))]
+    #[cfg(feature = "inbound-service-registration-runtime")]
     pub(crate) fn register_inbound_service(
         &mut self,
         capability: Arc<dyn InboundServiceCapability>,

@@ -51,6 +51,11 @@ pub struct EndpointCapabilities {
     pub operation_capabilities: BTreeMap<String, EndpointOperationCapability>,
 }
 
+impl EndpointCapabilities {
+    /// Query operations exposed by observed WireGuard and Tailscale endpoints.
+    pub const QUERY_OPERATIONS: [&'static str; 4] = ["list", "get", "details", "diagnose"];
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EndpointOperationCapability {
     #[serde(default)]

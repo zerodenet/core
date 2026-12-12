@@ -183,6 +183,81 @@ async fn completed_h2_dispatcher_releases_wire_delegate_before_original_join() {
     .unwrap();
 }
 
+#[test]
+fn only_a_quiescent_local_h2_return_accepts_an_unsent_flush_or_shutdown() {
+    use zero_platform_tokio::contract::DeliveryState;
+
+    let memory = Arc::new(zero_tun::packet_memory::PacketReturnTotals::default());
+    let originals = CarrierOriginalTotals::new(NonZeroUsize::MIN);
+    let runtime =
+        Runtime::prepare(originals.buffer_budget(), memory.driver_metadata_view(), 2).unwrap();
+    let mut stale = ChannelError::new(Stage::Prepare, Reason::StalePlan, Impact::Component);
+    stale.delivery = DeliveryState::NotSubmitted;
+    let stale = io::Error::other(stale);
+    assert!(!rejected_h2_return(&runtime, IoOperation::Flush, &stale));
+    let pending = runtime.hold_preparation().unwrap();
+    runtime.request_tcp_return();
+    assert!(!rejected_h2_return(&runtime, IoOperation::Flush, &stale));
+    drop(pending);
+    for op in [IoOperation::Flush, IoOperation::Shutdown] {
+        assert!(rejected_h2_return(&runtime, op, &stale));
+        assert!(!rejected_h2_return(
+            &runtime,
+            op,
+            &io::ErrorKind::ConnectionReset.into()
+        ));
+    }
+    for op in [
+        IoOperation::Read,
+        IoOperation::Write,
+        IoOperation::WriteVectored,
+    ] {
+        assert!(!rejected_h2_return(&runtime, op, &stale));
+    }
+}
+
+struct ObservedTcp {
+    socket: TcpStream,
+    pending: tokio::sync::watch::Sender<bool>,
+    shutdown: Option<tokio::sync::watch::Sender<bool>>,
+    dropped: Arc<AtomicBool>,
+}
+impl Drop for ObservedTcp {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::Release);
+    }
+}
+impl AsyncRead for ObservedTcp {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let result = Pin::new(&mut self.socket).poll_read(cx, buffer);
+        self.pending.send_replace(result.is_pending());
+        result
+    }
+}
+impl AsyncWrite for ObservedTcp {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.socket).poll_write(cx, bytes)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.socket).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let result = Pin::new(&mut self.socket).poll_shutdown(cx);
+        if let (Some(shutdown), Poll::Ready(Ok(()))) = (&self.shutdown, &result) {
+            shutdown.send_replace(true);
+        }
+        result
+    }
+}
+
 #[tokio::test]
 async fn completed_h1_dispatcher_retains_original_io_until_actual_pending_work_returns() {
     tokio::time::timeout(std::time::Duration::from_secs(3), async {

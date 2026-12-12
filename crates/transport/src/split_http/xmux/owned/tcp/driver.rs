@@ -173,6 +173,15 @@ pub(super) async fn run(
     }
 }
 
+pub(super) fn rejected_h2_return(runtime: &Runtime, operation: IoOperation, error: &io::Error) -> bool {
+    // H2 may flush the closing connection before polling shutdown. Capture
+    // the live state here, before H2 erases the structured donor error.
+    matches!(operation, IoOperation::Flush | IoOperation::Shutdown)
+        && runtime.stopped.is_cancelled()
+        && !runtime.has_logical_work()
+        && unsent_on_retired_carrier(error)
+}
+
 pub(super) fn unsent_on_retired_carrier(error: &io::Error) -> bool {
     use std::error::Error;
     use zero_platform_tokio::contract::DeliveryState;

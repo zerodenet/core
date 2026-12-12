@@ -5,28 +5,22 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-struct CapacityWaitGuard<'a>(&'a Pool);
-
-impl<'a> CapacityWaitGuard<'a> {
-    fn enter(pool: &'a Pool) -> Self {
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        pool.capacity_wait_since_unix_ms
-            .store(now_ms, Ordering::Release);
-        pool.capacity_wait_count.fetch_add(1, Ordering::Relaxed);
-        pool.capacity_waiting.store(true, Ordering::Release);
-        Self(pool)
+impl Pool {
+    fn record_capacity_wait(&self) {
+        if self.capacity_wait_since_unix_ms.load(Ordering::Acquire) == 0 {
+            let since = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_millis() as u64)
+                .unwrap_or(1)
+                .max(1);
+            self.capacity_wait_count.fetch_add(1, Ordering::Relaxed);
+            self.capacity_wait_since_unix_ms
+                .store(since, Ordering::Release);
+        }
     }
-}
 
-impl Drop for CapacityWaitGuard<'_> {
-    fn drop(&mut self) {
-        self.0.capacity_waiting.store(false, Ordering::Release);
-        self.0
-            .capacity_wait_since_unix_ms
-            .store(0, Ordering::Release);
+    fn admission_ready(&self) {
+        self.capacity_wait_since_unix_ms.store(0, Ordering::Release);
     }
 }
 
@@ -38,8 +32,26 @@ impl ControlledTcpListener {
     /// Ordinary Source admission waits on the same original local/global books.
     /// The finite library rejection API remains available as accept_owned().
     pub async fn accept_owned_wait(&mut self) -> Result<(AcceptedTcp, SocketAddr), ChannelError> {
+        self.accept_wait(false).await
+    }
+
+    /// TCP routing starts a process lookup before admitting the session. Pay
+    /// its failure cell alongside the primary so lookahead cannot take it.
+    pub(crate) async fn accept_routed(
+        &mut self,
+    ) -> Result<(AcceptedTcp, SocketAddr), ChannelError> {
+        self.accept_wait(true).await
+    }
+
+    async fn accept_wait(
+        &mut self,
+        routed: bool,
+    ) -> Result<(AcceptedTcp, SocketAddr), ChannelError> {
         loop {
-            match self.accept_owned().await {
+            match self
+                .accept_owned_admitted(|| Ok(()), || {}, || {}, routed)
+                .await
+            {
                 Ok(accepted) => return Ok(accepted),
                 Err(source)
                     if source.stage == Stage::Prepare
@@ -53,7 +65,7 @@ impl ControlledTcpListener {
                             "accepted TCP authority was not installed",
                         )
                     })?;
-                    let _waiting = CapacityWaitGuard::enter(pool);
+                    pool.record_capacity_wait();
                     pool.wait_capacity().await?;
                 }
                 Err(source) => return Err(source),
@@ -69,13 +81,14 @@ impl ControlledTcpListener {
         before: impl FnMut() -> Result<(), ChannelError>,
         no_native: impl FnMut(),
     ) -> Result<(AcceptedTcp, SocketAddr), ChannelError> {
-        self.accept_owned_admitted(before, no_native, || {}).await
+        self.accept_owned_admitted(before, no_native, || {}, false)
+            .await
     }
     pub(super) async fn accept_owned_with(
         &mut self,
         installed: impl FnMut(),
     ) -> Result<(AcceptedTcp, SocketAddr), ChannelError> {
-        self.accept_owned_admitted(|| Ok(()), || {}, installed)
+        self.accept_owned_admitted(|| Ok(()), || {}, installed, false)
             .await
     }
     async fn accept_owned_admitted(
@@ -83,6 +96,7 @@ impl ControlledTcpListener {
         mut before: impl FnMut() -> Result<(), ChannelError>,
         mut no_native: impl FnMut(),
         mut installed: impl FnMut(),
+        routed: bool,
     ) -> Result<(AcceptedTcp, SocketAddr), ChannelError> {
         let pool = self.shared.accepted.clone().ok_or_else(|| {
             failure(
@@ -95,17 +109,37 @@ impl ControlledTcpListener {
         let waiter = pool.relay.waiter();
         let cancelled = self.shared.cancel.clone().cancelled_owned();
         tokio::pin!(cancelled);
+        let lookup_book = pool.task_failures.get().filter(|_| routed);
+        let reserve_lookup = || async {
+            match lookup_book {
+                Some(book) => book.reserve_wait().await.map(Some),
+                None => Ok(None),
+            }
+        };
+        let mut lookup_wait = std::pin::pin!(reserve_lookup());
         poll_fn(|cx| {
             waiter.publish(cx.waker());
             let waker = Waker::from(pool.relay.clone());
-            let cx = &mut Context::from_waker(&waker);
-            if cancelled.as_mut().poll(cx).is_ready() {
+            let mut native_cx = Context::from_waker(&waker);
+            if cancelled.as_mut().poll(&mut native_cx).is_ready() {
                 return Poll::Ready(Err(failure(
                     Stage::Prepare,
                     Reason::Revoked,
                     "accepted TCP admission revoked",
                 )));
             }
+            // The native relay only wakes on IO. Poll the metadata wait with
+            // the caller's own waker so a refund alone can resume admission.
+            let lookup = match lookup_wait.as_mut().poll(cx) {
+                Poll::Ready(result) => {
+                    lookup_wait.set(reserve_lookup());
+                    result?
+                }
+                Poll::Pending => {
+                    pool.record_capacity_wait();
+                    return Poll::Pending;
+                }
+            };
             if let Err(error) = before() {
                 return Poll::Ready(Err(error));
             }
@@ -152,7 +186,7 @@ impl ControlledTcpListener {
                     }
                 }
             };
-            match listener.poll_accept(cx) {
+            match listener.poll_accept(&mut native_cx) {
                 Poll::Pending => {
                     reservation.entry.state().phase = Phase::Waiting;
                     drop(state);
@@ -161,6 +195,7 @@ impl ControlledTcpListener {
                         charge.release_settled();
                     }
                     no_native();
+                    pool.admission_ready();
                     Poll::Pending
                 }
                 Poll::Ready(Err(source)) => {
@@ -194,7 +229,11 @@ impl ControlledTcpListener {
                                 .with_source(source);
                         return Poll::Ready(Err(pool.remember(&reservation.entry, error, false)));
                     }
+                    if let (Some(users), Some(cell)) = (&reservation.entry.users, lookup) {
+                        *users.first_lookup.lock().unwrap() = Some(cell);
+                    }
                     pool.state().transferred = true;
+                    pool.admission_ready();
                     Poll::Ready(Ok((
                         AcceptedTcp {
                             io,

@@ -7,9 +7,8 @@ use zero_platform_tokio::contract::{
 #[tokio::test]
 async fn actual_direct_datagram_cancel_keeps_native_and_query_ack_separate_then_reuses_n1() {
     tokio::time::timeout(Duration::from_secs(10), async {
-        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (listener,socket)=direct_dns_sockets();
         let endpoint=listener.local_addr().unwrap();
-        let socket=tokio::net::UdpSocket::bind(endpoint).await.unwrap();
         let config=zero_config::RuntimeConfig::parse(&serde_json::json!({
             "outbounds":[{"tag":"dns-direct","protocol":{"type":"direct"}}],
             "runtime":{"direct_max_originals":1,"direct_max_tasks":1,"native_dns_max_originals":1,

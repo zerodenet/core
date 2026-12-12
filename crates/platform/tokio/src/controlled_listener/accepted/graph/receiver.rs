@@ -76,12 +76,11 @@ impl AcceptedTcpTaskReceiver {
     /// Read-only point-in-time admission backpressure status for this listener.
     pub fn capacity_health(&self) -> Option<AcceptedTcpCapacityHealth> {
         let pool = self.0.upgrade()?;
-        let waiting = pool.capacity_waiting.load(Ordering::Acquire);
         let since = pool.capacity_wait_since_unix_ms.load(Ordering::Acquire);
         Some(AcceptedTcpCapacityHealth {
-            capacity_waiting: waiting,
+            capacity_waiting: since != 0,
             capacity_wait_count: pool.capacity_wait_count.load(Ordering::Relaxed),
-            capacity_wait_since_unix_ms: (waiting && since != 0).then_some(since),
+            capacity_wait_since_unix_ms: (since != 0).then_some(since),
         })
     }
     /// Reclaim completed successes, handed-off failures beyond retention, and

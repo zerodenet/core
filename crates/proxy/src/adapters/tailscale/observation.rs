@@ -240,12 +240,9 @@ impl EndpointObservationCapability for TailscaleAdapter {
                 derived_stream: !binding.outbound_tags.is_empty(),
                 derived_datagram: !binding.outbound_tags.is_empty(),
                 peer_address_learning: true,
-                operations: vec![
-                    "list".into(),
-                    "get".into(),
-                    "details".into(),
-                    "diagnose".into(),
-                ],
+                operations: EndpointCapabilities::QUERY_OPERATIONS
+                    .map(str::to_owned)
+                    .into(),
                 operation_capabilities: Default::default(),
             },
             state,

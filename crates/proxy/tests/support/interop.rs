@@ -392,12 +392,20 @@ pub async fn spawn_udp_echo(port: u16, _payload_len: usize) -> tokio::task::Join
 }
 
 pub async fn spawn_udp_echo_count(port: u16, count: usize) -> tokio::task::JoinHandle<()> {
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    let task = tokio::spawn(async move {
-        let socket = UdpSocket::bind(("127.0.0.1", port))
-            .await
-            .expect("bind udp echo");
-        let _ = ready_tx.send(());
+    let socket = UdpSocket::bind(("127.0.0.1", port))
+        .await
+        .expect("bind udp echo");
+    udp_echo_count(socket, count)
+}
+
+pub async fn spawn_bound_udp_echo_count(count: usize) -> (u16, tokio::task::JoinHandle<()>) {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind udp echo");
+    let port = socket.local_addr().expect("echo address").port();
+    (port, udp_echo_count(socket, count))
+}
+
+fn udp_echo_count(socket: UdpSocket, count: usize) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
         let mut buf = [0_u8; 2048];
         for _ in 0..count {
             let (read, peer) = socket.recv_from(&mut buf).await.expect("recv udp echo");
@@ -406,9 +414,7 @@ pub async fn spawn_udp_echo_count(port: u16, count: usize) -> tokio::task::JoinH
                 .await
                 .expect("send udp echo");
         }
-    });
-    ready_rx.await.expect("udp echo ready");
-    task
+    })
 }
 
 // ── SOCKS5 test helpers ──────────────────────────────────────────────────

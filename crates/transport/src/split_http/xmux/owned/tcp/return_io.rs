@@ -1,6 +1,6 @@
 //! Evidence at the original H2 codec/transport boundary, before TLS or h2 can
 //! turn a control frame into opaque bytes or the typed I/O cause into text.
-use super::driver::unsent_on_retired_carrier;
+use super::driver::rejected_h2_return;
 use super::*;
 use crate::split_http::managed_h2::IoOperation;
 use std::{
@@ -150,7 +150,7 @@ impl ReturnIo {
             let rejected = control_only
                 && state.returning.load(Ordering::Acquire)
                 && !state.runtime.has_logical_work()
-                && unsent_on_retired_carrier(error);
+                && rejected_h2_return(&state.runtime, operation, error);
             state
                 .retired_h2_close_rejected
                 .store(rejected, Ordering::Release);

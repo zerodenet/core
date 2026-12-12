@@ -11,7 +11,6 @@ impl Pool {
             originals: OnceLock::new(),
             task_failures: OnceLock::new(),
             logical_custody: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            capacity_waiting: std::sync::atomic::AtomicBool::new(false),
             capacity_wait_count: std::sync::atomic::AtomicU64::new(0),
             capacity_wait_since_unix_ms: std::sync::atomic::AtomicU64::new(0),
             state: Mutex::new(PoolState {

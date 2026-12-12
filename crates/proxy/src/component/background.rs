@@ -1,20 +1,7 @@
 //! Retained providers hold only the actual network authority and weak services.
 //! Each open borrows the current host for selection, then releases that borrow.
 #![cfg_attr(
-    not(any(
-        test,
-        feature = "http",
-        feature = "vless",
-        feature = "hysteria2",
-        feature = "shadowsocks",
-        feature = "trojan",
-        feature = "vmess",
-        feature = "mieru",
-        feature = "anytls",
-        feature = "tuic",
-        feature = "masque",
-        feature = "shadowtls"
-    )),
+    not(any(test, feature = "background-carrier-runtime")),
     allow(dead_code)
 )]
 #[cfg(any(
