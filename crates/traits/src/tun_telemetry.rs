@@ -90,6 +90,12 @@ pub struct TunPipelineTelemetry {
     statistics_sampler_timer_wakes: AtomicU64,
 }
 
+impl Default for TunPipelineTelemetry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TunPipelineTelemetry {
     pub const fn new() -> Self {
         Self {
@@ -138,7 +144,7 @@ impl TunPipelineTelemetry {
     pub fn set_enabled(&self, enabled: bool) {
         let _ = self
             .epoch
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |epoch| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |epoch| {
                 (epoch & 1 != u64::from(enabled)).then(|| epoch.wrapping_add(1))
             });
     }
@@ -254,7 +260,7 @@ impl TunPipelineTelemetry {
         }
         let _ = self
             .rx_credit_paused_now
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
                 Some(v.saturating_sub(1))
             });
     }
@@ -440,7 +446,7 @@ impl Drop for DnsFamilyWait {
 impl Drop for CreditWaitGuard<'_> {
     fn drop(&mut self) {
         if self.active {
-            let _ = self.telemetry.credit_waiter_count.fetch_update(
+            let _ = self.telemetry.credit_waiter_count.try_update(
                 Ordering::Relaxed,
                 Ordering::Relaxed,
                 |v| Some(v.saturating_sub(1)),
