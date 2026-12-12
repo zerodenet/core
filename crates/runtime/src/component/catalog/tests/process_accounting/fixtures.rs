@@ -30,7 +30,8 @@ pub(super) fn catalog(marker: &std::path::Path) -> ComponentCatalog {
     let state = Arc::new(shadowsocks::transport::ShadowsocksTransportState::default());
     let plugin=shadowsocks::validation::PluginConfig {
         command:"python3".into(),
-        args:vec!["-c".into(),format!("import os,socket,time; s=socket.socket(); s.bind((os.environ['SS_LOCAL_HOST'],int(os.environ['SS_LOCAL_PORT']))); s.listen(); open({:?},'w').write(str(os.getpid())); time.sleep(60)",marker.to_str().unwrap())],
+        // A successful TCP probe can unblock the parent as soon as listen returns.
+        args:vec!["-c".into(),format!("import os,socket,time; s=socket.socket(); s.bind((os.environ['SS_LOCAL_HOST'],int(os.environ['SS_LOCAL_PORT']))); open({:?},'w').write(str(os.getpid())); s.listen(); time.sleep(60)",marker.to_str().unwrap())],
         options:None,mode:shadowsocks::validation::PluginMode::TcpOnly,
     };
     let mut registry = ComponentRegistry::default();
