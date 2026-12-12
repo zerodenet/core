@@ -135,6 +135,43 @@ pub(crate) fn consume_reported_error(error: &EngineError) -> bool {
     observed.identity == observed.disposition.identity && observed.disposition.consume()
 }
 
+// Cross-crate tests subscribe before the host constructs its private Proxy.
+// Borrow the original failure; never consume the owner's disposition or join.
+#[cfg(feature = "test-support")]
+type BindFailure = (String, String, std::net::SocketAddr, std::io::ErrorKind);
+#[cfg(feature = "test-support")]
+static BIND_FAILURES: OnceLock<tokio::sync::broadcast::Sender<BindFailure>> = OnceLock::new();
+
+#[cfg(feature = "test-support")]
+impl crate::Proxy {
+    #[doc(hidden)]
+    pub fn startup_bind_failures_for_test() -> tokio::sync::broadcast::Receiver<BindFailure> {
+        BIND_FAILURES
+            .get_or_init(|| tokio::sync::broadcast::channel(16).0)
+            .subscribe()
+    }
+
+    pub(in crate::runtime) fn observe_startup_bind_failure(
+        &self,
+        inbound: &zero_config::InboundConfig,
+        error: &EngineError,
+    ) {
+        let Some(events) = BIND_FAILURES.get() else {
+            return;
+        };
+        if let Some(address) =
+            zero_core::address::socket_addr(&inbound.listen.address, inbound.listen.port)
+        {
+            let _ = events.send((
+                self.engine().core_instance_id().to_owned(),
+                inbound.tag.clone(),
+                address,
+                original_io_kind(error),
+            ));
+        }
+    }
+}
+
 fn original_io_kind(source: &EngineError) -> std::io::ErrorKind {
     let mut kind = std::io::ErrorKind::Other;
     let mut current: &(dyn std::error::Error + 'static) = source;

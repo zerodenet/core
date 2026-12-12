@@ -266,7 +266,12 @@ impl OrchestrationState {
                 inbound,
                 tx.clone(),
             )
-            .await?;
+            .await;
+            #[cfg(feature = "test-support")]
+            if let Err(error) = &bound {
+                proxy.observe_startup_bind_failure(inbound, error);
+            }
+            let bound = bound?;
             listeners::spawn_inbound_listener(
                 &proxy.protocols,
                 source_dir.as_deref(),
