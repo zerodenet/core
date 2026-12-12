@@ -73,15 +73,24 @@ impl EmbeddedCommandOwner {
                     Poll::Pending => {}
                 }
             }
-            let mut ack = lock(&entry.caller_ack).take();
-            if let Some(actual) = ack.as_mut() {
-                if actual.as_mut().poll(cx).is_ready() {
-                    entry.caller_returned.store(true, Ordering::Release);
-                    ack = None;
-                    progress = true;
+            let ack = lock(&entry.caller_ack).take();
+            #[cfg(test)]
+            if ack.is_none() {
+                let hook = lock(&self.on_empty_caller_ack).take();
+                if let Some(register) = hook {
+                    register();
                 }
             }
-            *lock(&entry.caller_ack) = ack;
+            // Registration is single-shot. An empty snapshot must never
+            // overwrite a waiter published while the slot was unlocked.
+            if let Some(mut actual) = ack {
+                if actual.as_mut().poll(cx).is_ready() {
+                    entry.caller_returned.store(true, Ordering::Release);
+                    progress = true;
+                } else {
+                    *lock(&entry.caller_ack) = Some(actual);
+                }
+            }
             // Real Scope registration return is observed passively. Inline
             // commands have no separate child task and use their exact return.
             if let Some(Registration::Scoped(witness)) = entry.registration.get() {
