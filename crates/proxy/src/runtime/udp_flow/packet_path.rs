@@ -23,7 +23,7 @@ pub(crate) use carrier::{packet_path_source, PacketPathCarrier, PacketPathCarrie
 #[cfg(feature = "udp-runtime")]
 #[allow(unused_imports)]
 pub(crate) use context::{ChainTask, UdpFlowContext, UdpPacketRef};
-#[cfg(feature = "managed-datagram-runtime")]
+#[cfg(feature = "datagram-codec-source-runtime")]
 #[allow(unused_imports)]
 pub(crate) use datagram::{
     udp_datagram_source, udp_datagram_source_from_build, UdpDatagramSourceBuild,

@@ -83,11 +83,9 @@ pub(super) async fn run(
             let state_ref = PacketMetadataArc::downgrade(&state);
             let io = ObservedIo::new(io, move |operation, error| {
                 if let Some(state) = state_ref.upgrade() {
-                    let unsent = operation == IoOperation::Shutdown
-                        && state.runtime.stopped.is_cancelled()
-                        && unsent_on_retired_carrier(&error);
+                    let unsent = rejected_h2_return(&state.runtime, operation, &error);
                     state
-                        .retired_h2_shutdown_rejected
+                        .retired_h2_return_rejected
                         .store(unsent, Ordering::Release);
                 }
                 error
@@ -136,9 +134,8 @@ pub(super) async fn run(
     // A nested carrier can reject a final H2 control write after the local
     // return has already fenced the donor. With no logical work left, the
     // rejection belongs to that return, since no frame was submitted.
-    let returned = returning
-        && !state.runtime.has_logical_work()
-        && state.retired_h2_shutdown_rejected.load(Ordering::Acquire)
+    let returned = !state.runtime.has_logical_work()
+        && state.retired_h2_return_rejected.load(Ordering::Acquire)
         && result.as_ref().is_err_and(|source| {
             source
                 .get_ref()
@@ -184,6 +181,15 @@ pub(super) async fn run(
     }
 }
 
+fn rejected_h2_return(runtime: &Runtime, operation: IoOperation, error: &io::Error) -> bool {
+    // H2 may flush the closing connection before polling shutdown. Capture
+    // the live state here, before H2 erases the structured donor error.
+    matches!(operation, IoOperation::Flush | IoOperation::Shutdown)
+        && runtime.stopped.is_cancelled()
+        && !runtime.has_logical_work()
+        && unsent_on_retired_carrier(error)
+}
+
 fn unsent_on_retired_carrier(error: &io::Error) -> bool {
     use std::error::Error;
     use zero_platform_tokio::contract::DeliveryState;
@@ -206,6 +212,7 @@ fn unsent_on_retired_carrier(error: &io::Error) -> bool {
     .filter_map(|source| source.downcast_ref::<ChannelError>())
     .any(|source| {
         source.stage == Stage::Prepare
+            && source.impact == Impact::Component
             && source.reason == Reason::StalePlan
             && source.delivery == DeliveryState::NotSubmitted
     })

@@ -27,6 +27,39 @@ fn nested_runtime_io_preserves_the_typed_retired_carrier_rejection() {
     )));
 }
 
+#[test]
+fn only_a_quiescent_local_h2_return_accepts_an_unsent_flush_or_shutdown() {
+    use zero_platform_tokio::contract::DeliveryState;
+
+    let memory = Arc::new(zero_tun::packet_memory::PacketReturnTotals::default());
+    let originals = CarrierOriginalTotals::new(NonZeroUsize::MIN);
+    let runtime =
+        Runtime::prepare(originals.buffer_budget(), memory.driver_metadata_view(), 2).unwrap();
+    let mut stale = ChannelError::new(Stage::Prepare, Reason::StalePlan, Impact::Component);
+    stale.delivery = DeliveryState::NotSubmitted;
+    let stale = io::Error::other(stale);
+    assert!(!rejected_h2_return(&runtime, IoOperation::Flush, &stale));
+    let pending = runtime.hold_preparation().unwrap();
+    runtime.request_tcp_return();
+    assert!(!rejected_h2_return(&runtime, IoOperation::Flush, &stale));
+    drop(pending);
+    for op in [IoOperation::Flush, IoOperation::Shutdown] {
+        assert!(rejected_h2_return(&runtime, op, &stale));
+        assert!(!rejected_h2_return(
+            &runtime,
+            op,
+            &io::ErrorKind::ConnectionReset.into()
+        ));
+    }
+    for op in [
+        IoOperation::Read,
+        IoOperation::Write,
+        IoOperation::WriteVectored,
+    ] {
+        assert!(!rejected_h2_return(&runtime, op, &stale));
+    }
+}
+
 struct ObservedTcp {
     socket: TcpStream,
     pending: tokio::sync::watch::Sender<bool>,

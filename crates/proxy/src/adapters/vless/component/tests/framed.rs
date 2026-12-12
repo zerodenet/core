@@ -28,14 +28,10 @@ pub(super) async fn start(
     config: serde_json::Value,
 ) -> (crate::Proxy, crate::RunningProxy, SocketAddr) {
     let config = zero_config::RuntimeConfig::parse(&config.to_string()).unwrap();
-    let proxy = crate::Proxy::new(config.clone()).unwrap();
+    let proxy = crate::Proxy::new(config).unwrap();
     let running = proxy.spawn();
-    let handle = crate::ProxyHandle::new(
-        zero_engine::EngineHandle::new(proxy.engine().clone()),
-        proxy.clone(),
-    );
-    handle
-        .apply_runtime_config_and_wait(config, Duration::from_secs(10))
+    running
+        .wait_ready(tokio::time::Instant::now() + Duration::from_secs(10))
         .await
         .unwrap();
     let source = proxy.system_tun_source_registry().owner("entry").unwrap();

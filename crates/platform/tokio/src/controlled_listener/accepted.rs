@@ -131,7 +131,6 @@ pub(super) struct Pool {
     originals: OnceLock<super::totals::Binding>,
     task_failures: OnceLock<AcceptedTaskFailures>,
     logical_custody: Arc<std::sync::atomic::AtomicUsize>,
-    capacity_waiting: std::sync::atomic::AtomicBool,
     capacity_wait_count: std::sync::atomic::AtomicU64,
     capacity_wait_since_unix_ms: std::sync::atomic::AtomicU64,
 }

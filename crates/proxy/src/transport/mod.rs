@@ -34,6 +34,7 @@ pub(crate) use tcp_outbound::{
 };
 #[cfg(test)]
 pub(crate) use tcp_relay::relay_bidirectional_metered;
+#[cfg(not(target_os = "linux"))]
 pub(crate) use tcp_relay::relay_bidirectional_metered_throttled;
 #[cfg(target_os = "linux")]
 pub(crate) use tcp_relay::{

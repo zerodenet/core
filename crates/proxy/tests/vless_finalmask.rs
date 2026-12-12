@@ -4,8 +4,8 @@ mod cases;
 use crate::support;
 use serde_json::{json, Value};
 use support::interop::{
-    socks5_tcp_echo_once, socks5_udp_echo_sequence, spawn_tcp_echo, spawn_udp_echo_count,
-    ExternalProcess, TempMaterial,
+    socks5_tcp_echo_once, socks5_udp_echo_sequence, spawn_bound_tcp_echo,
+    spawn_bound_udp_echo_count, ExternalProcess, TempMaterial,
 };
 use support::{free_port, free_udp_port, spawn_engine, wait_for_listener};
 use tokio::time::{timeout, Duration};
@@ -45,8 +45,10 @@ async fn run(case: cases::Case, official: Option<String>, official_server: bool)
     };
     let ready = free_port();
     let socks = free_port();
-    let target_tcp = free_port();
-    let target_udp = free_udp_port();
+    let payload = vec![0x67; 32769];
+    let packets: &[&[u8]] = &[b"first", &[0x35; 1600], b"last"];
+    let (target_tcp, tcp_echo) = spawn_bound_tcp_echo(payload.len()).await;
+    let (target_udp, udp_echo) = spawn_bound_udp_echo_count(packets.len()).await;
     eprintln!(
         "FinalMask {} ports tunnel={tunnel} ready={ready} socks={socks} echoTCP={target_tcp} echoUDP={target_udp}",
         case.name
@@ -128,19 +130,24 @@ async fn run(case: cases::Case, official: Option<String>, official_server: bool)
                 name,
             ));
         } else {
-            engines.push(spawn_engine(
+            let engine = spawn_engine(
                 zero_proxy::Proxy::new(
                     zero_config::RuntimeConfig::parse(&native.to_string()).unwrap(),
                 )
                 .unwrap(),
-            ));
+            );
+            engine
+                .wait_ready(tokio::time::Instant::now() + Duration::from_secs(5))
+                .await
+                .unwrap_or_else(|error| panic!("FinalMask {} {name} startup: {error}", case.name));
+            engines.push(engine);
         }
     }
-    wait_for_listener(ready).await;
-    wait_for_listener(socks).await;
+    if official.is_some() {
+        wait_for_listener(if official_server { ready } else { socks }).await;
+    }
+    let mut phase = "TCP echo";
     timeout(Duration::from_secs(30), async {
-        let payload = vec![0x67; 32769];
-        let echo = spawn_tcp_echo(target_tcp, payload.len()).await;
         assert_eq!(
             socks5_tcp_echo_once(socks, target_tcp, &payload)
                 .await
@@ -155,19 +162,18 @@ async fn run(case: cases::Case, official: Option<String>, official_server: bool)
                 )),
             payload
         );
-        echo.await.unwrap();
-        let echo = spawn_udp_echo_count(target_udp, 3).await;
-        let packets: &[&[u8]] = &[b"first", &[0x35; 1600], b"last"];
+        tcp_echo.await.unwrap();
+        phase = "UDP echo";
         assert_eq!(
             socks5_udp_echo_sequence(socks, target_udp, packets).await,
             packets.iter().map(|p| p.to_vec()).collect::<Vec<_>>()
         );
-        echo.await.unwrap();
+        udp_echo.await.unwrap();
     })
     .await
     .unwrap_or_else(|_| {
         panic!(
-            "FinalMask {} timed out: {}",
+            "FinalMask {} timed out during {phase}: {}",
             case.name,
             processes
                 .iter()

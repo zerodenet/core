@@ -103,13 +103,17 @@ impl State {
         }
     }
     pub(super) async fn close(&mut self, deadline: Instant) -> Result<(), EngineError> {
+        // Fence the service before revoking its Sources. A Source may wake its
+        // pending next() with EOF as soon as its own lifecycle is revoked.
+        if let Some(scope) = self.scope.as_mut() {
+            self.stopping = true;
+            scope.begin_shutdown();
+        }
         self.retained.revoke().await;
-        let Some(scope) = self.scope.as_mut() else {
+        if self.scope.is_none() {
             self.retained.close(deadline).await?;
             return self.scope_failure();
-        };
-        self.stopping = true;
-        scope.begin_shutdown();
+        }
         loop {
             let next = self.scope.as_mut().unwrap().next_receipt();
             match timeout_at(deadline, next).await {

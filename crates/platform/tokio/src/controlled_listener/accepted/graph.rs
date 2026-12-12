@@ -75,6 +75,7 @@ pub(super) struct Users {
     settled_failure_witnesses: Mutex<Vec<TaskJoinWitness>>,
     task_failures: OnceLock<AcceptedTaskFailures>,
     primary_failure: Mutex<Option<AcceptedTaskFailureReservation>>,
+    pub(super) first_lookup: Mutex<Option<AcceptedTaskFailureReservation>>,
     lookup_totals: OnceLock<(
         zero_core::component::ComponentInstanceId,
         Weak<crate::controlled_carrier::CarrierOriginalTotals>,
@@ -155,6 +156,7 @@ impl Users {
             settled_failure_witnesses: Mutex::default(),
             task_failures: task_failures.map_or_else(OnceLock::new, OnceLock::from),
             primary_failure: Mutex::new(primary_failure),
+            first_lookup: Mutex::default(),
             lookup_totals: OnceLock::new(),
         }
     }

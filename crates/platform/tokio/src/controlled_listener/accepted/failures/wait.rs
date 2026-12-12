@@ -3,15 +3,18 @@ impl AcceptedTaskFailures {
     pub(in crate::controlled_listener::accepted) async fn wait_capacity(
         &self,
     ) -> Result<(), ChannelError> {
+        self.reserve_wait().await.map(drop)
+    }
+
+    pub(in crate::controlled_listener::accepted) async fn reserve_wait(
+        &self,
+    ) -> Result<AcceptedTaskFailureReservation, ChannelError> {
         loop {
             let changed = self.0.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
             match self.reserve() {
-                Ok(reserved) => {
-                    drop(reserved);
-                    return Ok(());
-                }
+                Ok(reserved) => return Ok(reserved),
                 Err(error) if error.reason == Reason::Capacity => {}
                 Err(error) => return Err(error),
             }
@@ -32,10 +35,7 @@ impl AcceptedTaskFailures {
                 }
             };
             match self.reserve_prepaid(Some(credit)) {
-                Ok(reserved) => {
-                    drop(reserved);
-                    return Ok(());
-                }
+                Ok(reserved) => return Ok(reserved),
                 Err(error) if error.reason == Reason::Capacity => {}
                 Err(error) => return Err(error),
             }

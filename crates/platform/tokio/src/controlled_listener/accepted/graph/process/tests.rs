@@ -60,10 +60,37 @@ async fn accepted_metadata_uses_real_same_entry_helper_and_keeps_original_until_
         let endpoint = listener.local_addr().unwrap();
         let receiver = owner.accepted_task_receiver().unwrap();
         scope.enable_registration().unwrap();
-        let (peer, accepted) = tokio::join!(TcpStream::connect(endpoint), listener.accept_owned());
-        let peer = peer.unwrap();
+        let memory = packet_totals.driver_metadata_view();
+        let occupy_free_slots = || {
+            let snap = memory.snapshot();
+            memory
+                .reserve(zero_traits::packet_metadata::PacketMetadataLayout::new(
+                    snap.limit.allocations() - snap.occupied.allocations(),
+                    0,
+                ))
+                .unwrap()
+        };
+        let pressure = occupy_free_slots();
+        let peer = TcpStream::connect(endpoint).await.unwrap();
         let source = peer.local_addr().unwrap();
-        let (accepted, actual_source) = accepted.unwrap();
+        let mut accept = Box::pin(listener.accept_routed());
+        std::future::poll_fn(|cx| {
+            assert!(accept.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        assert!(receiver.capacity_health().unwrap().capacity_waiting);
+        assert_eq!(
+            roots.snapshot().charged,
+            1,
+            "peer stays in the kernel backlog"
+        );
+        drop(pressure);
+        let (accepted, actual_source) = accept.await.unwrap();
+        assert!(!receiver.capacity_health().unwrap().capacity_waiting);
+        // A competing caller takes all remaining slots after native admission.
+        // The first real process helper must use this connection's prepaid cell.
+        let pressure = occupy_free_slots();
         assert_eq!(source, actual_source);
         let claim = accepted.claim();
         let (sent, ready) = tokio::sync::oneshot::channel();
@@ -88,6 +115,7 @@ async fn accepted_metadata_uses_real_same_entry_helper_and_keeps_original_until_
             })
             .unwrap();
         let caller = ready.await.unwrap();
+        drop(pressure);
         let users = caller.users.upgrade().unwrap();
         let original = users.process_lookups().pop().unwrap();
         assert!(original.caller().same_registration(&caller_witness));
