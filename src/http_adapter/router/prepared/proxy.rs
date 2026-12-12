@@ -27,6 +27,16 @@ pub(super) fn prepare(
             false,
         );
         encoded
+    } else if matches!(request, QueryRequest::Diagnostics(_)) {
+        let view = handle.control_diagnostics_query(&mut workspace)?;
+        let encoded = crate::ipc::owner::encode_response(
+            &ApiResponse::ok(view.body()),
+            budget,
+            &mut storage,
+            true,
+            false,
+        );
+        encoded
     } else {
         let view = handle
             .control_proxy_query(request)

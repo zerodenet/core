@@ -43,7 +43,7 @@ impl QueryService for MockGrpcHandle {
                 engine_build_id: "test-build".to_owned(),
                 started_at_unix_ms: Some(1_700_000_000_000),
                 healthy: true,
-                outbound_devices: Vec::new(),
+                ..Default::default()
             })),
             _ => Err(ApiError::new(
                 ApiErrorCode::Unsupported,

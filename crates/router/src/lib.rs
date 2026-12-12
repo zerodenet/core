@@ -89,6 +89,14 @@ impl RuleSet {
         context: RouteContext<'_>,
         resolved_ips: &[IpAddr],
     ) -> &RouteAction {
+        let normalized_address = match context.address {
+            Address::Domain(_) => context.address.as_ip_literal().map(Address::from_ip),
+            _ => None,
+        };
+        let context = match normalized_address.as_ref() {
+            Some(address) => RouteContext { address, ..context },
+            None => context,
+        };
         let route_queries = condition::prepare_route_queries(context.address, resolved_ips);
         self.rules
             .iter()
@@ -140,6 +148,14 @@ impl RuleSet {
         context: RouteContext<'_>,
         resolved_ips: &[IpAddr],
     ) -> RouteDecision {
+        let normalized_address = match context.address {
+            Address::Domain(_) => context.address.as_ip_literal().map(Address::from_ip),
+            _ => None,
+        };
+        let context = match normalized_address.as_ref() {
+            Some(address) => RouteContext { address, ..context },
+            None => context,
+        };
         let route_queries = condition::prepare_route_queries(context.address, resolved_ips);
         if let Some((index, rule)) = self.rules.iter().enumerate().find(|(_, rule)| {
             route_queries.iter().any(|query| {

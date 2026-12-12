@@ -605,3 +605,69 @@ fn hosted_component_factories_describe_and_cold_staging_isolated() {
         "75cff2ad89aadf5e257059ee571ebe11"
     );
 }
+
+#[tokio::test]
+async fn e2e_tls_server_restart_discards_dead_idle_session_and_redials() {
+    let tls = build_test_tls();
+    let profile = AnytlsInboundProfile::single_password("pw-restart");
+    let target = Destination::new(Address::Domain("restart.example".into()), 8080);
+
+    // Phase 1: start server 1 on an ephemeral port and complete stream 1 (returned to idle pool).
+    let cancel1 = CancellationToken::new();
+    let (addr1, conns1, server1) = spawn_anytls_test_server(
+        tls.acceptor.clone(),
+        profile.clone(),
+        ServerMode::Echo,
+        cancel1.clone(),
+    )
+    .await;
+
+    let current_addr = Arc::new(std::sync::Mutex::new(addr1));
+    let dial_addr = Arc::clone(&current_addr);
+    let connector = tls.connector.clone();
+    let dialer: anytls::client::BoxedTlsDialer = Arc::new(move || {
+        let addr = *dial_addr.lock().unwrap();
+        let connector = connector.clone();
+        Box::pin(async move {
+            let tcp = TcpStream::connect(addr).await?;
+            let domain = ServerName::try_from("localhost").unwrap();
+            let tls_stream = connector.connect(domain, tcp).await?;
+            Ok(TcpRelayStream::new(tls_stream))
+        })
+    });
+
+    let client = AnytlsClient::with_dialer("pw-restart", PoolTimingPolicy::default(), dialer);
+    {
+        let mut s1 = client.open_stream(&target).await.unwrap();
+        s1.write_all(b"before-drop").await.unwrap();
+        let mut buf = [0u8; 11];
+        s1.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"before-drop");
+    }
+    assert_eq!(conns1.load(Ordering::Acquire), 1);
+
+    // Kill server 1 and spin up server 2.
+    cancel1.cancel();
+    let _ = server1.await;
+
+    let cancel2 = CancellationToken::new();
+    let (addr2, conns2, server2) =
+        spawn_anytls_test_server(tls.acceptor, profile, ServerMode::Echo, cancel2.clone()).await;
+    *current_addr.lock().unwrap() = addr2;
+
+    // Brief yield so the client's idle session observes EOF from server 1.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Opening stream 2 must discard the dead idle session and transparently dial server 2.
+    let mut s2 = client.open_stream(&target).await.unwrap();
+    s2.write_all(b"after-redial").await.unwrap();
+    let mut buf2 = [0u8; 12];
+    s2.read_exact(&mut buf2).await.unwrap();
+    assert_eq!(&buf2, b"after-redial");
+    assert_eq!(conns2.load(Ordering::Acquire), 1);
+    drop(s2);
+
+    client.close().await;
+    cancel2.cancel();
+    let _ = server2.await;
+}

@@ -80,6 +80,58 @@ impl TaskJoinWitness {
         drop(joined);
         Ok(())
     }
+
+    /// Consume only exclusive, accepted, released failed metadata originals
+    /// after explicit caller handoff. Checks unique ownership of all three
+    /// paid header allocations (`JoinedState`, `Joined`, `ComponentError`)
+    /// before destroying them. Failure returns both original handles intact;
+    /// success reports allocation destruction only.
+    pub fn try_retire_handed_off_failure_headers(
+        mut witness: Self,
+        mut joined: TaskJoined,
+    ) -> Result<(), (Self, TaskJoined)> {
+        if joined.0.result.is_ok() || !joined.failure_accepted() || !joined.registration_released()
+        {
+            return Err((witness, joined));
+        }
+        let matches = witness
+            .0
+            .joined
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|actual| actual.same_receipt(&joined));
+        if !matches {
+            return Err((witness, joined));
+        }
+        let Some(state) = std::sync::Arc::get_mut(&mut witness.0) else {
+            return Err((witness, joined));
+        };
+        let original = state
+            .joined
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .expect("same unique witness already owns its actual join");
+        drop(original);
+        let exclusive_joined = std::sync::Arc::get_mut(&mut joined.0).is_some_and(|inner| {
+            inner
+                .result
+                .as_mut()
+                .err()
+                .is_some_and(|err| std::sync::Arc::get_mut(err).is_some())
+        });
+        if !exclusive_joined {
+            *state
+                .joined
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(joined.clone());
+            return Err((witness, joined));
+        }
+        drop(witness);
+        drop(joined);
+        Ok(())
+    }
 }
 
 #[cfg(test)]

@@ -3117,3 +3117,73 @@ async fn derp_node_falls_back_from_broken_ipv4_to_working_ipv6() {
     spawner.assert_all_finished(Duration::from_secs(2)).await;
     net.shutdown();
 }
+
+#[tokio::test]
+async fn probe_peer_and_wait_returns_fresh_disco_pong_rtt() {
+    let net = MockControlAndDerpNetwork::new();
+
+    let spawner_a = TrackingSpawner::new();
+    let spawner_b = TrackingSpawner::new();
+    let cancel_a = CancellationToken::new();
+    let cancel_b = CancellationToken::new();
+    let udp_a = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 111)), 41711);
+    let udp_b = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 112)), 41712);
+
+    let make_cfg = |hostname: &str| NodeConfig {
+        control_url: parse_control_url("https://control.example").unwrap(),
+        auth_key: Some(format!("tskey-auth-{hostname}")),
+        hostname: hostname.to_string(),
+        state_path: None,
+        ephemeral: true,
+        exit_node: None,
+        exit_node_allow_lan_access: false,
+        accept_routes: false,
+        advertise_routes: Vec::new(),
+        advertise_exit_node: false,
+        accept_dns: true,
+        mtu: DEFAULT_MTU,
+        udp_port: 0,
+    };
+
+    let (handle_a, _events_a) = TailscaleNode::start(
+        make_cfg("ping-a"),
+        net.transport_for_node(udp_a),
+        Arc::clone(&spawner_a) as Arc<dyn NodeTaskSpawner>,
+        cancel_a.clone(),
+    )
+    .expect("start ping-a");
+    let (handle_b, _events_b) = TailscaleNode::start(
+        make_cfg("ping-b"),
+        net.transport_for_node(udp_b),
+        Arc::clone(&spawner_b) as Arc<dyn NodeTaskSpawner>,
+        cancel_b.clone(),
+    )
+    .expect("start ping-b");
+
+    let key_b = handle_b.snapshot().self_node_key;
+    wait_for("node A discovers peer B with endpoint candidates", || {
+        let snap = handle_a.snapshot();
+        snap.phase == NodePhase::Running
+            && snap.connected_derp_regions.contains(&1)
+            && snap.peers.iter().any(|p| p.node_key == key_b)
+            && handle_b.snapshot().connected_derp_regions.contains(&1)
+    })
+    .await;
+
+    let (status, fresh_pong, _elapsed) = handle_a
+        .probe_peer_and_wait(key_b, Duration::from_secs(2))
+        .await
+        .expect("probe_peer_and_wait succeeds");
+    assert!(fresh_pong, "expected fresh Disco Pong from peer B");
+    let peer = status.expect("peer B status present");
+    assert!(peer.trusted_direct, "peer B should be trusted direct");
+    assert_eq!(peer.best_addr, Some(udp_b));
+    assert!(peer.best_addr_latency.is_some());
+    assert!(peer.disco_pong_seq >= 1);
+
+    handle_a.request_shutdown();
+    handle_b.request_shutdown();
+    spawner_a.assert_all_finished(Duration::from_secs(2)).await;
+    spawner_b.assert_all_finished(Duration::from_secs(2)).await;
+    net.shutdown();
+}

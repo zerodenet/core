@@ -73,6 +73,103 @@ impl AcceptedTcpTaskReceiver {
     pub fn task_failures(&self) -> Option<&AcceptedTaskFailures> {
         self.2.as_ref()
     }
+    /// Read-only point-in-time admission backpressure status for this listener.
+    pub fn capacity_health(&self) -> Option<AcceptedTcpCapacityHealth> {
+        let pool = self.0.upgrade()?;
+        let waiting = pool.capacity_waiting.load(Ordering::Acquire);
+        let since = pool.capacity_wait_since_unix_ms.load(Ordering::Acquire);
+        Some(AcceptedTcpCapacityHealth {
+            capacity_waiting: waiting,
+            capacity_wait_count: pool.capacity_wait_count.load(Ordering::Relaxed),
+            capacity_wait_since_unix_ms: (waiting && since != 0).then_some(since),
+        })
+    }
+    /// Reclaim completed successes, handed-off failures beyond retention, and
+    /// excess idle liabilities on this listener's paid failure book.
+    pub fn reap_task_failures(&self) {
+        if let Some(failures) = &self.2 {
+            failures.reap_settled();
+        }
+    }
+    /// Explicitly hand off settled task failures for `claim` only after
+    /// `closed` proves native socket closure, all accepted users are complete,
+    /// each failed task's failure has been accepted, and its Scope registration
+    /// has been released. Never fabricates completion on deadline expiry.
+    pub async fn handoff_closed_failures(
+        &self,
+        claim: &AcceptedTcpClaim,
+        closed: &AcceptedTcpClosed,
+        deadline: Instant,
+    ) -> Result<usize, ChannelError> {
+        if !closed.matches(claim) {
+            return Err(failure(
+                Stage::Close,
+                Reason::StalePlan,
+                "closed receipt does not match accepted TCP claim",
+            ));
+        }
+        let Some(pool) = self.0.upgrade() else {
+            return Ok(0);
+        };
+        if !Arc::ptr_eq(&pool.identity, &claim.entry.identity) {
+            return Err(failure(
+                Stage::Close,
+                Reason::StalePlan,
+                "accepted graph belongs to another listener",
+            ));
+        }
+        let Some(users) = claim.entry.users.as_ref() else {
+            return Ok(0);
+        };
+        if !users.complete() {
+            return Ok(0);
+        }
+        let witnesses = {
+            let mut guard = users
+                .settled_failure_witnesses
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *guard)
+        };
+        let mut unconfirmed = Vec::new();
+        let mut handed_off = 0usize;
+        if let Some(failures) = &self.2 {
+            for witness in witnesses {
+                let confirmed =
+                    match tokio::time::timeout_at(deadline, witness.wait_registration_released())
+                        .await
+                    {
+                        Ok(joined) => {
+                            let ok = witness.matches_joined(&joined)
+                                && joined.failure_accepted()
+                                && joined.registration_released();
+                            drop(joined);
+                            ok
+                        }
+                        Err(_) => false,
+                    };
+                if confirmed {
+                    if failures.handoff_settled_failure(&witness)? {
+                        handed_off += 1;
+                    }
+                } else {
+                    unconfirmed.push(witness);
+                }
+            }
+        }
+        if !unconfirmed.is_empty() {
+            let mut guard = users
+                .settled_failure_witnesses
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.extend(unconfirmed);
+        }
+        pool.confirm(&claim.entry);
+        if let Some(failures) = &self.2 {
+            failures.reap_settled();
+        }
+        Ok(handed_off)
+    }
     pub fn limit(&self) -> Option<NonZeroUsize> {
         self.0.upgrade().map(|pool| pool.limit)
     }
@@ -215,6 +312,16 @@ impl Users {
                 if let Some(fault) = &node.fault {
                     if !fault.matches(&node.witness) || fault.receive(&joined).is_err() {
                         return None;
+                    }
+                    let mut settled = self
+                        .settled_failure_witnesses
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !settled
+                        .iter()
+                        .any(|existing| existing.same_registration(&node.witness))
+                    {
+                        settled.push(node.witness.clone());
                     }
                 } else if self.task_failures.get().is_some() {
                     return None;

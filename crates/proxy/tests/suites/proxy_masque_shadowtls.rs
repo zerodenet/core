@@ -29,6 +29,25 @@ fn write_self_signed_cert(material: &TempMaterial) -> (std::path::PathBuf, std::
     (cert_path, key_path)
 }
 
+async fn spawn_multi_tcp_echo(
+    count: usize,
+    payload_len: usize,
+) -> (u16, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind tcp echo");
+    let port = listener.local_addr().expect("tcp echo addr").port();
+    let task = tokio::spawn(async move {
+        for _ in 0..count {
+            let (mut stream, _) = listener.accept().await.expect("accept tcp echo");
+            let mut buf = vec![0_u8; payload_len];
+            stream.read_exact(&mut buf).await.expect("read tcp echo");
+            stream.write_all(&buf).await.expect("write tcp echo");
+        }
+    });
+    (port, task)
+}
+
 async fn spawn_bound_udp_echo(count: usize) -> (u16, tokio::task::JoinHandle<()>) {
     let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind udp echo");
     let port = socket.local_addr().expect("udp echo addr").port();
@@ -100,7 +119,7 @@ async fn masque_e2e_connect_ip_tcp_and_connect_udp() {
         let (cert_path, key_path) = write_self_signed_cert(&material);
 
         let tcp_payload = b"hello-masque-connect-ip-tcp-stream";
-        let (tcp_echo_port, tcp_echo_task) = spawn_bound_tcp_echo(tcp_payload.len()).await;
+        let (tcp_echo_port, tcp_echo_task) = spawn_multi_tcp_echo(2, tcp_payload.len()).await;
 
         let udp_payloads = [
             b"masque-connect-udp-pkt-1".to_vec(),
@@ -156,8 +175,9 @@ async fn masque_e2e_connect_ip_tcp_and_connect_udp() {
             }
         });
 
-        let proxy =
-            spawn_engine(Proxy::new(RuntimeConfig::parse(&config.to_string()).unwrap()).unwrap());
+        let raw_proxy = Proxy::new(RuntimeConfig::parse(&config.to_string()).unwrap()).unwrap();
+        let egress = raw_proxy.egress_interface_control();
+        let proxy = spawn_engine(raw_proxy);
         wait_for_listener(socks_port).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
 
@@ -169,6 +189,11 @@ async fn masque_e2e_connect_ip_tcp_and_connect_udp() {
         let udp_refs: Vec<&[u8]> = udp_payloads.iter().map(Vec::as_slice).collect();
         let udp_replies = socks5_udp_echo_sequence(socks_port, udp_echo_port, &udp_refs).await;
         assert_eq!(udp_replies, udp_payloads);
+
+        // Advance host network generation: MASQUE QUIC pool must retire old session and reconnect cleanly.
+        egress.invalidate_network();
+        let echoed_after = socks5_tcp_echo(socks_port, tcp_echo_port, tcp_payload).await;
+        assert_eq!(echoed_after, tcp_payload);
 
         tcp_echo_task.await.unwrap();
         udp_echo_task.await.unwrap();
@@ -187,7 +212,7 @@ async fn shadowtls_v3_e2e_authenticated_detour_and_decoy_fallback() {
             spawn_decoy_tls13_server("localhost", decoy_banner).await;
 
         let tcp_payload = b"hello-shadowtls-v3-authenticated-echo";
-        let (tcp_echo_port, tcp_echo_task) = spawn_bound_tcp_echo(tcp_payload.len()).await;
+        let (tcp_echo_port, tcp_echo_task) = spawn_multi_tcp_echo(2, tcp_payload.len()).await;
 
         let stls_port = free_port();
         let socks_port = free_port();
@@ -240,14 +265,20 @@ async fn shadowtls_v3_e2e_authenticated_detour_and_decoy_fallback() {
             }
         });
 
-        let proxy =
-            spawn_engine(Proxy::new(RuntimeConfig::parse(&config.to_string()).unwrap()).unwrap());
+        let raw_proxy = Proxy::new(RuntimeConfig::parse(&config.to_string()).unwrap()).unwrap();
+        let egress = raw_proxy.egress_interface_control();
+        let proxy = spawn_engine(raw_proxy);
         wait_for_listener(stls_port).await;
         wait_for_listener(socks_port).await;
 
         // 1) Authenticated ShadowTLS v3 handshake + bidirectional TCP echo through detour.
         let echoed = socks5_tcp_echo(socks_port, tcp_echo_port, tcp_payload).await;
         assert_eq!(echoed, tcp_payload);
+
+        // 1b) Advance host network generation and confirm ShadowTLS v3 dials cleanly on fresh generation.
+        egress.invalidate_network();
+        let echoed_after = socks5_tcp_echo(socks_port, tcp_echo_port, tcp_payload).await;
+        assert_eq!(echoed_after, tcp_payload);
 
         // 2) Unauthenticated raw TLS 1.3 client transparently falls back to the decoy server.
         let mut roots = rustls::RootCertStore::empty();

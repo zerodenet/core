@@ -29,6 +29,17 @@ impl Shape {
             reentrant: true,
         }
     }
+    #[cfg_attr(
+        not(any(
+            test,
+            feature = "anytls",
+            feature = "mieru",
+            feature = "hysteria2",
+            feature = "tuic",
+            feature = "masque"
+        )),
+        allow(dead_code)
+    )]
     fn pool(datagram_loan: bool) -> Self {
         Self {
             pooled: true,

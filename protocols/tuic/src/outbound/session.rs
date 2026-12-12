@@ -100,6 +100,10 @@ impl SessionShared {
         self.dissociate_notify.notify_one();
     }
 
+    pub(super) fn is_stopped(&self) -> bool {
+        self.assocs.lock().unwrap().stopped
+    }
+
     pub(super) fn close_all(&self) {
         let retired = {
             let mut assocs = self.assocs.lock().unwrap();
@@ -286,6 +290,7 @@ impl TuicSession {
     pub fn is_ready(&self) -> bool {
         self.authenticated
             && !self.driver_cancel.is_cancelled()
+            && !self.shared.is_stopped()
             && self.connection.close_reason().is_none()
     }
 

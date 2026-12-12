@@ -251,6 +251,7 @@ impl HostResources {
                             tasks,
                             &originals.packet.driver_metadata_view(),
                         )?;
+                        failures.set_retained_failure_limit(8);
                         native.bind_task_failure_receiver(&failures)?;
                         native
                     } else {

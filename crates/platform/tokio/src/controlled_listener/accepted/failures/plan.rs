@@ -6,10 +6,25 @@ pub(super) struct Plan {
     pub(super) total: PacketMetadataLayout,
 }
 pub(super) fn required(rows: &mut rows::Rows) -> Result<Plan, ChannelError> {
-    let available = rows
-        .values
-        .iter()
-        .position(|row| !row.reserved && row.failure.is_none() && row.success.is_none());
+    let mut fallback_available = None;
+    let mut warm_available = None;
+    for (index, row) in rows.values.iter_mut().enumerate() {
+        if row.reserved || row.failure.is_some() || row.success.is_some() {
+            continue;
+        }
+        if row
+            .liability
+            .as_mut()
+            .is_some_and(|actual| PacketMetadataArc::get_mut(actual).is_some())
+        {
+            warm_available = Some(index);
+            break;
+        }
+        if fallback_available.is_none() {
+            fallback_available = Some(index);
+        }
+    }
+    let available = warm_available.or(fallback_available);
     let table = if available.is_some() {
         None
     } else {

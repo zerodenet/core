@@ -75,6 +75,8 @@ To keep protocol crates focused on wire handshakes, framing, and cryptography �
 
 Default build compiles all features (`full`, `status-api`, `connector`, `sink-jsonl`, `grpc-api`, `host-network-stats`). Use `--no-default-features --features ...` for custom minimal builds:
 - `full` — `socks5`, `http`, `mixed`, `vless`, `hysteria2`, `shadowsocks`, `trojan`, `vmess`, `mieru`, `wireguard`, `tailscale`, `anytls`, `tuic`, `masque`, `shadowtls`, `dns`
+- `client-lite` — lean desktop/client profile (`socks5`, `http`, `mixed`, `vless`, `trojan`, `shadowsocks`, `wireguard`, `tailscale`, `dns`, `status-api`, `host-network-stats`)
+- `server-gateway` — server/edge node profile (`vless`, `trojan`, `shadowsocks`, `hysteria2`, `tuic`, `anytls`, `shadowtls`, `wireguard`, `tailscale`, `dns`, `status-api`, `connector`, `sink-jsonl`, `grpc-api`, `host-network-stats`)
 - `status-api` — runtime control endpoint and selector switching
 - `event-dispatcher`, `sink-jsonl`, `connector` — kernel event delivery (independent of `status-api` / `grpc-api`)
 - `grpc-api` — gRPC control plane adapter

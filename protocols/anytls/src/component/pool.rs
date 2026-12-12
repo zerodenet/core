@@ -137,26 +137,35 @@ impl ScopedAnytlsPool {
         let _operation = owner.operation()?;
         owner.prepare_epoch(profile_key, &binding).await?;
 
-        let (entry, usage, origin) = self
-            .pop_or_dial(
-                &owner,
-                profile_key,
-                &binding,
-                server_name,
-                password_hash,
-                tls,
-                source_dir,
-                context,
-            )
-            .await?;
+        let mut allow_idle = true;
+        let (entry, usage, origin, mut stream) = loop {
+            let (entry, usage, origin, from_idle) = self
+                .pop_or_dial(
+                    &owner,
+                    profile_key,
+                    &binding,
+                    server_name,
+                    password_hash,
+                    tls,
+                    source_dir,
+                    context,
+                    allow_idle,
+                )
+                .await?;
 
-        owner.verify_epoch(&binding)?;
+            owner.verify_epoch(&binding)?;
 
-        let mut stream = match entry.session.open_stream(destination) {
-            Ok(stream) => stream,
-            Err(err) => {
-                entry.session.close();
-                return Err(err.into());
+            match entry.session.open_stream(destination) {
+                Ok(stream) => break (entry, usage, origin, stream),
+                Err(err) => {
+                    entry.session.close();
+                    drop(usage);
+                    if from_idle && !context.cancel.is_cancelled() {
+                        allow_idle = false;
+                        continue;
+                    }
+                    return Err(err.into());
+                }
             }
         };
 
@@ -186,31 +195,35 @@ impl ScopedAnytlsPool {
         tls: &OwnedClientTlsProfile,
         source_dir: Option<&PathBuf>,
         context: &OpenContext,
+        allow_idle: bool,
     ) -> Result<
         (
             ManagedSession,
             zero_transport::pooled_driver::PoolUse,
             zero_platform_tokio::controlled_carrier::CarrierOrigin,
+            bool,
         ),
         RuntimeError,
     > {
         let expected_instance = owner.instance();
-        loop {
-            let (reused, stale) = self.idle.pop_newest(|entry| {
-                !entry.session.is_closed()
-                    && entry.original.instance() == expected_instance
-                    && &entry.binding == binding
-            });
-            for s in stale {
-                s.session.close();
-            }
-            let Some(entry) = reused else {
-                break;
-            };
-            match (entry.original.user(), entry.original.origin()) {
-                (Ok(usage), Ok(origin)) => return Ok((entry, usage, origin)),
-                _ => {
-                    entry.session.close();
+        if allow_idle {
+            loop {
+                let (reused, stale) = self.idle.pop_newest(|entry| {
+                    !entry.session.is_closed()
+                        && entry.original.instance() == expected_instance
+                        && &entry.binding == binding
+                });
+                for s in stale {
+                    s.session.close();
+                }
+                let Some(entry) = reused else {
+                    break;
+                };
+                match (entry.original.user(), entry.original.origin()) {
+                    (Ok(usage), Ok(origin)) => return Ok((entry, usage, origin, true)),
+                    _ => {
+                        entry.session.close();
+                    }
                 }
             }
         }
@@ -282,7 +295,7 @@ impl ScopedAnytlsPool {
             original,
             binding: binding.clone(),
         };
-        Ok((entry, usage, origin))
+        Ok((entry, usage, origin, false))
     }
 
     #[allow(clippy::too_many_arguments)]

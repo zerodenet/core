@@ -36,7 +36,7 @@ impl TcpIngressRuntime {
             .ok_or_else(|| std::io::Error::other("stream/message request has no destination"))?;
         let mut session = Session::new(
             identity.id().0,
-            target.address.clone(),
+            target.address.clone().normalize_ip_literal(),
             target.port,
             Network::Tcp,
             facts.protocol,

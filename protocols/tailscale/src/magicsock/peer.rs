@@ -19,6 +19,7 @@ pub struct PeerStatus {
     pub best_addr_latency: Option<Duration>,
     pub trusted_direct: bool,
     pub last_handshake_age: Option<Duration>,
+    pub disco_pong_seq: u64,
 }
 
 /// Metadata tracked per candidate UDP endpoint of a peer.
@@ -66,6 +67,7 @@ pub(crate) struct PeerEndpointState {
     pub last_heartbeat: Option<Instant>,
     pub last_full_ping: Option<Instant>,
     pub last_cmm_sent: Option<Instant>,
+    pub disco_pong_seq: u64,
 }
 
 impl PeerEndpointState {
@@ -87,6 +89,7 @@ impl PeerEndpointState {
             last_heartbeat: None,
             last_full_ping: None,
             last_cmm_sent: None,
+            disco_pong_seq: 0,
         }
     }
 
@@ -218,6 +221,7 @@ impl PeerEndpointState {
             self.best_addr_latency = Some(latency);
             self.trust_best_addr_until = Some(now + TRUST_UDP_DURATION);
         }
+        self.disco_pong_seq = self.disco_pong_seq.wrapping_add(1);
 
         Some(addr)
     }

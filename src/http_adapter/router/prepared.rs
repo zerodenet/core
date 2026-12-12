@@ -150,7 +150,10 @@ fn prepare(
     }
     if matches!(
         &request,
-        QueryRequest::TunStatus(_) | QueryRequest::Health(_) | QueryRequest::Capabilities(_)
+        QueryRequest::TunStatus(_)
+            | QueryRequest::Health(_)
+            | QueryRequest::Diagnostics(_)
+            | QueryRequest::Capabilities(_)
     ) {
         return proxy::prepare(handle, &request, budget);
     }

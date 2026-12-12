@@ -167,6 +167,7 @@ where
         ));
     }
 
+    #[cfg(any(feature = "grpc", feature = "h2"))]
     let application_settings = carrier
         .application_settings()
         .filter(|s| s.protocol == b"h2")

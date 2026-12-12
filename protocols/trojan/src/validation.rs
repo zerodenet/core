@@ -37,10 +37,12 @@ impl MuxResponseBacklogPolicy {
         })
     }
 
+    #[cfg(feature = "tokio")]
     pub(crate) const fn frames(self) -> usize {
         self.frames
     }
 
+    #[cfg(feature = "tokio")]
     pub(crate) const fn bytes(self) -> usize {
         self.bytes
     }

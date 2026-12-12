@@ -20,7 +20,8 @@ pub use inbound::{TunInterfaceOptions, TunRuntimeOptions};
 pub use inventory::ProtocolInventory;
 pub use runtime::{
     ConfigApplyReconciler, ConfigReconcileResult, MemoryTrimReport, Proxy, ProxyCapabilitiesQuery,
-    ProxyControlQuery, ProxyHandle, ProxyHealthQuery, ProxyPreparation, RunningProxy,
+    ProxyControlQuery, ProxyDiagnosticsQuery, ProxyHandle, ProxyHealthQuery, ProxyPreparation,
+    RunningProxy,
 };
 pub use validation::{validate_config, validate_prepared_configuration};
 pub use zero_platform_tokio::{RawSocketDescriptor, SocketProtector};

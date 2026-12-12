@@ -23,8 +23,8 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 use zero_api::{
-    EndpointGetQuery, EndpointRuntimeState, OutboundDeviceHealthState, QueryRequest, QueryResponse,
-    QueryService,
+    CommandService, EndpointGetQuery, EndpointRuntimeState, OutboundDeviceHealthState,
+    QueryRequest, QueryResponse, QueryService,
 };
 use zero_config::RuntimeConfig;
 use zero_engine::EngineHandle;
@@ -419,6 +419,31 @@ async fn tailscale_enabled_endpoint_connects_observes_reloads_and_shuts_down() {
         panic!("expected Endpoint response");
     };
     assert_eq!(endpoint.state, EndpointRuntimeState::Running);
+    assert!(
+        endpoint
+            .supported
+            .operations
+            .iter()
+            .any(|op| op == "diagnose"),
+        "tailscale endpoint should advertise active diagnose operation"
+    );
+
+    // Exercise active diagnostic refresh via `endpoints.diagnose`.
+    let diag_resp = handle
+        .execute(zero_api::CommandRequest::EndpointDiagnose(
+            zero_api::EndpointDiagnoseCommand {
+                endpoint_id: "endpoint:ts0".into(),
+                action: "refresh".into(),
+                peer: None,
+            },
+        ))
+        .expect("endpoints.diagnose refresh succeeds");
+    assert!(diag_resp.accepted);
+    let diag_body = diag_resp.result.expect("diagnose result payload");
+    assert_eq!(diag_body["endpoint_id"], "endpoint:ts0");
+    assert_eq!(diag_body["protocol"], "tailscale");
+    assert_eq!(diag_body["action"], "refresh");
+    assert_eq!(diag_body["triggered"], true);
 
     let QueryResponse::EndpointDetails(details) = handle
         .query(QueryRequest::EndpointDetails(EndpointGetQuery {

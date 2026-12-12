@@ -283,6 +283,7 @@ impl Magicsock {
                     if let Some(peer) = self.peers.get_mut(&nk) {
                         if let Some(confirmed) = peer.handle_pong(tx_id, now) {
                             self.addr_to_node.insert(confirmed, nk);
+                            self.mark_snapshot_dirty();
                             break;
                         }
                     }

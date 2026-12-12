@@ -108,6 +108,7 @@ impl SharedRawIpDevice {
         let (forwarded_packets, forwarded_rx) = mpsc::channel(128);
         let outbound = options.packet_output(outbound, task.requires_packet_memory())?;
 
+        let transition = options.traffic.transition_reporter();
         let udp = ClientUdpStack::new_with_queue(
             local_addresses.clone(),
             outbound.clone(),
@@ -149,6 +150,8 @@ impl SharedRawIpDevice {
             health,
             retired: AtomicBool::new(false),
             ready,
+            rehandshake_tx: None,
+            transition,
             task,
             carrier: None,
             packet_wire_memory: options.packet_wire_memory,

@@ -29,6 +29,7 @@ impl Record {
             request,
             zero_api::QueryRequest::TunStatus(_)
                 | zero_api::QueryRequest::Health(_)
+                | zero_api::QueryRequest::Diagnostics(_)
                 | zero_api::QueryRequest::Capabilities(_)
         ) {
             return None;
@@ -46,6 +47,9 @@ impl Record {
                 self.encode_proxy_view(&view, &mut encoded)
             } else if matches!(request, zero_api::QueryRequest::Health(_)) {
                 let view = proxy.control_health_query(&mut workspace)?;
+                self.encode_proxy_view(&view, &mut encoded)
+            } else if matches!(request, zero_api::QueryRequest::Diagnostics(_)) {
+                let view = proxy.control_diagnostics_query(&mut workspace)?;
                 self.encode_proxy_view(&view, &mut encoded)
             } else {
                 let view = proxy

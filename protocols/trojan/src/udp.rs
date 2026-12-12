@@ -931,6 +931,7 @@ impl PreparedTrojanUdpFlowPlan {
         Self { plan, mux: None }
     }
 
+    #[cfg(feature = "runtime")]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn with_mux_config(
         plan: TrojanUdpFlowPlan,

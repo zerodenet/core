@@ -27,6 +27,15 @@ pub(super) fn prepare(
             false,
             true,
         )
+    } else if matches!(request, zero_api::QueryRequest::Diagnostics(_)) {
+        let view = handle.control_diagnostics_query(&mut workspace)?;
+        super::super::super::owner::encode_response(
+            &ApiResponse::ok_with_id(id, view),
+            budget,
+            &mut storage,
+            false,
+            true,
+        )
     } else {
         let view = handle
             .control_proxy_query(request)

@@ -153,8 +153,65 @@ pub struct HealthSnapshot {
     pub started_at_unix_ms: Option<u64>,
     #[serde(default)]
     pub healthy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_alive: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forwarding_ready: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub degraded_reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_budget: Option<MetadataBudgetHealthSnapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inbound_listeners: Vec<InboundListenerHealthSnapshot>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outbound_devices: Vec<OutboundDeviceHealthSnapshot>,
+}
+
+/// Read-only snapshot of the process-global packet/driver metadata budget.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetadataBudgetHealthSnapshot {
+    #[serde(default)]
+    pub occupied_allocations: usize,
+    #[serde(default)]
+    pub limit_allocations: usize,
+    #[serde(default)]
+    pub occupied_bytes: usize,
+    #[serde(default)]
+    pub limit_bytes: usize,
+    #[serde(default)]
+    pub exhausted: bool,
+}
+
+/// Read-only snapshot of an inbound listener's admission capacity wait and
+/// accepted-task failure retention state.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboundListenerHealthSnapshot {
+    #[serde(default)]
+    pub tag: String,
+    #[serde(default)]
+    pub capacity_waiting: bool,
+    #[serde(default)]
+    pub capacity_wait_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity_wait_since_unix_ms: Option<u64>,
+    #[serde(default)]
+    pub retained_failures: usize,
+    #[serde(default)]
+    pub unhanded_off_failures: usize,
+    #[serde(default)]
+    pub handed_off_failures: usize,
+    #[serde(default)]
+    pub reserved_failure_cells: usize,
+    #[serde(default)]
+    pub total_failure_cells: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained_failure_limit: Option<usize>,
+    #[serde(default)]
+    pub total_received_failures: u64,
+    #[serde(default)]
+    pub total_handed_off_failures: u64,
+    #[serde(default)]
+    pub total_reclaimed_failures: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

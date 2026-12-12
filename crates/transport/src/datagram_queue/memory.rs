@@ -1,4 +1,5 @@
 //! Actual prepaid storage for one existing packet socket and its returned hops.
+#![cfg_attr(not(any(test, feature = "quic")), allow(dead_code))]
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use zero_platform_tokio::controlled_carrier::{

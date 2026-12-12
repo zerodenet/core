@@ -3,6 +3,8 @@
 
 #[path = "../dns_lookup_diagnostics.rs"]
 mod dns_lookup_diagnostics;
+#[path = "../inbound_failure_budget_recovery.rs"]
+mod inbound_failure_budget_recovery;
 #[path = "../probe_outbound.rs"]
 mod probe_outbound;
 #[path = "../urltest_health_scope.rs"]

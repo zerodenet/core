@@ -2,6 +2,7 @@
 use super::*;
 pub(super) enum Socket {
     Legacy(Arc<IcmpSocket>),
+    #[cfg_attr(not(any(test, feature = "quic")), allow(dead_code))]
     Hosted(zero_platform_tokio::controlled_icmp::ControlledIcmpSocket),
 }
 impl Socket {

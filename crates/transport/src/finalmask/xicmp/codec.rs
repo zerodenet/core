@@ -83,6 +83,7 @@ impl Client {
             requests: super::super::rows::Rows::new(1001),
         }
     }
+    #[cfg(any(test, feature = "quic"))]
     pub(super) fn install_memory(&mut self, memory: super::super::memory::Memory) {
         self.requests.install(memory);
     }

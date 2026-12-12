@@ -79,6 +79,7 @@ impl QueryKey {
     }
     /// Preserve all wire-query semantics except the transaction ID, which is
     /// rewritten independently for every coalesced caller.
+    #[cfg(any(test, feature = "udp", feature = "doh"))]
     pub(super) fn with_wire_query(mut self, query: &[u8]) -> Self {
         self.wire_query = query
             .get(2..)

@@ -1,5 +1,35 @@
 use super::*;
-use std::task::{Context, Waker};
+use std::{
+    sync::atomic::Ordering,
+    task::{Context, Waker},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+struct CapacityWaitGuard<'a>(&'a Pool);
+
+impl<'a> CapacityWaitGuard<'a> {
+    fn enter(pool: &'a Pool) -> Self {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        pool.capacity_wait_since_unix_ms
+            .store(now_ms, Ordering::Release);
+        pool.capacity_wait_count.fetch_add(1, Ordering::Relaxed);
+        pool.capacity_waiting.store(true, Ordering::Release);
+        Self(pool)
+    }
+}
+
+impl Drop for CapacityWaitGuard<'_> {
+    fn drop(&mut self) {
+        self.0.capacity_waiting.store(false, Ordering::Release);
+        self.0
+            .capacity_wait_since_unix_ms
+            .store(0, Ordering::Release);
+    }
+}
+
 impl ControlledTcpListener {
     /// Same persistent owner; finite library opt-in. No handshake or task starts.
     pub async fn accept_owned(&mut self) -> Result<(AcceptedTcp, SocketAddr), ChannelError> {
@@ -23,6 +53,7 @@ impl ControlledTcpListener {
                             "accepted TCP authority was not installed",
                         )
                     })?;
+                    let _waiting = CapacityWaitGuard::enter(pool);
                     pool.wait_capacity().await?;
                 }
                 Err(source) => return Err(source),

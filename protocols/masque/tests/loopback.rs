@@ -926,3 +926,53 @@ async fn dual_mode_tcp_and_udp_and_cold_credential_staging() {
     client.shutdown().await;
     let _ = server.shutdown().await;
 }
+
+#[tokio::test]
+async fn server_shutdown_marks_masque_session_not_ready() {
+    let server = ServerHarness::start(
+        MasqueInboundSettings::default().with_mode(MasqueMode::Both),
+        &[TEST_TOKEN],
+    )
+    .await;
+    let profile = make_profile(
+        server.addr,
+        MasqueMode::Both,
+        Some(TEST_TOKEN),
+        &server.cert.cert_path,
+    );
+    let client = ClientEndpoint::start(&profile, Some(&server.cert.cert_pem)).await;
+    let session = connect_session(&client, server.addr, &profile)
+        .await
+        .expect("masque dual session");
+    assert!(session.is_ready());
+
+    let tcp_dest = Destination::new(Address::Ipv4([203, 0, 113, 9]), 443);
+    let mut tcp = session
+        .open_tcp_stream(&tcp_dest, None, None)
+        .await
+        .unwrap();
+    tcp.write_all(b"masque-ok").await.unwrap();
+    let mut buf = [0u8; 9];
+    tokio::time::timeout(Duration::from_secs(5), tcp.read_exact(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf, b"masque-ok");
+    drop(tcp);
+
+    // Server shuts down: MASQUE driver closes shared state & QUIC connection so is_ready() flips false.
+    let _ = server.shutdown().await;
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while session.is_ready() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !session.is_ready(),
+        "MASQUE session must transition to !is_ready() after server disconnect"
+    );
+
+    session.stop();
+    drop(session);
+    client.shutdown().await;
+}

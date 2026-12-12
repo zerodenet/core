@@ -52,6 +52,7 @@ fn prepare_original(
         request,
         zero_api::QueryRequest::TunStatus(_)
             | zero_api::QueryRequest::Health(_)
+            | zero_api::QueryRequest::Diagnostics(_)
             | zero_api::QueryRequest::Capabilities(_)
     ) {
         return proxy::prepare(handle, request, id, budget);

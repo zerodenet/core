@@ -16,6 +16,13 @@ pub(crate) async fn resolve_dns_target(
     resolver: &DnsSystem,
     session: &mut Session,
 ) -> Result<(), EngineError> {
+    session.target.normalize_ip_literal_in_place();
+    if let Some(original) = session.original_target.as_mut() {
+        original.normalize_ip_literal_in_place();
+    }
+    if let Some(route_target) = session.route_target.as_mut() {
+        route_target.normalize_ip_literal_in_place();
+    }
     let current_ip = address_ip(&session.target);
     let original_ip = session.original_target.as_ref().and_then(address_ip);
     let synthetic = (!session.skip_fake_ip_restore)

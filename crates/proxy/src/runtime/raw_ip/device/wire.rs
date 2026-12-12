@@ -225,6 +225,8 @@ impl SharedRawIpDevice {
         let closed = Arc::new(AtomicBool::new(false));
         let health = Arc::new(Mutex::new(DeviceHealth::default()));
         let (ready_tx, ready) = watch::channel(None);
+        let (rehandshake_tx, rehandshake_rx) = watch::channel(0_u64);
+        let transition = traffic.transition_reporter();
         let driver = Device {
             users: task.flow_users(),
             input,
@@ -238,6 +240,7 @@ impl SharedRawIpDevice {
             fragments: FragmentReassembler::new(),
             raw_packets,
             forwarded_packets: forwarded_rx,
+            rehandshake_rx,
             closed: closed.clone(),
             health: health.clone(),
             stale_send_logged: false,
@@ -254,6 +257,8 @@ impl SharedRawIpDevice {
             health,
             retired: AtomicBool::new(false),
             ready,
+            rehandshake_tx: Some(rehandshake_tx),
+            transition,
             task,
             carrier: Some(carrier),
             packet_wire_memory: options.packet_wire_memory,

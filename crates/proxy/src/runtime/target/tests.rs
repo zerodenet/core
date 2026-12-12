@@ -214,6 +214,60 @@ async fn live_fake_ip_mapping_is_authoritative_over_sniffed_domain() {
     assert_eq!(session.sni.as_deref(), Some("different-sni.example"));
 }
 
+#[tokio::test]
+async fn domain_encoded_fake_ip_literal_restores_original_domain_and_leaves_ordinary_domain_intact()
+{
+    let dns = fake_dns();
+    let response = dns
+        .answer_udp_query(&dns_a_query("fake-target.example"))
+        .await
+        .expect("allocate fake ip");
+    let fake_ip = response[response.len() - 4..].try_into().unwrap();
+    let fake_ip_text = std::net::Ipv4Addr::from(fake_ip).to_string();
+
+    // Domain-encoded Fake-IP literal must normalize to IPv4 and then restore the original domain.
+    let mut fake_session = Session::new(
+        10,
+        Address::Domain(fake_ip_text),
+        443,
+        Network::Tcp,
+        ProtocolType::UNKNOWN,
+    );
+    resolve_dns_target(&dns, &mut fake_session)
+        .await
+        .expect("restore fake ip from domain literal");
+    assert_eq!(
+        fake_session.target,
+        Address::Domain("fake-target.example".to_owned())
+    );
+    assert_eq!(fake_session.original_target, Some(Address::Ipv4(fake_ip)));
+    assert_eq!(
+        fake_session.target_host_source,
+        Some(TargetHostSource::FakeIp)
+    );
+    assert_eq!(
+        fake_session.fake_ip_reverse_status,
+        Some(FakeIpReverseStatus::Resolved)
+    );
+
+    // Ordinary domain must stay Address::Domain untouched.
+    let mut normal_session = Session::new(
+        11,
+        Address::Domain("ordinary.example".to_owned()),
+        443,
+        Network::Tcp,
+        ProtocolType::UNKNOWN,
+    );
+    resolve_dns_target(&dns, &mut normal_session)
+        .await
+        .expect("keep ordinary domain");
+    assert_eq!(
+        normal_session.target,
+        Address::Domain("ordinary.example".to_owned())
+    );
+    assert_eq!(normal_session.target_host_source, None);
+}
+
 fn fake_dns() -> zero_dns::DnsSystem {
     zero_dns::DnsSystem::build(Some(&DnsConfig {
         servers: BTreeMap::from([("system".to_owned(), DnsServerConfig::System)]),

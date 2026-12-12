@@ -41,6 +41,16 @@ impl Users {
                 if !fault.matches(witness) || fault.receive(joined).is_err() {
                     return false;
                 }
+                let mut settled = self
+                    .settled_failure_witnesses
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !settled
+                    .iter()
+                    .any(|existing| existing.same_registration(witness))
+                {
+                    settled.push(witness.clone());
+                }
             }
             None if self.task_failures.get().is_some() => return false,
             None => {} // Explicit independent library owner, not Kernel fallback.

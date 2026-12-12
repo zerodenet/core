@@ -754,3 +754,109 @@ async fn udp_relay_rejects_packets_from_unexpected_sender() {
         ))
     );
 }
+
+#[tokio::test]
+async fn tcp_atyp_domain_normalizes_strict_ip_literals_and_preserves_ambiguous_or_ordinary_hosts() {
+    let cases: &[(&str, Address)] = &[
+        ("16.10.1.1", Address::Ipv4([16, 10, 1, 1])),
+        ("127.0.0.1", Address::Ipv4([127, 0, 0, 1])),
+        (
+            "2001:db8::1",
+            Address::Ipv6(
+                "2001:db8::1"
+                    .parse::<std::net::Ipv6Addr>()
+                    .unwrap()
+                    .octets(),
+            ),
+        ),
+        (
+            "[2001:db8::1]",
+            Address::Ipv6(
+                "2001:db8::1"
+                    .parse::<std::net::Ipv6Addr>()
+                    .unwrap()
+                    .octets(),
+            ),
+        ),
+        ("::1", Address::Ipv6(std::net::Ipv6Addr::LOCALHOST.octets())),
+        (
+            "[::1]",
+            Address::Ipv6(std::net::Ipv6Addr::LOCALHOST.octets()),
+        ),
+        // Ambiguous / malformed / ordinary hostnames must NOT be loosely parsed as IPs.
+        ("016.10.1.1", Address::Domain("016.10.1.1".into())),
+        ("16.10.1.1.", Address::Domain("16.10.1.1.".into())),
+        ("16.10.1", Address::Domain("16.10.1".into())),
+        ("269091073", Address::Domain("269091073".into())),
+        ("[16.10.1.1]", Address::Domain("[16.10.1.1]".into())),
+        ("[[::1]]", Address::Domain("[[::1]]".into())),
+        (" 16.10.1.1", Address::Domain(" 16.10.1.1".into())),
+        ("fe80::1%eth0", Address::Domain("fe80::1%eth0".into())),
+        (
+            "16.10.1.1.nip.io",
+            Address::Domain("16.10.1.1.nip.io".into()),
+        ),
+        ("example.com", Address::Domain("example.com".into())),
+    ];
+
+    for (host, expected) in cases {
+        let mut wire = vec![0x05, 0x01, 0x00, 0x05, 0x01, 0x00, 0x03, host.len() as u8];
+        wire.extend_from_slice(host.as_bytes());
+        wire.extend_from_slice(&18780_u16.to_be_bytes());
+
+        let mut socket = MockSocket::new(&wire);
+        let session = Socks5Inbound
+            .handshake(&mut socket)
+            .await
+            .unwrap_or_else(|err| panic!("host `{host}` handshake failed: {err:?}"));
+        assert_eq!(
+            &session.target, expected,
+            "mismatch for SOCKS5 TCP ATYP_DOMAIN host `{host}`"
+        );
+        assert_eq!(session.port, 18780);
+    }
+}
+
+#[test]
+fn udp_atyp_domain_normalizes_strict_ip_literals_and_does_not_misclassify_ip_dns_as_domain() {
+    let codec = Socks5InboundUdpCodec;
+
+    // IPv4 literal sent as ATYP_DOMAIN on port 53 must become Address::Ipv4
+    // and NOT be treated as a domain-based local DNS request.
+    let mut ipv4_dns = vec![0x00, 0x00, 0x00, 0x03, 7];
+    ipv4_dns.extend_from_slice(b"8.8.8.8");
+    ipv4_dns.extend_from_slice(&53_u16.to_be_bytes());
+    ipv4_dns.extend_from_slice(b"query");
+    let decoded = codec.decode_request(&ipv4_dns).expect("decode ipv4 udp");
+    assert_eq!(decoded.target(), &Address::Ipv4([8, 8, 8, 8]));
+    assert!(!decoded.is_dns_domain_request());
+
+    // Bracketed IPv6 literal sent as ATYP_DOMAIN must become Address::Ipv6.
+    let host = "[2001:db8::1]";
+    let mut ipv6_pkt = vec![0x00, 0x00, 0x00, 0x03, host.len() as u8];
+    ipv6_pkt.extend_from_slice(host.as_bytes());
+    ipv6_pkt.extend_from_slice(&5353_u16.to_be_bytes());
+    ipv6_pkt.extend_from_slice(b"hello");
+    let decoded_v6 = codec.decode_request(&ipv6_pkt).expect("decode ipv6 udp");
+    assert_eq!(
+        decoded_v6.target(),
+        &Address::Ipv6(
+            "2001:db8::1"
+                .parse::<std::net::Ipv6Addr>()
+                .unwrap()
+                .octets()
+        )
+    );
+
+    // Ordinary domain on port 53 retains Domain + local DNS semantics.
+    let domain = "dns.example";
+    let mut domain_dns = vec![0x00, 0x00, 0x00, 0x03, domain.len() as u8];
+    domain_dns.extend_from_slice(domain.as_bytes());
+    domain_dns.extend_from_slice(&53_u16.to_be_bytes());
+    domain_dns.extend_from_slice(b"query");
+    let decoded_dom = codec
+        .decode_request(&domain_dns)
+        .expect("decode domain udp");
+    assert_eq!(decoded_dom.target(), &Address::Domain(domain.to_owned()));
+    assert!(decoded_dom.is_dns_domain_request());
+}

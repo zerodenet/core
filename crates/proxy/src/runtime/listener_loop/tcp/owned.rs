@@ -73,12 +73,18 @@ where
                 let receiver = receiver.clone();
                 closing.push(async move {
                     let _joined = witness.wait().await;
+                    drop((_joined, witness));
                     // Existing inbound-owner cleanup grace. This is not a new
                     // task/socket budget or a task-exit/FD-close substitute.
                     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-                    if receiver.close(&claim, deadline).await.map_err(std::io::Error::other)?.is_none() {
+                    let Some(closed) = receiver.close(&claim, deadline).await.map_err(std::io::Error::other)? else {
                         return Err(EngineError::Io(std::io::Error::other("accepted users remain unconfirmed")));
-                    }
+                    };
+                    let _ = receiver
+                        .handoff_closed_failures(&claim, &closed, deadline)
+                        .await;
+                    drop((claim, closed));
+                    receiver.reap_task_failures();
                     Ok(())
                 });
             }

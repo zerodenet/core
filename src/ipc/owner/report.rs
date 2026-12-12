@@ -23,6 +23,7 @@ struct Delivery {
     resources: Vec<Arc<ResourceFailure>>,
 }
 pub(crate) struct ReportObservation {
+    #[cfg_attr(not(any(test, unix, feature = "status-api")), allow(dead_code))]
     pub(crate) complete: bool,
     result: io::Result<()>,
 }

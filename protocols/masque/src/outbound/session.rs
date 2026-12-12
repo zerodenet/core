@@ -517,6 +517,7 @@ impl MasqueSession {
     pub fn is_ready(&self) -> bool {
         self.authenticated
             && !self.driver_cancel.is_cancelled()
+            && !self.shared.stopped.load(Ordering::Acquire)
             && self.connection.close_reason().is_none()
     }
 

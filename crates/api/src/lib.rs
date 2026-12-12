@@ -35,10 +35,10 @@ pub use command::{
 };
 pub use endpoint::{
     EndpointCapabilities, EndpointConfiguration, EndpointConfigurationOrigin, EndpointCounters,
-    EndpointDetailsSnapshot, EndpointDirections, EndpointGetQuery, EndpointHealthState,
-    EndpointListQuery, EndpointListSnapshot, EndpointOperationCapability, EndpointOperationCommand,
-    EndpointPersistence, EndpointRecovery, EndpointRecoveryPhase, EndpointRuntimeState,
-    EndpointSetDirectionsCommand, EndpointSetStateCommand, EndpointSnapshot,
+    EndpointDetailsSnapshot, EndpointDiagnoseCommand, EndpointDirections, EndpointGetQuery,
+    EndpointHealthState, EndpointListQuery, EndpointListSnapshot, EndpointOperationCapability,
+    EndpointOperationCommand, EndpointPersistence, EndpointRecovery, EndpointRecoveryPhase,
+    EndpointRuntimeState, EndpointSetDirectionsCommand, EndpointSetStateCommand, EndpointSnapshot,
     EndpointSourceFileCapability, EndpointStateSource,
 };
 pub use error::{ApiError, ApiErrorCode, ErrorDetail};
@@ -56,12 +56,13 @@ pub use flow::{
 };
 pub use query::{
     CapabilitiesQuery, ConfigQuery, DeviceLoadQuery, DiagnosticsQuery, FlowFilter, FlowGetQuery,
-    FlowListQuery, HealthQuery, HealthSnapshot, OutboundDeviceCarrierKind,
-    OutboundDeviceDiagnosticsSnapshot, OutboundDeviceHealthSnapshot, OutboundDeviceHealthState,
-    OutboundDeviceQuiescenceBlocker, PoliciesQuery, PolicyGetQuery, PrincipalFlowsQuery,
-    PrincipalsQuery, QueryRequest, QueryResponse, RuntimeQuery, SinkStatusSnapshot, SinksQuery,
-    StatsQuery, TunFamilyEgressAvailability, TunFamilyEgressSnapshot, TunLifecyclePhase,
-    TunStatusQuery, TunStatusSnapshot,
+    FlowListQuery, HealthQuery, HealthSnapshot, InboundListenerHealthSnapshot,
+    MetadataBudgetHealthSnapshot, OutboundDeviceCarrierKind, OutboundDeviceDiagnosticsSnapshot,
+    OutboundDeviceHealthSnapshot, OutboundDeviceHealthState, OutboundDeviceQuiescenceBlocker,
+    PoliciesQuery, PolicyGetQuery, PrincipalFlowsQuery, PrincipalsQuery, QueryRequest,
+    QueryResponse, RuntimeQuery, SinkStatusSnapshot, SinksQuery, StatsQuery,
+    TunFamilyEgressAvailability, TunFamilyEgressSnapshot, TunLifecyclePhase, TunStatusQuery,
+    TunStatusSnapshot,
 };
 pub use request::ControlRequest;
 pub use response::{ApiResponse, EnvelopeError, RawResponse};

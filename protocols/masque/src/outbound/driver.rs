@@ -334,6 +334,9 @@ pub(super) async fn run(args: DriverArgs) -> Result<(), ChannelError> {
     drop(tcp_workers);
     drop(udp_capsule_readers);
     shared.close_all();
+    if conn.close_reason().is_none() {
+        conn.close(quinn::VarInt::from_u32(H3_NO_ERROR), b"");
+    }
     drop(peer_unis);
     drop(control_send);
     drop(conn);
