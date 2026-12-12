@@ -148,11 +148,10 @@ and 900 original close reports, none unfinished; all three relay cases pass.
 Read/write failures and unproven control tails still fail closed. Original
 native, Scope and Host receipts are unchanged.
 
-Fresh final raw evidence is retained on the validation host, not distributed
-with the repository, at
-`~/.local/state/zero-validation/20261211-xhttp-recovery/`, including source and
-binary hashes, exact commands, per-step exit files and retirement counts.
+Fresh final raw evidence is retained separately from the repository on the
+validation host. The retained records include source and binary hashes,
+exact commands, per-step exit files and retirement counts.
 Earlier temporary artifacts were lost. The earlier native-settlement, FFI,
 connector and JVM targeted results were observed, but their lost raw files are
 not claimed as available evidence. Fresh XHTTP and reverse-fixture evidence,
-and the final workspace and Android runs, use this persistent directory.
+and the final workspace and Android runs, use this separate evidence collection.

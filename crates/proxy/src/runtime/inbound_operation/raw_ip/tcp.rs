@@ -158,30 +158,39 @@ pub(super) async fn accept(
             .as_ref()
             .filter(|policy| policy.sniff)
             .map(|policy| policy.sniff_override_destination);
+        let is_tun = tun.is_some();
         let registered = group.spawn_bound(&host, move |binding| async move {
             binding.wait_bound().await.map_err(std::io::Error::other)?;
             let stop = binding.cancellation();
             native.bind_caller(binding).map_err(std::io::Error::other)?;
             let runtime = runtime.with_caller_native(native.registration());
-            let (session, stream) = if let Some(override_destination) = sniff_policy {
-                tokio::select! { biased;
-                    sniffed = crate::inbound::tun::sniff_tcp_target_with_options(session, stream, override_destination) => sniffed,
-                    _ = stop.cancelled() => return Ok(()),
+            let generation = || runtime.upstream_services().network_generation();
+            let work = async {
+                let (session, stream) = if let Some(override_destination) = sniff_policy {
+                    tokio::select! { biased;
+                        sniffed = crate::inbound::tun::sniff_tcp_target_with_options(session, stream, override_destination) => sniffed,
+                        _ = stop.cancelled() => return Ok(()),
+                    }
+                } else {
+                    (session, ReplayStream::new(stream, Vec::new()))
+                };
+                if stop.is_cancelled() {
+                    return Ok(());
                 }
+                native.enter().map_err(std::io::Error::other)?;
+                let protocol = NoClientResponseStreamProtocol::new();
+                let result = tokio::select! { biased;
+                    result = runtime.serve(session, stream, &protocol) => result,
+                    _ = stop.cancelled() => Ok(()),
+                };
+                native.registration().note_no_gateway_opened();
+                native.consume_business_result(result)
+            };
+            if is_tun {
+                zero_platform_tokio::net_telemetry::scope(generation, work).await
             } else {
-                (session, ReplayStream::new(stream, Vec::new()))
-            };
-            if stop.is_cancelled() {
-                return Ok(());
+                work.await
             }
-            native.enter().map_err(std::io::Error::other)?;
-            let protocol = NoClientResponseStreamProtocol::new();
-            let result = tokio::select! { biased;
-                result = runtime.serve(session, stream, &protocol) => result,
-                _ = stop.cancelled() => Ok(()),
-            };
-            native.registration().note_no_gateway_opened();
-            native.consume_business_result(result)
         });
         if let Err(source) = registered {
             if crate::runtime::raw_ip::tasks::capacity::source_admission(&source) {

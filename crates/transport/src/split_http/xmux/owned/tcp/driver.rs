@@ -1,5 +1,6 @@
 //! Same actual connection future and original delegate drain.
 use super::*;
+use crate::split_http::managed_h2::IoOperation;
 use std::{
     future::Future,
     pin::Pin,
@@ -173,7 +174,11 @@ pub(super) async fn run(
     }
 }
 
-pub(super) fn rejected_h2_return(runtime: &Runtime, operation: IoOperation, error: &io::Error) -> bool {
+pub(super) fn rejected_h2_return(
+    runtime: &Runtime,
+    operation: IoOperation,
+    error: &io::Error,
+) -> bool {
     // H2 may flush the closing connection before polling shutdown. Capture
     // the live state here, before H2 erases the structured donor error.
     matches!(operation, IoOperation::Flush | IoOperation::Shutdown)

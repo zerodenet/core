@@ -433,6 +433,13 @@ impl TcpSendControl {
             );
             // Forward progress refreshes the next unacknowledged segment's deadline.
             let next_timeout = retransmission.estimator.timeout;
+            zero_traits::tun_telemetry::global().record_tcp_ack(
+                next_timeout.as_millis() as u64,
+                scaled_window,
+                next_cwnd,
+                srtt,
+                snd_nxt.wrapping_sub(acknowledgement),
+            );
             if let Some(front) = retransmission.segments.front_mut() {
                 front.timeout = next_timeout;
                 front.retry_at = now + next_timeout;
@@ -505,6 +512,13 @@ impl TcpSendControl {
                 self.congestion_window.load(Ordering::Acquire),
                 scaled_window,
                 now,
+            );
+            zero_traits::tun_telemetry::global().record_tcp_ack(
+                retransmission.estimator.timeout.as_millis() as u64,
+                scaled_window,
+                self.congestion_window.load(Ordering::Acquire),
+                retransmission.estimator.srtt(),
+                outstanding,
             );
         }
         self.retransmission_notify.notify_one();
@@ -762,6 +776,7 @@ impl TcpSendControl {
                     RetransmissionResult::Continue
                 }
                 Err(mpsc::error::TrySendError::Full(packet)) => {
+                    zero_traits::tun_telemetry::global().record_tcp_output_backpressure();
                     returned_outputs.push(packet);
                     retransmission.persist_retry_at = now + OUTBOUND_QUEUE_RETRY_DELAY;
                     RetransmissionResult::Continue
@@ -870,9 +885,16 @@ impl TcpSendControl {
                     );
                     segment.retry_at = now + segment.timeout;
                 }
+                zero_traits::tun_telemetry::global().record_tcp_retransmit(
+                    retransmission.segments[target_idx].timeout.as_millis() as u64,
+                    self.peer_window.load(Ordering::Relaxed),
+                    self.congestion_window.load(Ordering::Relaxed),
+                    !is_fast_retransmit,
+                );
                 RetransmissionResult::Continue
             }
             Err(mpsc::error::TrySendError::Full(packet)) => {
+                zero_traits::tun_telemetry::global().record_tcp_output_backpressure();
                 returned_outputs.push(packet);
                 retransmission.segments[target_idx].retry_at = now + OUTBOUND_QUEUE_RETRY_DELAY;
                 RetransmissionResult::Continue

@@ -136,6 +136,7 @@ impl PacketReturnTotals {
         };
         state.transmit.occupied.frames += total_frames;
         state.transmit.occupied.bytes += total_bytes;
+        state.transmit.observe_transmit();
         drop(state);
         Ok(PacketTransmitEnvelope::with_anchor(
             credit::Credit {
@@ -270,6 +271,7 @@ impl NativePacketCredit {
         };
         state.transmit.occupied.frames += add_frames;
         state.transmit.occupied.bytes += add_bytes;
+        state.transmit.observe_transmit();
         if was_native {
             if let Some(slot) = slot.as_mut() {
                 slot.ready = Some(credit::Credit {

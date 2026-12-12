@@ -42,6 +42,14 @@ pub(crate) trait InboundProtocol: Send + Sync {
     ) -> Result<(), EngineError> {
         let upload_services = services.clone();
         let download_services = services;
+        let mut first_response = zero_platform_tokio::net_telemetry::is_tracing();
+        let download = move |bytes| {
+            if first_response && bytes != 0 {
+                first_response = false;
+                zero_platform_tokio::net_telemetry::first_response();
+            }
+            record_tcp_download(&download_services, session_id, bytes);
+        };
         #[cfg(target_os = "linux")]
         let left_handle = self.client_zero_copy_tcp_handle(&client);
         #[cfg(target_os = "linux")]
@@ -58,9 +66,7 @@ pub(crate) trait InboundProtocol: Send + Sync {
             move |bytes| {
                 record_tcp_upload(&upload_services, session_id, bytes);
             },
-            move |bytes| {
-                record_tcp_download(&download_services, session_id, bytes);
-            },
+            download,
             rate_limiters.upload(),
             rate_limiters.download(),
         )
@@ -72,9 +78,7 @@ pub(crate) trait InboundProtocol: Send + Sync {
             move |bytes| {
                 record_tcp_upload(&upload_services, session_id, bytes);
             },
-            move |bytes| {
-                record_tcp_download(&download_services, session_id, bytes);
-            },
+            download,
             rate_limiters.upload(),
             rate_limiters.download(),
         )

@@ -37,6 +37,16 @@ pub struct PacketMemorySnapshot {
     pub limit: PacketMemoryLimit,
     pub occupied: PacketMemoryLimit,
 }
+impl PacketMemorySnapshot {
+    fn observe_transmit(&self) {
+        zero_traits::tun_telemetry::global().record_transmit_credit_state(
+            self.occupied.frames,
+            self.occupied.bytes,
+            self.limit.frames,
+            self.limit.bytes,
+        );
+    }
+}
 pub use zero_traits::packet_metadata::PacketMemoryError;
 #[derive(Clone, Copy)]
 enum Lane {
@@ -281,6 +291,9 @@ impl PacketReturnTotals {
         };
         current.occupied.frames += frames;
         current.occupied.bytes += bytes;
+        if matches!(lane, Lane::Transmit) {
+            current.observe_transmit();
+        }
         drop(state);
         Ok(())
     }

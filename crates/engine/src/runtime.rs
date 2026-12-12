@@ -32,7 +32,7 @@ pub(crate) mod packet_route;
 mod passive_health;
 mod policy;
 pub use packet_route::{PacketRouteControl, PacketRouteLease};
-pub use policy::OutboundHealthObservation;
+pub use policy::{OutboundHealthObservation, UrlTestNotifications};
 mod route;
 mod session;
 pub use session::{PrincipalRevokeReport, SessionIdentity};

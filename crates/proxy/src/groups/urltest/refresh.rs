@@ -17,6 +17,8 @@ impl UrlTestRuntime {
         trigger: &'static str,
         operation_id: &str,
     ) {
+        let egress = self.services.upstream().egress_control();
+        let network_generation = egress.generation();
         let runtime_snapshot = self.services.snapshot();
         let plan = runtime_snapshot.plan();
         let Some(group) = plan.target(group_id) else {
@@ -141,11 +143,25 @@ impl UrlTestRuntime {
 
         let healthy_members = member_states.iter().filter(|member| member.healthy).count();
         let total_members = member_states.len();
-        let Some(state) = self.services.engine().apply_urltest_probe_result(
-            runtime_snapshot,
-            group_id,
-            member_states,
-        ) else {
+        // A round can retain a completed sample while another member crosses
+        // a network change. Fence the entire result, not only pending probes.
+        // Keep this observation through state and completion-event publication
+        // so a topology writer cannot advance between the check and either write.
+        let mut notifications = zero_engine::UrlTestNotifications::default();
+        let network = egress.read_observation();
+        if network.generation() != network_generation {
+            return;
+        }
+        let Some(state) = self
+            .services
+            .engine()
+            .apply_urltest_probe_result_with_notifications(
+                runtime_snapshot,
+                group_id,
+                member_states,
+                &mut notifications,
+            )
+        else {
             return;
         };
         let selection = state.selection.expect("probe selection");
@@ -167,7 +183,7 @@ impl UrlTestRuntime {
             (0, _) => "failed",
             _ => "partial_failure",
         };
-        let event_payload = PolicyProbeCompletedPayload {
+        let mut event_payload = PolicyProbeCompletedPayload {
             operation_id: operation_id.to_owned(),
             core_instance_id: self.services.engine().core_instance_id().to_owned(),
             policy_tag: group_tag.to_owned(),
@@ -193,6 +209,16 @@ impl UrlTestRuntime {
             members: probe_members,
         };
 
+        self.services
+            .engine()
+            .push_policy_probe_completed_with_notifications(
+                group_tag,
+                &mut event_payload,
+                &mut notifications,
+            );
+        drop(network);
+        notifications.notify();
+
         info!(
             event_type = "policy.probe.completed",
             operation_kind = "policy_urltest",
@@ -215,9 +241,6 @@ impl UrlTestRuntime {
             "urltest probe completed"
         );
 
-        self.services
-            .engine()
-            .push_policy_probe_completed(group_tag, event_payload);
         log_urltest_group_target_changed(
             group_tag,
             previous_tag.as_deref(),

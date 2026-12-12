@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
-use tracing::{info, warn};
+use tracing::warn;
 use zero_config::OutboundRuntimeKind;
 use zero_core::Address;
 
+use super::UrlTestNotifications;
 use super::{Engine, EngineError, EngineRuntimeSnapshot, TargetId};
 use crate::{UrlTestSelection, UrlTestSelectionReason};
 
@@ -18,26 +19,37 @@ impl Engine {
     }
 
     pub fn record_outbound_failure(&self, tag: &str) {
+        let mut notifications = UrlTestNotifications::default();
         let snapshot = self
             .runtime_snapshot
             .read()
             .expect("runtime snapshot lock poisoned");
-        self.record_outbound_failure_for_generation(&snapshot, tag);
+        self.record_outbound_failure_for_generation(&snapshot, tag, &mut notifications);
+        drop(snapshot);
+        notifications.notify();
     }
 
     pub fn record_outbound_failure_in_snapshot(&self, snapshot: &EngineRuntimeSnapshot, tag: &str) {
+        let mut notifications = UrlTestNotifications::default();
         let current = self
             .runtime_snapshot
             .read()
             .expect("runtime snapshot lock poisoned");
         if Arc::ptr_eq(current.config(), snapshot.config()) {
-            self.record_outbound_failure_for_generation(snapshot, tag);
+            self.record_outbound_failure_for_generation(snapshot, tag, &mut notifications);
         }
+        drop(current);
+        notifications.notify();
     }
 
-    fn record_outbound_failure_for_generation(&self, snapshot: &EngineRuntimeSnapshot, tag: &str) {
+    fn record_outbound_failure_for_generation(
+        &self,
+        snapshot: &EngineRuntimeSnapshot,
+        tag: &str,
+        notifications: &mut UrlTestNotifications,
+    ) {
         if self.outbound_health.record_failure(tag) {
-            self.reconcile_urltest_groups(snapshot);
+            self.reconcile_urltest_groups(snapshot, notifications);
         }
     }
 
@@ -48,6 +60,7 @@ impl Engine {
         tag: &str,
         target: &Address,
     ) {
+        let mut notifications = UrlTestNotifications::default();
         let current = self
             .runtime_snapshot
             .read()
@@ -64,15 +77,21 @@ impl Engine {
         if !is_proxy_node {
             return;
         }
-        if let Some(cooldown) = self.outbound_health.record_relay_eof(tag, target) {
+        let cooldown = self.outbound_health.record_relay_eof(tag, target);
+        if cooldown.is_some() {
+            self.reconcile_urltest_groups(snapshot, &mut notifications);
+        }
+        drop(current);
+        // Both tracing and selection/activity wakers may reenter configuration.
+        if let Some(cooldown) = cooldown {
             warn!(
                 event_type = "urltest_outbound_relay_eof_cooldown",
                 outbound_tag = tag,
                 cooldown_seconds = cooldown.as_secs(),
                 "urltest temporarily avoided outbound after early relay EOF across targets"
             );
-            self.reconcile_urltest_groups(snapshot);
         }
+        notifications.notify();
     }
 
     pub fn record_outbound_success(&self, tag: &str) {
@@ -90,35 +109,58 @@ impl Engine {
     }
 
     pub(in crate::runtime) fn reconcile_urltest_health(&self) {
+        let mut notifications = UrlTestNotifications::default();
         // Hold the generation while publishing its selection and event. A late
         // connection result cannot reinterpret old target IDs after reload.
         let snapshot = self
             .runtime_snapshot
             .read()
             .expect("runtime snapshot lock poisoned");
-        self.reconcile_urltest_groups(&snapshot);
+        self.reconcile_urltest_groups(&snapshot, &mut notifications);
+        drop(snapshot);
+        notifications.notify();
     }
 
-    fn reconcile_urltest_groups(&self, snapshot: &EngineRuntimeSnapshot) {
+    fn reconcile_urltest_groups(
+        &self,
+        snapshot: &EngineRuntimeSnapshot,
+        notifications: &mut UrlTestNotifications,
+    ) {
         for &group_id in snapshot.plan().urltest_groups() {
-            self.reconcile_urltest_group_health(snapshot, group_id);
+            self.reconcile_urltest_group_health_with_notifications(
+                snapshot,
+                group_id,
+                notifications,
+            );
         }
     }
 
-    pub(super) fn reconcile_urltest_group_health(
+    pub(super) fn reconcile_urltest_group_health_with_notifications(
         &self,
         snapshot: &EngineRuntimeSnapshot,
         group_id: TargetId,
+        notifications: &mut UrlTestNotifications,
     ) {
-        reconcile_group_health(snapshot, group_id, &self.outbound_health, &self.event_log);
+        reconcile_group_health(
+            snapshot,
+            group_id,
+            &self.outbound_health,
+            &self.event_log,
+            notifications,
+        );
     }
 }
+
+#[cfg(test)]
+#[path = "health/tests/reentrant.rs"]
+mod reentrant_tests;
 
 fn reconcile_group_health(
     snapshot: &EngineRuntimeSnapshot,
     group_id: TargetId,
     health: &crate::health::OutboundHealth,
     events: &crate::observability::EngineEventLog,
+    notifications: &mut UrlTestNotifications,
 ) {
     let plan = snapshot.plan();
     let group = plan.target(group_id).expect("urltest group");
@@ -168,22 +210,22 @@ fn reconcile_group_health(
             switched: true,
             reason: UrlTestSelectionReason::CurrentUnhealthy,
         };
-        if !snapshot
+        let Some(waiters) = snapshot
             .outbound_group_state
-            .switch_urltest(group_id, &state, selection)
-        {
+            .switch_urltest_deferred(group_id, &state, selection)
+        else {
             continue;
-        }
+        };
+        notifications.selection(waiters);
         let previous = plan.target(state.selected).expect("selected member").tag();
         let selected = plan.target(selected).expect("replacement member").tag();
-        events.push_policy_selected(group.tag(), "url_test", selected, Some(previous));
-        info!(
-            group_tag = group.tag(),
-            previous,
+        notifications.activity(events.push_policy_selected_deferred(
+            group.tag(),
+            "url_test",
             selected,
-            selection_reason = "current_unhealthy",
-            "urltest outbound health changed selected target"
-        );
+            Some(previous),
+        ));
+        notifications.health_change(group.tag(), previous, selected);
         return;
     }
 }

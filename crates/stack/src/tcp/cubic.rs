@@ -23,6 +23,7 @@ const DEFAULT_RTT_SECS: f64 = 0.020;
 pub(super) struct CubicState {
     epoch_start: Option<Instant>,
     paused_at: Option<Instant>,
+    window_sample: Option<(Instant, u64, bool, bool)>,
     /// Target window (in MSS segments) recorded at the last congestion event.
     w_max: f64,
     /// Previous `w_max` (in MSS segments) for RFC 9438 §4.7 fast convergence.
@@ -38,6 +39,7 @@ impl CubicState {
         Self {
             epoch_start: None,
             paused_at: None,
+            window_sample: None,
             w_max: 0.0,
             w_last_max: 0.0,
             k: 0.0,
@@ -53,6 +55,24 @@ impl CubicState {
         peer_window: u32,
         now: Instant,
     ) {
+        let telemetry = zero_traits::tun_telemetry::global();
+        if let Some(epoch) = telemetry.enabled_epoch() {
+            let app_limited = flight < cwnd.min(peer_window);
+            let rwnd_limited = peer_window < cwnd && flight >= peer_window;
+            if let Some((previous, _, app, rwnd)) = self
+                .window_sample
+                .replace((now, epoch, app_limited, rwnd_limited))
+                .filter(|sample| sample.1 == epoch)
+            {
+                telemetry.record_tcp_window_interval(
+                    now.saturating_duration_since(previous),
+                    app,
+                    rwnd,
+                );
+            }
+        } else {
+            self.window_sample = None;
+        }
         if flight >= cwnd && peer_window >= cwnd {
             if let (Some(start), Some(paused)) = (self.epoch_start, self.paused_at.take()) {
                 self.epoch_start = Some(start + now.saturating_duration_since(paused));

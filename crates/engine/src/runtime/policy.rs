@@ -5,7 +5,9 @@ use crate::{EngineError, TargetId, UrlTestGroupState, UrlTestMemberState};
 
 mod health;
 pub use health::OutboundHealthObservation;
+mod notifications;
 mod probe;
+pub use notifications::UrlTestNotifications;
 
 impl Engine {
     pub fn push_policy_probe_completed(
@@ -16,6 +18,19 @@ impl Engine {
         payload.core_instance_id = self.core_instance_id().to_owned();
         self.event_log
             .push_policy_probe_completed(policy_tag, payload);
+    }
+
+    pub fn push_policy_probe_completed_with_notifications(
+        &self,
+        policy_tag: &str,
+        payload: &mut zero_api::PolicyProbeCompletedPayload,
+        notifications: &mut UrlTestNotifications,
+    ) {
+        payload.core_instance_id = self.core_instance_id().to_owned();
+        notifications.activity(
+            self.event_log
+                .push_policy_probe_completed_deferred(policy_tag, payload),
+        );
     }
 
     pub fn emit_warning(&self, code: &str, message: &str) {

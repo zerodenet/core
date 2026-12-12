@@ -1,5 +1,7 @@
 use super::*;
 
+mod snapshot_equivalence;
+
 fn cache(max_entries: usize) -> DnsCache {
     DnsCache::new(&DnsCacheConfig {
         max_entries,
@@ -46,6 +48,63 @@ async fn separates_a_and_aaaa_entries() {
             .as_deref(),
         Some([IpAddress::V6(_)])
     ));
+}
+
+#[tokio::test]
+async fn limited_snapshot_preserves_sorted_domains_all_addresses_and_min_ttl() {
+    let cache = cache(8);
+    let scope = QueryScope::new(DnsQueryRole::Default, 0);
+    let native = cache.isolated();
+    let v4 = IpAddress::V4([192, 0, 2, 1]);
+    let v6 = IpAddress::V6([1; 16]);
+    let now = Instant::now();
+    {
+        let mut state = cache.inner.state.lock().await;
+        for (domain, native_node, query_type, addresses, ttl) in [
+            ("z.test", false, 1, vec![v4], 75),
+            ("b.test", false, 1, vec![], 50),
+            ("a.test", false, 1, vec![v4], 75),
+            ("a.test", true, 28, vec![v6], 25),
+            ("00-expired.test", false, 1, vec![v4], 0),
+        ] {
+            state.entries.insert(
+                CacheKey {
+                    native_node,
+                    scope,
+                    domain: domain.to_owned(),
+                    query_type,
+                },
+                CacheEntry {
+                    addresses,
+                    origin: Default::default(),
+                    raw_query: None,
+                    raw_response: None,
+                    stored_at: now,
+                    expires_at: now + Duration::from_secs(ttl),
+                    last_used: 0,
+                },
+            );
+        }
+    }
+
+    // A zero-row request still expires entries exactly like a nonzero request.
+    assert!(cache.entries(0).await.is_empty());
+    assert_eq!(cache.inner.state.lock().await.entries.len(), 4);
+
+    let state = cache.inner.state.lock().await;
+    let full = snapshot_entries(&state, now, usize::MAX);
+    assert_eq!(
+        full.iter().map(|row| row.0.as_str()).collect::<Vec<_>>(),
+        ["a.test", "b.test", "z.test"]
+    );
+    assert_eq!(snapshot_entries(&state, now, 2), full[..2]);
+    assert_eq!(snapshot_entries(&state, now, 1), full[..1]);
+    assert_eq!(full[0].1.len(), 2);
+    assert!(full[0].1.contains(&v4) && full[0].1.contains(&v6));
+    assert_eq!(full[0].2, 25);
+    assert!(full[1].1.is_empty());
+    drop(state);
+    assert_eq!(native.entries(1).await[0].1, full[0].1);
 }
 
 #[tokio::test]

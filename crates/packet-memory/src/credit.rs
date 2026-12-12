@@ -19,6 +19,10 @@ impl Drop for Credit {
         };
         current.occupied.frames -= self.frames;
         current.occupied.bytes -= self.bytes;
+        if matches!(self.lane, Lane::Transmit) {
+            current.observe_transmit();
+            zero_traits::tun_telemetry::global().record_credit_return();
+        }
         drop(state);
         self.root.wake();
     }

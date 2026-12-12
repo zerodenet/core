@@ -183,6 +183,7 @@ impl PacketMemoryView {
         self.original.0.root.driver_metadata()
     }
     pub async fn changed(&self) {
+        let _wait = zero_traits::tun_telemetry::global().enter_credit_wait();
         let changed = self.original.0.root.notified();
         tokio::pin!(changed);
         changed.as_mut().enable();

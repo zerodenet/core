@@ -253,6 +253,20 @@ impl EngineEventLog {
         selected: &str,
         previous: Option<&str>,
     ) {
+        if let Some(activity) =
+            self.push_policy_selected_deferred(policy_tag, policy_kind, selected, previous)
+        {
+            activity.send_replace(());
+        }
+    }
+
+    pub(crate) fn push_policy_selected_deferred(
+        &self,
+        policy_tag: &str,
+        policy_kind: &str,
+        selected: &str,
+        previous: Option<&str>,
+    ) -> Option<tokio::sync::watch::Sender<()>> {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -271,7 +285,7 @@ impl EngineEventLog {
             now_ms,
             payload,
         );
-        self.push_generated(event);
+        self.push_deferred(self.qualify_generated(event))
     }
 
     pub fn push_policy_probe_completed(
@@ -279,6 +293,16 @@ impl EngineEventLog {
         policy_tag: &str,
         payload: PolicyProbeCompletedPayload,
     ) {
+        if let Some(activity) = self.push_policy_probe_completed_deferred(policy_tag, &payload) {
+            activity.send_replace(());
+        }
+    }
+
+    pub(crate) fn push_policy_probe_completed_deferred(
+        &self,
+        policy_tag: &str,
+        payload: &PolicyProbeCompletedPayload,
+    ) -> Option<tokio::sync::watch::Sender<()>> {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -291,7 +315,7 @@ impl EngineEventLog {
             now_ms,
             payload,
         );
-        self.push_generated(event);
+        self.push_deferred(self.qualify_generated(event))
     }
 
     pub fn push_passive_relay_health_changed(
@@ -683,7 +707,13 @@ impl EngineEventLog {
         self.push(self.qualify_generated(event));
     }
 
-    fn push(&self, mut event: RawApiEvent) {
+    fn push(&self, event: RawApiEvent) {
+        if let Some(activity) = self.push_deferred(event) {
+            activity.send_replace(());
+        }
+    }
+
+    fn push_deferred(&self, mut event: RawApiEvent) -> Option<tokio::sync::watch::Sender<()>> {
         self.qualify_metadata(&mut event);
         let bytes = budget::size(&event);
         let mut events = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -700,9 +730,7 @@ impl EngineEventLog {
                 .then(|| subscribers.activity.clone())
         };
         drop(events);
-        if let Some(changed) = changed {
-            changed.send_replace(());
-        }
+        changed
     }
 }
 

@@ -137,6 +137,9 @@ impl DnsService for NodeService {
         context: DnsQueryContext,
     ) -> BoxFuture<'_, Result<DnsResolution, ChannelError>> {
         Box::pin(async move {
+            let _timing = zero_platform_tokio::net_telemetry::stage(
+                zero_platform_tokio::net_telemetry::Stage::Dns,
+            );
             let dns = self.0.upgrade().ok_or_else(|| failure(Reason::Revoked))?;
             if request.role != DnsQueryRole::Node {
                 return Err(failure(Reason::Unsupported));

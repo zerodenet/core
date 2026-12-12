@@ -783,6 +783,9 @@ impl DnsSystem {
     /// uses this bounded path so an unavailable IPv6 family cannot trigger a
     /// second AAAA attempt before the IPv4 retry.
     pub async fn resolve_direct_ipv4(&self, domain: &str) -> io::Result<Vec<IpAddress>> {
+        let _timing = zero_platform_tokio::net_telemetry::stage(
+            zero_platform_tokio::net_telemetry::Stage::Dns,
+        );
         let started = std::time::Instant::now();
         let domain = message::normalize_domain(domain)?;
         let (snapshot, hosts, config_generation) = self.snapshot_with_hosts_and_generation();
@@ -872,6 +875,9 @@ impl DnsSystem {
         domain: &str,
         role: DnsQueryRole,
     ) -> io::Result<Vec<IpAddress>> {
+        let _timing = zero_platform_tokio::net_telemetry::stage(
+            zero_platform_tokio::net_telemetry::Stage::Dns,
+        );
         let started = std::time::Instant::now();
         let domain = message::normalize_domain(domain)?;
         let (snapshot, hosts, config_generation) = self.snapshot_with_hosts_and_generation();
@@ -926,6 +932,7 @@ impl DnsSystem {
                         return result;
                     }
                 }
+                let wait = zero_traits::tun_telemetry::DnsFamilyWait::new();
                 let (ipv4, ipv6) = tokio::join!(
                     self.resolve_system_type_coordinated(
                         &domain,
@@ -940,6 +947,7 @@ impl DnsSystem {
                         config_generation
                     ),
                 );
+                wait.complete();
                 (None, combine_address_families(ipv4, ipv6))
             }
         };
@@ -1877,17 +1885,21 @@ async fn resolve_snapshot(
             resolve_snapshot_type(domain, message::TYPE_AAAA, role, snapshot).await
         }
         DnsAddressFamilyPolicy::PreferIpv4 => {
+            let wait = zero_traits::tun_telemetry::DnsFamilyWait::new();
             let (ipv4, ipv6) = tokio::join!(
                 resolve_snapshot_type(domain, message::TYPE_A, role, snapshot.clone()),
                 resolve_snapshot_type(domain, message::TYPE_AAAA, role, snapshot),
             );
+            wait.complete();
             combine_address_families(ipv4, ipv6)
         }
         DnsAddressFamilyPolicy::PreferIpv6 => {
+            let wait = zero_traits::tun_telemetry::DnsFamilyWait::new();
             let (ipv4, ipv6) = tokio::join!(
                 resolve_snapshot_type(domain, message::TYPE_A, role, snapshot.clone()),
                 resolve_snapshot_type(domain, message::TYPE_AAAA, role, snapshot),
             );
+            wait.complete();
             combine_address_families(ipv6, ipv4)
         }
     }

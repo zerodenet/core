@@ -8,6 +8,11 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "http")]
+mod network_round;
+#[cfg(feature = "http")]
+mod reentrant;
+
 #[test]
 fn shared_probe_identity_separates_policy_and_diagnostic_intents() {
     let key = |intent, egress_generation| ProbeKey {

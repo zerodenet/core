@@ -350,6 +350,7 @@ impl ConfigurationSource {
                     match wake_at {
                         Some(at) => {
                             tokio::time::sleep_until(at).await;
+                            zero_traits::tun_telemetry::global().record_quota_driver_timer_wake();
                         }
                         None => std::future::pending::<()>().await,
                     }

@@ -13,6 +13,17 @@ use zero_core::packet::{PacketIngress, ReturnAssociation};
 use zero_platform_tokio::PollSender;
 mod admission;
 
+struct CreditPause(std::time::Instant, u64);
+
+impl Drop for CreditPause {
+    fn drop(&mut self) {
+        zero_traits::tun_telemetry::global().record_rx_credit_pause_end(
+            self.1,
+            self.0.elapsed().as_nanos().try_into().unwrap_or(u64::MAX),
+        );
+    }
+}
+
 pub(super) async fn run(
     shared: Arc<Shared>,
     boot: oneshot::Sender<()>,
@@ -83,6 +94,8 @@ pub(super) async fn run(
     let mut received = PollSender::new(incoming);
     let mut bytes: Option<zero_tun::packet_memory::NativeReadBuffer> = None;
     let mut memory_wait = None;
+    let telemetry = zero_traits::tun_telemetry::global();
+    let mut pause = None;
     observer.peers(&[]);
     loop {
         if shared.cancel.is_cancelled() {
@@ -148,6 +161,7 @@ pub(super) async fn run(
                     Ok(packet) => packet,
                     Err(_) => unreachable!("same read cannot exceed the actual admitted allocation"),
                 };
+                telemetry.record_tun_rx(size as u64);
                 observer.event(PacketPlane::Inner, None, PacketEvent::Received { identified: false, bytes: size });
                 match IpPacket::new(packet, association) {
                     Ok(packet) => {
@@ -158,7 +172,15 @@ pub(super) async fn run(
                 }
             }
             result = poll_fn(|cx| {
-                std::task::ready!(admission::poll(&shared,&memory,&mut memory_wait,cx))?;
+                let admitted = admission::poll(&shared,&memory,&mut memory_wait,cx);
+                if admitted.is_pending() {
+                    if pause.is_none() {
+                        pause = telemetry.record_rx_credit_pause_begin().map(|epoch| CreditPause(std::time::Instant::now(), epoch));
+                    }
+                    return Poll::Pending;
+                }
+                drop(pause.take());
+                std::task::ready!(admitted)?;
                 received.poll_reserve(cx).map_err(|source|error(Stage::Receive,Reason::Io).with_source(source))
             }), if !receiving => {
                 result?;
@@ -191,6 +213,7 @@ pub(super) async fn run(
                 }
                 let retired = { shared.outgoing.lock().unwrap().take() };
         drop(retired);
+                telemetry.record_tun_tx_submit(written as u64);
                 observer.event(PacketPlane::Inner, None, PacketEvent::Sent { bytes: written });
                 observer.event(PacketPlane::Inner, None, PacketEvent::Responded { bytes: written });
             }

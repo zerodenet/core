@@ -279,6 +279,7 @@ impl PendingTcpConnect {
             ));
         }
         let cancel = self.shared.cancel.clone();
+        let _timing = crate::net_telemetry::stage(crate::net_telemetry::Stage::Dial);
         let mut attempt = Attempt {
             owner: self,
             armed: true,

@@ -44,7 +44,7 @@ pub use principal::{
 };
 pub use runtime::{
     ConfigurationPublication, EndpointAdmission, EndpointChange, Engine, EngineRuntimeSnapshot,
-    OutboundHealthObservation, PrincipalRevokeReport, SessionIdentity,
+    OutboundHealthObservation, PrincipalRevokeReport, SessionIdentity, UrlTestNotifications,
 };
 pub use runtime::{IpRouteCache, RouteDecision, RouteEvaluation, RouteTrace};
 pub use runtime::{PacketRouteControl, PacketRouteLease};

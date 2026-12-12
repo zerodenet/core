@@ -130,6 +130,8 @@ where
         "tls connecting"
     );
 
+    let timing =
+        zero_platform_tokio::net_telemetry::stage(zero_platform_tokio::net_telemetry::Stage::Tls);
     let stream = connector
         .connect(server_name, TlsRecordBoundary::new(socket))
         .await
@@ -143,6 +145,11 @@ where
             e
         })?;
 
+    drop(timing);
+    zero_traits::tun_telemetry::global().record_rustls_handshake(matches!(
+        stream.get_ref().1.handshake_kind(),
+        Some(rustls::HandshakeKind::Resumed)
+    ));
     let settings = stream.get_ref().1.peer_application_settings().map(|peer| {
         zero_platform_tokio::ApplicationSettings {
             protocol: stream
@@ -214,9 +221,16 @@ where
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid tls server_name"))?
         .to_owned();
 
+    let timing =
+        zero_platform_tokio::net_telemetry::stage(zero_platform_tokio::net_telemetry::Stage::Tls);
     let stream = connector
         .connect(server_name, TlsRecordBoundary::new(stream))
         .await?;
+    drop(timing);
+    zero_traits::tun_telemetry::global().record_rustls_handshake(matches!(
+        stream.get_ref().1.handshake_kind(),
+        Some(rustls::HandshakeKind::Resumed)
+    ));
 
     let settings = stream.get_ref().1.peer_application_settings().map(|peer| {
         zero_platform_tokio::ApplicationSettings {

@@ -1,3 +1,4 @@
+pub mod net_telemetry;
 pub mod owned_process;
 #[cfg(any(unix, windows))]
 pub mod parent_input;

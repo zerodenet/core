@@ -66,6 +66,7 @@ async fn serve_with_identity_inner<P: InboundProtocol>(
         }
     };
     let traffic_rate_limiters = runtime.traffic_rate_limiters(&session);
+    zero_platform_tokio::net_telemetry::bind_flow(session.id);
 
     let mut handle = runtime.track_session(session.id);
     if let Err(error) = target_resolution {

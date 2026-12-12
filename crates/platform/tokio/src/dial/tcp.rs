@@ -68,6 +68,7 @@ impl TokioSocket {
         deadline: Option<Instant>,
         egress: Option<&EgressInterfaceControl>,
     ) -> Result<Self, TcpConnectError> {
+        let _timing = crate::net_telemetry::stage(crate::net_telemetry::Stage::Dial);
         let dial = prepare(peer, policy, selection).map_err(|error| TcpConnectError {
             stage: "validate_dial_policy",
             interface_bound: false,

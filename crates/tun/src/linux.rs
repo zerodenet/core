@@ -410,7 +410,10 @@ impl AsyncWrite for LinuxTun {
                 Ok(Ok(n)) => return Poll::Ready(Ok(n)),
                 Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Ok(Err(e)) => return Poll::Ready(Err(e)),
-                Err(_would_block) => continue,
+                Err(_would_block) => {
+                    zero_traits::tun_telemetry::global().record_tun_tx_eagain();
+                    continue;
+                }
             }
         }
     }

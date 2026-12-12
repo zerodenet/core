@@ -14,6 +14,14 @@ pub struct RunningProxy {
 }
 
 impl RunningProxy {
+    /// Snapshot of this instance's live standard TCP listener, including an OS-assigned port.
+    pub fn local_inbound_addr(&self, tag: &str) -> Option<std::net::SocketAddr> {
+        if !*self.proxy.orchestration_ready.borrow() || self.task.is_finished() {
+            return None;
+        }
+        self.proxy.inbound_owners.owner(tag)?.live_tcp_addr()
+    }
+
     pub fn engine(&self) -> &Engine {
         self.proxy.engine()
     }

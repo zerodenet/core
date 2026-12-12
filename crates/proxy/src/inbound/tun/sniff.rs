@@ -56,6 +56,8 @@ where
     };
 
     let mut recording = RecordingStream::new(stream);
+    let _timing =
+        zero_platform_tokio::net_telemetry::stage(zero_platform_tokio::net_telemetry::Stage::Sniff);
     let sniffed = tokio::time::timeout(timeout, peek_tcp_target(&mut recording)).await;
     let (stream, prefix) = recording.into_parts();
 

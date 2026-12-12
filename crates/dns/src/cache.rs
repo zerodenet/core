@@ -298,20 +298,7 @@ impl DnsCache {
             .map(|metadata| metadata.notifications());
         remove_expired(&mut state);
         let now = Instant::now();
-        let mut grouped: BTreeMap<String, (Vec<IpAddress>, u64)> = BTreeMap::new();
-        for (key, entry) in &state.entries {
-            let ttl = entry.expires_at.duration_since(now).as_secs();
-            let group = grouped
-                .entry(key.domain.clone())
-                .or_insert_with(|| (Vec::new(), ttl));
-            group.0.extend(entry.addresses.iter().copied());
-            group.1 = group.1.min(ttl);
-        }
-        grouped
-            .into_iter()
-            .take(limit)
-            .map(|(domain, (addresses, ttl))| (domain, addresses, ttl))
-            .collect()
+        snapshot_entries(&state, now, limit)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -453,6 +440,48 @@ impl DnsCache {
             },
         );
     }
+}
+
+fn snapshot_entries(
+    state: &CacheState,
+    now: Instant,
+    limit: usize,
+) -> Vec<(String, Vec<IpAddress>, u64)> {
+    snapshot_records(&state.entries, now, limit)
+}
+
+fn snapshot_records<'a>(
+    entries: impl IntoIterator<Item = (&'a CacheKey, &'a CacheEntry)>,
+    now: Instant,
+    limit: usize,
+) -> Vec<(String, Vec<IpAddress>, u64)> {
+    if limit == 0 {
+        return Vec::new();
+    }
+
+    let mut grouped: BTreeMap<&str, (Vec<IpAddress>, u64)> = BTreeMap::new();
+    for (key, entry) in entries {
+        let domain = key.domain.as_str();
+        if grouped.len() == limit {
+            let (&largest, _) = grouped.last_key_value().expect("nonzero limit");
+            // The upper bound only decreases. Once a domain is skipped or
+            // evicted, it cannot contribute to the final prefix.
+            if domain > largest {
+                continue;
+            }
+            if domain < largest && !grouped.contains_key(domain) {
+                grouped.pop_last();
+            }
+        }
+        let ttl = entry.expires_at.duration_since(now).as_secs();
+        let group = grouped.entry(domain).or_insert_with(|| (Vec::new(), ttl));
+        group.0.extend_from_slice(&entry.addresses);
+        group.1 = group.1.min(ttl);
+    }
+    grouped
+        .into_iter()
+        .map(|(domain, (addresses, ttl))| (domain.to_owned(), addresses, ttl))
+        .collect()
 }
 
 fn remove_expired(state: &mut CacheState) {

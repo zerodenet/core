@@ -55,9 +55,8 @@ and protocol retirement completions and 30 original close-report completions,
 with zero unfinished resources: 900 of each in total and no orchestration
 cleanup error. All three `vless_xhttp_relay::` cases also passed serially.
 
-Fresh raw logs, commands, exit files, binary and source hashes are retained on
-the validation host, not distributed with the repository, at
-`~/.local/state/zero-validation/20261211-xhttp-recovery/`. Earlier temporary
+Fresh raw logs, commands, exit files, binary and source hashes are retained
+separately from the repository on the validation host. Earlier temporary
 evidence was lost and is not presented as an available artifact. The source
 manifest is `final-sources.sha256`; the regression, suite and stress evidence is
 in `before.log`, `transport.log`, `stress/`, `receipt-counts.json` and `relay.log`.

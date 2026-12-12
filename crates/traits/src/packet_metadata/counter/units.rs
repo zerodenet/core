@@ -78,6 +78,11 @@ impl PacketMetadataCounter {
         );
         self.bytes
             .store(current.occupied.bytes + layout.bytes, Ordering::Relaxed);
+        #[cfg(target_has_atomic = "64")]
+        crate::tun_telemetry::global().record_metadata_credit_state(
+            current.occupied.allocations + layout.allocations,
+            current.limit.allocations,
+        );
         Ok(())
     }
     /// Extend this original credit only after same-counter identity and the

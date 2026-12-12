@@ -319,6 +319,60 @@ fn recent_dns_queries_filter_and_live_event_share_the_same_records() {
 }
 
 #[test]
+fn recent_dns_query_filters_keep_ascii_only_matching_and_newest_first() {
+    use zero_api::{DnsQueryFilter, DnsQueryOrigin, DnsQueryOutcome, DnsQueryRecord};
+
+    let engine = engine();
+    for (qname, outcome) in [
+        ("ÉxAmPlE.first", DnsQueryOutcome::CacheHit),
+        ("éxample.wrong-case", DnsQueryOutcome::CacheHit),
+        ("Éxample.wrong-outcome", DnsQueryOutcome::NxDomain),
+        ("ÉXAMPLE.last", DnsQueryOutcome::CacheHit),
+    ] {
+        engine.observe_dns_query(DnsQueryRecord {
+            query_id: 0,
+            occurred_at_unix_ms: 1000,
+            origin: DnsQueryOrigin::Wire,
+            qname: qname.into(),
+            qtype: "A".into(),
+            server_tag: None,
+            outcome,
+            rcode: None,
+            answers: Vec::new(),
+            ttl_secs: None,
+            latency_ms: 1,
+            error: None,
+        });
+    }
+
+    for (qname, limit, expected) in [
+        (
+            "\u{2003}ÉXaMpLe\t",
+            8,
+            &["ÉXAMPLE.last", "ÉxAmPlE.first"][..],
+        ),
+        ("Éxample", 1, &["ÉXAMPLE.last"][..]),
+        ("Éxample", 0, &[][..]),
+    ] {
+        let request = QueryRequest::RecentDnsQueries(DnsQueryFilter {
+            qname: Some(qname.into()),
+            outcome: Some(DnsQueryOutcome::CacheHit),
+            limit: Some(limit),
+        });
+        compare(&engine, request.clone());
+        let zero_api::QueryResponse::RecentDnsQueries(rows) = engine.query(request).unwrap() else {
+            panic!("expected recent_dns_queries response");
+        };
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.qname.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+}
+
+#[test]
 fn stats_tracks_outbound_active_flows_and_since_timestamp() {
     let engine = engine();
     let mut session = zero_core::Session::new(

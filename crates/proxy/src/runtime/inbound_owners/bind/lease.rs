@@ -96,11 +96,17 @@ impl InboundBindLease {
                 .check_capacity(NonZeroUsize::new(2).unwrap())
                 .map_err(std::io::Error::other)?;
         }
-        self.listener = Some(self.grant.bind()?);
+        let listener = self.grant.bind()?;
+        if let native::NativeListenerView::Tcp(view) = &listener {
+            if let Ok(address) = view.local_addr() {
+                let _ = self.owner.bound_tcp.set(address);
+            }
+        }
         #[cfg(any(test, feature = "test-support"))]
-        if let Ok(address) = self.listener.as_ref().unwrap().local_addr() {
+        if let Ok(address) = listener.local_addr() {
             let _ = self.owner.original_listener_address.set(address);
         }
+        self.listener = Some(listener);
         Ok(())
     }
     pub(crate) async fn resolve_native(&mut self) -> Result<(), EngineError> {
