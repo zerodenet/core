@@ -12,7 +12,7 @@ pub use metadata::{
 mod notifications;
 pub use notifications::{PacketMemoryNotifications, PacketRootNotifications};
 mod view;
-pub use view::PacketMemoryView;
+pub use view::{PacketBudgetObserver, PacketMemoryView};
 mod datagram;
 mod received;
 mod workspaces;
@@ -37,16 +37,6 @@ pub struct PacketMemorySnapshot {
     pub limit: PacketMemoryLimit,
     pub occupied: PacketMemoryLimit,
 }
-impl PacketMemorySnapshot {
-    fn observe_transmit(&self) {
-        zero_traits::tun_telemetry::global().record_transmit_credit_state(
-            self.occupied.frames,
-            self.occupied.bytes,
-            self.limit.frames,
-            self.limit.bytes,
-        );
-    }
-}
 pub use zero_traits::packet_metadata::PacketMemoryError;
 #[derive(Clone, Copy)]
 enum Lane {
@@ -68,6 +58,7 @@ struct State {
 /// RuntimeHost. Old, failed and retiring buffers retain this exact same Arc.
 /// Independent library callers explicitly own their own configured instance.
 pub struct PacketReturnTotals {
+    telemetry: Arc<zero_traits::tun_telemetry::TunPipelineTelemetry>,
     state: Mutex<State>,
     metadata: Arc<zero_traits::packet_metadata::PacketMetadataCounter>,
     changed: Notify,
@@ -89,6 +80,10 @@ impl Default for PacketReturnTotals {
     }
 }
 impl PacketReturnTotals {
+    pub fn telemetry(&self) -> &Arc<zero_traits::tun_telemetry::TunPipelineTelemetry> {
+        &self.telemetry
+    }
+
     pub fn new(returns: PacketMemoryLimit, native: PacketMemoryLimit) -> Self {
         Self::new_with_transmit(
             returns,
@@ -122,6 +117,7 @@ impl PacketReturnTotals {
     ) -> Result<Self, PacketMemoryError> {
         let metadata = zero_traits::packet_metadata::PacketMetadataCounter::new_owned(metadata)?;
         Ok(Self {
+            telemetry: Arc::new(zero_traits::tun_telemetry::TunPipelineTelemetry::new()),
             state: Mutex::new(State {
                 returns: PacketMemorySnapshot {
                     limit: returns,
@@ -291,9 +287,6 @@ impl PacketReturnTotals {
         };
         current.occupied.frames += frames;
         current.occupied.bytes += bytes;
-        if matches!(lane, Lane::Transmit) {
-            current.observe_transmit();
-        }
         drop(state);
         Ok(())
     }

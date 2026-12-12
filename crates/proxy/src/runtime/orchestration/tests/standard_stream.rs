@@ -51,6 +51,44 @@ async fn bound_tcp_address_follows_live_instance_and_tag() {
     second.shutdown().await.unwrap();
 }
 
+#[tokio::test]
+async fn replaced_listener_retires_original_address_before_publishing_new_tag() {
+    let candidate = |tag: &str| {
+        config(json!({
+            "inbounds":[{"tag":tag,"listen":{"address":"127.0.0.1","port":0},"protocol":{"type":"http"}}],
+            "route":{"final":{"type":"direct"}}
+        }))
+    };
+    let proxy = Proxy::new(candidate("before")).unwrap();
+    let handle = crate::ProxyHandle::new(
+        zero_engine::EngineHandle::new(proxy.engine().clone()),
+        proxy.clone(),
+    );
+    let running = proxy.spawn();
+    running
+        .wait_ready(Instant::now() + Duration::from_secs(5))
+        .await
+        .unwrap();
+    let original = owner(&proxy, "before").await;
+    assert!(running.local_inbound_addr("before").is_some());
+    handle
+        .apply_runtime_config_and_wait(candidate("after"), Duration::from_secs(5))
+        .await
+        .unwrap();
+    closed(&original);
+    assert_eq!(original.live_tcp_addr(), None);
+    assert_eq!(running.local_inbound_addr("before"), None);
+    let replacement = owner(&proxy, "after").await;
+    let addr = running.local_inbound_addr("after").unwrap();
+    assert_eq!(
+        TcpStream::connect(addr).await.unwrap().peer_addr().unwrap(),
+        addr
+    );
+    running.shutdown().await.unwrap();
+    closed(&replacement);
+    assert_eq!(replacement.live_tcp_addr(), None);
+}
+
 async fn headers(io: &mut TcpStream) -> Vec<u8> {
     let mut bytes = Vec::new();
     while !bytes.ends_with(b"\r\n\r\n") {

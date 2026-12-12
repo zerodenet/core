@@ -13,11 +13,15 @@ use zero_core::packet::{PacketIngress, ReturnAssociation};
 use zero_platform_tokio::PollSender;
 mod admission;
 
-struct CreditPause(std::time::Instant, u64);
+struct CreditPause<'a>(
+    std::time::Instant,
+    u64,
+    &'a zero_traits::tun_telemetry::TunPipelineTelemetry,
+);
 
-impl Drop for CreditPause {
+impl Drop for CreditPause<'_> {
     fn drop(&mut self) {
-        zero_traits::tun_telemetry::global().record_rx_credit_pause_end(
+        self.2.record_rx_credit_pause_end(
             self.1,
             self.0.elapsed().as_nanos().try_into().unwrap_or(u64::MAX),
         );
@@ -94,7 +98,8 @@ pub(super) async fn run(
     let mut received = PollSender::new(incoming);
     let mut bytes: Option<zero_tun::packet_memory::NativeReadBuffer> = None;
     let mut memory_wait = None;
-    let telemetry = zero_traits::tun_telemetry::global();
+    let _registration = crate::net_telemetry::register(&memory);
+    let telemetry = memory.telemetry();
     let mut pause = None;
     observer.peers(&[]);
     loop {
@@ -175,7 +180,7 @@ pub(super) async fn run(
                 let admitted = admission::poll(&shared,&memory,&mut memory_wait,cx);
                 if admitted.is_pending() {
                     if pause.is_none() {
-                        pause = telemetry.record_rx_credit_pause_begin().map(|epoch| CreditPause(std::time::Instant::now(), epoch));
+                        pause = telemetry.record_rx_credit_pause_begin().map(|epoch| CreditPause(std::time::Instant::now(), epoch, telemetry));
                     }
                     return Poll::Pending;
                 }
@@ -201,7 +206,9 @@ pub(super) async fn run(
                 // after consuming this same driver's actual exit.
                 let packet = shared.outgoing.lock().unwrap();
                 let packet = packet.as_ref().expect("actual queued original TUN frame");
-                std::pin::Pin::new(&mut write).poll_write(cx, packet.payload())
+                zero_tun::with_write_telemetry(telemetry, || {
+                    std::pin::Pin::new(&mut write).poll_write(cx, packet.payload())
+                })
             }), if sending => {
                 let written = result.map_err(|source| {
                     observer.event(PacketPlane::Inner, None, PacketEvent::Error { identified: false });

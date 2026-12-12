@@ -1,6 +1,6 @@
 //! Lock-free, toggleable 5-stage TUN pipeline and timer wake telemetry.
 //!
-//! Process-wide counters are cumulative across toggles. The low bit of the
+//! Per-owner counters are cumulative across toggles. The low bit of the
 //! epoch admits samples. Long-running observations must not span toggles.
 
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -41,6 +41,8 @@ pub struct TunPipelineSnapshot {
     pub tcp_rwnd_limited_nanos: u64,
     pub tcp_window_observed_nanos: u64,
     pub tcp_rto_retransmit_count: u64,
+    /// First pending output reservation, control deferral (including overflow),
+    /// or failed Full retransmit/probe attempt. Re-polls are not events.
     pub tcp_output_backpressure_count: u64,
     pub dns_family_wait_cancelled: u64,
     pub tls_handshakes: u64,
@@ -64,12 +66,6 @@ pub struct TunPipelineTelemetry {
     tun_tx_submitted_bytes: AtomicU64,
     tun_tx_eagain_count: AtomicU64,
     // Stage 4
-    credit_tx_occupied_frames: AtomicU64,
-    credit_tx_occupied_bytes: AtomicU64,
-    credit_tx_limit_frames: AtomicU64,
-    credit_tx_limit_bytes: AtomicU64,
-    credit_meta_occupied_allocs: AtomicU64,
-    credit_meta_limit_allocs: AtomicU64,
     credit_return_count: AtomicU64,
     credit_waiter_count: AtomicU64,
     // Stage 5
@@ -94,12 +90,6 @@ pub struct TunPipelineTelemetry {
     statistics_sampler_timer_wakes: AtomicU64,
 }
 
-static GLOBAL: TunPipelineTelemetry = TunPipelineTelemetry::new();
-
-pub fn global() -> &'static TunPipelineTelemetry {
-    &GLOBAL
-}
-
 impl TunPipelineTelemetry {
     pub const fn new() -> Self {
         Self {
@@ -112,12 +102,6 @@ impl TunPipelineTelemetry {
             tun_tx_submitted_packets: AtomicU64::new(0),
             tun_tx_submitted_bytes: AtomicU64::new(0),
             tun_tx_eagain_count: AtomicU64::new(0),
-            credit_tx_occupied_frames: AtomicU64::new(0),
-            credit_tx_occupied_bytes: AtomicU64::new(0),
-            credit_tx_limit_frames: AtomicU64::new(0),
-            credit_tx_limit_bytes: AtomicU64::new(0),
-            credit_meta_occupied_allocs: AtomicU64::new(0),
-            credit_meta_limit_allocs: AtomicU64::new(0),
             credit_return_count: AtomicU64::new(0),
             credit_waiter_count: AtomicU64::new(0),
             tcp_ack_processed: AtomicU64::new(0),
@@ -168,12 +152,6 @@ impl TunPipelineTelemetry {
         self.tun_tx_submitted_packets.store(0, Ordering::Relaxed);
         self.tun_tx_submitted_bytes.store(0, Ordering::Relaxed);
         self.tun_tx_eagain_count.store(0, Ordering::Relaxed);
-        self.credit_tx_occupied_frames.store(0, Ordering::Relaxed);
-        self.credit_tx_occupied_bytes.store(0, Ordering::Relaxed);
-        self.credit_tx_limit_frames.store(0, Ordering::Relaxed);
-        self.credit_tx_limit_bytes.store(0, Ordering::Relaxed);
-        self.credit_meta_occupied_allocs.store(0, Ordering::Relaxed);
-        self.credit_meta_limit_allocs.store(0, Ordering::Relaxed);
         self.credit_return_count.store(0, Ordering::Relaxed);
         self.credit_waiter_count.store(0, Ordering::Relaxed);
         self.tcp_ack_processed.store(0, Ordering::Relaxed);
@@ -200,6 +178,8 @@ impl TunPipelineTelemetry {
             .store(0, Ordering::Relaxed);
     }
 
+    /// Event counters only. The packet budget observer fills the six live
+    /// credit gauges from this owner's accounting root at query time.
     pub fn snapshot(&self) -> TunPipelineSnapshot {
         TunPipelineSnapshot {
             tun_rx_packets: self.tun_rx_packets.load(Ordering::Relaxed),
@@ -210,12 +190,12 @@ impl TunPipelineTelemetry {
             tun_tx_submitted_packets: self.tun_tx_submitted_packets.load(Ordering::Relaxed),
             tun_tx_submitted_bytes: self.tun_tx_submitted_bytes.load(Ordering::Relaxed),
             tun_tx_eagain_count: self.tun_tx_eagain_count.load(Ordering::Relaxed),
-            credit_tx_occupied_frames: self.credit_tx_occupied_frames.load(Ordering::Relaxed),
-            credit_tx_occupied_bytes: self.credit_tx_occupied_bytes.load(Ordering::Relaxed),
-            credit_tx_limit_frames: self.credit_tx_limit_frames.load(Ordering::Relaxed),
-            credit_tx_limit_bytes: self.credit_tx_limit_bytes.load(Ordering::Relaxed),
-            credit_meta_occupied_allocs: self.credit_meta_occupied_allocs.load(Ordering::Relaxed),
-            credit_meta_limit_allocs: self.credit_meta_limit_allocs.load(Ordering::Relaxed),
+            credit_tx_occupied_frames: 0,
+            credit_tx_occupied_bytes: 0,
+            credit_tx_limit_frames: 0,
+            credit_tx_limit_bytes: 0,
+            credit_meta_occupied_allocs: 0,
+            credit_meta_limit_allocs: 0,
             credit_return_count: self.credit_return_count.load(Ordering::Relaxed),
             credit_waiter_count: self.credit_waiter_count.load(Ordering::Relaxed),
             tcp_ack_processed: self.tcp_ack_processed.load(Ordering::Relaxed),
@@ -300,38 +280,6 @@ impl TunPipelineTelemetry {
     }
 
     // Stage 4
-    #[inline]
-    pub fn record_transmit_credit_state(
-        &self,
-        occupied_frames: usize,
-        occupied_bytes: usize,
-        limit_frames: usize,
-        limit_bytes: usize,
-    ) {
-        if !self.is_enabled() {
-            return;
-        }
-        self.credit_tx_occupied_frames
-            .store(occupied_frames as u64, Ordering::Relaxed);
-        self.credit_tx_occupied_bytes
-            .store(occupied_bytes as u64, Ordering::Relaxed);
-        self.credit_tx_limit_frames
-            .store(limit_frames as u64, Ordering::Relaxed);
-        self.credit_tx_limit_bytes
-            .store(limit_bytes as u64, Ordering::Relaxed);
-    }
-
-    #[inline]
-    pub fn record_metadata_credit_state(&self, occupied_allocs: usize, limit_allocs: usize) {
-        if !self.is_enabled() {
-            return;
-        }
-        self.credit_meta_occupied_allocs
-            .store(occupied_allocs as u64, Ordering::Relaxed);
-        self.credit_meta_limit_allocs
-            .store(limit_allocs as u64, Ordering::Relaxed);
-    }
-
     #[inline]
     pub fn record_credit_return(&self) {
         if !self.is_enabled() {
@@ -463,11 +411,11 @@ pub struct CreditWaitGuard<'a> {
 
 /// Receipt for cancelling the caller's outstanding family wait. The DNS
 /// coordinator retains the actual query worker until its close obligation ends.
-pub struct DnsFamilyWait(Option<u64>);
+pub struct DnsFamilyWait(Option<(alloc::sync::Arc<TunPipelineTelemetry>, u64)>);
 
 impl DnsFamilyWait {
-    pub fn new() -> Self {
-        Self(global().enabled_epoch())
+    pub fn new(owner: Option<(alloc::sync::Arc<TunPipelineTelemetry>, u64)>) -> Self {
+        Self(owner)
     }
 
     pub fn complete(mut self) {
@@ -477,8 +425,12 @@ impl DnsFamilyWait {
 
 impl Drop for DnsFamilyWait {
     fn drop(&mut self) {
-        if self.0.is_some() && self.0 == global().enabled_epoch() {
-            global()
+        if let Some((owner, _)) = self
+            .0
+            .take()
+            .filter(|(owner, epoch)| owner.enabled_epoch() == Some(*epoch))
+        {
+            owner
                 .dns_family_wait_cancelled
                 .fetch_add(1, Ordering::Relaxed);
         }

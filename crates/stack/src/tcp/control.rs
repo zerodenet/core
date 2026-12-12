@@ -205,6 +205,11 @@ impl TcpControlPackets {
     }
 
     fn enqueue(&self, packet: zero_traits::PacketBuffer) -> Result<(), ControlRejected> {
+        // A direct Full and an already ordered backlog both defer one packet.
+        // Overflow is the outcome of this same attempt, not a second event.
+        if let Some(owner) = self.outbound.telemetry() {
+            owner.record_tcp_output_backpressure();
+        }
         self.pending.fetch_add(1, Ordering::AcqRel);
         match self.sender.try_send(ObservedPacket {
             packet,

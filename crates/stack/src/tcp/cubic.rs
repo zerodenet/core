@@ -50,12 +50,12 @@ impl CubicState {
     /// RFC 9438 §4.2 excludes idle and application-limited time from the epoch.
     pub(super) fn observe_flight(
         &mut self,
+        telemetry: &zero_traits::tun_telemetry::TunPipelineTelemetry,
         flight: u32,
         cwnd: u32,
         peer_window: u32,
         now: Instant,
     ) {
-        let telemetry = zero_traits::tun_telemetry::global();
         if let Some(epoch) = telemetry.enabled_epoch() {
             let app_limited = flight < cwnd.min(peer_window);
             let rwnd_limited = peer_window < cwnd && flight >= peer_window;

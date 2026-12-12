@@ -282,7 +282,10 @@ impl UserTcpStack {
             .filter(|mss| *mss > 0)
             .unwrap_or_else(|| default_peer_mss(tcp.src.ip));
         let effective_mss = peer_mss.min(self.mss);
-        let send_control = Arc::new(TcpSendControl::new(iss, tcp_window, effective_mss));
+        let send_control = Arc::new(
+            TcpSendControl::new(iss, tcp_window, effective_mss)
+                .with_telemetry(self.outbound.telemetry().cloned()),
+        );
         let rcv_nxt = Arc::new(AtomicU32::new(initial_rcv_nxt));
         let fin_sent = Arc::new(AtomicBool::new(false));
         let (receive_buffer, reply_ws) = if let Some(client_ws) = opts.window_scale {

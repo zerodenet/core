@@ -12,6 +12,65 @@ use tokio::{
 };
 use zero_packet_memory::{PacketMemoryLimit, PacketReturnTotals};
 use zero_traits::TcpStack;
+#[tokio::test]
+async fn pending_tcp_output_counts_once_until_permit_and_control_defers_once() {
+    let root = Arc::new(PacketReturnTotals::default());
+    let grant = root.native_grant(128).unwrap();
+    let view = grant.memory_view().unwrap();
+    let (send, mut received) = mpsc::channel::<zero_traits::PacketBuffer>(1);
+    let output = PacketSender::from(send)
+        .with_packet_memory_view(
+            view.clone(),
+            crate::packet_output::memory::PacketWireMemory::Native,
+        )
+        .unwrap();
+    let stack = UserTcpStack::new_output(output, 1460);
+    let owner = root.telemetry();
+    owner.set_enabled(true);
+    stack
+        .feed(&client(packet::tcp_flags::SYN, 1000, 0, &[]))
+        .await;
+    let syn_ack = received.recv().await.unwrap();
+    let sequence = packet::parse_tcp(&syn_ack).unwrap().seq;
+    stack
+        .feed(&client(
+            packet::tcp_flags::ACK,
+            1001,
+            sequence.wrapping_add(1),
+            &[],
+        ))
+        .await;
+    let (stream, _, _) = stack.accept().await.unwrap();
+    let count = || owner.snapshot().tcp_output_backpressure_count;
+    assert_eq!(count(), 0);
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(
+        stream.poll_write_inner(&mut cx, b"a"),
+        Poll::Ready(Ok(1))
+    ));
+    assert_eq!(count(), 0);
+    for _ in 0..3 {
+        assert!(stream.poll_write_inner(&mut cx, b"b").is_pending());
+        assert_eq!(count(), 1);
+    }
+    drop(received.try_recv().unwrap());
+    assert!(matches!(
+        stream.poll_write_inner(&mut cx, b"b"),
+        Poll::Ready(Ok(1))
+    ));
+    assert_eq!(count(), 1);
+    assert!(stack
+        .control_packets
+        .try_send(view.transmit_packet(40, 0, 0).unwrap()));
+    assert_eq!(count(), 2);
+    assert_eq!(
+        packet::parse_tcp(&received.try_recv().unwrap())
+            .unwrap()
+            .payload,
+        b"b"
+    );
+}
+
 struct CheckUnlocked {
     connections: Arc<Mutex<super::stack::InboundConnections>>,
     stream: Arc<UserTcpStream>,

@@ -209,7 +209,7 @@ impl Sampler {
                     _ = &mut changed => continue,
                     _ = readers.changed() => continue,
                     _ = tokio::time::sleep_until(due) => {
-                        zero_traits::tun_telemetry::global().record_statistics_sampler_timer_wake();
+                        crate::net_telemetry::statistics_timer_wake();
                         due.into_std()
                     }
                 };

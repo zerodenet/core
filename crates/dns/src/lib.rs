@@ -932,7 +932,7 @@ impl DnsSystem {
                         return result;
                     }
                 }
-                let wait = zero_traits::tun_telemetry::DnsFamilyWait::new();
+                let wait = zero_platform_tokio::net_telemetry::dns_family_wait();
                 let (ipv4, ipv6) = tokio::join!(
                     self.resolve_system_type_coordinated(
                         &domain,
@@ -1885,7 +1885,7 @@ async fn resolve_snapshot(
             resolve_snapshot_type(domain, message::TYPE_AAAA, role, snapshot).await
         }
         DnsAddressFamilyPolicy::PreferIpv4 => {
-            let wait = zero_traits::tun_telemetry::DnsFamilyWait::new();
+            let wait = zero_platform_tokio::net_telemetry::dns_family_wait();
             let (ipv4, ipv6) = tokio::join!(
                 resolve_snapshot_type(domain, message::TYPE_A, role, snapshot.clone()),
                 resolve_snapshot_type(domain, message::TYPE_AAAA, role, snapshot),
@@ -1894,7 +1894,7 @@ async fn resolve_snapshot(
             combine_address_families(ipv4, ipv6)
         }
         DnsAddressFamilyPolicy::PreferIpv6 => {
-            let wait = zero_traits::tun_telemetry::DnsFamilyWait::new();
+            let wait = zero_platform_tokio::net_telemetry::dns_family_wait();
             let (ipv4, ipv6) = tokio::join!(
                 resolve_snapshot_type(domain, message::TYPE_A, role, snapshot.clone()),
                 resolve_snapshot_type(domain, message::TYPE_AAAA, role, snapshot),

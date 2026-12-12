@@ -1,9 +1,12 @@
 //! Opt-in timings for the actual TUN TCP caller. No endpoint or payload data
 //! enters the fixed-capacity ring. A slot is published once, on first response
 //! or when an unsuccessful flow leaves its original caller.
-use std::{cell::RefCell, future::Future, sync::Mutex, time::Instant};
+use std::{cell::RefCell, future::Future, sync::Arc, time::Instant};
 
 use zero_traits::tun_telemetry;
+pub use zero_traits::tun_telemetry::{TunPipelineSnapshot, TunPipelineTelemetry};
+mod owner;
+pub use owner::{for_root, global, register, Handle};
 
 const CAPACITY: usize = 128;
 
@@ -26,19 +29,12 @@ struct Ring {
     next: usize,
 }
 
-static RING: Mutex<Ring> = Mutex::new(Ring {
-    samples: [None; CAPACITY],
-    next: 0,
-});
-
 pub fn recent_flows() -> Vec<FlowTiming> {
-    let ring = RING.lock().unwrap_or_else(|e| e.into_inner());
-    (0..CAPACITY)
-        .filter_map(|i| ring.samples[(ring.next + CAPACITY - 1 - i) % CAPACITY])
-        .collect()
+    global().recent_flows()
 }
 
 struct Trace {
+    owner: Handle,
     epoch: u64,
     started: Instant,
     timing: FlowTiming,
@@ -51,13 +47,7 @@ impl Trace {
             return;
         }
         self.published = true;
-        let mut ring = RING.lock().unwrap_or_else(|e| e.into_inner());
-        if tun_telemetry::global().enabled_epoch() != Some(self.epoch) {
-            return;
-        }
-        let index = ring.next;
-        ring.samples[index] = Some(self.timing);
-        ring.next = (index + 1) % CAPACITY;
+        self.owner.publish(self.epoch, self.timing);
     }
 }
 
@@ -68,16 +58,37 @@ impl Drop for Trace {
 }
 
 tokio::task_local! {
+    static ORCHESTRATION: Arc<tun_telemetry::TunPipelineTelemetry>;
     static TRACE: RefCell<Trace>;
 }
 
-pub async fn scope<F: Future>(network_generation: impl FnOnce() -> u64, work: F) -> F::Output {
-    let Some(epoch) = tun_telemetry::global().enabled_epoch() else {
+pub async fn drive<F: Future>(
+    owner: Arc<tun_telemetry::TunPipelineTelemetry>,
+    work: F,
+) -> F::Output {
+    ORCHESTRATION.scope(owner, work).await
+}
+
+pub fn quota_timer_wake() {
+    let _ = ORCHESTRATION.try_with(|owner| owner.record_quota_driver_timer_wake());
+}
+
+pub fn statistics_timer_wake() {
+    let _ = ORCHESTRATION.try_with(|owner| owner.record_statistics_sampler_timer_wake());
+}
+
+pub async fn scope<F: Future>(
+    owner: Handle,
+    network_generation: impl FnOnce() -> u64,
+    work: F,
+) -> F::Output {
+    let Some(epoch) = owner.epoch() else {
         return work.await;
     };
     TRACE
         .scope(
             RefCell::new(Trace {
+                owner,
                 epoch,
                 started: Instant::now(),
                 timing: FlowTiming {
@@ -96,7 +107,32 @@ pub fn bind_flow(id: u64) {
 }
 
 pub fn is_tracing() -> bool {
-    tun_telemetry::global().is_enabled() && TRACE.try_with(|_| ()).is_ok()
+    TRACE
+        .try_with(|trace| {
+            let trace = trace.borrow();
+            trace.owner.epoch() == Some(trace.epoch)
+        })
+        .unwrap_or(false)
+}
+
+pub fn record_rustls_handshake(resumed: bool) {
+    let _ = TRACE.try_with(|trace| {
+        let trace = trace.borrow();
+        if trace.owner.epoch() == Some(trace.epoch) {
+            trace.owner.counters().record_rustls_handshake(resumed);
+        }
+    });
+}
+
+pub fn dns_family_wait() -> tun_telemetry::DnsFamilyWait {
+    tun_telemetry::DnsFamilyWait::new(
+        TRACE
+            .try_with(|trace| {
+                let trace = trace.borrow();
+                (Arc::clone(trace.owner.counters()), trace.epoch)
+            })
+            .ok(),
+    )
 }
 
 pub fn first_response() {
@@ -121,10 +157,7 @@ pub struct StageTimer(Option<Instant>, Stage);
 
 #[inline]
 pub fn stage(stage: Stage) -> StageTimer {
-    let started = tun_telemetry::global()
-        .is_enabled()
-        .then(|| TRACE.try_with(|_| Instant::now()).ok())
-        .flatten();
+    let started = is_tracing().then(Instant::now);
     StageTimer(started, stage)
 }
 

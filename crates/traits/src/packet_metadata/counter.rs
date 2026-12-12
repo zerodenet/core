@@ -168,11 +168,6 @@ impl PacketMetadataCounter {
                 .expect("actual metadata byte credit"),
             Ordering::Relaxed,
         );
-        #[cfg(target_has_atomic = "64")]
-        crate::tun_telemetry::global().record_metadata_credit_state(
-            self.allocations.load(Ordering::Relaxed),
-            self.max_allocations.load(Ordering::Relaxed),
-        );
     }
 }
 /// The owning object must drop this AFTER freeing its paid allocation. It

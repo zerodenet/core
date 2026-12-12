@@ -146,7 +146,7 @@ where
         })?;
 
     drop(timing);
-    zero_traits::tun_telemetry::global().record_rustls_handshake(matches!(
+    zero_platform_tokio::net_telemetry::record_rustls_handshake(matches!(
         stream.get_ref().1.handshake_kind(),
         Some(rustls::HandshakeKind::Resumed)
     ));
@@ -227,7 +227,7 @@ where
         .connect(server_name, TlsRecordBoundary::new(stream))
         .await?;
     drop(timing);
-    zero_traits::tun_telemetry::global().record_rustls_handshake(matches!(
+    zero_platform_tokio::net_telemetry::record_rustls_handshake(matches!(
         stream.get_ref().1.handshake_kind(),
         Some(rustls::HandshakeKind::Resumed)
     ));

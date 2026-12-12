@@ -161,6 +161,7 @@ pub(in crate::runtime) async fn run(
     let (sender, mut packet_rx) = send::Sender::take(session);
     let mut sender = Some(sender);
     let mut sending: Option<send::Pending> = None;
+    let telemetry = memory.view.telemetry().clone();
     let (response_tx, mut responses) = mpsc::channel::<zero_traits::PacketBuffer>(256);
     let response_tx: zero_stack::packet_output::PacketSender =
         zero_stack::packet_output::PacketSender::from(response_tx)
@@ -208,6 +209,7 @@ pub(in crate::runtime) async fn run(
             children.native.clone(),
             tun.clone(),
             tcp::TcpSourceTasks::hosted(
+                telemetry,
                 children.tcp_dns.clone(),
                 children
                     .host

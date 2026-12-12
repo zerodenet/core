@@ -170,7 +170,8 @@ impl TcpWrite {
     }
 
     fn poll_outbound_permit(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<PacketPermit>> {
-        if self.outbound_reservation.is_none() {
+        let first_poll = self.outbound_reservation.is_none();
+        if first_poll {
             self.outbound_reservation = Some(Box::pin(self.outbound.clone().reserve_owned()));
         }
         let reservation = self
@@ -178,7 +179,14 @@ impl TcpWrite {
             .as_mut()
             .expect("TCP outbound reservation present");
         match reservation.as_mut().poll(cx) {
-            Poll::Pending => Poll::Pending,
+            Poll::Pending => {
+                if first_poll {
+                    if let Some(owner) = self.outbound.telemetry() {
+                        owner.record_tcp_output_backpressure();
+                    }
+                }
+                Poll::Pending
+            }
             Poll::Ready(Ok(permit)) => {
                 self.outbound_reservation.take();
                 Poll::Ready(Ok(permit))

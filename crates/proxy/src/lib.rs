@@ -24,9 +24,9 @@ pub use runtime::{
     RunningProxy,
 };
 pub use validation::{validate_config, validate_prepared_configuration};
+pub use zero_platform_tokio::net_telemetry;
 pub use zero_platform_tokio::net_telemetry::recent_flows as recent_network_timings;
 pub use zero_platform_tokio::{RawSocketDescriptor, SocketProtector};
-pub use zero_traits::tun_telemetry as net_telemetry;
 
 pub fn compiled_protocol_features() -> Vec<String> {
     register::compiled_protocol_features()

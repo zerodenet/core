@@ -628,7 +628,12 @@ impl Proxy {
                     .configuration_source()
                     .drive_quota_writer(operation),
             );
-        driven.await.map_err(inbound_owners::preserve_io_kind)
+        crate::net_telemetry::drive(
+            self.host.original_budgets().packet.telemetry().clone(),
+            driven,
+        )
+        .await
+        .map_err(inbound_owners::preserve_io_kind)
     }
 
     pub async fn probe_outbound_single(

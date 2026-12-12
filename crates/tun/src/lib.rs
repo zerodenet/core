@@ -50,6 +50,25 @@ mod owned_channels;
 pub use owned_channels::OwnedTunChannels;
 #[cfg(feature = "packet-memory")]
 pub use zero_packet_memory as packet_memory;
+
+#[cfg(feature = "device")]
+tokio::task_local! {
+    static WRITE_TELEMETRY: std::sync::Arc<zero_traits::tun_telemetry::TunPipelineTelemetry>;
+}
+
+/// Restrict WouldBlock attribution to this driver's actual native write poll.
+#[cfg(feature = "device")]
+pub fn with_write_telemetry<T>(
+    owner: &std::sync::Arc<zero_traits::tun_telemetry::TunPipelineTelemetry>,
+    poll: impl FnOnce() -> T,
+) -> T {
+    if owner.is_enabled() {
+        WRITE_TELEMETRY.sync_scope(owner.clone(), poll)
+    } else {
+        poll()
+    }
+}
+
 #[cfg(all(
     feature = "device",
     any(
