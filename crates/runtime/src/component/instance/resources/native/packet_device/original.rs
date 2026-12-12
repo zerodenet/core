@@ -165,15 +165,15 @@ impl Original {
     pub(super) fn stop_reader(&self) {
         if let Some(bridge) = &self.host_bridge {
             bridge.stop();
-            return;
+        } else {
+            #[cfg(target_os = "macos")]
+            {
+                self.stop_macos();
+                self.owner.return_unacquired_macos_workspaces();
+            }
+            #[cfg(target_os = "windows")]
+            self.owner.stop();
         }
-        #[cfg(target_os = "macos")]
-        {
-            self.stop_macos();
-            self.owner.return_unacquired_macos_workspaces();
-        }
-        #[cfg(target_os = "windows")]
-        self.owner.stop();
     }
     pub(super) async fn acquire(
         &self,
