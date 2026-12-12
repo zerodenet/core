@@ -70,6 +70,7 @@ pub(super) fn wrap(
         },
     )
 }
+#[cfg(any(test, feature = "quic"))]
 pub(super) fn prepare_owned(
     inner: Arc<dyn AsyncUdpSocket>,
     raw: zero_platform_tokio::controlled_icmp::ControlledIcmpSocket,

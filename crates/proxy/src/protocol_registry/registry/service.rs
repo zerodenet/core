@@ -6,6 +6,7 @@ use zero_config::RuntimeConfig;
 use zero_engine::EngineError;
 
 impl ProtocolRegistry {
+    #[cfg_attr(not(any(test, feature = "vless")), allow(dead_code))]
     pub(crate) fn register_inbound_service(
         &mut self,
         capability: Arc<dyn InboundServiceCapability>,

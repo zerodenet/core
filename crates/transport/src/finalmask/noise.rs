@@ -1,6 +1,8 @@
 //! Per-peer first-packet noise and timed reset, as a carrier write prelude.
+#[cfg(any(test, feature = "quic"))]
+use super::memory::Memory;
+use super::rows::Rows;
 use super::tcp::Range;
-use super::{memory::Memory, rows::Rows};
 use rand::Rng;
 use std::{io, net::SocketAddr, time::Duration};
 #[derive(Debug, Clone, Default)]
@@ -65,6 +67,7 @@ impl State {
             sweep: tokio::time::Instant::now(),
         })
     }
+    #[cfg(any(test, feature = "quic"))]
     pub(super) fn install_memory(&mut self, memory: Memory) -> io::Result<()> {
         self.peers.install(memory);
         self.peers.reserve_slot()

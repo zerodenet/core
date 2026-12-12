@@ -41,6 +41,7 @@ impl TrojanTcpOutboundProfile {
         Self::from_config_parts(password)
     }
 
+    #[cfg(feature = "tokio")]
     async fn establish_tcp_tunnel_with_traffic<S>(
         &self,
         stream: &mut S,
@@ -315,6 +316,7 @@ impl PreparedTrojanOutboundRequestBundle {
         crate::udp::PreparedTrojanUdpFlowPlan::new(self.requests.udp_direct_flow_plan())
     }
 
+    #[cfg(feature = "runtime")]
     pub(crate) fn udp_direct_flow_plan_with_mux(
         &self,
         server: &str,
@@ -429,6 +431,7 @@ impl OwnedTrojanResolvedTlsProfile {
         self.client_fingerprint.as_deref()
     }
 
+    #[cfg(feature = "runtime")]
     pub(crate) fn with_alpn(mut self, alpn: impl IntoIterator<Item = String>) -> Self {
         self.alpn = alpn.into_iter().collect();
         self
@@ -513,6 +516,7 @@ pub struct TrojanTcpStreamOpen<S> {
 }
 
 impl<S> TrojanTcpStreamOpen<S> {
+    #[cfg(feature = "tokio")]
     pub(crate) fn new(stream: S, handshake_written_bytes: u64) -> Self {
         Self {
             stream,
@@ -594,6 +598,7 @@ impl TrojanTcpConnectConfig {
         self.tls_profile.resolve()
     }
 
+    #[cfg(feature = "tokio")]
     async fn establish_tcp_tunnel_with_traffic<S>(
         &self,
         stream: &mut S,

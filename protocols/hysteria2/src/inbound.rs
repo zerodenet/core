@@ -1,5 +1,6 @@
 // Hysteria2 inbound protocol — inbound.rs
 
+#[cfg(feature = "crypto")]
 use alloc::borrow::ToOwned;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -358,6 +359,7 @@ impl core::fmt::Debug for Hysteria2InboundProfile {
     }
 }
 
+#[cfg(feature = "crypto")]
 impl Hysteria2User {
     fn from_ref(user: Hysteria2InboundUserRef<'_>) -> Self {
         Self {

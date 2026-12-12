@@ -5,6 +5,7 @@ use std::{io, sync::Arc};
 use zero_runtime::configuration::{ControlBudget, ControlBudgetPermit, ControlCharge};
 mod body;
 mod estimate;
+#[cfg(feature = "status-api")]
 pub(crate) use body::http as http_storage;
 mod ipc;
 mod owned;
@@ -132,6 +133,7 @@ pub(crate) fn clone_id(id: &Option<Value>) -> io::Result<usize> {
 }
 /// Prepay Value/Content/concrete rows from the immutable wire, then run the
 /// original decoder, including its first-key/duplicate/raw_value semantics.
+#[cfg(any(test, feature = "status-api"))]
 pub(crate) fn decode_query(
     raw: &[u8],
     book: &Arc<ControlBudget>,

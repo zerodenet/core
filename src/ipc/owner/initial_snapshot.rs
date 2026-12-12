@@ -8,6 +8,7 @@ pub(crate) struct EncodedEvent {
 #[derive(Clone, Copy)]
 pub(crate) enum EventFraming {
     Ipc,
+    #[cfg_attr(not(any(test, feature = "status-api")), allow(dead_code))]
     Sse,
 }
 pub(crate) fn prepare_initial_snapshot(

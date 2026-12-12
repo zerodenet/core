@@ -131,6 +131,7 @@ impl NodeDriver {
             }
         };
 
+        let _ = self.magicsock.take_snapshot_dirty();
         {
             let mut snap = self.snapshot.write().unwrap_or_else(|e| e.into_inner());
             if snap.phase != NodePhase::Stopped {

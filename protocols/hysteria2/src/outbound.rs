@@ -1,6 +1,8 @@
 // Hysteria2 outbound protocol — outbound.rs
 
+#[cfg(feature = "crypto")]
 use alloc::borrow::ToOwned;
+#[cfg(feature = "crypto")]
 use alloc::string::String;
 use alloc::vec::Vec;
 

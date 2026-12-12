@@ -109,6 +109,7 @@ impl Codec {
             _material_credit: None,
         })
     }
+    #[cfg(any(test, feature = "quic"))]
     pub(super) fn install_memory(&mut self, memory: super::memory::Memory) -> io::Result<()> {
         for stage in &mut self.stages {
             if let Stage::Noise(noise) = stage {

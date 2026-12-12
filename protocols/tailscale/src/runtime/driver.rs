@@ -26,13 +26,15 @@ use super::derp_selector::{DerpProbeOutcome, DerpSelector, HomeDisconnectDecisio
 use super::dns_forward::{spawn_dns_forward, OwnedDnsQuery};
 use super::dns_packet::{build_magic_dns_reply, parse_magic_dns_query};
 use super::driver_netmap::{collect_stun_targets, effective_advertised_routes};
-use super::icmp::build_icmp_echo_reply;
+use super::icmp::{build_icmp_echo_reply, is_icmp_echo_candidate};
 use super::portmap_worker::{probe_portmap, PortmapOutcome};
 use super::transport::{NodeTaskSpawner, NodeTransport, NodeUdpSocket};
 use super::{DiagnosticCommand, NodeConfig, NodeEvent, NodePhase, NodeSnapshot};
 
 const UDP_RX_QUEUE_CAP: usize = 256;
+const UDP_RX_RECYCLE_CAP: usize = 32;
 const DERP_RX_QUEUE_CAP: usize = 256;
+const DATA_BURST_LIMIT: usize = 32;
 const DERP_PROBE_QUEUE_CAP: usize = 4;
 const PORTMAP_QUEUE_CAP: usize = 4;
 const CONTROL_EVENT_QUEUE_CAP: usize = 64;
@@ -104,6 +106,8 @@ pub(crate) struct NodeDriver {
     last_sent_nat_info: SentNatInfo,
     last_control_phase: Option<NodePhase>,
     dns_forward_inflight: Arc<AtomicUsize>,
+    actions_scratch: Vec<MagicAction>,
+    action_queue: VecDeque<MagicAction>,
 }
 
 impl NodeDriver {
@@ -142,6 +146,8 @@ impl NodeDriver {
             last_sent_nat_info: SentNatInfo::default(),
             last_control_phase: None,
             dns_forward_inflight: Arc::new(AtomicUsize::new(0)),
+            actions_scratch: Vec::with_capacity(16),
+            action_queue: VecDeque::with_capacity(16),
         }
     }
 
@@ -149,8 +155,12 @@ impl NodeDriver {
         let child_cancel = self.cancel.child_token();
         let _child_guard = child_cancel.clone().drop_guard();
 
-        let (udp_rx_tx, mut udp_rx) = mpsc::channel::<(Vec<u8>, SocketAddr)>(UDP_RX_QUEUE_CAP);
-        let initial_dynamic = self.init_udp_socket(&child_cancel, udp_rx_tx).await;
+        let (udp_rx_tx, mut udp_rx) =
+            mpsc::channel::<(Vec<u8>, usize, SocketAddr)>(UDP_RX_QUEUE_CAP);
+        let (udp_recycle_tx, udp_recycle_rx) = mpsc::channel::<Vec<u8>>(UDP_RX_RECYCLE_CAP);
+        let initial_dynamic = self
+            .init_udp_socket(&child_cancel, udp_rx_tx, udp_recycle_rx)
+            .await;
         if self.cancel.is_cancelled() {
             self.mark_stopped();
             return;
@@ -204,15 +214,35 @@ impl NodeDriver {
         let mut outbound_closed = false;
         let mut network_change_closed = false;
         let mut diagnostic_closed = false;
+        let timer_sleep = tokio::time::sleep(DEFAULT_IDLE_TICK);
+        tokio::pin!(timer_sleep);
 
         loop {
             let timer_delay = self.next_sleep_delay(Instant::now());
+            timer_sleep
+                .as_mut()
+                .reset(tokio::time::Instant::now() + timer_delay);
             tokio::select! {
                 _ = self.cancel.cancelled() => break,
                 maybe_pkt = self.outbound_rx.recv(), if !outbound_closed => {
                     match maybe_pkt {
                         Some(packet) => {
                             self.handle_outbound_ip(packet, &mut derp_pool, &control_update_tx, &child_cancel).await;
+                            for _ in 1..DATA_BURST_LIMIT {
+                                if self.cancel.is_cancelled() {
+                                    break;
+                                }
+                                match self.outbound_rx.try_recv() {
+                                    Ok(pkt) => {
+                                        self.handle_outbound_ip(pkt, &mut derp_pool, &control_update_tx, &child_cancel).await;
+                                    }
+                                    Err(mpsc::error::TryRecvError::Empty) => break,
+                                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                                        outbound_closed = true;
+                                        break;
+                                    }
+                                }
+                            }
                         }
                         None => outbound_closed = true,
                     }
@@ -233,14 +263,42 @@ impl NodeDriver {
                         None => diagnostic_closed = true,
                     }
                 }
-                Some((data, src)) = udp_rx.recv() => {
-                    let actions = self.magicsock.receive_udp(Instant::now(), src, &data);
-                    self.dispatch_actions(actions, &mut derp_pool, &control_update_tx).await;
-                    self.maybe_push_nat_info(&control_update_tx);
-                    self.refresh_live_snapshot(&derp_pool);
+                Some((data, len, src)) = udp_rx.recv() => {
+                    let now = Instant::now();
+                    self.actions_scratch.clear();
+                    self.magicsock.receive_udp_into(now, src, &data[..len], &mut self.actions_scratch);
+                    recycle_udp_rx_buf(&udp_recycle_tx, data);
+                    for _ in 1..DATA_BURST_LIMIT {
+                        if self.cancel.is_cancelled() {
+                            break;
+                        }
+                        match udp_rx.try_recv() {
+                            Ok((buf, n, peer_src)) => {
+                                self.magicsock.receive_udp_into(now, peer_src, &buf[..n], &mut self.actions_scratch);
+                                recycle_udp_rx_buf(&udp_recycle_tx, buf);
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    self.dispatch_scratch_actions(&mut derp_pool, &control_update_tx).await;
+                    if self.magicsock.take_snapshot_dirty() {
+                        self.maybe_push_nat_info(&control_update_tx);
+                        self.refresh_live_snapshot(&derp_pool);
+                    }
                 }
                 Some(derp_ev) = derp_rx.recv() => {
                     self.handle_derp_event(derp_ev, &mut derp_pool, &control_update_tx).await;
+                    for _ in 1..DATA_BURST_LIMIT {
+                        if self.cancel.is_cancelled() {
+                            break;
+                        }
+                        match derp_rx.try_recv() {
+                            Ok(next_ev) => {
+                                self.handle_derp_event(next_ev, &mut derp_pool, &control_update_tx).await;
+                            }
+                            Err(_) => break,
+                        }
+                    }
                 }
                 Some(outcomes) = probe_rx.recv() => {
                     self.handle_derp_probe_results(outcomes, &mut derp_pool, &control_update_tx);
@@ -251,7 +309,7 @@ impl NodeDriver {
                 Some(ctrl_ev) = control_rx.recv() => {
                     self.handle_control_event(ctrl_ev, &mut derp_pool, &control_update_tx, &child_cancel, &probe_tx).await;
                 }
-                _ = tokio::time::sleep(timer_delay) => {
+                _ = &mut timer_sleep => {
                     self.handle_timer_tick(&mut derp_pool, &control_update_tx, &child_cancel, &probe_tx, &portmap_tx).await;
                 }
             }
@@ -264,7 +322,8 @@ impl NodeDriver {
     async fn init_udp_socket(
         &mut self,
         child_cancel: &CancellationToken,
-        udp_rx_tx: mpsc::Sender<(Vec<u8>, SocketAddr)>,
+        udp_rx_tx: mpsc::Sender<(Vec<u8>, usize, SocketAddr)>,
+        mut udp_recycle_rx: mpsc::Receiver<Vec<u8>>,
     ) -> ControlDynamicState {
         let mut dynamic = ControlDynamicState::default();
 
@@ -312,17 +371,28 @@ impl NodeDriver {
         let rx_sock = Arc::clone(&sock);
         let rx_cancel = child_cancel.clone();
         let rx_fut = async move {
-            let mut buf = vec![0u8; UDP_RECV_BUF_SIZE];
+            let mut spare: Option<Vec<u8>> = None;
             loop {
+                let mut buf = spare.take().unwrap_or_else(|| {
+                    udp_recycle_rx
+                        .try_recv()
+                        .unwrap_or_else(|_| vec![0u8; UDP_RECV_BUF_SIZE])
+                });
+                if buf.len() != UDP_RECV_BUF_SIZE {
+                    buf.resize(UDP_RECV_BUF_SIZE, 0);
+                }
                 match rx_cancel
                     .run_until_cancelled(rx_sock.recv_from(&mut buf))
                     .await
                 {
                     None => break,
-                    Some(Ok((0, _))) => continue,
+                    Some(Ok((0, _))) => {
+                        spare = Some(buf);
+                        continue;
+                    }
                     Some(Ok((n, src))) => {
                         if rx_cancel
-                            .run_until_cancelled(udp_rx_tx.send((buf[..n].to_vec(), src)))
+                            .run_until_cancelled(udp_rx_tx.send((buf, n, src)))
                             .await
                             .is_none_or(|res| res.is_err())
                         {
@@ -330,6 +400,7 @@ impl NodeDriver {
                         }
                     }
                     Some(Err(err)) => {
+                        spare = Some(buf);
                         if is_transient_udp_recv_error(&err) {
                             tracing::trace!(%err, "ignoring transient tailscale UDP receive error");
                             continue;
@@ -405,9 +476,13 @@ impl NodeDriver {
             return;
         };
 
-        match self.magicsock.send_ip_packet(now, dst, &packet) {
-            Ok(actions) => {
-                self.dispatch_actions(actions, derp_pool, control_update_tx)
+        self.actions_scratch.clear();
+        match self
+            .magicsock
+            .send_ip_packet_into(now, dst, &packet, &mut self.actions_scratch)
+        {
+            Ok(()) => {
+                self.dispatch_scratch_actions(derp_pool, control_update_tx)
                     .await;
             }
             Err(err) => {
@@ -442,15 +517,25 @@ impl NodeDriver {
                 src,
                 data,
             } => {
-                let actions = self
-                    .magicsock
-                    .receive_derp(Instant::now(), region_id, src, &data);
-                self.dispatch_actions(actions, derp_pool, control_update_tx)
+                self.actions_scratch.clear();
+                self.magicsock.receive_derp_into(
+                    Instant::now(),
+                    region_id,
+                    src,
+                    &data,
+                    &mut self.actions_scratch,
+                );
+                self.dispatch_scratch_actions(derp_pool, control_update_tx)
                     .await;
-                self.refresh_live_snapshot(derp_pool);
+                if self.magicsock.take_snapshot_dirty() {
+                    self.refresh_live_snapshot(derp_pool);
+                }
             }
             DerpEvent::PeerGone { region_id, peer } => {
                 self.magicsock.handle_peer_gone(region_id, peer);
+                if self.magicsock.take_snapshot_dirty() {
+                    self.refresh_live_snapshot(derp_pool);
+                }
             }
             DerpEvent::Disconnected {
                 region_id,
@@ -852,8 +937,9 @@ impl NodeDriver {
         portmap_tx: &mpsc::Sender<PortmapOutcome>,
     ) {
         let now = Instant::now();
-        let actions = self.magicsock.tick(now);
-        self.dispatch_actions(actions, derp_pool, control_update_tx)
+        self.actions_scratch.clear();
+        self.magicsock.tick_into(now, &mut self.actions_scratch);
+        self.dispatch_scratch_actions(derp_pool, control_update_tx)
             .await;
 
         if let Some(retry_at) = self.home_derp_retry_at {
@@ -901,8 +987,25 @@ impl NodeDriver {
         derp_pool: &mut DerpPool,
         control_update_tx: &mpsc::Sender<ControlUpdate>,
     ) {
-        let mut queue = VecDeque::from(actions);
-        while let Some(action) = queue.pop_front() {
+        self.action_queue.extend(actions);
+        self.drain_action_queue(derp_pool, control_update_tx).await;
+    }
+
+    async fn dispatch_scratch_actions(
+        &mut self,
+        derp_pool: &mut DerpPool,
+        control_update_tx: &mpsc::Sender<ControlUpdate>,
+    ) {
+        self.action_queue.extend(self.actions_scratch.drain(..));
+        self.drain_action_queue(derp_pool, control_update_tx).await;
+    }
+
+    async fn drain_action_queue(
+        &mut self,
+        derp_pool: &mut DerpPool,
+        control_update_tx: &mpsc::Sender<ControlUpdate>,
+    ) {
+        while let Some(action) = self.action_queue.pop_front() {
             match action {
                 MagicAction::SendUdp { dst, data } => {
                     if let Some(sock) = &self.udp_socket {
@@ -926,14 +1029,26 @@ impl NodeDriver {
                 } => {
                     let now = Instant::now();
                     if self.filter.check_inbound(now, &packet) == FilterVerdict::Accept {
-                        let self_addrs = self
-                            .self_addresses
-                            .read()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .clone();
-                        if let Some(reply) = build_icmp_echo_reply(&packet, &self_addrs) {
-                            match self.magicsock.send_ip_packet(now, source, &reply) {
-                                Ok(reply_actions) => queue.extend(reply_actions),
+                        let icmp_reply = if is_icmp_echo_candidate(&packet) {
+                            let self_addrs = self
+                                .self_addresses
+                                .read()
+                                .unwrap_or_else(|e| e.into_inner());
+                            build_icmp_echo_reply(&packet, &self_addrs)
+                        } else {
+                            None
+                        };
+                        if let Some(reply) = icmp_reply {
+                            self.actions_scratch.clear();
+                            match self.magicsock.send_ip_packet_into(
+                                now,
+                                source,
+                                &reply,
+                                &mut self.actions_scratch,
+                            ) {
+                                Ok(()) => {
+                                    self.action_queue.extend(self.actions_scratch.drain(..));
+                                }
                                 Err(err) => {
                                     tracing::debug!(%source, %err, "failed to send ICMP echo reply");
                                 }
@@ -1031,7 +1146,8 @@ impl NodeDriver {
         delay
     }
 
-    pub(crate) fn refresh_live_snapshot(&self, derp_pool: &DerpPool) {
+    pub(crate) fn refresh_live_snapshot(&mut self, derp_pool: &DerpPool) {
+        let _ = self.magicsock.take_snapshot_dirty();
         let nat = self.magicsock.nat_telemetry();
         let mut snap = self.snapshot.write().unwrap_or_else(|e| e.into_inner());
         snap.self_node_key = self.magicsock.our_node_key();
@@ -1063,6 +1179,12 @@ impl NodeDriver {
             .cancel
             .run_until_cancelled(self.event_tx.send(event))
             .await;
+    }
+}
+
+fn recycle_udp_rx_buf(tx: &mpsc::Sender<Vec<u8>>, buf: Vec<u8>) {
+    if buf.len() == UDP_RECV_BUF_SIZE && buf.capacity() <= UDP_RECV_BUF_SIZE {
+        let _ = tx.try_send(buf);
     }
 }
 

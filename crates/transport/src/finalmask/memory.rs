@@ -1,11 +1,13 @@
 //! The actual carrier Root pays codec/copy work and original queued backings.
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{io, sync::Mutex};
+#[cfg(any(test, feature = "quic"))]
+use zero_platform_tokio::controlled_carrier::CarrierBufferWorkingShape;
 use zero_platform_tokio::{
     contract::component::PacketDriverMetadataView,
     controlled_carrier::{
         CarrierBufferBudget, CarrierBufferCredit, CarrierBufferFrameCredit,
-        CarrierBufferWorkingLane, CarrierBufferWorkingShape,
+        CarrierBufferWorkingLane,
     },
 };
 use zero_traits::packet_metadata::{
@@ -32,6 +34,7 @@ pub(crate) struct Scratch {
     _credit: Option<CarrierBufferCredit>,
 }
 impl Memory {
+    #[cfg(any(test, feature = "quic"))]
     pub(crate) fn prepare(
         book: CarrierBufferBudget,
         metadata: PacketDriverMetadataView,
@@ -89,6 +92,7 @@ impl Memory {
             _credit: credit,
         })
     }
+    #[cfg(any(test, feature = "quic"))]
     pub(crate) fn extra_scratch(&self) -> io::Result<Scratch> {
         let credit = self
             .book()

@@ -19,6 +19,18 @@ const ICMPV6_ECHO_REQUEST: u8 = 128;
 const ICMPV6_ECHO_REPLY: u8 = 129;
 const DEFAULT_TTL_OR_HOP_LIMIT: u8 = 64;
 
+/// Fast-path pre-check that rejects non-ICMP packets before locking `self_addresses`.
+pub(crate) fn is_icmp_echo_candidate(packet: &[u8]) -> bool {
+    let Some(&first) = packet.first() else {
+        return false;
+    };
+    match first >> 4 {
+        4 => packet.len() >= IPV4_MIN_HEADER_LEN + ICMP_MIN_LEN && packet[9] == PROTO_ICMPV4,
+        6 => packet.len() >= IPV6_HEADER_LEN + ICMP_MIN_LEN && packet[6] == PROTO_ICMPV6,
+        _ => false,
+    }
+}
+
 /// Builds an ICMPv4 or ICMPv6 Echo Reply if `packet` is a non-fragmented Echo
 /// Request addressed to one of `self_addresses`.
 pub(crate) fn build_icmp_echo_reply(packet: &[u8], self_addresses: &[IpAddr]) -> Option<Vec<u8>> {

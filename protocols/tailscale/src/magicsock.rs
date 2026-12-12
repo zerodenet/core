@@ -33,6 +33,7 @@ use disco_flow::is_geneve_peer_relay;
 use peer::PeerEndpointState;
 
 const STUN_PENDING_TIMEOUT: Duration = Duration::from_secs(10);
+const WG_MSG_TRANSPORT_DATA: u8 = 4;
 
 /// NAT and IPv6 reachability facts inferred from multi-server STUN responses.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -65,6 +66,8 @@ pub struct Magicsock {
     active_derp_last_used: HashMap<u16, Instant>,
     blackhole_exit: bool,
     last_now: Option<Instant>,
+    snat_scratch: Vec<u8>,
+    snapshot_dirty: bool,
 }
 
 impl Magicsock {
@@ -95,7 +98,20 @@ impl Magicsock {
             active_derp_last_used: HashMap::new(),
             blackhole_exit: false,
             last_now: None,
+            snat_scratch: Vec::new(),
+            snapshot_dirty: true,
         })
+    }
+
+    /// Returns `true` if any snapshot-visible Magicsock state (endpoints, NAT
+    /// telemetry, peer direct/DERP paths, Disco pongs, or WireGuard handshakes)
+    /// changed since the last call, clearing the dirty flag.
+    pub fn take_snapshot_dirty(&mut self) -> bool {
+        std::mem::replace(&mut self.snapshot_dirty, false)
+    }
+
+    pub(crate) fn mark_snapshot_dirty(&mut self) {
+        self.snapshot_dirty = true;
     }
 
     /// Returns this node's WireGuard/DERP public key.
@@ -110,7 +126,10 @@ impl Magicsock {
 
     /// Sets the local node's preferred home DERP region ID.
     pub fn set_home_derp(&mut self, region_id: u16) {
-        self.home_derp = region_id;
+        if self.home_derp != region_id {
+            self.home_derp = region_id;
+            self.snapshot_dirty = true;
+        }
     }
 
     /// Returns the local node's preferred home DERP region ID.
@@ -231,6 +250,7 @@ impl Magicsock {
         }
 
         self.rebuild_peer_indices();
+        self.snapshot_dirty = true;
         Ok(())
     }
 
@@ -242,6 +262,20 @@ impl Magicsock {
         dst: IpAddr,
         packet: &[u8],
     ) -> Result<Vec<MagicAction>, MagicError> {
+        let mut actions = Vec::new();
+        self.send_ip_packet_into(now, dst, packet, &mut actions)?;
+        Ok(actions)
+    }
+
+    /// Encapsulates an outbound IP packet into a caller-provided `out` buffer to avoid
+    /// per-packet `Vec<MagicAction>` allocations on the hot data path.
+    pub fn send_ip_packet_into(
+        &mut self,
+        now: Instant,
+        dst: IpAddr,
+        packet: &[u8],
+        out: &mut Vec<MagicAction>,
+    ) -> Result<(), MagicError> {
         self.last_now = Some(now);
         let Some(peer_raw) = self.wg.peer_for_destination(dst) else {
             return if self.blackhole_exit {
@@ -257,19 +291,18 @@ impl Magicsock {
             IpAddr::V6(_) => peer.self_v6_masq.map(IpAddr::V6),
         });
 
-        let mut owned_pkt;
         let payload = if let Some(new_src) = masq_addr {
-            owned_pkt = packet.to_vec();
-            let _ = rewrite_source_ip(&mut owned_pkt, new_src);
-            owned_pkt.as_slice()
+            self.snat_scratch.clear();
+            self.snat_scratch.extend_from_slice(packet);
+            let _ = rewrite_source_ip(&mut self.snat_scratch, new_src);
+            self.snat_scratch.as_slice()
         } else {
             packet
         };
 
         let wg_actions = self.wg.send_ip_packet(&peer_raw, payload)?;
-        let mut actions = Vec::new();
-        self.emit_peer_wg_actions(now, peer_key, wg_actions, &mut actions, true, None);
-        Ok(actions)
+        self.emit_peer_wg_actions(now, peer_key, wg_actions, out, true, None);
+        Ok(())
     }
 
     /// Demultiplexes an inbound UDP datagram in section 5.3 order: STUN -> Geneve -> Disco -> WireGuard.
@@ -279,53 +312,76 @@ impl Magicsock {
         source: SocketAddr,
         datagram: &[u8],
     ) -> Vec<MagicAction> {
-        self.last_now = Some(now);
         let mut actions = Vec::new();
+        self.receive_udp_into(now, source, datagram, &mut actions);
+        actions
+    }
+
+    /// Demultiplexes an inbound UDP datagram into a caller-provided `out` buffer.
+    pub fn receive_udp_into(
+        &mut self,
+        now: Instant,
+        source: SocketAddr,
+        datagram: &[u8],
+        out: &mut Vec<MagicAction>,
+    ) {
+        self.last_now = Some(now);
 
         if stun::is_stun_packet(datagram) {
             if let Ok((tx_id, reflexive)) = stun::parse_binding_response(datagram) {
                 if self.pending_stun.remove(&tx_id).is_some() {
                     self.last_stun = Some(now);
-                    if source.is_ipv4() {
-                        self.stun_observations_v4.insert(source, reflexive);
+                    let nat_changed = if source.is_ipv4() {
+                        self.stun_observations_v4.insert(source, reflexive) != Some(reflexive)
                     } else {
-                        self.stun_observations_v6.insert(source, reflexive);
-                    }
-                    if !self.stun_endpoints.contains(&reflexive) {
+                        self.stun_observations_v6.insert(source, reflexive) != Some(reflexive)
+                    };
+                    let ep_added = if !self.stun_endpoints.contains(&reflexive) {
                         self.stun_endpoints.push(reflexive);
+                        true
+                    } else {
+                        false
+                    };
+                    if nat_changed || ep_added {
+                        self.snapshot_dirty = true;
                     }
                     if let Some(changed) = self.refresh_advertised_endpoints() {
-                        actions.push(changed);
+                        out.push(changed);
                     }
                 }
             }
-            return actions;
+            return;
         }
 
         if is_geneve_peer_relay(datagram) {
-            return actions;
+            return;
         }
 
         if disco::looks_like_disco_prefix(datagram) {
-            self.handle_udp_disco(now, source, datagram, &mut actions);
-            return actions;
+            self.handle_udp_disco(now, source, datagram, out);
+            return;
         }
 
+        let is_control_wg = datagram.first().copied() != Some(WG_MSG_TRANSPORT_DATA);
         let Ok(dispatch) = self.wg.receive_datagram(Some(source), datagram) else {
-            return actions;
+            return;
         };
 
         let Some(peer_raw) = dispatch.peer_key else {
             for action in dispatch.actions {
                 if let TunnelAction::SendNetwork(buf) = action {
-                    actions.push(MagicAction::SendUdp {
+                    out.push(MagicAction::SendUdp {
                         dst: source,
                         data: buf.to_vec(),
                     });
                 }
             }
-            return actions;
+            return;
         };
+
+        if is_control_wg {
+            self.snapshot_dirty = true;
+        }
 
         let peer_key = NodePublic::from_bytes(peer_raw);
         let mut probe_new_source = None;
@@ -348,20 +404,11 @@ impl Magicsock {
             }
         }
 
-        self.emit_peer_wg_actions(
-            now,
-            peer_key,
-            dispatch.actions,
-            &mut actions,
-            false,
-            Some(source),
-        );
+        self.emit_peer_wg_actions(now, peer_key, dispatch.actions, out, false, Some(source));
 
         if let Some(dk) = probe_new_source {
-            self.send_single_ping_udp(now, peer_key, dk, source, &mut actions);
+            self.send_single_ping_udp(now, peer_key, dk, source, out);
         }
-
-        actions
     }
 
     /// Processes a packet received over DERP `region_id` from `src_node` (Disco or WireGuard).
@@ -372,34 +419,52 @@ impl Magicsock {
         src_node: NodePublic,
         datagram: &[u8],
     ) -> Vec<MagicAction> {
-        self.last_now = Some(now);
         let mut actions = Vec::new();
+        self.receive_derp_into(now, region_id, src_node, datagram, &mut actions);
+        actions
+    }
+
+    /// Processes a packet received over DERP `region_id` into a caller-provided `out` buffer.
+    pub fn receive_derp_into(
+        &mut self,
+        now: Instant,
+        region_id: u16,
+        src_node: NodePublic,
+        datagram: &[u8],
+        out: &mut Vec<MagicAction>,
+    ) {
+        self.last_now = Some(now);
         if region_id != 0 {
             self.active_derp_last_used.insert(region_id, now);
         }
 
         if let Some(peer) = self.peers.get_mut(&src_node) {
-            if region_id != 0 {
+            if region_id != 0 && peer.derp_route != Some(region_id) {
                 peer.derp_route = Some(region_id);
+                self.snapshot_dirty = true;
             }
         } else {
-            return actions;
+            return;
         }
 
         if disco::looks_like_disco_prefix(datagram) {
-            self.handle_derp_disco(now, region_id, src_node, datagram, &mut actions);
-            return actions;
+            self.handle_derp_disco(now, region_id, src_node, datagram, out);
+            return;
         }
 
+        let is_control_wg = datagram.first().copied() != Some(WG_MSG_TRANSPORT_DATA);
         let Ok(dispatch) = self
             .wg
             .receive_datagram_from_peer(src_node.as_bytes(), None, datagram)
         else {
-            return actions;
+            return;
         };
 
-        self.emit_peer_wg_actions(now, src_node, dispatch.actions, &mut actions, false, None);
-        actions
+        if is_control_wg {
+            self.snapshot_dirty = true;
+        }
+
+        self.emit_peer_wg_actions(now, src_node, dispatch.actions, out, false, None);
     }
 
     /// Forgets a learned DERP route when the relay reports `PeerGone` (section 4.2).
@@ -407,6 +472,7 @@ impl Magicsock {
         if let Some(state) = self.peers.get_mut(&peer) {
             if state.derp_route == Some(region_id) {
                 state.derp_route = None;
+                self.snapshot_dirty = true;
             }
         }
     }
@@ -468,20 +534,27 @@ impl Magicsock {
             self.send_disco_pings_and_cmm(now, peer_key, &mut actions);
         }
         actions.push(MagicAction::NeedStunProbe);
+        self.snapshot_dirty = true;
         actions
     }
 
     /// Advances WireGuard timers, disco heartbeats, upgrade probes, and idle DERP reaping.
     pub fn tick(&mut self, now: Instant) -> Vec<MagicAction> {
-        self.last_now = Some(now);
         let mut actions = Vec::new();
+        self.tick_into(now, &mut actions);
+        actions
+    }
+
+    /// Advances timers into a caller-provided `out` buffer.
+    pub fn tick_into(&mut self, now: Instant, out: &mut Vec<MagicAction>) {
+        self.last_now = Some(now);
 
         self.pending_stun
             .retain(|_, sent| now.saturating_duration_since(*sent) <= STUN_PENDING_TIMEOUT);
 
         for (peer_raw, wg_actions) in self.wg.tick_all() {
             let peer_key = NodePublic::from_bytes(peer_raw);
-            self.emit_peer_wg_actions(now, peer_key, wg_actions, &mut actions, false, None);
+            self.emit_peer_wg_actions(now, peer_key, wg_actions, out, false, None);
         }
 
         let peer_keys: Vec<NodePublic> = self.peers.keys().copied().collect();
@@ -529,10 +602,10 @@ impl Magicsock {
             }
 
             if let Some((dk, best)) = single_ping {
-                self.send_single_ping_udp(now, peer_key, dk, best, &mut actions);
+                self.send_single_ping_udp(now, peer_key, dk, best, out);
             }
             if full_reping {
-                self.send_disco_pings_and_cmm(now, peer_key, &mut actions);
+                self.send_disco_pings_and_cmm(now, peer_key, out);
             }
         }
 
@@ -547,10 +620,8 @@ impl Magicsock {
             .collect();
         for region_id in idle_regions {
             self.active_derp_last_used.remove(&region_id);
-            actions.push(MagicAction::CloseIdleDerp { region_id });
+            out.push(MagicAction::CloseIdleDerp { region_id });
         }
-
-        actions
     }
 
     /// Computes the delay until the next WireGuard, heartbeat, or idle-DERP timer fires.
@@ -644,6 +715,7 @@ impl Magicsock {
             return None;
         }
         self.last_advertised = pairs.clone();
+        self.snapshot_dirty = true;
         let (endpoints, endpoint_types): (Vec<String>, Vec<u32>) = pairs
             .into_iter()
             .map(|(addr, ty)| (addr.to_string(), ty))

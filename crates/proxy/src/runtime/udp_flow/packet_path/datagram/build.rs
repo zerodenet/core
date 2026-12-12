@@ -1,3 +1,4 @@
+#![cfg_attr(not(any(test, feature = "shadowsocks")), allow(dead_code))]
 use std::sync::Arc;
 
 use zero_core::Address;

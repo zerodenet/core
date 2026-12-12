@@ -5,6 +5,7 @@ mod ech;
 mod ffi;
 pub(crate) mod ocsp;
 mod parameters;
+#[cfg(feature = "quic")]
 pub(crate) mod quic;
 mod server;
 mod stream;

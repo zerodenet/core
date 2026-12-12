@@ -9,16 +9,17 @@ impl PacketDeviceOwner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let joined = state.driver.as_ref().is_none_or(TaskJoinWitness::is_joined);
-        let mut confirmed = state.closing && !state.view_live && joined;
         #[cfg(feature = "raw-ip-runtime")]
-        {
-            confirmed &=
-                self.memory.joined() && self.original.physical_confirmed(state.issued.as_ref());
-        }
+        let confirmed = state.closing
+            && !state.view_live
+            && joined
+            && self.memory.joined()
+            && self.original.physical_confirmed(state.issued.as_ref());
         #[cfg(not(feature = "raw-ip-runtime"))]
-        {
-            confirmed = false;
-        }
+        let confirmed = {
+            let _ = joined;
+            false
+        };
         PacketDeviceEvidence {
             ordinal: self.ordinal,
             confirmed,

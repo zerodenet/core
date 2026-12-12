@@ -35,6 +35,36 @@ full = [
     "shadowtls",
     "dns",
 ]
+client-lite = [
+    "socks5",
+    "http",
+    "mixed",
+    "vless",
+    "trojan",
+    "shadowsocks",
+    "wireguard",
+    "tailscale",
+    "dns",
+    "status-api",
+    "host-network-stats",
+]
+server-gateway = [
+    "vless",
+    "trojan",
+    "shadowsocks",
+    "hysteria2",
+    "tuic",
+    "anytls",
+    "shadowtls",
+    "wireguard",
+    "tailscale",
+    "dns",
+    "status-api",
+    "connector",
+    "sink-jsonl",
+    "grpc-api",
+    "host-network-stats",
+]
 dns = ["zero-proxy/dns"]
 socks5 = ["zero-proxy/socks5"]
 http = ["zero-proxy/http"]
@@ -131,6 +161,12 @@ strip = "symbols"
 opt-level = 3
 
 [profile.release.package.zero-stack]
+opt-level = 3
+
+[profile.release.package.wireguard]
+opt-level = 3
+
+[profile.release.package.tailscale]
 opt-level = 3
 
 [workspace.dependencies]

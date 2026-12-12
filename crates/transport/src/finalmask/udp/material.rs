@@ -71,6 +71,7 @@ pub(super) fn bound(masks: &[Mask]) -> io::Result<usize> {
     }
     Ok(bytes)
 }
+#[cfg(any(test, feature = "quic"))]
 impl Codec {
     pub(in crate::finalmask) fn new_owned(
         masks: &[Mask],

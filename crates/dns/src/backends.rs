@@ -460,6 +460,7 @@ pub(crate) async fn write_framed<S: tokio::io::AsyncWrite + Unpin>(
     stream.flush().await
 }
 
+#[cfg(any(test, feature = "udp", feature = "dot"))]
 pub(crate) async fn read_framed<S: tokio::io::AsyncRead + Unpin>(
     stream: &mut S,
 ) -> io::Result<Vec<u8>> {

@@ -462,3 +462,132 @@ fn stun_probe_updates_advertised_endpoints_and_blackhole_exit_fails_closed() {
         Err(MagicError::BlackholeExit)
     );
 }
+
+#[test]
+fn steady_state_data_packets_keep_snapshot_clean_and_reuse_action_scratch() {
+    let (mut a, mut b) = configure_pair(1, 1, false);
+    let t0 = Instant::now();
+
+    // Establish WireGuard session and trusted direct UDP path via Disco.
+    let warmup = build_ipv4_udp(a.tail_ip, b.tail_ip, 40000, 50000, b"warmup");
+    let acts = a
+        .sock
+        .send_ip_packet(t0, IpAddr::V4(b.tail_ip), &warmup)
+        .unwrap();
+    let (t1, stats) = pump_network(&mut a, &mut b, acts, vec![], t0, true);
+    assert_eq!(stats.received_on_b, vec![warmup]);
+    assert!(a.sock.peer_snapshot()[0].trusted_direct);
+    assert!(b.sock.peer_snapshot()[0].trusted_direct);
+
+    // State transitions during handshake/disco must have dirtied both snapshots.
+    assert!(a.sock.take_snapshot_dirty());
+    assert!(b.sock.take_snapshot_dirty());
+    assert!(!a.sock.take_snapshot_dirty());
+    assert!(!b.sock.take_snapshot_dirty());
+
+    // Batch multiple steady-state data packets into a single reused scratch Vec.
+    let mut scratch_a = Vec::with_capacity(16);
+    let mut scratch_b = Vec::with_capacity(16);
+    let mut expected = Vec::new();
+    for i in 0u8..8 {
+        let payload = [b'p', b'k', b't', b'-', b'0' + i];
+        let pkt = build_ipv4_udp(a.tail_ip, b.tail_ip, 40000 + u16::from(i), 50000, &payload);
+        a.sock
+            .send_ip_packet_into(t1, IpAddr::V4(b.tail_ip), &pkt, &mut scratch_a)
+            .unwrap();
+        expected.push(pkt);
+    }
+    assert_eq!(scratch_a.len(), 8);
+
+    // Deliver all 8 encrypted UDP datagrams into B using a single reused scratch Vec.
+    let mut received = Vec::new();
+    for act in scratch_a.drain(..) {
+        match act {
+            MagicAction::SendUdp { data, .. } => {
+                b.sock
+                    .receive_udp_into(t1, a.udp_addr, &data, &mut scratch_b);
+            }
+            other => panic!("expected direct UDP action in steady state, got {other:?}"),
+        }
+    }
+    for act in scratch_b.drain(..) {
+        match act {
+            MagicAction::ReceiveIp { packet, .. } => received.push(packet),
+            other => panic!("expected ReceiveIp action in steady state, got {other:?}"),
+        }
+    }
+    assert_eq!(received, expected);
+
+    // Steady-state transport data must NOT dirty snapshot on either peer.
+    assert!(!a.sock.take_snapshot_dirty());
+    assert!(!b.sock.take_snapshot_dirty());
+
+    // State transitions (network change, STUN, PeerGone) must dirty snapshot immediately.
+    let _ = a.sock.handle_network_change(t1 + Duration::from_secs(1));
+    assert!(a.sock.take_snapshot_dirty());
+
+    // Receiving a steady-state transport packet over a DERP region first learns derp_route (dirty),
+    // then subsequent transport packets on that same DERP region keep snapshot clean.
+    let mut derp_buf = Vec::new();
+    let derp_pkt1 = build_ipv4_udp(a.tail_ip, b.tail_ip, 41000, 51000, b"derp-1");
+    let derp_pkt2 = build_ipv4_udp(a.tail_ip, b.tail_ip, 41001, 51000, b"derp-2");
+    let enc1 = a
+        .sock
+        .send_ip_packet(
+            t1 + Duration::from_secs(2),
+            IpAddr::V4(b.tail_ip),
+            &derp_pkt1,
+        )
+        .unwrap()
+        .into_iter()
+        .find_map(|act| match act {
+            MagicAction::SendDerp { data, .. } | MagicAction::SendUdp { data, .. } => Some(data),
+            _ => None,
+        })
+        .unwrap();
+    let enc2 = a
+        .sock
+        .send_ip_packet(
+            t1 + Duration::from_secs(2),
+            IpAddr::V4(b.tail_ip),
+            &derp_pkt2,
+        )
+        .unwrap()
+        .into_iter()
+        .find_map(|act| match act {
+            MagicAction::SendDerp { data, .. } | MagicAction::SendUdp { data, .. } => Some(data),
+            _ => None,
+        })
+        .unwrap();
+
+    b.sock.receive_derp_into(
+        t1 + Duration::from_secs(2),
+        9,
+        a.node_key,
+        &enc1,
+        &mut derp_buf,
+    );
+    assert!(
+        b.sock.take_snapshot_dirty(),
+        "first DERP packet on region 9 learns derp_route"
+    );
+    derp_buf.clear();
+
+    b.sock.receive_derp_into(
+        t1 + Duration::from_secs(2),
+        9,
+        a.node_key,
+        &enc2,
+        &mut derp_buf,
+    );
+    assert!(
+        !b.sock.take_snapshot_dirty(),
+        "subsequent steady-state DERP data packets on the same region must not dirty snapshot"
+    );
+
+    b.sock.handle_peer_gone(9, a.node_key);
+    assert!(
+        b.sock.take_snapshot_dirty(),
+        "PeerGone clearing derp_route must dirty snapshot"
+    );
+}

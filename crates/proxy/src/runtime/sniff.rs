@@ -1,3 +1,14 @@
+#![cfg_attr(
+    not(any(
+        test,
+        feature = "vless",
+        feature = "http",
+        feature = "vmess",
+        feature = "trojan",
+        feature = "shadowsocks"
+    )),
+    allow(dead_code)
+)]
 use std::net::IpAddr;
 
 use regex::Regex;

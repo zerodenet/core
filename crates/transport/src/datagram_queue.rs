@@ -103,7 +103,9 @@ pub(crate) type NativeLink = Arc<Mutex<NativeCapabilities>>;
 pub(crate) struct Channels {
     pub incoming: mpsc::Sender<Packet>,
     pub outgoing: mpsc::Receiver<Packet>,
+    #[cfg_attr(not(any(test, feature = "quic")), allow(dead_code))]
     pub native: Option<NativeLink>,
+    #[cfg_attr(not(any(test, feature = "quic")), allow(dead_code))]
     pub memory: Option<memory::Memory>,
     pub mask_memory: crate::finalmask::memory::Memory,
 }
@@ -174,9 +176,11 @@ where
     Ok(socket)
 }
 
+#[cfg(any(test, feature = "quic"))]
 pub(crate) fn prepare_channels(local: SocketAddr, prepare: Prepare) -> (Arc<Socket>, Channels) {
     prepare_channels_inner(local, prepare, None)
 }
+#[cfg(any(test, feature = "quic"))]
 pub(crate) fn prepare_budgeted_channels(
     local: SocketAddr,
     logical: SocketAddr,
@@ -194,6 +198,7 @@ pub(crate) fn prepare_budgeted_channels(
         Some(memory),
     )
 }
+#[cfg(any(test, feature = "quic"))]
 fn prepare_channels_inner(
     local: SocketAddr,
     prepare: Prepare,
