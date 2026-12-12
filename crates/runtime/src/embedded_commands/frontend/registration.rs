@@ -29,6 +29,7 @@ impl FrontendCommand {
         *lock(&self.0.caller_ack) = Some(Box::pin(async move {
             actual.wait_registration_released().await;
         }));
+        self.0.notify();
         true
     }
     /// Called by the original JoinSet owner before opening its existing gate.

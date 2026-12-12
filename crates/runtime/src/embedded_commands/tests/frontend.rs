@@ -1,6 +1,59 @@
 //! Existing frontend actor and original raw job have independent actual ACKs.
 use super::*;
 
+#[tokio::test(start_paused = true)]
+async fn scoped_registration_during_empty_ack_poll_refunds_only_after_real_ack() {
+    let book = book();
+    let owner = book.command_owner();
+    let row = owner
+        .adopt_command(book.reserve(ControlCharge::PendingCommand).unwrap())
+        .unwrap();
+    let mut scope =
+        TaskScope::suspended_hosted(tokio::runtime::Handle::current(), NonZeroUsize::new(1));
+    scope.enable_registration().unwrap();
+    let (start, gate) = oneshot::channel();
+    let original = row.clone();
+    let (_, caller) = scope
+        .registrar()
+        .spawn_tracked(TaskClass::Auxiliary, async move {
+            gate.await.unwrap();
+            original.finish_inline().await
+        })
+        .unwrap();
+
+    // The real monitor has taken an empty slot. Publish the caller before
+    // that poll returns, with no further command traffic to wake the monitor.
+    let registration = caller.clone();
+    *lock(&owner.on_empty_caller_ack) = Some(Box::new(move || {
+        assert!(row.register_scoped(registration));
+        start.send(()).unwrap();
+    }));
+    let receipt = timeout(Duration::from_secs(1), scope.next_receipt())
+        .await
+        .expect("monitor must reach the empty slot")
+        .unwrap();
+    assert!(caller.matches_joined(receipt.joined()) && receipt.result().is_ok());
+    assert!(!receipt.joined().registration_released());
+    assert_eq!(book.usage().pending_commands, 1);
+
+    let refunded = book.capacity_changed();
+    tokio::pin!(refunded);
+    refunded.as_mut().enable();
+    scope.acknowledge(&receipt).unwrap();
+    assert!(receipt.joined().registration_released());
+    timeout(Duration::from_secs(1), refunded)
+        .await
+        .expect("the actual caller ACK must wake the monitor and refund the command");
+    assert_eq!(book.usage().pending_commands, 0);
+    owner
+        .shutdown(Instant::now() + Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert!(owner.retirement_complete());
+    scope.begin_shutdown();
+    assert!(scope.next_receipt().await.is_none() && scope.is_drained());
+}
+
 #[tokio::test]
 async fn concurrent_frontends_share_cold_initialization_without_charging_commands() {
     let book = book();

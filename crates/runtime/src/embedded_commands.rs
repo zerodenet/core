@@ -37,6 +37,8 @@ pub struct EmbeddedCommandOwner {
     #[cfg(test)]
     hold_ack: Mutex<Option<oneshot::Receiver<()>>>,
     #[cfg(test)]
+    on_empty_caller_ack: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
     observation_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
 }
 #[derive(Default)]
