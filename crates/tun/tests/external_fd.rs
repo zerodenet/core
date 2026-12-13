@@ -25,6 +25,32 @@ fn dgram_socketpair() -> (OwnedFd, UnixDatagram) {
     (tun_fd, peer)
 }
 
+// F_GETFD observes a process-wide slot, not the original socket. Run only
+// tests that probe a closed number away from concurrent descriptor allocation.
+fn in_isolated_process(test: &str) -> bool {
+    const CHILD: &str = "ZERO_TUN_EXTERNAL_FD_CHILD";
+    let name = format!("external_fd::{test}");
+    if let Some(selected) = std::env::var_os(CHILD) {
+        assert_eq!(selected, name.as_str(), "unexpected isolated fd test");
+        return true;
+    }
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &name, "--test-threads=1"])
+        .env(CHILD, &name)
+        .output()
+        .expect("run isolated fd test");
+    // An unmatched --exact filter also exits successfully.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed; 0 failed"),
+        "isolated {name} ({}):\n{stdout}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
 fn fd_is_closed(fd: i32) -> bool {
     let rc = unsafe { libc::fcntl(fd, libc::F_GETFD) };
     rc < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EBADF)
@@ -32,6 +58,10 @@ fn fd_is_closed(fd: i32) -> bool {
 
 #[tokio::test]
 async fn external_owned_fd_sends_receives_packets_and_emits_close_receipt() {
+    if !in_isolated_process("external_owned_fd_sends_receives_packets_and_emits_close_receipt") {
+        return;
+    }
+
     let (tun_fd, peer) = dgram_socketpair();
     let raw_tun_fd = tun_fd.as_raw_fd();
 
@@ -140,6 +170,10 @@ async fn external_owned_fd_into_channels_bridges_packets() {
 
 #[tokio::test]
 async fn external_owned_fd_rejects_invalid_names_and_closes_fd_without_leak() {
+    if !in_isolated_process("external_owned_fd_rejects_invalid_names_and_closes_fd_without_leak") {
+        return;
+    }
+
     let (tun_fd, _peer) = dgram_socketpair();
     let raw = tun_fd.as_raw_fd();
     let err = adopt_owned_fd(tun_fd, "")
@@ -159,6 +193,12 @@ async fn external_owned_fd_rejects_invalid_names_and_closes_fd_without_leak() {
 
 #[tokio::test]
 async fn adopted_tun_owner_acquire_external_fd_duplicates_and_closes_idempotently() {
+    if !in_isolated_process(
+        "adopted_tun_owner_acquire_external_fd_duplicates_and_closes_idempotently",
+    ) {
+        return;
+    }
+
     let (tun_fd, peer) = dgram_socketpair();
     let raw_caller_fd = tun_fd.as_raw_fd();
     let owner = AdoptedTunOwner::new();
