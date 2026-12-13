@@ -8,6 +8,17 @@ async fn cancelled_binding_wait_returns_its_lease_and_expired_open_never_dials()
     let managed = fixture.managed();
     let demand = fixture.demand();
     let guard = managed.serialize_binding(&demand).await.unwrap();
+    {
+        let mut pending = Box::pin(fixture.options.open(fixture.actual, fixture.demand()));
+        std::future::poll_fn(|cx| {
+            assert!(pending.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        assert_eq!(managed.budget.retained(), 1);
+        drop(pending); // No token cancellation or further poll can refund this lease.
+        assert_eq!(managed.budget.retained(), 0);
+    }
     let cancel = demand.cancel.clone();
     {
         let mut pending = std::pin::pin!(fixture.options.open(fixture.actual, demand));

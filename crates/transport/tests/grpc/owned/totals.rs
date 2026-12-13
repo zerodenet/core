@@ -1,5 +1,6 @@
 //! Actual two-pool wire exhaustion and recovery; original native ACKs return credit.
 use super::*;
+mod cached;
 mod fixture;
 use fixture::*;
 fn limits(physical: usize, logical: usize) -> PoolBudgets {
