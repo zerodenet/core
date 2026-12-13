@@ -55,12 +55,12 @@ impl ExternalPacketFd {
 
     /// Close any still-unconsumed descriptor immediately (idempotent).
     pub fn close_unconsumed(&self) {
-        let unconsumed = self
+        // Keep the descriptor until the slot lock has been released.
+        let _unconsumed = self
             .slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        drop(unconsumed);
     }
 }
 

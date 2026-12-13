@@ -33,6 +33,7 @@ async fn windows_consumed_registration_unknown_retains_source_identity_and_never
             unknown: None,
             closing: false,
             polling: false,
+            protecting: false,
             metadata: None,
         }),
         cancel: CancellationToken::new(),
@@ -41,6 +42,7 @@ async fn windows_consumed_registration_unknown_retains_source_identity_and_never
         observations: Arc::new(crate::controlled_tcp::observation::Capture::default()),
         wakes: crate::controlled_tcp::IoRelays::new(),
         close_failures: Default::default(),
+        protect_done: tokio::sync::Notify::new(),
     });
     // The unknown marker remains available if conversion unwinds while the
     // state lock is held. This is a synthetic poison-policy check only.

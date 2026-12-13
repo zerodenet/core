@@ -1,24 +1,31 @@
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+#[cfg(unix)]
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    num::NonZeroUsize,
+    sync::atomic::{AtomicUsize, Ordering},
+    sync::Arc,
+};
 
 use tokio::net::TcpListener;
 use zero_traits::IpAddress;
 
+use crate::TokioSocket;
+#[cfg(unix)]
 use crate::{
     controlled_datagram::ControlledDatagramOwner,
     controlled_icmp::{ControlledIcmpOwner, ControlledIcmpSocket},
     socket_protector::SocketProtectorHandle,
-    EgressInterfaceControl, RawSocketDescriptor, SocketProtector, TokioSocket,
+    EgressInterfaceControl, RawSocketDescriptor, SocketProtector,
 };
 
+#[cfg(unix)]
 #[derive(Default)]
 struct CountingProtector {
     calls: AtomicUsize,
 }
 
+#[cfg(unix)]
 impl CountingProtector {
     fn new() -> Arc<Self> {
         Arc::new(Self {
@@ -31,6 +38,7 @@ impl CountingProtector {
     }
 }
 
+#[cfg(unix)]
 impl SocketProtector for CountingProtector {
     fn protect_fd(&self, _fd: RawSocketDescriptor) -> io::Result<()> {
         self.calls.fetch_add(1, Ordering::SeqCst);
