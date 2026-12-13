@@ -339,7 +339,7 @@ impl DatagramListenerIdentity {
     }
 }
 impl ControlledDatagramListenerTx {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn is_protected_at_bind(&self) -> bool {
         self.shared.socket.is_protected_at_bind()
     }
