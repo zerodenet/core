@@ -28,6 +28,19 @@ pub mod outbound_datagram;
 ))]
 pub mod outbound_stack;
 pub mod pooled_driver;
+
+// A non-inlined factory captures the concrete poll entry in this crate. Keep
+// the future inline and owned by its caller, including on cancellation.
+#[cfg(any(feature = "ws", feature = "split_http"))]
+fn local_poll<F: std::future::Future>(future: F) -> impl std::future::Future<Output = F::Output> {
+    use std::task::{Context, Poll};
+    let poll: fn(std::pin::Pin<&mut F>, &mut Context<'_>) -> Poll<F::Output> = F::poll;
+    async move {
+        let mut future = std::pin::pin!(future);
+        std::future::poll_fn(|cx| poll(future.as_mut(), cx)).await
+    }
+}
+
 pub mod profile;
 pub mod proxy_protocol;
 #[cfg(feature = "quic")]

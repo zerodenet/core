@@ -50,11 +50,26 @@ async fn original_delivery_cancel_destroys_unique_body_outside_gate_and_keeps_la
 }
 #[tokio::test]
 async fn original_delivery_refused_receiver_returns_same_unique_body_without_replaying_it() {
+    refused_delivery(false);
+    refused_delivery(true);
+}
+
+fn refused_delivery(poll_first: bool) {
     let root = Arc::new(zero_tun::packet_memory::PacketReturnTotals::default());
     let memory = root.driver_metadata_view();
     let baseline = memory.snapshot().occupied;
-    let (sender, receiver, weak) = prepare::<Original>(&memory).unwrap();
-    drop(receiver);
+    let (sender, mut receiver, weak) = prepare::<Original>(&memory).unwrap();
+    // Cancel while the real delivery is waiting, not before its first poll.
+    if poll_first {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+        let pending = crate::local_poll(async move { receiver.receive().await });
+        let mut pending = std::pin::pin!(pending);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(pending.as_mut().poll(&mut cx).is_pending());
+    } else {
+        drop(receiver);
+    }
     let destroyed = Arc::new(AtomicBool::new(false));
     let original = sender
         .send(Original {

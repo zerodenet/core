@@ -88,7 +88,18 @@ impl Handle {
     pub fn buffers(&self) -> &zero_platform_tokio::controlled_carrier::CarrierBufferBudget {
         &self.0.buffers
     }
-    async fn acquire(
+    // Share WS and XHTTP setup across protocol adapters, not the stream IO.
+    #[inline(never)]
+    fn acquire<'a>(
+        &'a self,
+        context: &'a zero_platform_tokio::contract::context::OpenContext,
+    ) -> impl std::future::Future<
+        Output = Result<zero_platform_tokio::controlled_carrier::loan::StreamLoan, ChannelError>,
+    > + 'a {
+        crate::local_poll(self.acquire_inner(context))
+    }
+
+    async fn acquire_inner(
         &self,
         context: &zero_platform_tokio::contract::context::OpenContext,
     ) -> Result<zero_platform_tokio::controlled_carrier::loan::StreamLoan, ChannelError> {
