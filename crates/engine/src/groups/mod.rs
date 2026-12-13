@@ -203,6 +203,7 @@ impl OutboundGroupStateStore {
     }
 
     /// Change selection without fabricating a probe or overwriting new results.
+    #[cfg(test)]
     pub(crate) fn switch_urltest(
         &self,
         group_id: TargetId,
@@ -226,9 +227,7 @@ impl OutboundGroupStateStore {
             .urltest
             .lock()
             .expect("urltest group state lock poisoned");
-        let Some(state) = states.get_mut(&group_id) else {
-            return None;
-        };
+        let state = states.get_mut(&group_id)?;
         if &state.state != expected {
             return None;
         }
