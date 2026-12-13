@@ -4,7 +4,25 @@ use std::{
     future::Future,
     sync::{atomic::Ordering, Arc},
 };
-use zero_platform_tokio::contract::{lifecycle::TaskClass, network::CarrierContext, DeliveryState};
+use zero_platform_tokio::contract::{
+    lifecycle::TaskClass,
+    network::{CarrierContext, PendingCarrierObserver},
+    DeliveryState,
+};
+
+// Borrow the iterator so the if-let keeps the unvisited snapshot alive
+// through client.open as before. Never store the observer on the client.
+fn cached_client(
+    clients: &mut std::vec::IntoIter<Arc<NativeClient>>,
+    demand: &Demand,
+    waiting: Option<&PendingCarrierObserver>,
+) -> Result<Option<Arc<NativeClient>>, ChannelError> {
+    let client = clients.find(|client| client.binding == demand.binding && !client.closed());
+    if let (Some(client), Some(waiting)) = (&client, waiting) {
+        waiting.retain(client.life.physical.adoption.clone())?;
+    }
+    Ok(client)
+}
 
 impl Managed {
     pub(super) async fn wait<T>(
@@ -19,10 +37,20 @@ impl Managed {
             result=zero_platform_tokio::contract::context::with_deadline(demand.deadline,operation)=>result.map_err(|source|demand_error(self.instance,Reason::Timeout).with_source(source))?,
         }
     }
-    pub(super) async fn open(
+    // Share admission and physical setup, not the stream's read/write polls.
+    #[inline(never)]
+    pub(super) fn open(
         self: &Arc<Self>,
         demand: Demand,
-        waiting: Option<zero_platform_tokio::contract::network::PendingCarrierObserver>,
+        waiting: Option<PendingCarrierObserver>,
+    ) -> impl Future<Output = Result<NativeGrpcStream, ChannelError>> + '_ {
+        crate::local_poll(self.open_inner(demand, waiting))
+    }
+
+    async fn open_inner(
+        self: &Arc<Self>,
+        demand: Demand,
+        waiting: Option<PendingCarrierObserver>,
     ) -> Result<NativeGrpcStream, ChannelError> {
         if (!self.options.selected_background && demand.binding != *self.upstream.binding())
             || demand.binding.dial != self.options.settings.dial
@@ -77,13 +105,9 @@ impl Managed {
             .ok_or_else(|| error(self.instance, Stage::Prepare, Reason::Revoked))?;
         let cached = pool.cached.lock().unwrap().clone();
         if let Some(Cached::Owned(clients)) = cached {
-            if let Some(client) = clients
-                .into_iter()
-                .find(|client| client.binding == demand.binding && !client.closed())
+            if let Some(client) =
+                cached_client(&mut clients.into_iter(), &demand, waiting.as_ref())?
             {
-                if let Some(waiting) = &waiting {
-                    waiting.retain(client.life.physical.adoption.clone())?;
-                }
                 return client.open(self, &demand, lease).await;
             }
         }
@@ -93,13 +117,9 @@ impl Managed {
         }
         let cached = pool.cached.lock().unwrap().clone();
         if let Some(Cached::Owned(clients)) = cached {
-            if let Some(client) = clients
-                .into_iter()
-                .find(|client| client.binding == demand.binding && !client.closed())
+            if let Some(client) =
+                cached_client(&mut clients.into_iter(), &demand, waiting.as_ref())?
             {
-                if let Some(waiting) = &waiting {
-                    waiting.retain(client.life.physical.adoption.clone())?;
-                }
                 return client.open(self, &demand, lease).await;
             }
         }
