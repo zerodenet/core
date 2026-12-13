@@ -30,7 +30,7 @@ use zero_platform_tokio::contract::{
     stream::{erase_stream, BoxStream, ConnectRequest, Connected, StreamOutbound},
     ChannelError, DeliveryState, Reason, Stage,
 };
-use zero_transport::outbound_stack::{
+use zero_transport::outbound_stack::owned::{
     connect_layered_transport_stack, connect_relay_transport_stack, StreamTransportStack,
 };
 

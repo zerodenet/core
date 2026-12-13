@@ -4,7 +4,7 @@ use zero_platform_tokio::{RelayCarrier, TcpRelayStream};
 use zero_transport::RuntimeError;
 
 use crate::reality::{upgrade_reality_client, RealityClientOptions};
-use zero_transport::outbound_stack::{connect_relay_transport_stack, StreamTransportStack};
+use zero_transport::outbound_stack::owned::{connect_relay_transport_stack, StreamTransportStack};
 use zero_transport::split_http;
 
 use super::{VlessFinalHopTransportRequest, VlessTransportOptions, VlessUdpTransportOptions};

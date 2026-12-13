@@ -59,6 +59,75 @@ async fn preserves_binary_data_coalesced_with_upgrade_response() {
     task.await.unwrap();
 }
 
+fn upgrade_stack(
+    profile: &zero_transport::profile::OwnedHttpUpgradeProfile,
+) -> zero_transport::outbound_stack::owned::StreamTransportStack<'_> {
+    zero_transport::outbound_stack::owned::StreamTransportStack {
+        tls: None,
+        ws: None,
+        grpc: None,
+        h2: None,
+        http_upgrade: Some(profile),
+        source_dir: None,
+    }
+}
+
+#[tokio::test]
+async fn cancelling_prepared_stack_drops_the_pending_upgrade_carrier() {
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let profile = zero_transport::profile::OwnedHttpUpgradeProfile::from_profile(&Profile);
+        let opening = zero_transport::outbound_stack::owned::connect_layered_transport_stack(
+            zero_transport::TcpRelayStream::new(client),
+            upgrade_stack(&profile),
+            "localhost",
+            80,
+            "invalid upgrade stack",
+        );
+        tokio::select! {
+            biased;
+            _ = opening => panic!("upgrade finished without a response"),
+            _ = read_request_headers(&mut server) => {}
+        }
+        assert_eq!(server.read(&mut [0]).await.unwrap(), 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn relay_stack_keeps_download_open_after_upload_shutdown() {
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let profile = zero_transport::profile::OwnedHttpUpgradeProfile::from_profile(&Profile);
+        let peer = async {
+            read_request_headers(&mut server).await;
+            server
+                .write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+                .await
+                .unwrap();
+            assert_eq!(server.read(&mut [0]).await.unwrap(), 0);
+            server.write_all(b"x").await.unwrap();
+        };
+        let local = async {
+            let mut relay = zero_transport::outbound_stack::owned::connect_relay_transport_stack(
+                zero_transport::TcpRelayStream::new(client),
+                upgrade_stack(&profile),
+                "localhost",
+                80,
+                "invalid upgrade stack",
+            )
+            .await
+            .unwrap();
+            relay.shutdown().await.unwrap();
+            assert_eq!(relay.read_u8().await.unwrap(), b'x');
+        };
+        tokio::join!(local, peer);
+    })
+    .await
+    .unwrap();
+}
+
 struct Early;
 impl zero_traits::HttpUpgradeTransportProfile for Early {
     fn path(&self) -> &str {

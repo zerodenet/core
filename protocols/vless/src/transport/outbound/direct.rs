@@ -3,7 +3,7 @@ use std::io;
 use zero_platform_tokio::{TcpRelayStream, TokioSocket};
 
 use crate::reality::{upgrade_reality_client, RealityClientOptions};
-use zero_transport::outbound_stack::{connect_socket_transport_stack, StreamTransportStack};
+use zero_transport::outbound_stack::owned::{connect_socket_transport_stack, StreamTransportStack};
 use zero_transport::{quic, split_http, RuntimeError};
 
 use super::super::profile::VlessQuicClientProfile;
