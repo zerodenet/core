@@ -2,6 +2,51 @@ use super::*;
 use std::{num::NonZeroUsize, time::Duration};
 use zero_core::{component::NetworkGeneration, request::Destination, Address};
 use zero_platform_tokio::contract::{component::ComponentFactory, network::UpstreamBinding};
+
+#[tokio::test]
+async fn shared_handshake_preserves_unique_result_and_does_not_start_the_driver() {
+    let (send, mut receive) = tokio::sync::oneshot::channel();
+    let driver: Driver = Box::pin(async move { send.send(()).unwrap() });
+    let connection = Box::new(std::cell::Cell::new(17u8)); // Send, not Sync
+    let identity = std::ptr::from_ref(&*connection);
+    let (actual, driver) = opening::handshake(async move { Ok((connection, driver)) })
+        .await
+        .unwrap();
+    let actual = actual.downcast::<Box<std::cell::Cell<u8>>>().unwrap();
+    assert_eq!(identity, std::ptr::from_ref(&**actual));
+    assert_eq!(
+        receive.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    );
+    driver.await;
+    receive.await.unwrap();
+}
+
+#[tokio::test]
+async fn shared_handshake_cancellation_drops_the_pending_reader_and_preserves_io_errors() {
+    use std::task::{Context, Waker};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (mut peer, mut input) = tokio::io::duplex(1);
+    let mut pending = opening::handshake::<()>(async move {
+        input.read_u8().await?;
+        unreachable!("the peer never wrote a byte")
+    });
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(pending.as_mut().poll(&mut cx).is_pending());
+    drop(pending);
+    assert_eq!(
+        peer.write_u8(1).await.unwrap_err().kind(),
+        std::io::ErrorKind::BrokenPipe
+    );
+
+    let error =
+        opening::handshake::<()>(async { Err(std::io::Error::from_raw_os_error(71).into()) })
+            .await
+            .err()
+            .unwrap();
+    assert!(matches!(error, crate::RuntimeError::Io(source) if source.raw_os_error() == Some(71)));
+}
+
 fn binding() -> UpstreamBinding {
     UpstreamBinding {
         prefix: vec![],
