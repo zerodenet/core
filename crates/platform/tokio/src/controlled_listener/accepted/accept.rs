@@ -43,7 +43,18 @@ impl ControlledTcpListener {
         self.accept_wait(true).await
     }
 
-    async fn accept_wait(
+    // Keep the admission loop in this crate even when a protocol embeds the
+    // routed accept in its own future. The caller still owns every reservation.
+    #[inline(never)]
+    fn accept_wait(
+        &mut self,
+        routed: bool,
+    ) -> impl std::future::Future<Output = Result<(AcceptedTcp, SocketAddr), ChannelError>> + '_
+    {
+        crate::local_poll(self.accept_wait_inner(routed))
+    }
+
+    async fn accept_wait_inner(
         &mut self,
         routed: bool,
     ) -> Result<(AcceptedTcp, SocketAddr), ChannelError> {

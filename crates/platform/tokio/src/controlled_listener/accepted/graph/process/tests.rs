@@ -73,6 +73,20 @@ async fn accepted_metadata_uses_real_same_entry_helper_and_keeps_original_until_
         let pressure = occupy_free_slots();
         let peer = TcpStream::connect(endpoint).await.unwrap();
         let source = peer.local_addr().unwrap();
+        // Cancel one wait under actual metadata pressure, then admit the
+        // same queued peer through the only socket slot after the refund.
+        let before = memory.snapshot().occupied;
+        {
+            let mut waiting = std::pin::pin!(listener.accept_routed());
+            std::future::poll_fn(|cx| {
+                assert!(waiting.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            assert!(receiver.capacity_health().unwrap().capacity_waiting);
+        }
+        assert_eq!(roots.snapshot().charged, 1);
+        assert_eq!(memory.snapshot().occupied, before);
         let mut accept = Box::pin(listener.accept_routed());
         std::future::poll_fn(|cx| {
             assert!(accept.as_mut().poll(cx).is_pending());
