@@ -102,6 +102,10 @@ async fn native_close_stamp_is_observable_while_full_retirement_waits_for_caller
     assert!(next.as_mut().poll(&mut cx).is_pending());
     drop(old); // Cancel a concurrent full waiter, not its original receipt.
     assert_eq!(fixture.owner.retained(), 1);
+    assert!(receipt.matches(&adoption));
+    assert!(adoption.users_closed().is_none());
+    assert!(next.as_mut().poll(&mut cx).is_pending());
+    assert!(adoption.slot.closing.try_lock().is_err());
 
     finish.send(()).unwrap();
     let joined = timeout(Duration::from_secs(2), caller.next_receipt())

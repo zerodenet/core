@@ -93,13 +93,21 @@ impl PreparedCarrier {
         deadline: Option<Instant>,
     ) -> Result<ControlledCarrier, ChannelError> {
         let session = self.session;
-        self.open_inner(deadline).await.map_err(|mut error| {
+        self.open_operation(deadline).await.map_err(|mut error| {
             if error.session.is_none() {
                 error.session = session;
             }
             error
         })
     }
+    #[inline(never)]
+    fn open_operation(
+        self,
+        deadline: Option<Instant>,
+    ) -> impl std::future::Future<Output = Result<ControlledCarrier, ChannelError>> {
+        crate::local_poll(self.open_inner(deadline))
+    }
+
     async fn open_inner(
         mut self,
         deadline: Option<Instant>,

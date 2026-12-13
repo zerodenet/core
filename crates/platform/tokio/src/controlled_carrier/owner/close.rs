@@ -1,16 +1,30 @@
 use super::*;
+use std::future::Future;
+
 pub(in crate::controlled_carrier) async fn close_slot(
     slot: &Arc<Slot>,
     deadline: Instant,
 ) -> Result<CloseReport, BuildError> {
-    close_slot_until(slot, deadline, true).await
+    settlement(slot, deadline, true).await
 }
 pub(in crate::controlled_carrier) async fn close_native_slot(
     slot: &Arc<Slot>,
     deadline: Instant,
 ) -> Result<CloseReport, BuildError> {
-    close_slot_until(slot, deadline, false).await
+    settlement(slot, deadline, false).await
 }
+
+// Build the poll pointer here, not in every downstream protocol's async body.
+// Keep the concrete state inline: no allocation, new task or extra wakeup.
+#[inline(never)]
+fn settlement(
+    slot: &Arc<Slot>,
+    deadline: Instant,
+    wait_users: bool,
+) -> impl Future<Output = Result<CloseReport, BuildError>> + '_ {
+    crate::local_poll(close_slot_until(slot, deadline, wait_users))
+}
+
 async fn close_slot_until(
     slot: &Arc<Slot>,
     deadline: Instant,

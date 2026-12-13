@@ -4,7 +4,14 @@ use super::*;
 impl Pool {
     /// Passive local/global admission wait. Existing original close/Scope
     /// collectors alone establish native/users closure and real driver joins.
-    pub(super) async fn wait_capacity(&self) -> Result<(), ChannelError> {
+    #[inline(never)]
+    pub(super) fn wait_capacity(
+        &self,
+    ) -> impl std::future::Future<Output = Result<(), ChannelError>> + '_ {
+        crate::local_poll(self.wait_capacity_inner())
+    }
+
+    async fn wait_capacity_inner(&self) -> Result<(), ChannelError> {
         let root = self
             .originals
             .get()

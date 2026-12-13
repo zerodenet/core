@@ -53,6 +53,19 @@ mod controlled_tcp;
 mod datagram;
 pub use datagram::is_transient_datagram_io_error;
 mod original_poll;
+
+// Only for large control futures constructed behind non-inlined boundaries.
+// Capture a function pointer (not a function item) in the returned future so
+// the enclosing crate emits the poll body. Drop stays with the original caller.
+fn local_poll<F: std::future::Future>(future: F) -> impl std::future::Future<Output = F::Output> {
+    use std::task::{Context, Poll};
+    let poll: fn(std::pin::Pin<&mut F>, &mut Context<'_>) -> Poll<F::Output> = F::poll;
+    async move {
+        let mut future = std::pin::pin!(future);
+        std::future::poll_fn(|cx| poll(future.as_mut(), cx)).await
+    }
+}
+
 mod original_protocol;
 #[cfg(windows)]
 mod windows_socket;
