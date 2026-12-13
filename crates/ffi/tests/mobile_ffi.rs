@@ -132,11 +132,7 @@ fn ffi_mobile_lifecycle_query_network_change_trim_and_reload() {
 
 #[test]
 fn ffi_packet_bridge_tun_and_socket_protector_callbacks_end_to_end() {
-    // Start a real local UDP echo server on a non-loopback-like or loopback target?
-    // Note: TUN policy filters loopback destinations (127.0.0.0/8), so we test:
-    // 1. PacketBridge startup, push/pop framing, and clean shutdown via FFI;
-    // 2. SocketProtector callback wiring via a real direct UDP socket / DNS query;
-    // 3. Outbound packet delivery via both pull (`zero_tun_pop_packet`) and callback.
+    // Register both callbacks on every platform, including those without Unix fds.
     let protect_count = Arc::new(AtomicUsize::new(0));
     let outbound_packets: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
 
@@ -157,9 +153,8 @@ fn ffi_packet_bridge_tun_and_socket_protector_callbacks_end_to_end() {
         ctx.outbound_packets.lock().unwrap().push(bytes.to_vec());
     }
 
-    // Bind a local UDP DNS responder so hijacked DNS packets sent into the
-    // packet-bridge TUN flow end-to-end through zero-stack -> zero-dns ->
-    // protect_fd -> responder -> packet_out callback!
+    // Observe protection when the real UDP query arrives, before sending the answer.
+    let observed = protect_count.clone();
     let dns_server = UdpSocket::bind("127.0.0.1:0").unwrap();
     let dns_addr = dns_server.local_addr().unwrap();
     dns_server
@@ -167,22 +162,22 @@ fn ffi_packet_bridge_tun_and_socket_protector_callbacks_end_to_end() {
         .unwrap();
     let server_thread = std::thread::spawn(move || {
         let mut buf = [0u8; 512];
-        if let Ok((n, peer)) = dns_server.recv_from(&mut buf) {
-            if n >= 12 {
-                // Minimal valid DNS A reply for the query ID.
-                let mut reply = buf[..n].to_vec();
-                reply[2] = 0x81; // QR=1, RD=1
-                reply[3] = 0x80; // RA=1, NOERROR
-                reply[6] = 0x00;
-                reply[7] = 0x01; // ANCOUNT=1
-                                 // Pointer to QNAME at offset 12, TYPE=A, CLASS=IN, TTL=60, RDLEN=4, 93.184.216.34
-                reply.extend_from_slice(&[
-                    0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04, 93,
-                    184, 216, 34,
-                ]);
-                let _ = dns_server.send_to(&reply, peer);
-            }
-        }
+        let (n, peer) = dns_server.recv_from(&mut buf).expect("outbound DNS query");
+        let calls = observed.load(Ordering::Relaxed);
+        assert!(n >= 12, "truncated DNS query");
+        let mut reply = buf[..n].to_vec();
+        reply[2] = 0x81; // QR=1, RD=1
+        reply[3] = 0x80; // RA=1, NOERROR
+        reply[6] = 0x00;
+        reply[7] = 0x01; // ANCOUNT=1
+
+        // Pointer to QNAME at offset 12, TYPE=A, CLASS=IN, TTL=60, RDLEN=4, 93.184.216.34
+        reply.extend_from_slice(&[
+            0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04, 93, 184, 216,
+            34,
+        ]);
+        dns_server.send_to(&reply, peer).unwrap();
+        calls
     });
 
     let config = serde_json::json!({
@@ -260,8 +255,7 @@ fn ffi_packet_bridge_tun_and_socket_protector_callbacks_end_to_end() {
     let push_rc = unsafe { zero_tun_push_packet(handle, raw_ip.as_ptr(), raw_ip.len()) };
     assert_eq!(push_rc, 0, "push packet failed: {:?}", last_error_text());
 
-    // Wait up to 3s for Zero to hijack DNS -> dial mock UDP server (invoking
-    // protect_fd!) -> emit raw IPv4 UDP reply via on_packet_out callback!
+    // Wait for the raw IPv4 UDP reply via on_packet_out.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while std::time::Instant::now() < deadline {
         if !outbound_packets.lock().unwrap().is_empty() {
@@ -275,15 +269,13 @@ fn ffi_packet_bridge_tun_and_socket_protector_callbacks_end_to_end() {
         !replies.is_empty(),
         "expected hijacked DNS reply packet from packet_bridge TUN"
     );
-    assert!(
-        protect_count.load(Ordering::Relaxed) >= 1,
-        "expected protect_fd callback to be invoked for outbound DNS socket"
-    );
     // Verify the returned IP packet contains our DNS transaction ID 0x1234 and resolved IP 93.184.216.34.
     let reply_pkt = &replies[0];
     assert_eq!(reply_pkt[0] >> 4, 4, "expected IPv4 reply packet");
+    let dns = zero_stack::packet::parse_udp(reply_pkt).unwrap().payload;
+    assert_eq!(&dns[..2], &dns_query[..2]);
     assert!(
-        reply_pkt.windows(4).any(|w| w == [93, 184, 216, 34]),
+        dns.windows(4).any(|w| w == [93, 184, 216, 34]),
         "expected resolved A record 93.184.216.34 in TUN reply packet"
     );
 
@@ -301,7 +293,13 @@ fn ffi_packet_bridge_tun_and_socket_protector_callbacks_end_to_end() {
         last_error_text()
     );
     unsafe { zero_shutdown(handle) };
-    let _ = server_thread.join();
+    let calls_at_query = server_thread.join().unwrap();
+    if cfg!(unix) {
+        assert!(calls_at_query >= 1, "expected protect_fd before DNS I/O");
+    } else {
+        assert_eq!(calls_at_query, 0, "non-Unix sockets have no fd to protect");
+        assert_eq!(protect_count.load(Ordering::Relaxed), 0);
+    }
 }
 
 #[cfg(unix)]

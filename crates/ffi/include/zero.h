@@ -19,7 +19,9 @@ extern "C" {
 typedef struct ZeroHandle ZeroHandle;
 
 /**
- * Callback invoked for every outbound kernel socket before connect/send_to.
+ * On Unix (including Android), invoked with a borrowed socket fd before
+ * bind/connect/send_to. Not invoked on non-Unix targets: a Windows SOCKET
+ * is not a Unix file descriptor.
  *
  * Android hosts wire this to `VpnService.protect(fd)`.
  * Return 0 on success, or non-zero to abort the socket before connecting.
