@@ -66,12 +66,17 @@ pub(super) fn encode(
         wire[..16].copy_from_slice(&header);
     }
     wire[prefix..prefix + length].copy_from_slice(&plain[..length]);
-    let (body, tag) = wire[prefix..prefix + length + cipher.tag_len()].split_at_mut(length);
     let nonce = if cipher.is_2022_chacha() {
         &nonce[..24]
     } else {
         &nonce[..12]
     };
-    shared::aead_udp_buffered(cipher, key.as_ref(), nonce, body, tag, true)?;
+    shared::aead_udp_buffered(
+        cipher,
+        key.as_ref(),
+        nonce,
+        &mut wire[prefix..prefix + length + cipher.tag_len()],
+        true,
+    )?;
     Ok(prefix + length + cipher.tag_len())
 }

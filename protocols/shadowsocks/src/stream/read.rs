@@ -5,13 +5,13 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     fn serve_read_plain(&mut self, buf: &mut ReadBuf<'_>) -> bool {
-        if self.read_plain_pos >= self.read_plain.len() {
-            self.read_plain.clear();
+        if self.read_plain_pos >= self.read_plain_len {
             self.read_plain_pos = 0;
+            self.read_plain_len = 0;
             return false;
         }
 
-        let available = &self.read_plain[self.read_plain_pos..];
+        let available = &self.read_plain[self.read_plain_pos..self.read_plain_len];
         let n = available.len().min(buf.remaining());
         buf.put_slice(&available[..n]);
         self.read_plain_pos += n;
@@ -30,24 +30,22 @@ where
         loop {
             match &mut self.read_state {
                 ReadState::Legacy => {
-                    let mut plain = vec![0; buf.remaining().min(65535)];
-                    let mut encrypted = ReadBuf::new(&mut plain);
-                    match Pin::new(&mut self.inner).poll_read(cx, &mut encrypted) {
+                    let before = buf.filled().len();
+                    match Pin::new(&mut self.inner).poll_read(cx, buf) {
                         Poll::Pending => return Poll::Pending,
                         Poll::Ready(result) => result?,
                     }
-                    let size = encrypted.filled().len();
                     if let Some(state) = &mut self.legacy_read {
-                        state.decrypt(&mut plain[..size]);
+                        state.decrypt(&mut buf.filled_mut()[before..]);
                     }
-                    buf.put_slice(&plain[..size]);
                     return Poll::Ready(Ok(()));
                 }
 
                 ReadState::Salt { buf: salt, pos } => {
-                    match poll_fill(&mut self.inner, cx, salt, pos, false)? {
+                    match poll_fill_slice(&mut self.inner, cx, salt, pos, false)? {
                         Poll::Pending => return Poll::Pending,
-                        Poll::Ready(()) => {
+                        Poll::Ready(true) => unreachable!(),
+                        Poll::Ready(false) => {
                             let password = self.read_password.take().ok_or_else(|| {
                                 io::Error::new(
                                     io::ErrorKind::InvalidData,
@@ -67,9 +65,10 @@ where
                                 self.read_state = ReadState::Legacy;
                                 continue;
                             }
+                            let raw_key = derive_download_key(self.cipher, &password, salt)
+                                .map_err(protocol_io)?;
                             self.read_key = Some(
-                                derive_download_key(self.cipher, &password, salt)
-                                    .map_err(protocol_io)?,
+                                StreamAeadKey::new(self.cipher, &raw_key).map_err(protocol_io)?,
                             );
                             if self.is_2022 {
                                 self.modern_response_salt = Some(salt.clone());
@@ -86,7 +85,8 @@ where
                             } else {
                                 self.legacy_response_salt = Some(salt.clone());
                                 self.read_state = ReadState::Length {
-                                    buf: vec![0_u8; TCP_CHUNK_SIZE_LEN + self.cipher.tag_len()],
+                                    buf: [0_u8; MAX_LENGTH_FRAME_LEN],
+                                    len: TCP_CHUNK_SIZE_LEN + self.cipher.tag_len(),
                                     pos: 0,
                                 };
                             }
@@ -94,17 +94,17 @@ where
                     }
                 }
                 ReadState::ResponseHeader2022 { buf, pos } => {
-                    match poll_fill(&mut self.inner, cx, buf, pos, false)? {
+                    match poll_fill_slice(&mut self.inner, cx, buf, pos, false)? {
                         Poll::Pending => return Poll::Pending,
-                        Poll::Ready(()) => {
+                        Poll::Ready(true) => unreachable!(),
+                        Poll::Ready(false) => {
                             let key = self.read_key.as_ref().ok_or_else(|| {
                                 io::Error::new(
                                     io::ErrorKind::InvalidData,
                                     "shadowsocks read key missing",
                                 )
                             })?;
-                            let header_plain = crate::shared::decrypt_tcp_2022_single_chunk(
-                                self.cipher,
+                            crate::shared::decrypt_tcp_2022_single_chunk_in_place(
                                 key,
                                 &mut self.read_nonce,
                                 buf,
@@ -112,11 +112,8 @@ where
                             .map_err(protocol_io)?;
                             let salt_len = self.cipher.salt_len();
                             let (header_type, _timestamp, resp_request_salt, length) =
-                                crate::shared::parse_2022_response_fixed_header(
-                                    &header_plain,
-                                    salt_len,
-                                )
-                                .map_err(protocol_io)?;
+                                crate::shared::parse_2022_response_fixed_header(buf, salt_len)
+                                    .map_err(protocol_io)?;
                             if header_type != crate::shared::SS_2022_HEADER_TYPE_SERVER_STREAM {
                                 return Poll::Ready(Err(io::Error::new(
                                     io::ErrorKind::InvalidData,
@@ -142,127 +139,143 @@ where
                             self.report_peer(
                                 zero_platform_tokio::contract::context::ConnectFact::PeerConfirmed,
                             );
+                            let expected_len = length as usize;
+                            self.read_plain_pos = 0;
+                            self.read_plain_len = 0;
+                            self.read_plain
+                                .resize(expected_len + self.cipher.tag_len(), 0);
                             self.read_state = ReadState::FirstPayload2022 {
-                                expected_len: length as usize,
-                                buf: vec![0_u8; length as usize + self.cipher.tag_len()],
+                                expected_len,
                                 pos: 0,
                             };
                         }
                     }
                 }
-                ReadState::FirstPayload2022 {
-                    expected_len,
-                    buf: encrypted,
-                    pos,
-                } => match poll_fill(&mut self.inner, cx, encrypted, pos, false)? {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(()) => {
-                        let key = self.read_key.as_ref().ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "shadowsocks read key missing",
+                ReadState::FirstPayload2022 { expected_len, pos } => {
+                    match poll_fill_slice(&mut self.inner, cx, &mut self.read_plain, pos, false)? {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(true) => unreachable!(),
+                        Poll::Ready(false) => {
+                            let key = self.read_key.as_ref().ok_or_else(|| {
+                                io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "shadowsocks read key missing",
+                                )
+                            })?;
+                            crate::shared::decrypt_tcp_2022_single_chunk_in_place(
+                                key,
+                                &mut self.read_nonce,
+                                &mut self.read_plain,
                             )
-                        })?;
-                        self.read_plain = crate::shared::decrypt_tcp_2022_single_chunk(
-                            self.cipher,
-                            key,
-                            &mut self.read_nonce,
-                            encrypted,
-                        )
-                        .map_err(protocol_io)?;
-                        if self.read_plain.len() != *expected_len {
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "ss: 2022 first payload length mismatch",
-                            )));
-                        }
-                        self.read_plain_pos = 0;
-                        self.read_state = ReadState::Length {
-                            buf: vec![0_u8; TCP_CHUNK_SIZE_LEN + self.cipher.tag_len()],
-                            pos: 0,
-                        };
-                        if self.serve_read_plain(buf) {
-                            return Poll::Ready(Ok(()));
+                            .map_err(protocol_io)?;
+                            if self.read_plain.len() != *expected_len {
+                                return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "ss: 2022 first payload length mismatch",
+                                )));
+                            }
+                            self.read_plain_pos = 0;
+                            self.read_plain_len = *expected_len;
+                            self.read_state = ReadState::Length {
+                                buf: [0_u8; MAX_LENGTH_FRAME_LEN],
+                                len: TCP_CHUNK_SIZE_LEN + self.cipher.tag_len(),
+                                pos: 0,
+                            };
+                            if self.serve_read_plain(buf) {
+                                return Poll::Ready(Ok(()));
+                            }
                         }
                     }
-                },
+                }
                 ReadState::Length {
                     buf: encrypted_len,
+                    len,
                     pos,
-                } => match poll_fill(&mut self.inner, cx, encrypted_len, pos, true)? {
+                } => match poll_fill_slice(
+                    &mut self.inner,
+                    cx,
+                    &mut encrypted_len[..*len],
+                    pos,
+                    true,
+                )? {
                     Poll::Pending => return Poll::Pending,
-                    Poll::Ready(()) => {
-                        if encrypted_len.is_empty() {
-                            self.read_state = ReadState::Eof;
-                            return Poll::Ready(Ok(()));
-                        }
+                    Poll::Ready(true) => {
+                        self.read_state = ReadState::Eof;
+                        return Poll::Ready(Ok(()));
+                    }
+                    Poll::Ready(false) => {
                         let key = self.read_key.as_ref().ok_or_else(|| {
                             io::Error::new(
                                 io::ErrorKind::InvalidData,
                                 "shadowsocks read key missing",
                             )
                         })?;
-                        let expected_len = decrypt_tcp_chunk_length(
-                            self.cipher,
+                        let expected_len = crate::shared::decrypt_tcp_chunk_length_in_place(
                             key,
                             &mut self.read_nonce,
-                            encrypted_len,
+                            &mut encrypted_len[..*len],
                         )
                         .map_err(protocol_io)?;
                         if let Some(salt) = self.legacy_response_salt.take() {
                             self.replay.check(&salt).map_err(protocol_io)?;
                         }
+                        self.read_plain_pos = 0;
+                        self.read_plain_len = 0;
+                        self.read_plain
+                            .resize(expected_len + self.cipher.tag_len(), 0);
                         self.read_state = ReadState::Payload {
                             expected_len,
-                            buf: vec![0_u8; expected_len + self.cipher.tag_len()],
                             pos: 0,
                         };
                     }
                 },
-                ReadState::Payload {
-                    expected_len,
-                    buf: encrypted_payload,
-                    pos,
-                } => match poll_fill(&mut self.inner, cx, encrypted_payload, pos, false)? {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(()) => {
-                        let key = self.read_key.as_ref().ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "shadowsocks read key missing",
+                ReadState::Payload { expected_len, pos } => {
+                    match poll_fill_slice(&mut self.inner, cx, &mut self.read_plain, pos, false)? {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(true) => unreachable!(),
+                        Poll::Ready(false) => {
+                            let key = self.read_key.as_ref().ok_or_else(|| {
+                                io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "shadowsocks read key missing",
+                                )
+                            })?;
+                            let expected = *expected_len;
+                            crate::shared::decrypt_tcp_chunk_payload_in_place(
+                                key,
+                                &mut self.read_nonce,
+                                expected,
+                                &mut self.read_plain,
                             )
-                        })?;
-                        self.read_plain = decrypt_tcp_chunk_payload(
-                            self.cipher,
-                            key,
-                            &mut self.read_nonce,
-                            *expected_len,
-                            encrypted_payload,
-                        )
-                        .map_err(protocol_io)?;
-                        self.read_plain_pos = 0;
-                        self.read_state = ReadState::Length {
-                            buf: vec![0_u8; TCP_CHUNK_SIZE_LEN + self.cipher.tag_len()],
-                            pos: 0,
-                        };
-                        if self.serve_read_plain(buf) {
-                            return Poll::Ready(Ok(()));
+                            .map_err(protocol_io)?;
+                            self.read_plain_pos = 0;
+                            self.read_plain_len = expected;
+                            self.read_state = ReadState::Length {
+                                buf: [0_u8; MAX_LENGTH_FRAME_LEN],
+                                len: TCP_CHUNK_SIZE_LEN + self.cipher.tag_len(),
+                                pos: 0,
+                            };
+                            if self.serve_read_plain(buf) {
+                                return Poll::Ready(Ok(()));
+                            }
                         }
                     }
-                },
+                }
                 ReadState::Eof => return Poll::Ready(Ok(())),
             }
         }
     }
 }
 
-fn poll_fill<S>(
+/// Returns `Ok(Poll::Ready(true))` on clean EOF (only when `allow_clean_eof` and `*pos == 0`),
+/// and `Ok(Poll::Ready(false))` once `buf` is completely filled.
+fn poll_fill_slice<S>(
     inner: &mut S,
     cx: &mut Context<'_>,
-    buf: &mut Vec<u8>,
+    buf: &mut [u8],
     pos: &mut usize,
     allow_clean_eof: bool,
-) -> io::Result<Poll<()>>
+) -> io::Result<Poll<bool>>
 where
     S: AsyncRead + Unpin,
 {
@@ -271,8 +284,7 @@ where
         match Pin::new(&mut *inner).poll_read(cx, &mut read_buf) {
             Poll::Ready(Ok(())) if read_buf.filled().is_empty() => {
                 if allow_clean_eof && *pos == 0 {
-                    buf.clear();
-                    return Ok(Poll::Ready(()));
+                    return Ok(Poll::Ready(true));
                 }
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
@@ -284,5 +296,5 @@ where
             Poll::Pending => return Ok(Poll::Pending),
         }
     }
-    Ok(Poll::Ready(()))
+    Ok(Poll::Ready(false))
 }

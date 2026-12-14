@@ -47,6 +47,121 @@ pub fn tcp_nonce(counter: u128) -> [u8; 12] {
 }
 
 #[cfg(feature = "crypto")]
+pub(crate) fn encrypt_tcp_chunk_into(
+    key: &StreamAeadKey,
+    nonce_counter: &mut u128,
+    payload: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<(), Error> {
+    let cipher = key.cipher();
+    if payload.len() > max_tcp_payload_len(cipher) {
+        return Err(Error::Protocol("ss: tcp chunk too large"));
+    }
+
+    check_tcp_nonce(*nonce_counter)?;
+    let length_nonce = tcp_nonce(*nonce_counter);
+    *nonce_counter = nonce_counter
+        .checked_add(1)
+        .ok_or(Error::Protocol("ss: TCP nonce exhausted"))?;
+
+    check_tcp_nonce(*nonce_counter)?;
+    let payload_nonce = tcp_nonce(*nonce_counter);
+    *nonce_counter = nonce_counter
+        .checked_add(1)
+        .ok_or(Error::Protocol("ss: TCP nonce exhausted"))?;
+
+    out.clear();
+    out.reserve(TCP_CHUNK_SIZE_LEN + cipher.tag_len() * 2 + payload.len());
+    key.seal_in_place_append(&length_nonce, out, &(payload.len() as u16).to_be_bytes())?;
+    key.seal_in_place_append(&payload_nonce, out, payload)?;
+    Ok(())
+}
+
+#[cfg(feature = "crypto")]
+pub(crate) fn encrypt_tcp_2022_single_chunk_into(
+    key: &StreamAeadKey,
+    nonce_counter: &mut u128,
+    plaintext: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<(), Error> {
+    check_tcp_nonce(*nonce_counter)?;
+    let nonce = tcp_nonce(*nonce_counter);
+    *nonce_counter = nonce_counter
+        .checked_add(1)
+        .ok_or(Error::Protocol("ss: TCP nonce exhausted"))?;
+    key.seal_in_place_append(&nonce, out, plaintext)
+}
+
+#[cfg(feature = "crypto")]
+pub(crate) fn decrypt_tcp_chunk_length_in_place(
+    key: &StreamAeadKey,
+    nonce_counter: &mut u128,
+    encrypted_length: &mut [u8],
+) -> Result<usize, Error> {
+    let cipher = key.cipher();
+    if encrypted_length.len() != TCP_CHUNK_SIZE_LEN + cipher.tag_len() {
+        return Err(Error::Protocol("ss: invalid encrypted length size"));
+    }
+
+    check_tcp_nonce(*nonce_counter)?;
+    let nonce = tcp_nonce(*nonce_counter);
+    *nonce_counter = nonce_counter
+        .checked_add(1)
+        .ok_or(Error::Protocol("ss: TCP nonce exhausted"))?;
+    let plain_len = key.open_in_place(&nonce, encrypted_length)?;
+    if plain_len != TCP_CHUNK_SIZE_LEN {
+        return Err(Error::Protocol("ss: invalid decrypted length size"));
+    }
+
+    let payload_len = u16::from_be_bytes([encrypted_length[0], encrypted_length[1]]) as usize;
+    if payload_len > max_tcp_payload_len(cipher) {
+        return Err(Error::Protocol("ss: tcp chunk too large"));
+    }
+    Ok(payload_len)
+}
+
+#[cfg(feature = "crypto")]
+pub(crate) fn decrypt_tcp_chunk_payload_in_place(
+    key: &StreamAeadKey,
+    nonce_counter: &mut u128,
+    expected_len: usize,
+    buf: &mut Vec<u8>,
+) -> Result<(), Error> {
+    let cipher = key.cipher();
+    if buf.len() != expected_len + cipher.tag_len() {
+        return Err(Error::Protocol("ss: invalid encrypted payload size"));
+    }
+
+    check_tcp_nonce(*nonce_counter)?;
+    let nonce = tcp_nonce(*nonce_counter);
+    *nonce_counter = nonce_counter
+        .checked_add(1)
+        .ok_or(Error::Protocol("ss: TCP nonce exhausted"))?;
+    let plain_len = key.open_in_place(&nonce, buf)?;
+    if plain_len != expected_len {
+        return Err(Error::Protocol("ss: invalid decrypted payload size"));
+    }
+    buf.truncate(plain_len);
+    Ok(())
+}
+
+#[cfg(feature = "crypto")]
+pub(crate) fn decrypt_tcp_2022_single_chunk_in_place(
+    key: &StreamAeadKey,
+    nonce_counter: &mut u128,
+    buf: &mut Vec<u8>,
+) -> Result<(), Error> {
+    check_tcp_nonce(*nonce_counter)?;
+    let nonce = tcp_nonce(*nonce_counter);
+    *nonce_counter = nonce_counter
+        .checked_add(1)
+        .ok_or(Error::Protocol("ss: TCP nonce exhausted"))?;
+    let plain_len = key.open_in_place(&nonce, buf)?;
+    buf.truncate(plain_len);
+    Ok(())
+}
+
+#[cfg(feature = "crypto")]
 pub fn encrypt_tcp_chunk(
     cipher: CipherKind,
     key: &[u8],

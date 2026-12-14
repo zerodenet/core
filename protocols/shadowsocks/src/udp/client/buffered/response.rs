@@ -26,8 +26,7 @@ pub(super) fn decode(
             .checked_sub(cipher.tag_len())
             .ok_or_else(invalid)?;
         plain[..body.len()].copy_from_slice(body);
-        let (body, tag) = plain[..body.len()].split_at_mut(length);
-        shared::aead_udp_buffered(cipher, key.as_ref(), nonce, body, tag, false)
+        shared::aead_udp_buffered(cipher, key.as_ref(), nonce, &mut plain[..body.len()], false)
             .map_err(protocol)?;
         length
     } else {
@@ -42,13 +41,11 @@ pub(super) fn decode(
             .ok_or_else(invalid)?;
         plain[..16].copy_from_slice(&header);
         plain[16..wire.len()].copy_from_slice(&wire[16..]);
-        let (body, tag) = plain[16..wire.len()].split_at_mut(length - 16);
         shared::aead_udp_buffered(
             cipher,
             session_key.as_ref(),
             &header[4..16],
-            body,
-            tag,
+            &mut plain[16..wire.len()],
             false,
         )
         .map_err(protocol)?;

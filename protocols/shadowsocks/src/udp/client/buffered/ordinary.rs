@@ -20,8 +20,13 @@ pub(super) fn encode(
     }
     let key = shared::derive_udp_packet_key(cipher, &codec.password, &wire[..salt])?;
     let (_, encrypted) = wire.split_at_mut(salt);
-    let (data, tag) = encrypted[..length + cipher.tag_len()].split_at_mut(length);
-    shared::aead_udp_buffered(cipher, &key, &[0; 12], data, tag, true)?;
+    shared::aead_udp_buffered(
+        cipher,
+        &key,
+        &[0; 12],
+        &mut encrypted[..length + cipher.tag_len()],
+        true,
+    )?;
     Ok(salt + length + cipher.tag_len())
 }
 pub(super) fn decrypt(
@@ -46,7 +51,6 @@ pub(super) fn decrypt(
         .checked_sub(cipher.tag_len())
         .ok_or(Error::Protocol("ss: udp datagram too short"))?;
     let key = shared::derive_udp_packet_key(cipher, &codec.password, iv)?;
-    let (data, tag) = plain[..data.len()].split_at_mut(length);
-    shared::aead_udp_buffered(cipher, &key, &[0; 12], data, tag, false)?;
+    shared::aead_udp_buffered(cipher, &key, &[0; 12], &mut plain[..data.len()], false)?;
     Ok((length, 0))
 }

@@ -8,10 +8,13 @@ use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+use crate::shared::StreamAeadKey;
 use crate::{
-    decrypt_tcp_chunk_length, decrypt_tcp_chunk_payload, derive_download_key, encrypt_tcp_chunk,
-    CipherKind, ShadowsocksAccept, ShadowsocksOutboundSession, TCP_CHUNK_SIZE_LEN,
+    derive_download_key, CipherKind, ShadowsocksAccept, ShadowsocksOutboundSession,
+    TCP_CHUNK_SIZE_LEN,
 };
+
+const MAX_LENGTH_FRAME_LEN: usize = 32;
 
 enum ReadState {
     Legacy,
@@ -29,16 +32,15 @@ enum ReadState {
     /// response header. Subsequent chunks use the normal Length/Payload loop.
     FirstPayload2022 {
         expected_len: usize,
-        buf: Vec<u8>,
         pos: usize,
     },
     Length {
-        buf: Vec<u8>,
+        buf: [u8; MAX_LENGTH_FRAME_LEN],
+        len: usize,
         pos: usize,
     },
     Payload {
         expected_len: usize,
-        buf: Vec<u8>,
         pos: usize,
     },
     Eof,
@@ -56,13 +58,14 @@ pub struct ShadowsocksAeadStream<S> {
     legacy_response_salt: Option<Vec<u8>>,
     modern_response_salt: Option<Vec<u8>>,
     cipher: CipherKind,
-    read_key: Option<Vec<u8>>,
+    read_key: Option<StreamAeadKey>,
     read_password: Option<Vec<u8>>,
     read_nonce: u128,
     read_state: ReadState,
     read_plain: Vec<u8>,
     read_plain_pos: usize,
-    write_key: Vec<u8>,
+    read_plain_len: usize,
+    write_key: Option<StreamAeadKey>,
     write_nonce: u128,
     write_buf: Vec<u8>,
     write_pos: usize,
@@ -100,6 +103,17 @@ impl<S> ShadowsocksAeadStream<S> {
         } else {
             response_salt.clone()
         };
+        let read_key = if cipher.is_stream() {
+            None
+        } else {
+            StreamAeadKey::new(cipher, &upload_key).ok()
+        };
+        let write_key = if cipher.is_stream() {
+            None
+        } else {
+            StreamAeadKey::new(cipher, &download_key).ok()
+        };
+        let read_plain_len = remaining_payload.len();
         Self {
             inner,
             connect_observer: None,
@@ -109,16 +123,18 @@ impl<S> ShadowsocksAeadStream<S> {
             legacy_response_salt: None,
             modern_response_salt: None,
             cipher,
-            read_key: Some(upload_key),
+            read_key,
             read_password: None,
             read_nonce: next_upload_nonce,
             read_state: ReadState::Length {
-                buf: vec![0_u8; TCP_CHUNK_SIZE_LEN + cipher.tag_len()],
+                buf: [0_u8; MAX_LENGTH_FRAME_LEN],
+                len: TCP_CHUNK_SIZE_LEN + cipher.tag_len(),
                 pos: 0,
             },
             read_plain: remaining_payload,
             read_plain_pos: 0,
-            write_key: download_key,
+            read_plain_len,
+            write_key,
             write_nonce: 0,
             write_buf,
             write_pos: 0,
@@ -145,6 +161,11 @@ impl<S> ShadowsocksAeadStream<S> {
     ) -> Self {
         let cipher = session.cipher;
         let is_2022 = cipher.is_blake3();
+        let write_key = if cipher.is_stream() {
+            None
+        } else {
+            StreamAeadKey::new(cipher, &session.session_key).ok()
+        };
         Self {
             inner,
             connect_observer: None,
@@ -163,7 +184,8 @@ impl<S> ShadowsocksAeadStream<S> {
             },
             read_plain: Vec::new(),
             read_plain_pos: 0,
-            write_key: session.session_key,
+            read_plain_len: 0,
+            write_key,
             write_nonce: session.next_upload_nonce,
             write_buf: Vec::new(),
             write_pos: 0,

@@ -50,3 +50,8 @@ tokio.workspace = true
 [[test]]
 name = "vmess_contracts"
 path = "tests/suites/vmess_contracts.rs"
+
+[[bench]]
+name = "vmess_dataplane"
+harness = false
+required-features = ["runtime"]

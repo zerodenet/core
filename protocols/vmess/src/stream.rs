@@ -16,10 +16,12 @@ mod shutdown;
 use confirmation::Confirmation;
 use shutdown::NativeShutdown;
 
+const MAX_LENGTH_FRAME_LEN: usize = 18;
+
 enum ReadState {
     ResponseHeaderLength {
         expected_header: u8,
-        buf: Vec<u8>,
+        buf: [u8; 18],
         pos: usize,
     },
     ResponseHeaderPayload {
@@ -28,12 +30,12 @@ enum ReadState {
         pos: usize,
     },
     Length {
-        buf: Vec<u8>,
+        buf: [u8; MAX_LENGTH_FRAME_LEN],
+        len: usize,
         pos: usize,
     },
     Payload {
         expected_len: usize,
-        buf: Vec<u8>,
         pos: usize,
     },
     Raw,
@@ -47,6 +49,7 @@ pub struct VmessAeadStream<S> {
     chunk_stream: bool,
     read_plain: Vec<u8>,
     read_plain_pos: usize,
+    read_plain_len: usize,
     read_state: ReadState,
     response_header_key: Option<Vec<u8>>,
     response_header_nonce: Option<Vec<u8>>,
@@ -140,10 +143,14 @@ impl BodyCodec {
         }
     }
 
-    fn seal_chunk(&mut self, payload: &[u8]) -> Result<Vec<u8>, zero_core::Error> {
+    fn seal_chunk_into(
+        &mut self,
+        payload: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), zero_core::Error> {
         match self {
-            Self::Aead(codec) => codec.seal_chunk(payload),
-            Self::Plain(codec) => codec.seal_chunk(payload),
+            Self::Aead(codec) => codec.seal_chunk_into(payload, out),
+            Self::Plain(codec) => codec.seal_chunk_into(payload, out),
         }
     }
 
@@ -154,14 +161,14 @@ impl BodyCodec {
         }
     }
 
-    fn open_payload(
+    fn open_payload_in_place(
         &mut self,
+        buf: &mut Vec<u8>,
         expected_len: usize,
-        payload: &[u8],
-    ) -> Result<Vec<u8>, zero_core::Error> {
+    ) -> Result<(), zero_core::Error> {
         match self {
-            Self::Aead(codec) => codec.open_payload(expected_len, payload),
-            Self::Plain(codec) => codec.open_payload(expected_len, payload),
+            Self::Aead(codec) => codec.open_payload_in_place(buf, expected_len),
+            Self::Plain(codec) => codec.open_payload_in_place(buf, expected_len),
         }
     }
 
@@ -174,20 +181,24 @@ impl BodyCodec {
 }
 
 impl PlainBodyCodec {
-    fn seal_chunk(&mut self, payload: &[u8]) -> Result<Vec<u8>, zero_core::Error> {
-        self.inner.seal_plain_chunk(payload)
+    fn seal_chunk_into(
+        &mut self,
+        payload: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), zero_core::Error> {
+        self.inner.seal_plain_chunk_into(payload, out)
     }
 
     fn open_length(&mut self, frame: &[u8]) -> Result<usize, zero_core::Error> {
         self.inner.open_length(frame)
     }
 
-    fn open_payload(
+    fn open_payload_in_place(
         &mut self,
+        buf: &mut Vec<u8>,
         expected_len: usize,
-        payload: &[u8],
-    ) -> Result<Vec<u8>, zero_core::Error> {
-        self.inner.open_plain_payload(expected_len, payload)
+    ) -> Result<(), zero_core::Error> {
+        self.inner.open_plain_payload_in_place(buf, expected_len)
     }
 
     fn length_frame_size(&self) -> usize {
@@ -311,7 +322,7 @@ impl<S> VmessAeadStream<S> {
                 (
                     ReadState::ResponseHeaderLength {
                         expected_header,
-                        buf: vec![0_u8; 18],
+                        buf: [0_u8; 18],
                         pos: 0,
                     },
                     Some(response_read_key),
@@ -321,7 +332,8 @@ impl<S> VmessAeadStream<S> {
                 (
                     if chunk_stream {
                         ReadState::Length {
-                            buf: vec![0_u8; reader.length_frame_size()],
+                            buf: [0_u8; MAX_LENGTH_FRAME_LEN],
+                            len: reader.length_frame_size(),
                             pos: 0,
                         }
                     } else {
@@ -338,6 +350,7 @@ impl<S> VmessAeadStream<S> {
             chunk_stream,
             read_plain: Vec::new(),
             read_plain_pos: 0,
+            read_plain_len: 0,
             read_state,
             response_header_key,
             response_header_nonce,
@@ -364,13 +377,13 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     fn serve_read_plain(&mut self, buf: &mut ReadBuf<'_>) -> bool {
-        if self.read_plain_pos >= self.read_plain.len() {
-            self.read_plain.clear();
+        if self.read_plain_pos >= self.read_plain_len {
             self.read_plain_pos = 0;
+            self.read_plain_len = 0;
             return false;
         }
 
-        let available = &self.read_plain[self.read_plain_pos..];
+        let available = &self.read_plain[self.read_plain_pos..self.read_plain_len];
         let n = available.len().min(buf.remaining());
         buf.put_slice(&available[..n]);
         self.read_plain_pos += n;
@@ -392,16 +405,10 @@ where
                     expected_header,
                     buf: encrypted_len,
                     pos,
-                } => match poll_fill(&mut self.inner, cx, encrypted_len, pos, false)? {
+                } => match poll_fill_slice(&mut self.inner, cx, encrypted_len, pos, false)? {
                     Poll::Pending => return Poll::Pending,
-                    Poll::Ready(()) => {
-                        let encrypted_len_array: [u8; 18] =
-                            encrypted_len.as_slice().try_into().map_err(|_| {
-                                io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    "vmess response header length frame invalid",
-                                )
-                            })?;
+                    Poll::Ready(true) => unreachable!(),
+                    Poll::Ready(false) => {
                         let response_key =
                             self.response_header_key.as_deref().ok_or_else(|| {
                                 io::Error::new(
@@ -419,7 +426,7 @@ where
                         let expected_len = open_xray_response_header_length(
                             response_key,
                             response_nonce,
-                            &encrypted_len_array,
+                            encrypted_len,
                         )
                         .map_err(|error| self.confirmation.rejected(protocol_error(error)))?;
                         if expected_len > 256 {
@@ -439,9 +446,10 @@ where
                     expected_header,
                     buf: encrypted_payload,
                     pos,
-                } => match poll_fill(&mut self.inner, cx, encrypted_payload, pos, false)? {
+                } => match poll_fill_slice(&mut self.inner, cx, encrypted_payload, pos, false)? {
                     Poll::Pending => return Poll::Pending,
-                    Poll::Ready(()) => {
+                    Poll::Ready(true) => unreachable!(),
+                    Poll::Ready(false) => {
                         let response_key =
                             self.response_header_key.as_deref().ok_or_else(|| {
                                 io::Error::new(
@@ -470,7 +478,8 @@ where
                         }
                         self.read_state = if self.chunk_stream {
                             ReadState::Length {
-                                buf: vec![0_u8; self.reader.length_frame_size()],
+                                buf: [0_u8; MAX_LENGTH_FRAME_LEN],
+                                len: self.reader.length_frame_size(),
                                 pos: 0,
                             }
                         } else {
@@ -483,50 +492,60 @@ where
                 },
                 ReadState::Length {
                     buf: encrypted_len,
+                    len,
                     pos,
-                } => match poll_fill(&mut self.inner, cx, encrypted_len, pos, true)? {
+                } => match poll_fill_slice(
+                    &mut self.inner,
+                    cx,
+                    &mut encrypted_len[..*len],
+                    pos,
+                    true,
+                )? {
                     Poll::Pending => return Poll::Pending,
-                    Poll::Ready(()) => {
-                        if encrypted_len.is_empty() {
-                            self.read_state = ReadState::Eof;
-                            return self.poll_framed_read_end(cx);
-                        }
+                    Poll::Ready(true) => {
+                        self.read_state = ReadState::Eof;
+                        return self.poll_framed_read_end(cx);
+                    }
+                    Poll::Ready(false) => {
                         let expected_len = self
                             .reader
-                            .open_length(encrypted_len)
-                            .map_err(protocol_error)?;
-                        self.read_state = ReadState::Payload {
-                            expected_len,
-                            buf: vec![0_u8; expected_len],
-                            pos: 0,
-                        };
-                    }
-                },
-                ReadState::Payload {
-                    expected_len,
-                    buf: encrypted_payload,
-                    pos,
-                } => match poll_fill(&mut self.inner, cx, encrypted_payload, pos, false)? {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(()) => {
-                        self.read_plain = self
-                            .reader
-                            .open_payload(*expected_len, encrypted_payload)
+                            .open_length(&encrypted_len[..*len])
                             .map_err(protocol_error)?;
                         self.read_plain_pos = 0;
-                        if self.read_plain.is_empty() {
-                            self.read_state = ReadState::Eof;
-                            return self.poll_framed_read_end(cx);
-                        }
-                        self.read_state = ReadState::Length {
-                            buf: vec![0_u8; self.reader.length_frame_size()],
+                        self.read_plain_len = 0;
+                        self.read_plain.resize(expected_len, 0);
+                        self.read_state = ReadState::Payload {
+                            expected_len,
                             pos: 0,
                         };
-                        if self.serve_read_plain(buf) {
-                            return Poll::Ready(Ok(()));
-                        }
                     }
                 },
+                ReadState::Payload { expected_len, pos } => {
+                    match poll_fill_slice(&mut self.inner, cx, &mut self.read_plain, pos, false)? {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(true) => unreachable!(),
+                        Poll::Ready(false) => {
+                            let expected = *expected_len;
+                            self.reader
+                                .open_payload_in_place(&mut self.read_plain, expected)
+                                .map_err(protocol_error)?;
+                            self.read_plain_pos = 0;
+                            self.read_plain_len = self.read_plain.len();
+                            if self.read_plain_len == 0 {
+                                self.read_state = ReadState::Eof;
+                                return self.poll_framed_read_end(cx);
+                            }
+                            self.read_state = ReadState::Length {
+                                buf: [0_u8; MAX_LENGTH_FRAME_LEN],
+                                len: self.reader.length_frame_size(),
+                                pos: 0,
+                            };
+                            if self.serve_read_plain(buf) {
+                                return Poll::Ready(Ok(()));
+                            }
+                        }
+                    }
+                }
                 ReadState::Raw => return Pin::new(&mut self.inner).poll_read(cx, buf),
                 ReadState::Eof => return self.poll_framed_read_end(cx),
             }
@@ -584,7 +603,9 @@ where
         }
 
         let n = buf.len().min(self.writer.max_plain_payload());
-        self.write_buf = self.writer.seal_chunk(&buf[..n]).map_err(protocol_error)?;
+        self.writer
+            .seal_chunk_into(&buf[..n], &mut self.write_buf)
+            .map_err(protocol_error)?;
         self.write_pos = 0;
         match self.poll_flush_pending(cx) {
             Poll::Ready(Ok(())) | Poll::Pending => {}
@@ -636,13 +657,13 @@ where
     }
 }
 
-fn poll_fill<S>(
+fn poll_fill_slice<S>(
     inner: &mut S,
     cx: &mut Context<'_>,
-    buf: &mut Vec<u8>,
+    buf: &mut [u8],
     pos: &mut usize,
     allow_clean_eof: bool,
-) -> io::Result<Poll<()>>
+) -> io::Result<Poll<bool>>
 where
     S: AsyncRead + Unpin,
 {
@@ -651,8 +672,7 @@ where
         match Pin::new(&mut *inner).poll_read(cx, &mut read_buf) {
             Poll::Ready(Ok(())) if read_buf.filled().is_empty() => {
                 if allow_clean_eof && *pos == 0 {
-                    buf.clear();
-                    return Ok(Poll::Ready(()));
+                    return Ok(Poll::Ready(true));
                 }
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
@@ -664,7 +684,7 @@ where
             Poll::Pending => return Ok(Poll::Pending),
         }
     }
-    Ok(Poll::Ready(()))
+    Ok(Poll::Ready(false))
 }
 
 fn protocol_error(error: zero_core::Error) -> io::Error {

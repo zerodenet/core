@@ -1,11 +1,12 @@
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
-use std::sync::Mutex;
 
-use ring::aead::{Aad, BoundKey, Nonce, NonceSequence, OpeningKey, SealingKey, UnboundKey};
+use ring::aead::{
+    Aad, BoundKey, LessSafeKey, Nonce, NonceSequence, OpeningKey, SealingKey, UnboundKey,
+};
 use ring::hkdf::{KeyType, Salt, HKDF_SHA256};
 use sha3::{
     digest::{ExtendableOutput, Update, XofReader},
-    Shake128,
+    Shake128, Shake128Reader,
 };
 
 use zero_core::Error;
@@ -267,7 +268,8 @@ pub(crate) fn vmess_aead_kdf16(key: &[u8], label: &[u8]) -> [u8; 16] {
 /// nonce 1 and use one nonce for the encrypted length and one for the payload.
 pub(crate) struct BodyAead {
     key: Vec<u8>,
-    length_key: Option<Vec<u8>>,
+    body_key: Option<LessSafeKey>,
+    length_key: Option<LessSafeKey>,
     nonce_prefix: [u8; NONCE_LEN],
     length_nonce_prefix: [u8; NONCE_LEN],
     nonce_counter: u64,
@@ -314,10 +316,11 @@ impl BodyAead {
         fixed_length_nonce.copy_from_slice(&length_nonce_prefix[..NONCE_LEN]);
         let length_key = if authenticated_length {
             let key = vmess_aead_kdf16(&length_key_source, b"auth_len").to_vec();
-            Some(match cipher {
+            let raw = match cipher {
                 VmessCipher::Chacha20Poly1305 => derive_chacha20_poly1305_key(&key),
                 _ => key,
-            })
+            };
+            Some(build_less_safe_key(cipher, &raw)?)
         } else {
             None
         };
@@ -325,8 +328,14 @@ impl BodyAead {
             VmessCipher::Chacha20Poly1305 => derive_chacha20_poly1305_key(&key),
             _ => key,
         };
+        let body_key = if cipher.uses_plain_body() {
+            None
+        } else {
+            Some(build_less_safe_key(cipher, &key)?)
+        };
         Ok(Self {
             key,
+            body_key,
             length_key,
             nonce_prefix: fixed_nonce,
             length_nonce_prefix: fixed_length_nonce,
@@ -340,40 +349,62 @@ impl BodyAead {
         })
     }
 
-    pub fn seal_chunk(&mut self, payload: &[u8]) -> Result<Vec<u8>, Error> {
+    pub fn seal_chunk_into(&mut self, payload: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
         if payload.len() + GCM_TAG_LEN + 63 > MAX_BODY_PAYLOAD_SIZE {
             return Err(Error::Protocol("vmess body chunk too large"));
         }
-
-        let nonce_payload = self.current_nonce();
-        let enc_payload = aead_encrypt_with_nonce(&self.key, &nonce_payload, payload, self.cipher)?;
-        if enc_payload.len() > u16::MAX as usize {
+        let enc_payload_len = payload.len() + GCM_TAG_LEN;
+        if enc_payload_len > u16::MAX as usize {
             return Err(Error::Protocol("vmess body chunk too large"));
         }
+        if self.body_key.is_none() {
+            return Err(Error::Protocol("vmess invalid aead key"));
+        }
+        let nonce_payload = self.current_nonce();
         let padding_len = self.next_padding_len();
-        let len_bytes = self.seal_length(enc_payload.len() + padding_len)?;
 
-        let mut out = Vec::with_capacity(len_bytes.len() + enc_payload.len() + padding_len);
-        out.extend_from_slice(&len_bytes);
-        out.extend_from_slice(&enc_payload);
-        out.resize(out.len() + padding_len, 0);
-
+        out.clear();
+        out.reserve(self.length_frame_size() + enc_payload_len + padding_len);
+        self.seal_length_into(enc_payload_len + padding_len, out)?;
+        let payload_start = out.len();
+        out.extend_from_slice(payload);
+        let body_key = self
+            .body_key
+            .as_ref()
+            .ok_or(Error::Protocol("vmess invalid aead key"))?;
+        let tag = body_key
+            .seal_in_place_separate_tag(
+                Nonce::assume_unique_for_key(nonce_payload),
+                Aad::empty(),
+                &mut out[payload_start..],
+            )
+            .map_err(|_| Error::Protocol("vmess body aead encryption failed"))?;
+        out.extend_from_slice(tag.as_ref());
+        if padding_len > 0 {
+            out.resize(out.len() + padding_len, 0);
+        }
         self.finish_chunk();
-        Ok(out)
+        Ok(())
     }
 
-    pub fn seal_plain_chunk(&mut self, payload: &[u8]) -> Result<Vec<u8>, Error> {
+    pub fn seal_plain_chunk_into(
+        &mut self,
+        payload: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
         if payload.len() > u16::MAX as usize {
             return Err(Error::Protocol("vmess body chunk too large"));
         }
         let padding_len = self.next_padding_len();
-        let len_bytes = self.seal_length(payload.len() + padding_len)?;
-        let mut out = Vec::with_capacity(len_bytes.len() + payload.len() + padding_len);
-        out.extend_from_slice(&len_bytes);
+        out.clear();
+        out.reserve(self.length_frame_size() + payload.len() + padding_len);
+        self.seal_length_into(payload.len() + padding_len, out)?;
         out.extend_from_slice(payload);
-        out.resize(out.len() + padding_len, 0);
+        if padding_len > 0 {
+            out.resize(out.len() + padding_len, 0);
+        }
         self.finish_chunk();
-        Ok(out)
+        Ok(())
     }
 
     pub fn open_length(&mut self, encrypted_len: &[u8]) -> Result<usize, Error> {
@@ -384,11 +415,19 @@ impl BodyAead {
                     "vmess body authenticated length has invalid size",
                 ));
             }
-            let key = self.length_key.as_deref().ok_or(Error::Protocol(
+            let key = self.length_key.as_ref().ok_or(Error::Protocol(
                 "vmess body authenticated length key missing",
             ))?;
             let nonce = self.current_length_nonce();
-            let len_plain = aead_decrypt_with_nonce(key, &nonce, encrypted_len, self.cipher)?;
+            let mut len_buf = [0_u8; 18];
+            len_buf.copy_from_slice(encrypted_len);
+            let len_plain = key
+                .open_in_place(
+                    Nonce::assume_unique_for_key(nonce),
+                    Aad::empty(),
+                    &mut len_buf,
+                )
+                .map_err(|_| Error::Protocol("vmess body aead decryption failed"))?;
             if len_plain.len() != 2 {
                 return Err(Error::Protocol("vmess body authenticated length invalid"));
             }
@@ -415,50 +454,60 @@ impl BodyAead {
         Ok(payload_len)
     }
 
-    pub fn open_payload(
+    pub fn open_payload_in_place(
         &mut self,
+        buf: &mut Vec<u8>,
         expected_len: usize,
-        encrypted_payload: &[u8],
-    ) -> Result<Vec<u8>, Error> {
+    ) -> Result<(), Error> {
         let padding_len = self.pending_padding_len;
         self.pending_padding_len = 0;
         if expected_len < padding_len {
             return Err(Error::Protocol("vmess body padding exceeds frame size"));
         }
         let payload_len = expected_len - padding_len;
-        if encrypted_payload.len() != expected_len {
+        if buf.len() != expected_len {
             return Err(Error::Protocol("vmess body payload frame has invalid size"));
         }
-
+        if payload_len < GCM_TAG_LEN {
+            return Err(Error::Protocol("vmess body aead decryption failed"));
+        }
+        let body_key = self
+            .body_key
+            .as_ref()
+            .ok_or(Error::Protocol("vmess invalid aead key"))?;
         let nonce_payload = self.current_nonce();
-        let payload_plain = aead_decrypt_with_nonce(
-            &self.key,
-            &nonce_payload,
-            &encrypted_payload[..payload_len],
-            self.cipher,
-        )?;
+        let plain_len = body_key
+            .open_in_place(
+                Nonce::assume_unique_for_key(nonce_payload),
+                Aad::empty(),
+                &mut buf[..payload_len],
+            )
+            .map_err(|_| Error::Protocol("vmess body aead decryption failed"))?
+            .len();
+        buf.truncate(plain_len);
         self.finish_chunk();
-        Ok(payload_plain)
+        Ok(())
     }
 
-    pub fn open_plain_payload(
+    pub fn open_plain_payload_in_place(
         &mut self,
+        buf: &mut Vec<u8>,
         expected_len: usize,
-        payload: &[u8],
-    ) -> Result<Vec<u8>, Error> {
+    ) -> Result<(), Error> {
         let padding_len = self.pending_padding_len;
         self.pending_padding_len = 0;
         if expected_len < padding_len {
             return Err(Error::Protocol("vmess body padding exceeds frame size"));
         }
         let payload_len = expected_len - padding_len;
-        if payload.len() != expected_len {
+        if buf.len() != expected_len {
             return Err(Error::Protocol(
                 "vmess plain body payload frame has invalid size",
             ));
         }
+        buf.truncate(payload_len);
         self.finish_chunk();
-        Ok(payload[..payload_len].to_vec())
+        Ok(())
     }
 
     pub fn length_frame_size(&self) -> usize {
@@ -469,21 +518,32 @@ impl BodyAead {
         }
     }
 
-    fn seal_length(&mut self, payload_len: usize) -> Result<Vec<u8>, Error> {
+    fn seal_length_into(&mut self, payload_len: usize, out: &mut Vec<u8>) -> Result<(), Error> {
         let mut size = payload_len as u16;
         if let Some(mask) = &mut self.size_mask {
             size ^= mask.next();
         }
         let len_bytes = size.to_be_bytes();
         if !self.authenticated_length {
-            return Ok(len_bytes.to_vec());
+            out.extend_from_slice(&len_bytes);
+            return Ok(());
         }
 
-        let key = self.length_key.as_deref().ok_or(Error::Protocol(
+        let key = self.length_key.as_ref().ok_or(Error::Protocol(
             "vmess body authenticated length key missing",
         ))?;
         let nonce = self.current_length_nonce();
-        aead_encrypt_with_nonce(key, &nonce, &len_bytes, self.cipher)
+        let start = out.len();
+        out.extend_from_slice(&len_bytes);
+        let tag = key
+            .seal_in_place_separate_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::empty(),
+                &mut out[start..],
+            )
+            .map_err(|_| Error::Protocol("vmess body aead encryption failed"))?;
+        out.extend_from_slice(tag.as_ref());
+        Ok(())
     }
 
     fn next_padding_len(&mut self) -> usize {
@@ -525,12 +585,15 @@ impl BodyAead {
             &counter_bytes,
             self.cipher.key_len(),
         );
+        if !self.cipher.uses_plain_body() {
+            self.body_key = build_less_safe_key(self.cipher, &self.key).ok();
+        }
         self.chunks_since_rekey = 0;
     }
 }
 
 struct ShakeSizeMask {
-    reader: Mutex<Box<dyn XofReader + Send>>,
+    reader: Shake128Reader,
 }
 
 impl ShakeSizeMask {
@@ -538,18 +601,21 @@ impl ShakeSizeMask {
         let mut hasher = Shake128::default();
         hasher.update(seed);
         Self {
-            reader: Mutex::new(Box::new(hasher.finalize_xof())),
+            reader: hasher.finalize_xof(),
         }
     }
 
     fn next(&mut self) -> u16 {
         let mut buf = [0_u8; 2];
-        self.reader
-            .lock()
-            .expect("vmess shake mask poisoned")
-            .read(&mut buf);
+        self.reader.read(&mut buf);
         u16::from_be_bytes(buf)
     }
+}
+
+fn build_less_safe_key(cipher: VmessCipher, key: &[u8]) -> Result<LessSafeKey, Error> {
+    let unbound = UnboundKey::new(cipher.aead_algorithm(), key)
+        .map_err(|_| Error::Protocol("vmess invalid aead key"))?;
+    Ok(LessSafeKey::new(unbound))
 }
 
 fn derive_chacha20_poly1305_key(input: &[u8]) -> Vec<u8> {
@@ -559,41 +625,6 @@ fn derive_chacha20_poly1305_key(input: &[u8]) -> Vec<u8> {
     key.extend_from_slice(&first.0);
     key.extend_from_slice(&second.0);
     key
-}
-
-fn aead_encrypt_with_nonce(
-    key: &[u8],
-    nonce: &[u8; NONCE_LEN],
-    plaintext: &[u8],
-    cipher: VmessCipher,
-) -> Result<Vec<u8>, Error> {
-    let unbound = UnboundKey::new(cipher.aead_algorithm(), key)
-        .map_err(|_| Error::Protocol("vmess invalid aead key"))?;
-    let ring_nonce = Nonce::assume_unique_for_key(*nonce);
-    let mut sealing_key = SealingKey::new(unbound, SingleNonce::new(ring_nonce));
-    let mut buf = plaintext.to_vec();
-    buf.reserve(GCM_TAG_LEN);
-    sealing_key
-        .seal_in_place_append_tag(Aad::empty(), &mut buf)
-        .map_err(|_| Error::Protocol("vmess body aead encryption failed"))?;
-    Ok(buf)
-}
-
-fn aead_decrypt_with_nonce(
-    key: &[u8],
-    nonce: &[u8; NONCE_LEN],
-    ciphertext: &[u8],
-    cipher: VmessCipher,
-) -> Result<Vec<u8>, Error> {
-    let unbound = UnboundKey::new(cipher.aead_algorithm(), key)
-        .map_err(|_| Error::Protocol("vmess invalid aead key"))?;
-    let ring_nonce = Nonce::assume_unique_for_key(*nonce);
-    let mut opening_key = OpeningKey::new(unbound, SingleNonce::new(ring_nonce));
-    let mut in_out = ciphertext.to_vec();
-    let plaintext = opening_key
-        .open_in_place(Aad::empty(), &mut in_out)
-        .map_err(|_| Error::Protocol("vmess body aead decryption failed"))?;
-    Ok(plaintext.to_vec())
 }
 
 struct SingleNonce([u8; NONCE_LEN]);
@@ -677,10 +708,12 @@ fn aes_128_gcm_open(
         SingleNonce::new(Nonce::assume_unique_for_key(nonce)),
     );
     let mut in_out = ciphertext.to_vec();
-    let plain = opening_key
+    let plain_len = opening_key
         .open_in_place(Aad::from(aad), &mut in_out)
-        .map_err(|_| Error::Protocol("vmess xray aead open failed"))?;
-    Ok(plain.to_vec())
+        .map_err(|_| Error::Protocol("vmess xray aead open failed"))?
+        .len();
+    in_out.truncate(plain_len);
+    Ok(in_out)
 }
 
 pub(crate) fn current_timestamp() -> u64 {

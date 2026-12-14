@@ -81,3 +81,8 @@ name = "reference_interop"
 
 [[test]]
 name = "validation"
+
+[[bench]]
+name = "shadowsocks_dataplane"
+harness = false
+required-features = ["runtime", "blake3"]

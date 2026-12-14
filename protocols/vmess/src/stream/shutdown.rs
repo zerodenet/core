@@ -91,7 +91,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> VmessAeadStream<S> {
             other => return other.map(|result| result.map(|()| false)),
         }
         if !self.write_shutdown_sent {
-            self.write_buf = self.writer.seal_chunk(&[]).map_err(protocol_error)?;
+            self.writer
+                .seal_chunk_into(&[], &mut self.write_buf)
+                .map_err(protocol_error)?;
             self.write_pos = 0;
             self.write_shutdown_sent = true;
             match self.poll_flush_pending(cx) {

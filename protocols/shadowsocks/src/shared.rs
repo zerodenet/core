@@ -75,6 +75,8 @@ mod keys;
 mod random;
 mod tcp;
 pub use address::*;
+#[cfg(feature = "crypto")]
+pub(crate) use aead::StreamAeadKey;
 pub use aead::{aead_decrypt, aead_encrypt};
 pub(crate) use aead::{aead_decrypt_udp, aead_encrypt_udp};
 #[cfg(feature = "blake3")]
