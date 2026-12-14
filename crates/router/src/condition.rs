@@ -141,6 +141,10 @@ pub enum RuleCondition {
     ProcessName(Vec<String>),
     ProcessPath(Vec<String>),
     User(Vec<String>),
+    /// Exact or segment-boundary `/*` prefix match against authenticated principal identity.
+    Principal(Vec<String>),
+    /// ASCII case-insensitive match against the trust domain of a SPIFFE URI principal.
+    SpiffeTrustDomain(Vec<String>),
     Not(Box<RuleCondition>),
     And(Vec<RuleCondition>),
     Or(Vec<RuleCondition>),
@@ -182,6 +186,10 @@ pub fn condition_describe(condition: &RuleCondition) -> String {
         RuleCondition::ProcessName(values) => format!("process_name: {}", join(values)),
         RuleCondition::ProcessPath(values) => format!("process_path: {}", join(values)),
         RuleCondition::User(values) => format!("user: {}", join(values)),
+        RuleCondition::Principal(values) => format!("principal: {}", join(values)),
+        RuleCondition::SpiffeTrustDomain(values) => {
+            format!("spiffe_trust_domain: {}", join(values))
+        }
         RuleCondition::Not(inner) => format!("not({})", condition_describe(inner)),
         RuleCondition::And(items) => {
             let inner: Vec<String> = items.iter().map(condition_describe).collect();
@@ -306,6 +314,25 @@ pub(crate) fn condition_matches(
             .user
             .map(|user| values.iter().any(|candidate| candidate == user))
             .unwrap_or(false),
+        RuleCondition::Principal(values) => context
+            .principal
+            .or(context.user)
+            .map(|principal| {
+                values
+                    .iter()
+                    .any(|pattern| principal_matches(pattern, principal))
+            })
+            .unwrap_or(false),
+        RuleCondition::SpiffeTrustDomain(values) => context
+            .principal
+            .or(context.user)
+            .and_then(spiffe_trust_domain)
+            .map(|domain| {
+                values
+                    .iter()
+                    .any(|candidate| candidate.eq_ignore_ascii_case(domain))
+            })
+            .unwrap_or(false),
         RuleCondition::Not(inner) => {
             !condition_matches(inner, context, geoip_db, rule_query, resolved_ip)
         }
@@ -369,7 +396,9 @@ pub(crate) fn requires_resolved_ip(condition: &RuleCondition) -> bool {
         | RuleCondition::Protocol(_)
         | RuleCondition::ProcessName(_)
         | RuleCondition::ProcessPath(_)
-        | RuleCondition::User(_) => false,
+        | RuleCondition::User(_)
+        | RuleCondition::Principal(_)
+        | RuleCondition::SpiffeTrustDomain(_) => false,
     }
 }
 
@@ -389,6 +418,26 @@ fn path_matches(pattern: &str, actual: &str) -> bool {
     } else {
         actual == pattern
     }
+}
+
+fn principal_matches(pattern: &str, actual: &str) -> bool {
+    if let Some(prefix) = pattern.strip_suffix("/*") {
+        actual == prefix
+            || (actual.len() > prefix.len()
+                && actual.starts_with(prefix)
+                && actual.as_bytes()[prefix.len()] == b'/')
+    } else {
+        actual == pattern
+    }
+}
+
+fn spiffe_trust_domain(principal: &str) -> Option<&str> {
+    let rest = principal.strip_prefix("spiffe://")?;
+    let (domain, workload_path) = rest.split_once('/')?;
+    if domain.is_empty() || workload_path.is_empty() {
+        return None;
+    }
+    Some(domain)
 }
 
 fn domain_matches(pattern: &str, domain: &str) -> bool {

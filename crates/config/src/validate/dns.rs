@@ -355,7 +355,9 @@ fn validate_dns_condition(
         | RuleConditionConfig::Protocol { .. }
         | RuleConditionConfig::ProcessName { .. }
         | RuleConditionConfig::ProcessPath { .. }
-        | RuleConditionConfig::User { .. } => {
+        | RuleConditionConfig::User { .. }
+        | RuleConditionConfig::Principal { .. }
+        | RuleConditionConfig::SpiffeTrustDomain { .. } => {
             return Err(ConfigError::InvalidRuleCondition(
                 "condition requires facts unavailable before DNS resolution".to_owned(),
             ));

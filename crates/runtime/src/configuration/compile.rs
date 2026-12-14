@@ -372,6 +372,19 @@ impl ConditionCompilation for RuleConditionConfig {
                 validate_non_empty_values("user", values)?;
                 Ok(RuleCondition::User(values.clone()))
             }
+            Self::Principal { values } => {
+                validate_non_empty_values("principal", values)?;
+                Ok(RuleCondition::Principal(values.clone()))
+            }
+            Self::SpiffeTrustDomain { values } => {
+                validate_non_empty_values("spiffe_trust_domain", values)?;
+                Ok(RuleCondition::SpiffeTrustDomain(
+                    values
+                        .iter()
+                        .map(|v| v.trim().to_ascii_lowercase())
+                        .collect(),
+                ))
+            }
             Self::Not { item } => Ok(RuleCondition::Not(Box::new(
                 item.compile(compiled_rule_sets)?,
             ))),

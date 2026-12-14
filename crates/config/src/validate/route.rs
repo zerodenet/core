@@ -155,6 +155,23 @@ impl RuleConditionConfig {
             Self::ProcessName { values } => validate_values("process_name", values),
             Self::ProcessPath { values } => validate_values("process_path", values),
             Self::User { values } => validate_values("user", values),
+            Self::Principal { values } => validate_values("principal", values),
+            Self::SpiffeTrustDomain { values } => {
+                validate_values("spiffe_trust_domain", values)?;
+                for domain in values {
+                    let trimmed = domain.trim();
+                    if trimmed.len() > 255
+                        || !trimmed
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+                    {
+                        return Err(ConfigError::InvalidRuleCondition(format!(
+                            "`spiffe_trust_domain` contains invalid trust domain `{domain}`"
+                        )));
+                    }
+                }
+                Ok(())
+            }
             Self::Not { item } => item.validate(inbound_tags, rule_set_tags),
             Self::And { items } => {
                 validate_nested_condition("and", items, inbound_tags, rule_set_tags)

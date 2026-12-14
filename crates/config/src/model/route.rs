@@ -186,6 +186,12 @@ pub enum RuleConditionConfig {
     ProcessPath { values: Vec<String> },
     #[serde(rename = "user")]
     User { values: Vec<String> },
+    /// Match authenticated principal identity (exact or segment-boundary `/*` prefix).
+    #[serde(rename = "principal")]
+    Principal { values: Vec<String> },
+    /// Match SPIFFE trust domain from `spiffe://<trust-domain>/<workload-path>`.
+    #[serde(rename = "spiffe_trust_domain")]
+    SpiffeTrustDomain { values: Vec<String> },
     #[serde(rename = "not")]
     Not { item: Box<RuleConditionConfig> },
     #[serde(rename = "and")]

@@ -658,3 +658,103 @@ fn cleanup_temp_dir(path: &Path) {
 fn escape_json_path(path: &Path) -> String {
     path.display().to_string().replace('\\', "\\\\")
 }
+
+#[test]
+fn engine_evaluates_zero_trust_principal_and_spiffe_trust_domain_rules_from_config() {
+    let config = RuntimeConfig::parse(
+        r#"{
+            "outbounds": [
+                { "tag": "payments-net", "protocol": { "type": "direct" } },
+                { "tag": "prod-egress", "protocol": { "type": "direct" } }
+            ],
+            "route": {
+                "rules": [
+                    {
+                        "condition": {
+                            "type": "and",
+                            "items": [
+                                { "type": "principal", "values": ["spiffe://prod.internal/ns/payments/*"] },
+                                { "type": "port", "values": [5432] }
+                            ]
+                        },
+                        "action": { "type": "route", "outbound": "payments-net" }
+                    },
+                    {
+                        "condition": {
+                            "type": "spiffe_trust_domain",
+                            "values": ["PROD.INTERNAL"]
+                        },
+                        "action": { "type": "route", "outbound": "prod-egress" }
+                    }
+                ],
+                "final": { "type": "reject" }
+            }
+        }"#,
+    )
+    .expect("zero-trust route config should parse");
+
+    let engine = Engine::new(config).expect("engine should compile zero-trust rules");
+    let snapshot = engine.runtime_snapshot();
+    let target = zero_core::Address::Ipv4([10, 20, 0, 10]);
+
+    let payments = engine
+        .evaluate_route_context_in_snapshot(
+            &snapshot,
+            zero_router::RouteContext::new(&target)
+                .with_port(Some(5432))
+                .with_principal(Some("spiffe://prod.internal/ns/payments/sa/billing")),
+            &[],
+        )
+        .trace;
+    assert_eq!(
+        payments.decision,
+        zero_engine::RouteDecision::Route("payments-net".to_owned())
+    );
+    assert!(payments
+        .matched_rule
+        .as_ref()
+        .is_some_and(|rule| rule.condition.contains("principal:")));
+
+    let prod_other = engine
+        .evaluate_route_context_in_snapshot(
+            &snapshot,
+            zero_router::RouteContext::new(&target)
+                .with_port(Some(5432))
+                .with_principal(Some("spiffe://prod.internal/ns/edge/sa/gw")),
+            &[],
+        )
+        .trace;
+    assert_eq!(
+        prod_other.decision,
+        zero_engine::RouteDecision::Route("prod-egress".to_owned())
+    );
+    assert!(prod_other
+        .matched_rule
+        .as_ref()
+        .is_some_and(|rule| rule.condition == "spiffe_trust_domain: prod.internal"));
+
+    let foreign = engine
+        .evaluate_route_context_in_snapshot(
+            &snapshot,
+            zero_router::RouteContext::new(&target)
+                .with_port(Some(5432))
+                .with_principal(Some("spiffe://untrusted.external/ns/payments/sa/billing")),
+            &[],
+        )
+        .trace;
+    assert_eq!(foreign.decision, zero_engine::RouteDecision::Reject);
+
+    // Invalid trust domain syntax must be rejected at config validation time.
+    let invalid = RuntimeConfig::parse(
+        r#"{
+            "route": {
+                "rules": [{
+                    "condition": { "type": "spiffe_trust_domain", "values": ["prod.internal/ns/bad"] },
+                    "action": { "type": "direct" }
+                }],
+                "final": { "type": "reject" }
+            }
+        }"#,
+    );
+    assert!(invalid.is_err());
+}

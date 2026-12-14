@@ -223,6 +223,7 @@ pub struct RouteContext<'a> {
     pub process_name: Option<&'a str>,
     pub process_path: Option<&'a str>,
     pub user: Option<&'a str>,
+    pub principal: Option<&'a str>,
 }
 
 impl<'a> RouteContext<'a> {
@@ -239,6 +240,7 @@ impl<'a> RouteContext<'a> {
             process_name: None,
             process_path: None,
             user: None,
+            principal: None,
         }
     }
 
@@ -289,6 +291,11 @@ impl<'a> RouteContext<'a> {
 
     pub const fn with_user(mut self, user: Option<&'a str>) -> Self {
         self.user = user;
+        self
+    }
+
+    pub const fn with_principal(mut self, principal: Option<&'a str>) -> Self {
+        self.principal = principal;
         self
     }
 }

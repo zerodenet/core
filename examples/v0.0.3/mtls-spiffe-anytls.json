@@ -54,7 +54,32 @@
     }
   ],
   "route": {
-    "rules": [],
-    "final": { "type": "direct" }
+    "rules": [
+      {
+        "condition": {
+          "type": "principal",
+          "values": [
+            "spiffe://prod.internal/ns/edge/*"
+          ]
+        },
+        "action": {
+          "type": "route",
+          "outbound": "direct"
+        }
+      },
+      {
+        "condition": {
+          "type": "spiffe_trust_domain",
+          "values": [
+            "prod.internal"
+          ]
+        },
+        "action": {
+          "type": "route",
+          "outbound": "anytls-mtls-out"
+        }
+      }
+    ],
+    "final": { "type": "reject" }
   }
 }

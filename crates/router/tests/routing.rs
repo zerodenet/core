@@ -359,3 +359,88 @@ fn domain_encoded_strict_ip_literals_match_ipv4_and_ipv6_cidr_and_ruleset_rules(
         RouteAction::Route("domain-rule".to_owned())
     );
 }
+
+#[test]
+fn matches_principal_exact_prefix_and_spiffe_trust_domain_for_zero_trust_microsegmentation() {
+    let ruleset = RuleSet::new(
+        vec![
+            Rule {
+                condition: RuleCondition::And(vec![
+                    RuleCondition::Principal(vec![
+                        "spiffe://prod.internal/ns/payments/*".to_owned()
+                    ]),
+                    RuleCondition::Ip(vec!["10.20.0.0/16".parse().unwrap()]),
+                ]),
+                action: RouteAction::Route("payments-egress".to_owned()),
+                mode: RouteMode::Auto,
+            },
+            Rule {
+                condition: RuleCondition::Principal(vec!["alice@corp.example".to_owned()]),
+                action: RouteAction::Route("corp-egress".to_owned()),
+                mode: RouteMode::Auto,
+            },
+            Rule {
+                condition: RuleCondition::SpiffeTrustDomain(vec!["prod.internal".to_owned()]),
+                action: RouteAction::Direct,
+                mode: RouteMode::Auto,
+            },
+        ],
+        RouteAction::Reject,
+    );
+
+    let db_addr = Address::Ipv4([10, 20, 1, 5]);
+    let other_addr = Address::Ipv4([10, 99, 1, 5]);
+
+    // Segment-boundary prefix match allows payments workload to payments DB CIDR.
+    assert_eq!(
+        ruleset.decide_with_context(
+            RouteContext::new(&db_addr)
+                .with_principal(Some("spiffe://prod.internal/ns/payments/sa/checkout"))
+        ),
+        RouteAction::Route("payments-egress".to_owned())
+    );
+
+    // Prefix boundary prevents `payments/*` from matching `payroll/*`; falls through to trust domain.
+    assert_eq!(
+        ruleset.decide_with_context(
+            RouteContext::new(&db_addr)
+                .with_principal(Some("spiffe://prod.internal/ns/payroll/sa/worker"))
+        ),
+        RouteAction::Direct
+    );
+
+    // Exact non-SPIFFE principal matches cleanly and does not trigger SPIFFE trust-domain rules.
+    assert_eq!(
+        ruleset.decide_with_context(
+            RouteContext::new(&other_addr).with_principal(Some("alice@corp.example"))
+        ),
+        RouteAction::Route("corp-egress".to_owned())
+    );
+
+    // Untrusted domain / unauthenticated traffic fails closed to final Reject.
+    assert_eq!(
+        ruleset.decide_with_context(
+            RouteContext::new(&db_addr)
+                .with_principal(Some("spiffe://staging.internal/ns/payments/sa/checkout"))
+        ),
+        RouteAction::Reject
+    );
+    assert_eq!(
+        ruleset.decide_with_context(
+            RouteContext::new(&db_addr).with_principal(Some("spiffe://prod.internal/"))
+        ),
+        RouteAction::Reject
+    );
+    assert_eq!(
+        ruleset.decide_with_context(RouteContext::new(&db_addr)),
+        RouteAction::Reject
+    );
+
+    // Fallback: callers setting only `with_user` still evaluate principal/SPIFFE conditions.
+    assert_eq!(
+        ruleset.decide_with_context(
+            RouteContext::new(&db_addr).with_user(Some("spiffe://PROD.INTERNAL/ns/edge/sa/gw"))
+        ),
+        RouteAction::Direct
+    );
+}

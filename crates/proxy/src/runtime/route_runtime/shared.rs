@@ -190,6 +190,12 @@ pub(crate) async fn route_trace_for_session(
                 .auth
                 .as_ref()
                 .and_then(|auth| auth.principal_key.as_deref()),
+        )
+        .with_principal(
+            session
+                .auth
+                .as_ref()
+                .and_then(|auth| auth.principal_key.as_deref()),
         );
     route_trace_for_context(services, context).await
 }
