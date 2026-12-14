@@ -28,8 +28,8 @@ pub(super) fn inbound(protocol: &InboundProtocolConfig) -> Result<(), ConfigErro
     let tls = match protocol {
         InboundProtocolConfig::Vless { tls, .. }
         | InboundProtocolConfig::Vmess { tls, .. }
-        | InboundProtocolConfig::Anytls { tls, .. } => tls.as_deref(),
-        InboundProtocolConfig::Trojan { tls, .. } => tls.as_ref(),
+        | InboundProtocolConfig::Anytls { tls, .. }
+        | InboundProtocolConfig::Trojan { tls, .. } => tls.as_deref(),
         _ => None,
     };
     if let Some(tls) = tls {

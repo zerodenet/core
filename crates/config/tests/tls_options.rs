@@ -173,6 +173,7 @@ fn mtls_and_spiffe_server_options_roundtrip_and_validate() {
                     "key_path": "server.key",
                     "options": {
                         "client_ca_paths": ["ca1.pem", "ca2.pem"],
+                        "client_crl_paths": ["revoked1.crl.pem", "revoked2.crl.pem"],
                         "require_client_cert": true,
                         "allowed_spiffe_trust_domains": ["corp.example", "mesh-01.internal_net"],
                         "allowed_client_sans": [
@@ -190,6 +191,10 @@ fn mtls_and_spiffe_server_options_roundtrip_and_validate() {
     let encoded = serde_json::to_value(parsed).unwrap();
     let options = &encoded["inbounds"][0]["protocol"]["tls"]["options"];
     assert_eq!(options["client_ca_paths"], json!(["ca1.pem", "ca2.pem"]));
+    assert_eq!(
+        options["client_crl_paths"],
+        json!(["revoked1.crl.pem", "revoked2.crl.pem"])
+    );
     assert_eq!(options["require_client_cert"], true);
     assert_eq!(
         options["allowed_spiffe_trust_domains"],
@@ -208,10 +213,13 @@ fn mtls_and_spiffe_server_options_roundtrip_and_validate() {
     let too_long_domain = "a".repeat(256);
     let invalid_cases = [
         json!({"require_client_cert": true}),
+        json!({"client_crl_paths": ["revoked.crl.pem"]}),
         json!({"allowed_spiffe_trust_domains": ["corp.example"]}),
         json!({"allowed_client_sans": ["client.corp.example"]}),
         json!({"client_ca_paths": [""]}),
         json!({"client_ca_paths": ["   "]}),
+        json!({"client_ca_paths": ["ca.pem"], "client_crl_paths": [""]}),
+        json!({"client_ca_paths": ["ca.pem"], "client_crl_paths": ["   "]}),
         json!({"client_ca_paths": ["ca.pem"], "allowed_spiffe_trust_domains": [""]}),
         json!({"client_ca_paths": ["ca.pem"], "allowed_spiffe_trust_domains": ["spiffe://corp.example"]}),
         json!({"client_ca_paths": ["ca.pem"], "allowed_spiffe_trust_domains": ["corp.example/ns/prod"]}),
@@ -221,6 +229,7 @@ fn mtls_and_spiffe_server_options_roundtrip_and_validate() {
         json!({"client_ca_paths": ["ca.pem"], "allowed_client_sans": ["bad san"]}),
         json!({"client_ca_paths": ["ca.pem"], "allowed_client_sans": ["bad\tsan"]}),
         json!({"backend": "openssl", "client_ca_paths": ["ca.pem"], "require_client_cert": true}),
+        json!({"backend": "openssl", "client_ca_paths": ["ca.pem"], "client_crl_paths": ["revoked.crl.pem"]}),
         json!({
             "backend": "auto",
             "client_ca_paths": ["ca.pem"],

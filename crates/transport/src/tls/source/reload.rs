@@ -33,7 +33,8 @@ impl PreparedServer {
         for files in &self.files {
             material.push(self.material(resources, files).await?);
         }
-        let client_ca_materials = self.read_client_ca_materials(resources).await?;
+        let client_ca_materials = self.read_paths(resources, &self.client_ca_paths).await?;
+        let client_crl_materials = self.read_paths(resources, &self.client_crl_paths).await?;
         match &self.backend {
             Backend::Rustls {
                 certificates,
@@ -54,7 +55,7 @@ impl PreparedServer {
                 let built_verifier = match client_verifier {
                     Some(verifier) => Some(
                         verifier
-                            .build_from_pem_materials(&client_ca_materials)
+                            .build_from_pem_materials(&client_ca_materials, &client_crl_materials)
                             .map_err(invalid)?,
                     ),
                     None => None,
@@ -71,19 +72,20 @@ impl PreparedServer {
         }
         Ok(())
     }
-    async fn read_client_ca_materials(
+    async fn read_paths(
         &self,
         resources: &dyn ResourceAccess,
+        paths: &[std::path::PathBuf],
     ) -> Result<Vec<(std::path::PathBuf, Vec<u8>)>, ChannelError> {
         let limit = self.max_file_bytes.load(Ordering::Acquire);
-        let mut materials = Vec::with_capacity(self.client_ca_paths.len());
-        for path in &self.client_ca_paths {
+        let mut materials = Vec::with_capacity(paths.len());
+        for path in paths {
             let bytes = resources.read_file(path.clone(), limit).await?;
             materials.push((path.clone(), bytes));
         }
         Ok(materials)
     }
-    async fn reload_client_cas(
+    pub(in crate::tls) async fn reload_client_cas(
         &self,
         resources: &dyn ResourceAccess,
         stop: &CancellationToken,
@@ -95,9 +97,10 @@ impl PreparedServer {
         else {
             return Ok(());
         };
-        let materials = self.read_client_ca_materials(resources).await?;
+        let ca_materials = self.read_paths(resources, &self.client_ca_paths).await?;
+        let crl_materials = self.read_paths(resources, &self.client_crl_paths).await?;
         let built = verifier
-            .build_from_pem_materials(&materials)
+            .build_from_pem_materials(&ca_materials, &crl_materials)
             .map_err(invalid)?;
         if !stop.is_cancelled() {
             verifier.publish_built(built);
@@ -222,7 +225,7 @@ impl PreparedServer {
                 }
                 if client_ca_due.is_some_and(|next_ca| next_ca <= now) {
                     if let Err(error) = self.reload_client_cas(resources, stop).await {
-                        tracing::warn!(%error,"hosted TLS refresh retained its previous client CA store");
+                        tracing::warn!(%error,"hosted TLS refresh retained its previous client CA/CRL store");
                     }
                     client_ca_due = Some(tokio::time::Instant::now() + reload);
                 }

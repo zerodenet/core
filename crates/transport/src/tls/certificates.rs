@@ -2,7 +2,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
-use rustls::pki_types::PrivateKeyDer;
+use rustls::pki_types::{pem::PemObject, CertificateRevocationListDer, PrivateKeyDer};
 
 pub(super) fn load_certs(
     path: &Path,
@@ -35,6 +35,38 @@ pub(super) fn parse_certs(
         ));
     }
     Ok(certs)
+}
+
+pub(super) fn load_crls(path: &Path) -> io::Result<Vec<CertificateRevocationListDer<'static>>> {
+    let bytes = std::fs::read(path).map_err(|source| {
+        io::Error::new(
+            source.kind(),
+            format!("failed to read tls CRL `{}`: {source}", path.display()),
+        )
+    })?;
+    parse_crls(&bytes, path)
+}
+
+/// Parse PEM-encoded X.509 CRLs from already-authorized bytes.
+pub(super) fn parse_crls(
+    bytes: &[u8],
+    path: &Path,
+) -> io::Result<Vec<CertificateRevocationListDer<'static>>> {
+    let crls = CertificateRevocationListDer::pem_slice_iter(bytes)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid tls CRL `{}`: {err}", path.display()),
+            )
+        })?;
+    if crls.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("tls CRL `{}` contains no CRL entries", path.display()),
+        ));
+    }
+    Ok(crls)
 }
 
 pub(super) fn parse_private_key(bytes: &[u8], path: &Path) -> io::Result<PrivateKeyDer<'static>> {

@@ -163,7 +163,7 @@ pub enum InboundProtocolConfig {
         #[serde(default)]
         sni: Option<String>,
         #[serde(default)]
-        tls: Option<TlsConfig>,
+        tls: Option<Box<TlsConfig>>,
         #[serde(default)]
         ws: Option<Box<WebSocketConfig>>,
         #[serde(default)]
@@ -357,10 +357,10 @@ impl InboundProtocolConfig {
 
     pub fn tls_config(&self) -> Option<&TlsConfig> {
         match self {
-            Self::Vless { tls, .. } | Self::Vmess { tls, .. } | Self::Anytls { tls, .. } => {
-                tls.as_deref()
-            }
-            Self::Trojan { tls, .. } => tls.as_ref(),
+            Self::Vless { tls, .. }
+            | Self::Vmess { tls, .. }
+            | Self::Anytls { tls, .. }
+            | Self::Trojan { tls, .. } => tls.as_deref(),
             _ => None,
         }
     }

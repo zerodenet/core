@@ -7,7 +7,7 @@ use std::{
 
 use rustls::{
     client::danger::HandshakeSignatureValid,
-    pki_types::{CertificateDer, UnixTime},
+    pki_types::{CertificateDer, CertificateRevocationListDer, UnixTime},
     server::{
         danger::{ClientCertVerified, ClientCertVerifier},
         WebPkiClientVerifier,
@@ -257,9 +257,10 @@ impl DynamicClientCertVerifier {
         }
     }
 
-    pub(super) fn build_from_roots(
+    pub(super) fn build_from_roots_and_crls(
         &self,
         roots: RootCertStore,
+        crls: Vec<CertificateRevocationListDer<'static>>,
     ) -> io::Result<Arc<dyn ClientCertVerifier>> {
         if roots.is_empty() {
             return Err(io::Error::new(
@@ -269,6 +270,9 @@ impl DynamicClientCertVerifier {
         }
         let mut builder =
             WebPkiClientVerifier::builder_with_provider(Arc::new(roots), self.provider.clone());
+        if !crls.is_empty() {
+            builder = builder.with_crls(crls);
+        }
         if !self.require_client_cert {
             builder = builder.allow_unauthenticated();
         }
@@ -279,10 +283,11 @@ impl DynamicClientCertVerifier {
 
     pub(super) fn build_from_pem_materials(
         &self,
-        materials: &[(PathBuf, Vec<u8>)],
+        ca_materials: &[(PathBuf, Vec<u8>)],
+        crl_materials: &[(PathBuf, Vec<u8>)],
     ) -> io::Result<Arc<dyn ClientCertVerifier>> {
         let mut roots = RootCertStore::empty();
-        for (path, bytes) in materials {
+        for (path, bytes) in ca_materials {
             let certs = super::certificates::parse_certs(io::Cursor::new(bytes), path)?;
             for cert in certs {
                 roots.add(cert).map_err(|err| {
@@ -293,15 +298,23 @@ impl DynamicClientCertVerifier {
                 })?;
             }
         }
-        self.build_from_roots(roots)
+        let mut crls = Vec::new();
+        for (path, bytes) in crl_materials {
+            crls.extend(super::certificates::parse_crls(bytes, path)?);
+        }
+        self.build_from_roots_and_crls(roots, crls)
     }
 
     pub(super) fn publish_built(&self, verifier: Arc<dyn ClientCertVerifier>) {
         *self.inner.write().unwrap_or_else(|e| e.into_inner()) = Some(verifier);
     }
 
-    pub(super) fn publish_roots(&self, roots: RootCertStore) -> io::Result<()> {
-        let verifier = self.build_from_roots(roots)?;
+    pub(super) fn publish_roots_and_crls(
+        &self,
+        roots: RootCertStore,
+        crls: Vec<CertificateRevocationListDer<'static>>,
+    ) -> io::Result<()> {
+        let verifier = self.build_from_roots_and_crls(roots, crls)?;
         self.publish_built(verifier);
         Ok(())
     }

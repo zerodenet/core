@@ -2,8 +2,10 @@ use super::*;
 use crate::profile::OwnedServerTlsProfile;
 use crate::tls::{accept_tls_handshake, source::PreparedServer};
 use rcgen::{
-    string::Ia5String, BasicConstraints, CertificateParams, DistinguishedName, DnType,
-    ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, SanType,
+    date_time_ymd, string::Ia5String, BasicConstraints, CertificateParams,
+    CertificateRevocationListParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
+    Issuer, KeyIdMethod, KeyPair, KeyUsagePurpose, RevocationReason, RevokedCertParams, SanType,
+    SerialNumber,
 };
 use rustls::pki_types::PrivateKeyDer;
 use std::num::NonZeroUsize;
@@ -50,9 +52,21 @@ impl TestCa {
     }
 
     fn issue_client(&self, cn: Option<&str>, sans: Vec<SanType>) -> (rcgen::Certificate, KeyPair) {
+        self.issue_client_with_serial(cn, sans, None)
+    }
+
+    fn issue_client_with_serial(
+        &self,
+        cn: Option<&str>,
+        sans: Vec<SanType>,
+        serial: Option<u64>,
+    ) -> (rcgen::Certificate, KeyPair) {
         let issuer = Issuer::from_params(&self.params, &self.key);
         let key = KeyPair::generate().unwrap();
         let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        if let Some(serial) = serial {
+            params.serial_number = Some(SerialNumber::from(serial));
+        }
         params.subject_alt_names = sans;
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
         let mut dn = DistinguishedName::new();
@@ -62,6 +76,28 @@ impl TestCa {
         params.distinguished_name = dn;
         let cert = params.signed_by(&key, &issuer).unwrap();
         (cert, key)
+    }
+
+    fn issue_crl(&self, crl_number: u64, revoked_serials: &[u64]) -> String {
+        let issuer = Issuer::from_params(&self.params, &self.key);
+        let revoked_certs = revoked_serials
+            .iter()
+            .map(|serial| RevokedCertParams {
+                serial_number: SerialNumber::from(*serial),
+                revocation_time: date_time_ymd(2025, 1, 1),
+                reason_code: Some(RevocationReason::KeyCompromise),
+                invalidity_date: None,
+            })
+            .collect();
+        let params = CertificateRevocationListParams {
+            this_update: date_time_ymd(2025, 1, 1),
+            next_update: date_time_ymd(2035, 1, 1),
+            crl_number: SerialNumber::from(crl_number),
+            issuing_distribution_point: None,
+            revoked_certs,
+            key_identifier_method: KeyIdMethod::Sha256,
+        };
+        params.signed_by(&issuer).unwrap().pem().unwrap()
     }
 }
 
@@ -469,4 +505,287 @@ async fn optional_client_cert_allows_anonymous_and_extracts_verified_identity_wh
         authed.as_deref(),
         Some("spiffe://corp.example/ns/prod/sa/worker")
     );
+}
+
+#[tokio::test]
+async fn library_mtls_enforces_crl_revocation() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = TestCa::new("CRL Library CA");
+    let (server_cert, server_key) = ca.issue_server("localhost");
+    let (good_cert, good_key) = ca.issue_client_with_serial(
+        Some("good"),
+        vec![uri_san("spiffe://corp.example/ns/prod/sa/good")],
+        Some(10),
+    );
+    let (revoked_cert, revoked_key) = ca.issue_client_with_serial(
+        Some("revoked"),
+        vec![uri_san("spiffe://corp.example/ns/prod/sa/revoked")],
+        Some(11),
+    );
+
+    let cert_path = dir.path().join("server.pem");
+    let key_path = dir.path().join("server.key");
+    let ca_path = dir.path().join("client-ca.pem");
+    let crl_path = dir.path().join("client.crl.pem");
+    std::fs::write(&cert_path, server_cert.pem()).unwrap();
+    std::fs::write(&key_path, server_key.serialize_pem()).unwrap();
+    std::fs::write(&ca_path, ca.cert.pem()).unwrap();
+    std::fs::write(&crl_path, ca.issue_crl(1, &[11])).unwrap();
+
+    let profile = OwnedServerTlsProfile {
+        cert_path: cert_path.to_string_lossy().into_owned(),
+        key_path: key_path.to_string_lossy().into_owned(),
+        alpn: Vec::new(),
+        server_fingerprint: None,
+        options: ServerTlsOptions {
+            client_ca_paths: vec![ca_path.to_string_lossy().into_owned()],
+            client_crl_paths: vec![crl_path.to_string_lossy().into_owned()],
+            require_client_cert: true,
+            ..Default::default()
+        },
+    };
+    let acceptor = crate::tls::build_tls_acceptor(&profile, None).unwrap();
+
+    let mut server_roots = RootCertStore::empty();
+    server_roots.add(ca.cert.der().clone()).unwrap();
+
+    let good = run_mtls_handshake(
+        acceptor.clone(),
+        server_roots.clone(),
+        Some((
+            good_cert.der().clone(),
+            PrivateKeyDer::Pkcs8(good_key.serialize_der().into()),
+        )),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        good.as_deref(),
+        Some("spiffe://corp.example/ns/prod/sa/good")
+    );
+
+    assert!(run_mtls_handshake(
+        acceptor,
+        server_roots,
+        Some((
+            revoked_cert.der().clone(),
+            PrivateKeyDer::Pkcs8(revoked_key.serialize_der().into()),
+        )),
+    )
+    .await
+    .is_err());
+}
+
+#[tokio::test]
+async fn hosted_mtls_crl_declares_files_hot_reloads_and_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = TestCa::new("Hosted CRL CA");
+    let rotated_ca = TestCa::new("Rotated Client CA");
+    let (server_cert, server_key) = ca.issue_server("localhost");
+    let (good_cert, good_key) = ca.issue_client_with_serial(
+        Some("good"),
+        vec![uri_san("spiffe://corp.example/ns/prod/sa/good")],
+        Some(100),
+    );
+    let (revoked_cert, revoked_key) = ca.issue_client_with_serial(
+        Some("revoked"),
+        vec![uri_san("spiffe://corp.example/ns/prod/sa/revoked")],
+        Some(101),
+    );
+    let (rotated_cert, rotated_key) = rotated_ca.issue_client_with_serial(
+        Some("rotated"),
+        vec![uri_san("spiffe://corp.example/ns/prod/sa/rotated")],
+        Some(200),
+    );
+
+    let cert_path = dir.path().join("server.pem");
+    let key_path = dir.path().join("server.key");
+    let ca_path = dir.path().join("client-ca.pem");
+    let crl_path = dir.path().join("client.crl.pem");
+
+    // Cold construction before files exist.
+    let profile = OwnedServerTlsProfile {
+        cert_path: cert_path.to_string_lossy().into_owned(),
+        key_path: key_path.to_string_lossy().into_owned(),
+        alpn: Vec::new(),
+        server_fingerprint: None,
+        options: ServerTlsOptions {
+            client_ca_paths: vec![ca_path.to_string_lossy().into_owned()],
+            client_crl_paths: vec![crl_path.to_string_lossy().into_owned()],
+            require_client_cert: true,
+            ..Default::default()
+        },
+    };
+    let plan = PreparedServer::new(&profile, None, false).unwrap();
+    plan.set_file_read_limit(NonZeroUsize::new(32 * 1024).unwrap())
+        .unwrap();
+
+    // Verify both CA and CRL paths are declared as File resources.
+    let mut spec = ComponentSpec {
+        owner: ResourceOwner::Component,
+        roles: vec![RoleKind::Inbound],
+        dependencies: Vec::new(),
+        static_identity: Arc::from([2u8; 32].as_slice()),
+        resources: Vec::new(),
+        task_limit: None,
+    };
+    crate::tls::source::declare(&mut spec, std::slice::from_ref(&plan));
+    assert!(spec.resources.iter().any(|r| matches!(
+        r,
+        ResourceDeclaration::File { path, .. } if *path == ca_path
+    )));
+    assert!(spec.resources.iter().any(|r| matches!(
+        r,
+        ResourceDeclaration::File { path, .. } if *path == crl_path
+    )));
+
+    // Initial load with empty CRL: both serial 100 and 101 succeed; rotated CA fails.
+    std::fs::write(&cert_path, server_cert.pem()).unwrap();
+    std::fs::write(&key_path, server_key.serialize_pem()).unwrap();
+    std::fs::write(&ca_path, ca.cert.pem()).unwrap();
+    std::fs::write(&crl_path, ca.issue_crl(1, &[])).unwrap();
+
+    let stop = CancellationToken::new();
+    let files = DeclaredFiles(
+        zero_platform_tokio::file::declared::DeclaredFileReads::new(
+            [
+                (cert_path.clone(), 32 * 1024),
+                (key_path.clone(), 32 * 1024),
+                (ca_path.clone(), 32 * 1024),
+                (crl_path.clone(), 32 * 1024),
+            ],
+            stop.clone(),
+        )
+        .unwrap(),
+    );
+    files.0.activate();
+    plan.load_initial(&files).await.unwrap();
+
+    let mut server_roots = RootCertStore::empty();
+    server_roots.add(ca.cert.der().clone()).unwrap();
+
+    assert_eq!(
+        run_mtls_handshake(
+            plan.acceptor(),
+            server_roots.clone(),
+            Some((
+                good_cert.der().clone(),
+                PrivateKeyDer::Pkcs8(good_key.serialize_der().into()),
+            )),
+        )
+        .await
+        .unwrap()
+        .as_deref(),
+        Some("spiffe://corp.example/ns/prod/sa/good")
+    );
+    assert_eq!(
+        run_mtls_handshake(
+            plan.acceptor(),
+            server_roots.clone(),
+            Some((
+                revoked_cert.der().clone(),
+                PrivateKeyDer::Pkcs8(revoked_key.serialize_der().into()),
+            )),
+        )
+        .await
+        .unwrap()
+        .as_deref(),
+        Some("spiffe://corp.example/ns/prod/sa/revoked")
+    );
+    assert!(run_mtls_handshake(
+        plan.acceptor(),
+        server_roots.clone(),
+        Some((
+            rotated_cert.der().clone(),
+            PrivateKeyDer::Pkcs8(rotated_key.serialize_der().into()),
+        )),
+    )
+    .await
+    .is_err());
+
+    // Hot-reload CRL revoking serial 101 AND adding rotated CA + its empty CRL.
+    let combined_ca = format!("{}\n{}", ca.cert.pem(), rotated_ca.cert.pem());
+    let combined_crl = format!(
+        "{}\n{}",
+        ca.issue_crl(2, &[101]),
+        rotated_ca.issue_crl(1, &[])
+    );
+    std::fs::write(&ca_path, combined_ca).unwrap();
+    std::fs::write(&crl_path, combined_crl).unwrap();
+    plan.reload_client_cas(&files, &stop).await.unwrap();
+
+    assert!(run_mtls_handshake(
+        plan.acceptor(),
+        server_roots.clone(),
+        Some((
+            revoked_cert.der().clone(),
+            PrivateKeyDer::Pkcs8(revoked_key.serialize_der().into()),
+        )),
+    )
+    .await
+    .is_err());
+    assert_eq!(
+        run_mtls_handshake(
+            plan.acceptor(),
+            server_roots.clone(),
+            Some((
+                good_cert.der().clone(),
+                PrivateKeyDer::Pkcs8(good_key.serialize_der().into()),
+            )),
+        )
+        .await
+        .unwrap()
+        .as_deref(),
+        Some("spiffe://corp.example/ns/prod/sa/good")
+    );
+    assert_eq!(
+        run_mtls_handshake(
+            plan.acceptor(),
+            server_roots.clone(),
+            Some((
+                rotated_cert.der().clone(),
+                PrivateKeyDer::Pkcs8(rotated_key.serialize_der().into()),
+            )),
+        )
+        .await
+        .unwrap()
+        .as_deref(),
+        Some("spiffe://corp.example/ns/prod/sa/rotated")
+    );
+
+    // Fail-closed retention: corrupted CRL fails reload and preserves prior active verifier.
+    std::fs::write(&crl_path, "not a valid CRL pem").unwrap();
+    assert!(plan.reload_client_cas(&files, &stop).await.is_err());
+
+    assert!(run_mtls_handshake(
+        plan.acceptor(),
+        server_roots.clone(),
+        Some((
+            revoked_cert.der().clone(),
+            PrivateKeyDer::Pkcs8(revoked_key.serialize_der().into()),
+        )),
+    )
+    .await
+    .is_err());
+    assert_eq!(
+        run_mtls_handshake(
+            plan.acceptor(),
+            server_roots,
+            Some((
+                good_cert.der().clone(),
+                PrivateKeyDer::Pkcs8(good_key.serialize_der().into()),
+            )),
+        )
+        .await
+        .unwrap()
+        .as_deref(),
+        Some("spiffe://corp.example/ns/prod/sa/good")
+    );
+
+    let report = files
+        .0
+        .shutdown(tokio::time::Instant::now() + std::time::Duration::from_secs(3))
+        .await
+        .unwrap();
+    assert!(report.is_complete());
 }

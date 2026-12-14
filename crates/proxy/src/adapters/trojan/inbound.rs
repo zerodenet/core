@@ -33,7 +33,7 @@ impl TrojanAdapter {
                 mux_response_backlog_frames: *mux_response_backlog_frames,
                 mux_response_backlog_bytes: *mux_response_backlog_bytes,
             },
-            tls.as_ref(),
+            tls.as_deref(),
             ws.as_deref(),
             grpc.as_deref(),
         )

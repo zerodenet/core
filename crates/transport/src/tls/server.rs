@@ -197,9 +197,14 @@ pub fn server(
                 roots.add(cert).map_err(invalid)?;
             }
         }
+        let mut crls = Vec::new();
+        for path in &options.client_crl_paths {
+            let resolved = resolve_path(base_dir, path);
+            crls.extend(super::certificates::load_crls(&resolved).map_err(invalid)?);
+        }
         let verifier =
             super::client_auth::DynamicClientCertVerifier::new(provider.clone(), &options);
-        verifier.publish_roots(roots)?;
+        verifier.publish_roots_and_crls(roots, crls)?;
         Some(verifier)
     };
     assemble(

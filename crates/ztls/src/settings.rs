@@ -264,6 +264,13 @@ fn validate_server_client_auth(options: &ServerTlsOptions) -> Result<(), String>
     {
         return Err("TLS client_ca_paths entries must not be empty".into());
     }
+    if options
+        .client_crl_paths
+        .iter()
+        .any(|path| path.trim().is_empty())
+    {
+        return Err("TLS client_crl_paths entries must not be empty".into());
+    }
     for domain in &options.allowed_spiffe_trust_domains {
         validate_spiffe_trust_domain(domain)?;
     }
@@ -271,6 +278,7 @@ fn validate_server_client_auth(options: &ServerTlsOptions) -> Result<(), String>
         validate_allowed_client_san(san)?;
     }
     if (options.require_client_cert
+        || !options.client_crl_paths.is_empty()
         || !options.allowed_spiffe_trust_domains.is_empty()
         || !options.allowed_client_sans.is_empty())
         && options.client_ca_paths.is_empty()
