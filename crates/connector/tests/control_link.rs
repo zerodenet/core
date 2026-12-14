@@ -161,8 +161,11 @@ fn base_connect_config(urls: Vec<String>) -> ControlConnectConfig {
         allow_insecure: false,
         heartbeat_interval_ms: 5_000,
         heartbeat_timeout_ms: 2_000,
+        connect_timeout_ms: 15_000,
         reconnect_initial_delay_ms: 30,
         reconnect_max_delay_ms: 100,
+        auto_subscribe_events: None,
+        announce_health_on_connect: false,
     }
 }
 
@@ -553,6 +556,260 @@ async fn control_link_status_tracks_lifecycle_traffic_disconnect_and_shutdown() 
     assert_eq!(final_status.phase, ControlLinkPhase::Stopped);
     assert!(!final_status.active_subscription);
     assert!(final_status.connected_url.is_none());
+    assert!(link.retirement_complete());
+    budget.confirm_released().unwrap();
+}
+
+#[tokio::test]
+async fn ws_control_link_proactively_announces_health_and_auto_subscribes_across_reconnect() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let service = MockControlService::new();
+    let emit_service = service.clone();
+
+    let mut cfg = base_connect_config(vec![format!("ws://{addr}/proactive")]);
+    cfg.announce_health_on_connect = true;
+    cfg.auto_subscribe_events = Some(vec!["config.changed".to_owned()]);
+
+    let budget = test_budget();
+    let transports = ControlLinkTransports::new().with_transport(Arc::new(WsControlLinkTransport));
+    let link = prepare_control_link(
+        Some(&cfg),
+        ControlLinkOptions::new("core-proactive-1", transports),
+        Arc::new(SystemControlLinkDialer),
+        budget.clone(),
+    )
+    .unwrap();
+    link.start(service).await.unwrap();
+
+    // Connection #1: verify proactive Health frame (id: null) + auto-subscribed event filtering.
+    let (stream1, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+        .await
+        .expect("accept conn 1")
+        .unwrap();
+    let ws1 = tokio_tungstenite::accept_async(stream1).await.unwrap();
+    let (mut tx1, mut rx1) = ws1.split();
+
+    let hello1_raw = match tokio::time::timeout(Duration::from_secs(3), rx1.next())
+        .await
+        .expect("proactive health 1")
+        .unwrap()
+        .unwrap()
+    {
+        Message::Text(text) => text,
+        other => panic!("expected proactive health text frame, got {other:?}"),
+    };
+    let hello1: RawResponse = serde_json::from_str(&hello1_raw).unwrap();
+    assert!(hello1.ok);
+    assert_eq!(hello1.id, None);
+    assert_eq!(
+        hello1.result.as_ref().unwrap()["health"]["core_instance_id"],
+        "core-test-1"
+    );
+    assert!(link.status().active_subscription);
+
+    // Non-subscribed event must be ignored; subscribed event must arrive proactively.
+    emit_service.emit("flow.completed");
+    emit_service.emit("config.changed");
+    let ev1_raw = match tokio::time::timeout(Duration::from_secs(3), rx1.next())
+        .await
+        .expect("auto-subscribed event 1")
+        .unwrap()
+        .unwrap()
+    {
+        Message::Text(text) => text,
+        other => panic!("expected event frame 1, got {other:?}"),
+    };
+    let ev1: serde_json::Value = serde_json::from_str(&ev1_raw).unwrap();
+    assert_eq!(ev1["schema_id"], zero_api::EVENT_SCHEMA_ID);
+    assert_eq!(ev1["event_type"], "config.changed");
+
+    // Drop connection #1 to force reconnect; verify proactive health + auto-subscribe recover.
+    let _ = tx1.send(Message::Close(None)).await;
+    drop(tx1);
+    drop(rx1);
+
+    let (stream2, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+        .await
+        .expect("accept conn 2 after reconnect")
+        .unwrap();
+    let ws2 = tokio_tungstenite::accept_async(stream2).await.unwrap();
+    let (_tx2, mut rx2) = ws2.split();
+
+    let hello2_raw = match tokio::time::timeout(Duration::from_secs(3), rx2.next())
+        .await
+        .expect("proactive health 2")
+        .unwrap()
+        .unwrap()
+    {
+        Message::Text(text) => text,
+        other => panic!("expected proactive health text frame 2, got {other:?}"),
+    };
+    let hello2: RawResponse = serde_json::from_str(&hello2_raw).unwrap();
+    assert!(hello2.ok);
+    assert_eq!(hello2.id, None);
+    assert_eq!(
+        hello2.result.as_ref().unwrap()["health"]["core_instance_id"],
+        "core-test-1"
+    );
+
+    emit_service.emit("config.changed");
+    let ev2_raw = match tokio::time::timeout(Duration::from_secs(3), rx2.next())
+        .await
+        .expect("auto-subscribed event 2")
+        .unwrap()
+        .unwrap()
+    {
+        Message::Text(text) => text,
+        other => panic!("expected event frame 2, got {other:?}"),
+    };
+    let ev2: serde_json::Value = serde_json::from_str(&ev2_raw).unwrap();
+    assert_eq!(ev2["event_type"], "config.changed");
+
+    let snap = link.status();
+    assert_eq!(snap.phase, ControlLinkPhase::Connected);
+    assert!(snap.successful_connects >= 2);
+    assert!(snap.events_forwarded >= 2);
+    assert!(snap.active_subscription);
+
+    budget.close_admission();
+    link.shutdown().await.unwrap();
+    assert!(link.retirement_complete());
+    budget.confirm_released().unwrap();
+}
+
+#[tokio::test]
+async fn wss_control_link_reloads_rotated_mtls_client_cert_on_trigger_reconnect_and_fails_closed() {
+    use rcgen::{
+        BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose,
+        IsCa, Issuer, KeyPair, KeyUsagePurpose,
+    };
+
+    let ca_key = KeyPair::generate().unwrap();
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![
+        KeyUsagePurpose::KeyCertSign,
+        KeyUsagePurpose::DigitalSignature,
+    ];
+    let mut ca_dn = DistinguishedName::new();
+    ca_dn.push(DnType::CommonName, "Control Link Test CA");
+    ca_params.distinguished_name = ca_dn;
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let issuer = Issuer::from_params(&ca_params, &ca_key);
+
+    let server_key = KeyPair::generate().unwrap();
+    let mut server_params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+    server_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    let server_cert = server_params.signed_by(&server_key, &issuer).unwrap();
+
+    let issue_client = |cn: &str| {
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, cn);
+        params.distinguished_name = dn;
+        let cert = params.signed_by(&key, &issuer).unwrap();
+        (cert, key)
+    };
+    let (client_v1, client_key_v1) = issue_client("node-v1");
+    let (client_v2, client_key_v2) = issue_client("node-v2");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ca_path = tmp.path().join("ca.pem");
+    let client_cert_path = tmp.path().join("client.pem");
+    let client_key_path = tmp.path().join("client.key");
+    std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+    std::fs::write(&client_cert_path, client_v1.pem()).unwrap();
+    std::fs::write(&client_key_path, client_key_v1.serialize_pem()).unwrap();
+
+    let server_tls = {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut client_roots = rustls::RootCertStore::empty();
+        client_roots.add(ca_cert.der().clone()).unwrap();
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(client_roots),
+            provider.clone(),
+        )
+        .build()
+        .unwrap();
+        let key = rustls_pemfile::private_key(&mut server_key.serialize_pem().as_bytes())
+            .unwrap()
+            .unwrap();
+        let cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+            .unwrap()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(vec![server_cert.der().clone()], key)
+            .unwrap();
+        tokio_rustls::TlsAcceptor::from(Arc::new(cfg))
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let mut cfg = base_connect_config(vec![format!("wss://127.0.0.1:{}/mtls", addr.port())]);
+    cfg.tls = Some(ControlConnectTlsConfig {
+        ca_cert_path: Some("ca.pem".to_owned()),
+        client_cert_path: Some("client.pem".to_owned()),
+        client_key_path: Some("client.key".to_owned()),
+        server_name: Some("localhost".to_owned()),
+    });
+
+    let budget = test_budget();
+    let transports = ControlLinkTransports::new().with_transport(Arc::new(WsControlLinkTransport));
+    let link = prepare_control_link(
+        Some(&cfg),
+        ControlLinkOptions::new("core-mtls-rotate", transports)
+            .with_source_dir(Some(tmp.path().to_path_buf())),
+        Arc::new(SystemControlLinkDialer),
+        budget.clone(),
+    )
+    .unwrap();
+    link.start(MockControlService::new()).await.unwrap();
+
+    let accept_and_read_peer_der = || async {
+        let (tcp, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .expect("accept mTLS conn")
+            .unwrap();
+        let tls = server_tls.accept(tcp).await.expect("mTLS accept");
+        let leaf_der = tls
+            .get_ref()
+            .1
+            .peer_certificates()
+            .expect("peer client cert")[0]
+            .as_ref()
+            .to_vec();
+        let ws = tokio_tungstenite::accept_async(tls).await.unwrap();
+        (leaf_der, ws)
+    };
+
+    // 1. Initial connection presents client_v1.
+    let (peer1, ws1) = accept_and_read_peer_der().await;
+    assert_eq!(peer1, client_v1.der().as_ref());
+
+    // 2. Rotate client cert/key on disk to client_v2 and trigger immediate reconnect.
+    std::fs::write(&client_cert_path, client_v2.pem()).unwrap();
+    std::fs::write(&client_key_path, client_key_v2.serialize_pem()).unwrap();
+    link.trigger_reconnect();
+    drop(ws1);
+
+    let (peer2, ws2) = accept_and_read_peer_der().await;
+    assert_eq!(peer2, client_v2.der().as_ref());
+
+    // 3. Corrupt client cert on disk; trigger_reconnect fails closed and retains client_v2.
+    std::fs::write(&client_cert_path, "corrupted pem material").unwrap();
+    link.trigger_reconnect();
+    drop(ws2);
+
+    let (peer3, _ws3) = accept_and_read_peer_der().await;
+    assert_eq!(peer3, client_v2.der().as_ref());
+
+    budget.close_admission();
+    link.shutdown().await.unwrap();
     assert!(link.retirement_complete());
     budget.confirm_released().unwrap();
 }

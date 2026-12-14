@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use zero_api::{CommandService, EventSource, QueryService};
+use zero_api::{CommandService, EventFilter, EventSource, QueryService};
 use zero_config::{parse_control_connect_url, ControlConnectConfig};
 use zero_platform_tokio::contract::CancellationToken;
 use zero_runtime::configuration::ControlBudget;
@@ -61,6 +61,8 @@ pub struct ControlLinkHandle {
     retired: AtomicBool,
     spec_tx: watch::Sender<Option<Arc<PreparedControlLinkSpec>>>,
     spec_rx: Mutex<Option<watch::Receiver<Option<Arc<PreparedControlLinkSpec>>>>>,
+    reconnect_tx: watch::Sender<u64>,
+    reconnect_rx: Mutex<Option<watch::Receiver<u64>>>,
     task: tokio::sync::Mutex<Option<JoinHandle<io::Result<()>>>>,
     terminated: watch::Receiver<bool>,
     terminated_tx: watch::Sender<bool>,
@@ -85,6 +87,7 @@ pub fn prepare_control_link(
     )?;
     let configured_endpoints = prepared.spec.as_ref().map_or(0, |s| s.endpoints.len());
     let (spec_tx, spec_rx) = watch::channel(prepared.spec);
+    let (reconnect_tx, reconnect_rx) = watch::channel(0u64);
     let (terminated_tx, terminated) = watch::channel(false);
     Ok(Arc::new(ControlLinkHandle {
         core_instance_id: options.core_instance_id,
@@ -96,6 +99,8 @@ pub fn prepare_control_link(
         retired: AtomicBool::new(false),
         spec_tx,
         spec_rx: Mutex::new(Some(spec_rx)),
+        reconnect_tx,
+        reconnect_rx: Mutex::new(Some(reconnect_rx)),
         task: tokio::sync::Mutex::new(None),
         terminated,
         terminated_tx,
@@ -118,9 +123,16 @@ impl ControlLinkHandle {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
             .ok_or_else(|| io::Error::other("control-link spec receiver missing"))?;
+        let reconnect_rx = self
+            .reconnect_rx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .ok_or_else(|| io::Error::other("control-link reconnect receiver missing"))?;
 
         let runtime = SessionRuntime {
             spec_rx,
+            reconnect_rx,
             transports: self.transports.clone(),
             dialer: self.dialer.clone(),
             budget: self.budget.clone(),
@@ -158,6 +170,14 @@ impl ControlLinkHandle {
     pub fn apply_prepared(&self, prepared: PreparedControlLinkConfig) {
         self.status.record_reconfigure();
         let _ = self.spec_tx.send(prepared.spec);
+    }
+
+    /// Trigger an immediate reconnect cycle (waking backoff or cleanly draining
+    /// and rotating the active connection, reloading TLS/mTLS files from disk).
+    pub fn trigger_reconnect(&self) {
+        self.reconnect_tx.send_modify(|gen| {
+            *gen = gen.wrapping_add(1);
+        });
     }
 
     /// Currently connected remote controller URL, if any.
@@ -256,6 +276,31 @@ fn prepare_spec(
         ));
     }
 
+    if config.connect_timeout_ms == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "api.control.connect.connect_timeout_ms must be greater than zero",
+        ));
+    }
+
+    let auto_subscribe = match &config.auto_subscribe_events {
+        Some(events) => {
+            for event_type in events {
+                if !zero_api::event_type::is_known(event_type) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("unknown auto_subscribe event type `{event_type}`"),
+                    ));
+                }
+            }
+            Some(EventFilter {
+                event_types: events.clone(),
+                ..EventFilter::default()
+            })
+        }
+        None => None,
+    };
+
     let bearer_token = resolve_bearer_token(config)?;
     let ws_tls_client = if needs_ws_tls {
         Some(build_client_tls_config(
@@ -289,12 +334,16 @@ fn prepare_spec(
             },
             detour: config.detour.clone(),
             tls: config.tls.clone(),
+            source_dir: source_dir.map(Path::to_path_buf),
             ws_tls_client,
             grpc_tls_client,
+            connect_timeout: Duration::from_millis(config.connect_timeout_ms),
             heartbeat_interval: Duration::from_millis(config.heartbeat_interval_ms),
             heartbeat_timeout: Duration::from_millis(config.heartbeat_timeout_ms),
             reconnect_initial: Duration::from_millis(config.reconnect_initial_delay_ms),
             reconnect_max: Duration::from_millis(config.reconnect_max_delay_ms),
+            auto_subscribe,
+            announce_health_on_connect: config.announce_health_on_connect,
         })),
     })
 }

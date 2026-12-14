@@ -4144,7 +4144,10 @@ fn api_control_connect_supports_multi_url_detour_mtls_and_validation() {
                             "client_cert_path": "client.pem",
                             "client_key_path": "client.key",
                             "server_name": "panel.example.com"
-                        }
+                        },
+                        "connect_timeout_ms": 8000,
+                        "auto_subscribe_events": ["config.changed", "flow.completed"],
+                        "announce_health_on_connect": true
                     }
                 }
             },
@@ -4157,6 +4160,12 @@ fn api_control_connect_supports_multi_url_detour_mtls_and_validation() {
     assert_eq!(connect.urls.len(), 3);
     assert_eq!(connect.detour.as_deref(), Some("relay-b"));
     assert_eq!(connect.source_id.as_deref(), Some("node-hk-01"));
+    assert_eq!(connect.connect_timeout_ms, 8_000);
+    assert_eq!(
+        connect.auto_subscribe_events.as_deref(),
+        Some(&["config.changed".to_owned(), "flow.completed".to_owned()][..])
+    );
+    assert!(connect.announce_health_on_connect);
 
     let exported = serde_json::to_value(&valid).expect("serialize config with control.connect");
     let reparsed = RuntimeConfig::parse(&exported.to_string()).expect("round-trip control.connect");
@@ -4181,7 +4190,11 @@ fn api_control_connect_supports_multi_url_detour_mtls_and_validation() {
         r#"{"api":{"control":{"connect":{"urls":["wss://a.example.com"],"detour":"missing-outbound"}}},"route":{"final":{"type":"direct"}}}"#,
         r#"{"api":{"control":{"connect":{"urls":["wss://a.example.com"],"tls":{"client_cert_path":"c.pem"}}}},"route":{"final":{"type":"direct"}}}"#,
         r#"{"api":{"control":{"connect":{"urls":["wss://a.example.com"],"heartbeat_interval_ms":0}}},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"api":{"control":{"connect":{"urls":["wss://a.example.com"],"connect_timeout_ms":0}}},"route":{"final":{"type":"direct"}}}"#,
         r#"{"api":{"control":{"connect":{"urls":["wss://a.example.com"],"reconnect_initial_delay_ms":5000,"reconnect_max_delay_ms":1000}}},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"api":{"control":{"connect":{"urls":["wss://a.example.com"],"auto_subscribe_events":[""]}}},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"api":{"control":{"connect":{"urls":["wss://a.example.com"],"auto_subscribe_events":["unknown.event"]}}},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"api":{"control":{"connect":{"urls":["wss://a.example.com"],"auto_subscribe_events":["config.changed","config.changed"]}}},"route":{"final":{"type":"direct"}}}"#,
     ] {
         assert!(
             RuntimeConfig::parse(invalid).is_err(),

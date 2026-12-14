@@ -188,8 +188,11 @@ async fn grpc_reverse_control_link_exchanges_frames_metadata_and_retires_cleanly
         allow_insecure: false,
         heartbeat_interval_ms: 10_000,
         heartbeat_timeout_ms: 5_000,
+        connect_timeout_ms: 15_000,
         reconnect_initial_delay_ms: 30,
         reconnect_max_delay_ms: 100,
+        auto_subscribe_events: None,
+        announce_health_on_connect: false,
     };
 
     let budget = ControlBudget::new(ControlBudgetLimits::from_runtime(

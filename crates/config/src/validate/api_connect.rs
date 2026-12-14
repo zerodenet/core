@@ -111,6 +111,11 @@ pub(super) fn validate_control_connect(
             "`api.control.connect` heartbeat durations must be greater than zero".to_owned(),
         ));
     }
+    if connect.connect_timeout_ms == 0 {
+        return Err(ConfigError::InvalidApi(
+            "`api.control.connect.connect_timeout_ms` must be greater than zero".to_owned(),
+        ));
+    }
     if connect.reconnect_initial_delay_ms == 0 || connect.reconnect_max_delay_ms == 0 {
         return Err(ConfigError::InvalidApi(
             "`api.control.connect` reconnect delays must be greater than zero".to_owned(),
@@ -121,6 +126,22 @@ pub(super) fn validate_control_connect(
             "`api.control.connect.reconnect_initial_delay_ms` must not exceed `reconnect_max_delay_ms`"
                 .to_owned(),
         ));
+    }
+    if let Some(events) = &connect.auto_subscribe_events {
+        let mut seen_events = HashSet::with_capacity(events.len());
+        for (index, event_type) in events.iter().enumerate() {
+            validate_non_empty("api.control.connect.auto_subscribe_events", event_type)?;
+            if !zero_api::event_type::is_known(event_type) {
+                return Err(ConfigError::InvalidApi(format!(
+                    "`api.control.connect.auto_subscribe_events[{index}]`: unknown event type `{event_type}`"
+                )));
+            }
+            if !seen_events.insert(event_type.as_str()) {
+                return Err(ConfigError::InvalidApi(format!(
+                    "`api.control.connect.auto_subscribe_events` contains duplicate event type `{event_type}`"
+                )));
+            }
+        }
     }
 
     Ok(())

@@ -43,12 +43,25 @@ pub struct ControlConnectConfig {
     /// Maximum wait for keepalive acknowledgement before reconnecting.
     #[serde(default = "default_heartbeat_timeout_ms")]
     pub heartbeat_timeout_ms: u64,
+    /// Maximum wait for outbound TCP/TLS/transport handshake in milliseconds.
+    #[serde(default = "default_connect_timeout_ms")]
+    pub connect_timeout_ms: u64,
     /// Initial reconnect backoff delay in milliseconds.
     #[serde(default = "default_reconnect_initial_delay_ms")]
     pub reconnect_initial_delay_ms: u64,
     /// Maximum reconnect backoff delay in milliseconds.
     #[serde(default = "default_reconnect_max_delay_ms")]
     pub reconnect_max_delay_ms: u64,
+    /// Optional list of `zero.event.v2` event types to proactively subscribe
+    /// to immediately upon connect/reconnect (`Some([])` subscribes to all
+    /// events; `None` waits for an explicit remote `subscribe` request).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_subscribe_events: Option<Vec<String>>,
+    /// When true, proactively push one standard `Health` snapshot response
+    /// frame (`id: null`) immediately upon connect/reconnect so remote
+    /// controllers learn node identity and revision without polling.
+    #[serde(default)]
+    pub announce_health_on_connect: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -252,6 +265,10 @@ fn default_heartbeat_interval_ms() -> u64 {
 
 fn default_heartbeat_timeout_ms() -> u64 {
     10_000
+}
+
+fn default_connect_timeout_ms() -> u64 {
+    15_000
 }
 
 fn default_reconnect_initial_delay_ms() -> u64 {
