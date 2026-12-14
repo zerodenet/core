@@ -57,7 +57,7 @@ pub use control_link::WsControlLinkTransport;
 #[cfg(feature = "control-link")]
 pub use control_link::{
     prepare_control_link, ControlConnectMetadata, ControlLinkConnectFuture, ControlLinkConnection,
-    ControlLinkDialer, ControlLinkFrame, ControlLinkHandle, ControlLinkOptions, ControlLinkReader,
-    ControlLinkStream, ControlLinkTransport, ControlLinkTransports, ControlLinkWriter,
-    PreparedControlLinkConfig, SystemControlLinkDialer,
+    ControlLinkDialer, ControlLinkFrame, ControlLinkHandle, ControlLinkOptions, ControlLinkPhase,
+    ControlLinkReader, ControlLinkStatus, ControlLinkStream, ControlLinkTransport,
+    ControlLinkTransports, ControlLinkWriter, PreparedControlLinkConfig, SystemControlLinkDialer,
 };

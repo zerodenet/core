@@ -80,6 +80,9 @@ impl ApplicationServices {
         if control.control_link.is_some() {
             return Err(io::Error::other("original control link still installed"));
         }
+        let weak = Arc::downgrade(&original);
+        self.engine
+            .set_control_link_status_provider(move || weak.upgrade().map(|link| link.status()));
         control.control_link = Some(original);
         Ok(())
     }
@@ -159,6 +162,7 @@ impl ApplicationServices {
         if let Some(original) = originals.control_link {
             outcomes.push(original.shutdown().await);
             if original.retirement_complete() {
+                self.engine.clear_control_link_status_provider();
                 self.control
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)

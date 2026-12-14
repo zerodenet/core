@@ -1,10 +1,13 @@
 //! Freeze actual device scalars only after paying their original row storage.
 use super::*;
 use crate::adapters::devices::HealthRow;
-use serde::ser::{SerializeMap, SerializeSeq, SerializeStruct};
+use serde::ser::{SerializeMap, SerializeStruct};
 use std::{io, sync::Arc};
-use zero_api::{InboundListenerHealthSnapshot, MetadataBudgetHealthSnapshot};
+use zero_api::{ControlLinkStatus, InboundListenerHealthSnapshot, MetadataBudgetHealthSnapshot};
 use zero_runtime::configuration::ControlBudgetPermit;
+
+mod rows;
+use rows::{control_link_workspace_bytes, Rows};
 
 pub(in crate::runtime::handle) fn metadata_budget_health(
     proxy: &crate::Proxy,
@@ -55,6 +58,7 @@ pub struct ProxyHealthQuery<'a> {
     degraded_reasons: Vec<String>,
     forwarding_ready: bool,
     rows: Vec<HealthRow>,
+    control_link: Option<ControlLinkStatus>,
 }
 impl std::fmt::Debug for ProxyHealthQuery<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -125,6 +129,10 @@ impl ProxyHandle {
             workspace.grow(reason_bytes)?;
         }
         let forwarding_ready = degraded_reasons.is_empty();
+        let control_link = engine.control_link_status();
+        if let Some(ref link) = control_link {
+            workspace.grow(control_link_workspace_bytes(link))?;
+        }
         Ok(ProxyHealthQuery {
             engine,
             snapshot,
@@ -133,6 +141,7 @@ impl ProxyHandle {
             degraded_reasons,
             forwarding_ready,
             rows,
+            control_link,
         })
     }
 
@@ -205,7 +214,8 @@ impl Serialize for Body<'_> {
         let field_count = 7
             + usize::from(!view.degraded_reasons.is_empty())
             + usize::from(!view.inbound_listeners.is_empty())
-            + usize::from(!view.rows.is_empty());
+            + usize::from(!view.rows.is_empty())
+            + usize::from(view.control_link.is_some());
         let mut out = s.serialize_struct("HealthSnapshot", field_count)?;
         out.serialize_field("engine_build_id", env!("CARGO_PKG_VERSION"))?;
         out.serialize_field("core_instance_id", view.engine.core_instance_id())?;
@@ -222,6 +232,9 @@ impl Serialize for Body<'_> {
         }
         if !view.rows.is_empty() {
             out.serialize_field("outbound_devices", &Rows(view))?;
+        }
+        if let Some(control_link) = &view.control_link {
+            out.serialize_field("control_link", control_link)?;
         }
         out.end()
     }
@@ -244,46 +257,6 @@ impl Serialize for DiagnosticsBody<'_> {
         out.serialize_entry("metadata_budget", &view.metadata_budget)?;
         if !view.inbound_listeners.is_empty() {
             out.serialize_entry("inbound_listeners", &view.inbound_listeners)?;
-        }
-        out.end()
-    }
-}
-struct Rows<'a>(&'a ProxyHealthQuery<'a>);
-impl Serialize for Rows<'_> {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let mut out = s.serialize_seq(Some(self.0.rows.len()))?;
-        for row in &self.0.rows {
-            out.serialize_element(&Row {
-                tag: &self.0.snapshot.config().outbounds[row.outbound].tag,
-                facts: &row.facts,
-            })?;
-        }
-        out.end()
-    }
-}
-struct Row<'a> {
-    tag: &'a str,
-    facts: &'a zero_api::OutboundDeviceHealthSnapshot,
-}
-impl Serialize for Row<'_> {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let facts = self.facts;
-        let mut out = s.serialize_map(None)?;
-        out.serialize_entry("tag", self.tag)?;
-        out.serialize_entry("peer_index", &facts.peer_index)?;
-        out.serialize_entry("state", &facts.state)?;
-        if let Some(age) = facts.last_handshake_age_ms {
-            out.serialize_entry("last_handshake_age_ms", &age)?;
-        }
-        if let Some(age) = facts.last_authenticated_packet_age_ms {
-            out.serialize_entry("last_authenticated_packet_age_ms", &age)?;
-        }
-        out.serialize_entry(
-            "endpoint_resolution_failed",
-            &facts.endpoint_resolution_failed,
-        )?;
-        if let Some(diagnostics) = &facts.diagnostics {
-            out.serialize_entry("diagnostics", diagnostics)?;
         }
         out.end()
     }

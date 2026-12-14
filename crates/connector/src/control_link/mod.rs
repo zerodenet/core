@@ -10,6 +10,7 @@ mod dial;
 mod dispatch;
 mod handle;
 mod session;
+mod status;
 mod transport;
 #[cfg(feature = "control-link-ws")]
 mod ws;
@@ -21,6 +22,7 @@ pub use dial::{
 pub use handle::{
     prepare_control_link, ControlLinkHandle, ControlLinkOptions, PreparedControlLinkConfig,
 };
+pub use status::{ControlLinkPhase, ControlLinkStatus};
 pub use transport::{
     ControlConnectMetadata, ControlLinkConnection, ControlLinkFrame, ControlLinkReader,
     ControlLinkTransport, ControlLinkTransports, ControlLinkWriter,

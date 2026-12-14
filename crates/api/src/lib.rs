@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod capabilities;
 pub mod command;
+pub mod control_link;
 pub mod device_load;
 pub use device_load::*;
 pub mod dns;
@@ -33,6 +34,7 @@ pub use command::{
     PolicySelectCommand, PrincipalRevokeCommand, TunRecoverCommand, TunStartCommand,
     TunStopCommand,
 };
+pub use control_link::{ControlLinkPhase, ControlLinkStatus};
 pub use endpoint::{
     EndpointCapabilities, EndpointConfiguration, EndpointConfigurationOrigin, EndpointCounters,
     EndpointDetailsSnapshot, EndpointDiagnoseCommand, EndpointDirections, EndpointGetQuery,

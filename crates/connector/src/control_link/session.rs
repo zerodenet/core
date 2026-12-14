@@ -1,6 +1,6 @@
 use std::io;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
@@ -14,6 +14,7 @@ use super::dispatch::{
     classify_frame, encode_api_error, encode_ok, execute_command, forward_subscription,
     DispatchOutcome, OutboundMessage,
 };
+use super::status::ControlLinkStatusTracker;
 use super::transport::{
     ControlConnectMetadata, ControlLinkConnection, ControlLinkFrame, ControlLinkTransports,
 };
@@ -41,7 +42,7 @@ pub(crate) struct SessionRuntime {
     pub(crate) dialer: Arc<dyn ControlLinkDialer>,
     pub(crate) budget: Arc<ControlBudget>,
     pub(crate) stop: CancellationToken,
-    pub(crate) connected_url: Arc<Mutex<Option<String>>>,
+    pub(crate) status: ControlLinkStatusTracker,
 }
 
 pub(crate) async fn run_supervisor<H>(handle: H, mut runtime: SessionRuntime) -> io::Result<()>
@@ -53,20 +54,25 @@ where
 
     loop {
         if runtime.stop.is_cancelled() {
-            clear_connected_url(&runtime.connected_url);
+            runtime.status.mark_stopped();
             return Ok(());
         }
 
         let current_spec = runtime.spec_rx.borrow_and_update().clone();
         let Some(spec) = current_spec else {
-            clear_connected_url(&runtime.connected_url);
+            runtime.status.set_disabled();
             tokio::select! {
                 biased;
-                _ = runtime.stop.cancelled() => return Ok(()),
+                _ = runtime.stop.cancelled() => {
+                    runtime.status.mark_stopped();
+                    return Ok(());
+                }
                 changed = runtime.spec_rx.changed() => {
                     if changed.is_err() {
+                        runtime.status.mark_stopped();
                         return Ok(());
                     }
+                    runtime.status.clear_for_reconfigure();
                     url_index = 0;
                     backoff_ms = 0;
                     continue;
@@ -84,14 +90,23 @@ where
                     "no control-link transport compiled for endpoint scheme; skipping"
                 );
                 url_index = url_index.wrapping_add(1);
-                backoff_ms = next_backoff_ms(&spec, backoff_ms);
+                backoff_ms = next_backoff_ms(&spec, backoff_ms, url_index);
+                runtime.status.mark_connect_failed(
+                    format!("unsupported scheme: {}", endpoint.scheme.as_str()),
+                    backoff_ms,
+                );
                 if wait_backoff(&mut runtime, backoff_ms).await {
+                    runtime.status.clear_for_reconfigure();
                     url_index = 0;
                     backoff_ms = 0;
                 }
                 continue;
             }
         };
+
+        runtime
+            .status
+            .mark_connecting(spec.endpoints.len(), endpoint.scheme.as_str());
 
         let tls_client = if endpoint.scheme.is_tls() {
             if endpoint.scheme.is_grpc() {
@@ -105,11 +120,16 @@ where
 
         let connect_result = tokio::select! {
             biased;
-            _ = runtime.stop.cancelled() => return Ok(()),
+            _ = runtime.stop.cancelled() => {
+                runtime.status.mark_stopped();
+                return Ok(());
+            }
             changed = runtime.spec_rx.changed() => {
                 if changed.is_err() {
+                    runtime.status.mark_stopped();
                     return Ok(());
                 }
+                runtime.status.clear_for_reconfigure();
                 url_index = 0;
                 backoff_ms = 0;
                 continue;
@@ -139,8 +159,13 @@ where
                         );
                         let mut writer = connection.writer;
                         let _ = writer.close().await;
-                        backoff_ms = next_backoff_ms(&spec, backoff_ms);
+                        backoff_ms = next_backoff_ms(&spec, backoff_ms, url_index);
+                        runtime.status.mark_connect_failed(
+                            format!("control budget rejected connection: {error}"),
+                            backoff_ms,
+                        );
                         if wait_backoff(&mut runtime, backoff_ms).await {
+                            runtime.status.clear_for_reconfigure();
                             url_index = 0;
                             backoff_ms = 0;
                         }
@@ -154,7 +179,9 @@ where
                     detour = ?spec.detour,
                     "outbound control-link connected"
                 );
-                set_connected_url(&runtime.connected_url, Some(endpoint.raw_url.clone()));
+                runtime
+                    .status
+                    .mark_connected(endpoint.raw_url.clone(), endpoint.scheme.as_str());
                 backoff_ms = 0;
 
                 let session_outcome = run_connected_session(
@@ -164,15 +191,19 @@ where
                     &mut runtime.spec_rx,
                     &runtime.budget,
                     &runtime.stop,
+                    &runtime.status,
                 )
                 .await;
 
-                clear_connected_url(&runtime.connected_url);
                 drop(conn_permit);
 
                 match session_outcome {
-                    SessionExit::Stopped => return Ok(()),
+                    SessionExit::Stopped => {
+                        runtime.status.mark_stopped();
+                        return Ok(());
+                    }
                     SessionExit::Reconfigured => {
+                        runtime.status.clear_for_reconfigure();
                         url_index = 0;
                         backoff_ms = 0;
                     }
@@ -183,8 +214,10 @@ where
                             "outbound control-link disconnected; rotating endpoint"
                         );
                         url_index = url_index.wrapping_add(1);
-                        backoff_ms = next_backoff_ms(&spec, backoff_ms);
+                        backoff_ms = next_backoff_ms(&spec, backoff_ms, url_index);
+                        runtime.status.mark_disconnected(reason, Some(backoff_ms));
                         if wait_backoff(&mut runtime, backoff_ms).await {
+                            runtime.status.clear_for_reconfigure();
                             url_index = 0;
                             backoff_ms = 0;
                         }
@@ -198,8 +231,12 @@ where
                     "outbound control-link connect failed"
                 );
                 url_index = url_index.wrapping_add(1);
-                backoff_ms = next_backoff_ms(&spec, backoff_ms);
+                backoff_ms = next_backoff_ms(&spec, backoff_ms, url_index);
+                runtime
+                    .status
+                    .mark_connect_failed(format!("connect failed: {error}"), backoff_ms);
                 if wait_backoff(&mut runtime, backoff_ms).await {
+                    runtime.status.clear_for_reconfigure();
                     url_index = 0;
                     backoff_ms = 0;
                 }
@@ -210,8 +247,12 @@ where
                     "outbound control-link connect timed out"
                 );
                 url_index = url_index.wrapping_add(1);
-                backoff_ms = next_backoff_ms(&spec, backoff_ms);
+                backoff_ms = next_backoff_ms(&spec, backoff_ms, url_index);
+                runtime
+                    .status
+                    .mark_connect_failed("connect timed out".to_owned(), backoff_ms);
                 if wait_backoff(&mut runtime, backoff_ms).await {
+                    runtime.status.clear_for_reconfigure();
                     url_index = 0;
                     backoff_ms = 0;
                 }
@@ -233,6 +274,7 @@ async fn run_connected_session<H>(
     spec_rx: &mut watch::Receiver<Option<Arc<PreparedControlLinkSpec>>>,
     budget: &Arc<ControlBudget>,
     stop: &CancellationToken,
+    status: &ControlLinkStatusTracker,
 ) -> SessionExit
 where
     H: CommandService + QueryService + EventSource + Clone + Send + Sync + 'static,
@@ -299,12 +341,21 @@ where
                                     );
                                 }
                             }
+                            DispatchOutcome::Query(msg) => {
+                                status.record_query();
+                                if out_tx.try_send(msg).is_err() {
+                                    break SessionExit::Disconnected(
+                                        "outbound control queue saturated".to_owned(),
+                                    );
+                                }
+                            }
                             DispatchOutcome::SpawnCommand {
                                 id,
                                 command,
                                 request_permit,
                                 command_permit,
                             } => {
+                                status.record_command();
                                 let cmd_handle = handle.clone();
                                 let cmd_budget = budget.clone();
                                 let cmd_tx = out_tx.clone();
@@ -354,12 +405,14 @@ where
                                 }
                                 let cancel = CancellationToken::new();
                                 sub_stop = Some(cancel.clone());
+                                status.set_active_subscription(true);
                                 sub_task = Some(tokio::spawn(forward_subscription(
                                     stream,
                                     budget.clone(),
                                     out_tx.clone(),
                                     cancel,
                                     subscription_permit,
+                                    status.clone(),
                                 )));
                             }
                         }
@@ -406,6 +459,7 @@ where
     if let Some(task) = sub_task.take() {
         let _ = task.await;
     }
+    status.set_active_subscription(false);
     drop(out_tx);
     while commands.join_next().await.is_some() {}
     while let Some(msg) = out_rx.recv().await {
@@ -419,16 +473,29 @@ where
     exit_reason
 }
 
-fn next_backoff_ms(spec: &PreparedControlLinkSpec, previous_ms: u64) -> u64 {
-    let min_ms = spec.reconnect_initial.as_millis() as u64;
-    let max_ms = spec.reconnect_max.as_millis() as u64;
-    if previous_ms == 0 {
-        min_ms.max(1)
+/// Compute exponential backoff with bounded [75%, 100%] jitter to prevent
+/// synchronized fleet reconnect storms while keeping worst-case delay bounded.
+fn next_backoff_ms(spec: &PreparedControlLinkSpec, previous_ms: u64, attempt_salt: usize) -> u64 {
+    let min_ms = (spec.reconnect_initial.as_millis() as u64).max(1);
+    let max_ms = (spec.reconnect_max.as_millis() as u64).max(min_ms);
+    let base = if previous_ms == 0 {
+        min_ms
     } else {
-        previous_ms
-            .saturating_mul(2)
-            .clamp(min_ms.max(1), max_ms.max(1))
+        previous_ms.saturating_mul(2).clamp(min_ms, max_ms)
+    };
+    let span = base / 4;
+    if span == 0 {
+        return base;
     }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos() as u64);
+    let mut hash = nanos ^ (attempt_salt as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    for byte in spec.metadata.core_instance_id.as_bytes() {
+        hash = hash.wrapping_mul(0x100_0000_01b3) ^ u64::from(*byte);
+    }
+    let jittered = (base - span) + (hash % (span + 1));
+    jittered.clamp(min_ms, max_ms)
 }
 
 /// Sleep for `delay_ms`, returning `true` if the target spec was reconfigured.
@@ -439,14 +506,4 @@ async fn wait_backoff(runtime: &mut SessionRuntime, delay_ms: u64) -> bool {
         changed = runtime.spec_rx.changed() => changed.is_ok(),
         _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => false,
     }
-}
-
-fn set_connected_url(slot: &Arc<Mutex<Option<String>>>, url: Option<String>) {
-    *slot
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = url;
-}
-
-fn clear_connected_url(slot: &Arc<Mutex<Option<String>>>) {
-    set_connected_url(slot, None);
 }

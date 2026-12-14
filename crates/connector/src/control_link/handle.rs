@@ -16,6 +16,7 @@ use zero_runtime::configuration::ControlBudget;
 use super::dial::{build_client_tls_config, ControlLinkDialer};
 use super::dispatch::join_error_to_io;
 use super::session::{run_supervisor, PreparedControlLinkSpec, SessionRuntime};
+use super::status::{ControlLinkStatus, ControlLinkStatusTracker};
 use super::transport::{ControlConnectMetadata, ControlLinkTransports};
 
 /// Cold options passed when preparing a [`ControlLinkHandle`].
@@ -63,7 +64,7 @@ pub struct ControlLinkHandle {
     task: tokio::sync::Mutex<Option<JoinHandle<io::Result<()>>>>,
     terminated: watch::Receiver<bool>,
     terminated_tx: watch::Sender<bool>,
-    connected_url: Arc<Mutex<Option<String>>>,
+    status: ControlLinkStatusTracker,
 }
 
 /// Cold-prepare a reverse control-link owner before spawning any background task.
@@ -82,6 +83,7 @@ pub fn prepare_control_link(
         options.source_dir.as_deref(),
         &options.transports,
     )?;
+    let configured_endpoints = prepared.spec.as_ref().map_or(0, |s| s.endpoints.len());
     let (spec_tx, spec_rx) = watch::channel(prepared.spec);
     let (terminated_tx, terminated) = watch::channel(false);
     Ok(Arc::new(ControlLinkHandle {
@@ -97,7 +99,7 @@ pub fn prepare_control_link(
         task: tokio::sync::Mutex::new(None),
         terminated,
         terminated_tx,
-        connected_url: Arc::new(Mutex::new(None)),
+        status: ControlLinkStatusTracker::new(configured_endpoints),
     }))
 }
 
@@ -123,7 +125,7 @@ impl ControlLinkHandle {
             dialer: self.dialer.clone(),
             budget: self.budget.clone(),
             stop: self.stop.clone(),
-            connected_url: self.connected_url.clone(),
+            status: self.status.clone(),
         };
 
         let terminated_tx = self.terminated_tx.clone();
@@ -154,15 +156,18 @@ impl ControlLinkHandle {
     /// Commit a previously prepared configuration without blocking an in-flight
     /// `config.apply` command executing on this same link.
     pub fn apply_prepared(&self, prepared: PreparedControlLinkConfig) {
+        self.status.record_reconfigure();
         let _ = self.spec_tx.send(prepared.spec);
     }
 
     /// Currently connected remote controller URL, if any.
     pub fn connected_url(&self) -> Option<String> {
-        self.connected_url
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        self.status.connected_url()
+    }
+
+    /// Structured live status snapshot for this outbound reverse control link.
+    pub fn status(&self) -> ControlLinkStatus {
+        self.status.snapshot()
     }
 
     /// True only after the supervisor and all in-flight session tasks have
@@ -200,10 +205,7 @@ impl ControlLinkHandle {
             },
             None => Ok(()),
         };
-        *self
-            .connected_url
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.status.mark_stopped();
         self.retired.store(true, Ordering::Release);
         outcome
     }

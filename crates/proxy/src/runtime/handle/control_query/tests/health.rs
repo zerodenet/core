@@ -56,3 +56,63 @@ fn actual_health_peer_rows_are_paid_before_allocation_and_labels_stay_in_origina
     book.close_admission();
     book.confirm_released().unwrap();
 }
+
+#[test]
+fn health_query_exposes_prepaid_control_link_status_when_registered() {
+    let config =
+        zero_config::RuntimeConfig::parse(r#"{"route":{"final":{"type":"direct"}}}"#).unwrap();
+    let proxy = crate::Proxy::new(config).unwrap();
+    let engine = proxy.engine().clone();
+    let handle = ProxyHandle::new(zero_engine::EngineHandle::new(engine.clone()), proxy);
+
+    // Absent by default.
+    let baseline = serde_json::to_value(
+        handle
+            .query(QueryRequest::Health(Default::default()))
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(baseline["health"].get("control_link").is_none());
+
+    // Live provider surfaces identically across query() and budgeted control_health_query().
+    engine.set_control_link_status_provider(|| {
+        Some(zero_api::ControlLinkStatus {
+            phase: zero_api::ControlLinkPhase::Connected,
+            configured_endpoints: 2,
+            connected_url: Some("wss://ctrl.example/api".to_owned()),
+            active_scheme: Some("wss".to_owned()),
+            successful_connects: 1,
+            queries_handled: 7,
+            ..Default::default()
+        })
+    });
+    let expected = serde_json::to_value(
+        handle
+            .query(QueryRequest::Health(Default::default()))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(expected["health"]["control_link"]["phase"], "connected");
+    assert_eq!(
+        expected["health"]["control_link"]["connected_url"],
+        "wss://ctrl.example/api"
+    );
+
+    let book = ControlBudget::new(ControlBudgetLimits::from_runtime(&Default::default()));
+    let mut workspace = book.reserve(ControlCharge::ResponseBytes(0)).unwrap();
+    let view = handle.control_health_query(&mut workspace).unwrap();
+    assert!(book.usage().response_bytes > 0);
+    assert_eq!(serde_json::to_value(&view).unwrap(), expected);
+    drop(view);
+    drop(workspace);
+    assert_eq!(book.usage().response_bytes, 0);
+
+    engine.clear_control_link_status_provider();
+    let cleared = serde_json::to_value(
+        handle
+            .query(QueryRequest::Health(Default::default()))
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(cleared["health"].get("control_link").is_none());
+}

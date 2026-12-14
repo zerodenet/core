@@ -15,8 +15,8 @@ use zero_api::{
 };
 use zero_config::{ControlConnectConfig, ControlConnectTlsConfig};
 use zero_connector::{
-    prepare_control_link, ControlLinkOptions, ControlLinkTransports, SystemControlLinkDialer,
-    WsControlLinkTransport,
+    prepare_control_link, ControlLinkOptions, ControlLinkPhase, ControlLinkTransports,
+    SystemControlLinkDialer, WsControlLinkTransport,
 };
 use zero_runtime::configuration::{ControlBudget, ControlBudgetLimits};
 
@@ -453,6 +453,106 @@ async fn ws_control_link_supports_wss_custom_ca_and_live_reconfigure_during_comm
 
     budget.close_admission();
     link.shutdown().await.unwrap();
+    assert!(link.retirement_complete());
+    budget.confirm_released().unwrap();
+}
+
+#[tokio::test]
+async fn control_link_status_tracks_lifecycle_traffic_disconnect_and_shutdown() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = format!("ws://{addr}/ctrl");
+    let cfg = base_connect_config(vec![url.clone()]);
+
+    let budget = test_budget();
+    let transports = ControlLinkTransports::new().with_transport(Arc::new(WsControlLinkTransport));
+    let link = prepare_control_link(
+        None,
+        ControlLinkOptions::new("core-status-1", transports),
+        Arc::new(SystemControlLinkDialer),
+        budget.clone(),
+    )
+    .unwrap();
+    assert_eq!(link.status().phase, ControlLinkPhase::Disabled);
+
+    let service = MockControlService::new();
+    let service_for_emit = service.clone();
+    link.start(service).await.unwrap();
+
+    // Activate via reconfigure and verify Connecting -> Connected + query/command/event counters.
+    let prepared = link.prepare_reconfigure(Some(&cfg), None).unwrap();
+    link.apply_prepared(prepared);
+
+    let (tcp, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .expect("accept ws")
+        .unwrap();
+    let ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+    let (mut tx, mut rx) = ws.split();
+
+    tx.send(Message::Text(
+        r#"{"type":"query","id":"q1","request":{"type":"health"}}"#.to_owned(),
+    ))
+    .await
+    .unwrap();
+    let _ = rx.next().await.unwrap().unwrap();
+
+    tx.send(Message::Text(
+        r#"{"type":"command","id":"c1","method":"mode.set","params":{"mode":"direct"}}"#.to_owned(),
+    ))
+    .await
+    .unwrap();
+    let _ = rx.next().await.unwrap().unwrap();
+
+    tx.send(Message::Text(
+        r#"{"type":"subscribe","id":"s1","events":["flow.completed"]}"#.to_owned(),
+    ))
+    .await
+    .unwrap();
+    let _ = rx.next().await.unwrap().unwrap();
+
+    service_for_emit.emit("flow.completed");
+    let _ = tokio::time::timeout(Duration::from_secs(3), rx.next())
+        .await
+        .expect("forwarded event")
+        .unwrap()
+        .unwrap();
+
+    let live = link.status();
+    assert_eq!(live.phase, ControlLinkPhase::Connected);
+    assert_eq!(live.configured_endpoints, 1);
+    assert_eq!(live.connected_url.as_deref(), Some(url.as_str()));
+    assert_eq!(live.active_scheme.as_deref(), Some("ws"));
+    assert_eq!(live.successful_connects, 1);
+    assert_eq!(live.reconfigurations, 1);
+    assert_eq!(live.queries_handled, 1);
+    assert_eq!(live.commands_handled, 1);
+    assert!(live.events_forwarded >= 1);
+    assert!(live.active_subscription);
+    assert!(live.connected_since_unix_ms.is_some());
+
+    // Close peer to trigger disconnect + backoff observation.
+    drop(tx);
+    drop(rx);
+    drop(listener);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let snap = link.status();
+            if snap.disconnects >= 1 && snap.last_error.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("disconnect status observed");
+
+    budget.close_admission();
+    link.shutdown().await.unwrap();
+    let final_status = link.status();
+    assert_eq!(final_status.phase, ControlLinkPhase::Stopped);
+    assert!(!final_status.active_subscription);
+    assert!(final_status.connected_url.is_none());
     assert!(link.retirement_complete());
     budget.confirm_released().unwrap();
 }

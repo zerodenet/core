@@ -9,6 +9,8 @@ use zero_api::{
 };
 use zero_runtime::configuration::{ControlBudget, ControlBudgetPermit, ControlCharge};
 
+use super::status::ControlLinkStatusTracker;
+
 /// Outbound frame queued for the active connection writer.
 pub(crate) struct OutboundMessage {
     pub(crate) payload: String,
@@ -17,8 +19,10 @@ pub(crate) struct OutboundMessage {
 
 /// Result of classifying one inbound JSON request frame.
 pub(crate) enum DispatchOutcome {
-    /// Immediate response ready to enqueue (e.g. ping, query, parse error).
+    /// Immediate response ready to enqueue (e.g. ping, parse/budget error).
     Immediate(OutboundMessage),
+    /// Completed query response ready to enqueue.
+    Query(OutboundMessage),
     /// Async command ready to spawn into the session's bounded command set.
     SpawnCommand {
         id: Option<serde_json::Value>,
@@ -79,7 +83,7 @@ where
                 Err(error) => encode_api_error(id, &error, budget),
             };
             drop(request_permit);
-            DispatchOutcome::Immediate(response)
+            DispatchOutcome::Query(response)
         }
         ControlRequest::Command { id, method, params } => {
             let command_value = serde_json::json!({
@@ -171,6 +175,7 @@ pub(crate) async fn forward_subscription<S>(
     outbound: mpsc::Sender<OutboundMessage>,
     stop: zero_platform_tokio::contract::CancellationToken,
     _subscription_permit: ControlBudgetPermit,
+    status: ControlLinkStatusTracker,
 ) where
     S: EventStream + 'static,
 {
@@ -217,6 +222,7 @@ pub(crate) async fn forward_subscription<S>(
         {
             break;
         }
+        status.record_event_forwarded();
     }
 
     stop.cancel();

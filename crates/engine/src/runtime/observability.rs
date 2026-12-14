@@ -205,6 +205,34 @@ impl Engine {
                 .clone(),
         }
     }
+
+    pub fn set_control_link_status_provider(
+        &self,
+        provider: impl Fn() -> Option<zero_api::ControlLinkStatus> + Send + Sync + 'static,
+    ) {
+        *self
+            .control_link_status
+            .lock()
+            .expect("control link status lock poisoned") = Some(super::ControlLinkStatusProvider(
+            std::sync::Arc::new(provider),
+        ));
+    }
+
+    pub fn clear_control_link_status_provider(&self) {
+        *self
+            .control_link_status
+            .lock()
+            .expect("control link status lock poisoned") = None;
+    }
+
+    pub fn control_link_status(&self) -> Option<zero_api::ControlLinkStatus> {
+        let provider = self
+            .control_link_status
+            .lock()
+            .expect("control link status lock poisoned")
+            .clone();
+        provider.and_then(|p| (p.0)())
+    }
 }
 
 #[cfg(test)]

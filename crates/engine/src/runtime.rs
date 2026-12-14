@@ -88,6 +88,19 @@ pub struct Engine {
     /// External sink status injected by the event dispatcher.
     /// Updated via `update_sink_status()` when the dispatcher runs.
     sink_status: Arc<std::sync::Mutex<Vec<zero_api::SinkStatus>>>,
+    /// Weak-friendly live status provider for the outbound reverse control link.
+    control_link_status: Arc<std::sync::Mutex<Option<ControlLinkStatusProvider>>>,
+}
+
+#[derive(Clone)]
+struct ControlLinkStatusProvider(
+    Arc<dyn Fn() -> Option<zero_api::ControlLinkStatus> + Send + Sync>,
+);
+
+impl std::fmt::Debug for ControlLinkStatusProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ControlLinkStatusProvider(..)")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -245,6 +258,7 @@ impl Engine {
             started_at_unix_ms: started_at_unix_ms(),
             pid: std::process::id(),
             sink_status: Arc::new(std::sync::Mutex::new(Vec::new())),
+            control_link_status: Arc::new(std::sync::Mutex::new(None)),
         };
         engine.stats.reconcile_outbounds(&engine.config());
         engine.traffic.reconcile(&engine.config());

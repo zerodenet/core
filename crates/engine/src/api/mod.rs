@@ -101,6 +101,7 @@ fn query_engine(engine: &Engine, request: QueryRequest) -> zero_api::ApiResult<Q
             metadata_budget: None,
             inbound_listeners: Vec::new(),
             outbound_devices: Vec::new(),
+            control_link: engine.control_link_status(),
         })),
         QueryRequest::Config(_) => Ok(QueryResponse::Config(engine.export_config())),
         QueryRequest::Runtime(_) => Ok(QueryResponse::Runtime(engine.export_runtime())),

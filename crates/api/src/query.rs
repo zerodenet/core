@@ -165,6 +165,8 @@ pub struct HealthSnapshot {
     pub inbound_listeners: Vec<InboundListenerHealthSnapshot>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outbound_devices: Vec<OutboundDeviceHealthSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_link: Option<crate::ControlLinkStatus>,
 }
 
 /// Read-only snapshot of the process-global packet/driver metadata budget.
