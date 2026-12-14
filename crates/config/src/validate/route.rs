@@ -139,6 +139,17 @@ impl RuleConditionConfig {
                 Ok(())
             }
             Self::SourcePort { values } => validate_port_values("source_port", values),
+            Self::SourceMac { values } => {
+                validate_values("source_mac", values)?;
+                for raw in values {
+                    if zero_core::MacAddress::parse(raw).is_none() {
+                        return Err(ConfigError::InvalidRuleCondition(format!(
+                            "invalid `source_mac` address `{raw}`: expected 6 hex octets separated by `:` or `-`"
+                        )));
+                    }
+                }
+                Ok(())
+            }
             Self::Network { values } => {
                 validate_values("network", values)?;
                 for value in values {

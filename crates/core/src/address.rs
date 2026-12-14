@@ -123,3 +123,83 @@ impl Address {
         }
     }
 }
+
+/// IEEE 802 48-bit MAC address (`xx:xx:xx:xx:xx:xx`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MacAddress(pub [u8; 6]);
+
+impl MacAddress {
+    pub const fn new(octets: [u8; 6]) -> Self {
+        Self(octets)
+    }
+
+    pub const fn octets(self) -> [u8; 6] {
+        self.0
+    }
+
+    pub const fn is_zero(self) -> bool {
+        matches!(self.0, [0, 0, 0, 0, 0, 0])
+    }
+
+    pub const fn is_broadcast(self) -> bool {
+        matches!(self.0, [0xff, 0xff, 0xff, 0xff, 0xff, 0xff])
+    }
+
+    /// Parse a canonical 6-octet hex MAC address separated uniformly by `:` or `-`.
+    ///
+    /// Examples: `"aa:bb:cc:dd:ee:ff"`, `"AA-BB-CC-DD-EE-FF"`.
+    pub fn parse(raw: &str) -> Option<Self> {
+        let bytes = raw.trim().as_bytes();
+        if bytes.len() != 17 {
+            return None;
+        }
+        let sep = bytes[2];
+        if sep != b':' && sep != b'-' {
+            return None;
+        }
+        let mut octets = [0u8; 6];
+        for (index, slot) in octets.iter_mut().enumerate() {
+            let offset = index * 3;
+            if index > 0 && bytes[offset - 1] != sep {
+                return None;
+            }
+            let hi = hex_nibble(bytes[offset])?;
+            let lo = hex_nibble(bytes[offset + 1])?;
+            *slot = (hi << 4) | lo;
+        }
+        Some(Self(octets))
+    }
+}
+
+const fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+impl core::fmt::Display for MacAddress {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let [a, b, c, d, e, g] = self.0;
+        write!(f, "{a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{g:02x}")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParseMacAddressError;
+
+impl core::fmt::Display for ParseMacAddressError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("invalid MAC address (expected 6 hex octets separated by `:` or `-`)")
+    }
+}
+
+impl core::str::FromStr for MacAddress {
+    type Err = ParseMacAddressError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s).ok_or(ParseMacAddressError)
+    }
+}

@@ -2,7 +2,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
 use ipnet::IpNet;
-use zero_core::Address;
+use zero_core::{Address, MacAddress};
 use zero_rule::PreparedRuleQuery;
 
 use crate::{RouteContext, RuleSetMatcher};
@@ -136,6 +136,8 @@ pub enum RuleCondition {
     Port(Vec<PortRange>),
     SourceIp(Vec<IpNet>),
     SourcePort(Vec<PortRange>),
+    /// Match L2 client hardware MAC address (canonicalized 6-octet IEEE 802 address).
+    SourceMac(Vec<MacAddress>),
     Network(Vec<String>),
     Protocol(Vec<String>),
     ProcessName(Vec<String>),
@@ -181,6 +183,10 @@ pub fn condition_describe(condition: &RuleCondition) -> String {
             format!("source_ip: {}", networks.join(", "))
         }
         RuleCondition::SourcePort(values) => format!("source_port: {}", join_ports(values)),
+        RuleCondition::SourceMac(values) => {
+            let macs: Vec<String> = values.iter().map(ToString::to_string).collect();
+            format!("source_mac: {}", macs.join(", "))
+        }
         RuleCondition::Network(values) => format!("network: {}", join(values)),
         RuleCondition::Protocol(values) => format!("protocol: {}", join(values)),
         RuleCondition::ProcessName(values) => format!("process_name: {}", join(values)),
@@ -272,6 +278,10 @@ pub(crate) fn condition_matches(
         RuleCondition::SourcePort(ranges) => context
             .source_port
             .map(|port| ranges.iter().any(|range| range.contains(port)))
+            .unwrap_or(false),
+        RuleCondition::SourceMac(macs) => context
+            .source_mac
+            .map(|mac| macs.contains(&mac))
             .unwrap_or(false),
         RuleCondition::Network(values) => context
             .network
@@ -392,6 +402,7 @@ pub(crate) fn requires_resolved_ip(condition: &RuleCondition) -> bool {
         | RuleCondition::Port(_)
         | RuleCondition::SourceIp(_)
         | RuleCondition::SourcePort(_)
+        | RuleCondition::SourceMac(_)
         | RuleCondition::Network(_)
         | RuleCondition::Protocol(_)
         | RuleCondition::ProcessName(_)
@@ -399,6 +410,17 @@ pub(crate) fn requires_resolved_ip(condition: &RuleCondition) -> bool {
         | RuleCondition::User(_)
         | RuleCondition::Principal(_)
         | RuleCondition::SpiffeTrustDomain(_) => false,
+    }
+}
+
+pub(crate) fn requires_source_mac(condition: &RuleCondition) -> bool {
+    match condition {
+        RuleCondition::SourceMac(_) => true,
+        RuleCondition::Not(inner) => requires_source_mac(inner),
+        RuleCondition::And(conditions) | RuleCondition::Or(conditions) => {
+            conditions.iter().any(requires_source_mac)
+        }
+        _ => false,
     }
 }
 

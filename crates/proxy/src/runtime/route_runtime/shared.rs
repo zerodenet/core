@@ -175,12 +175,21 @@ pub(crate) async fn route_trace_for_session(
     let protocol = session.sniffed_protocol.or_else(|| {
         (session.protocol != zero_core::ProtocolType::UNKNOWN).then_some(session.protocol.as_str())
     });
+    let source_mac = session.source_mac.or_else(|| {
+        services
+            .snapshot()
+            .requires_source_mac()
+            .then_some(source_ip)
+            .flatten()
+            .and_then(zero_platform_tokio::lookup_neighbor_mac)
+    });
     let context = zero_engine::RouteContext::new(session.effective_route_target())
         .with_sni(session.sni.as_deref())
         .with_inbound_tag(session.inbound_tag.as_deref())
         .with_port((session.port != 0).then_some(session.port))
         .with_source_ip(source_ip)
         .with_source_port(session.source_port)
+        .with_source_mac(source_mac)
         .with_network(Some(network))
         .with_protocol(protocol)
         .with_process_name(session.process_name.as_deref())

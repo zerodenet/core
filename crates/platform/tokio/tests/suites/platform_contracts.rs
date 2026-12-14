@@ -7,6 +7,8 @@ mod contract_support;
 mod egress_interface;
 #[path = "../listener_latency.rs"]
 mod listener_latency;
+#[path = "../neighbor_mac.rs"]
+mod neighbor_mac;
 #[path = "../process_lookup.rs"]
 mod process_lookup;
 #[path = "../tcp_nodelay.rs"]

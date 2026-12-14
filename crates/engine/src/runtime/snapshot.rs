@@ -132,6 +132,11 @@ impl EngineRuntimeSnapshot {
         &self.plan
     }
 
+    /// Returns true when any active route or bypass rule matches on L2 source MAC.
+    pub fn requires_source_mac(&self) -> bool {
+        self.router.requires_source_mac() || self.bypass.requires_source_mac()
+    }
+
     /// Immutable Direct policy identity for a concrete outbound. `None`
     /// identifies the implicit route action, independent of a tag named direct.
     pub fn direct_dial_policy(&self, tag: Option<&str>) -> Option<(zero_traits::DialPolicy, u64)> {

@@ -351,6 +351,7 @@ fn validate_dns_condition(
         | RuleConditionConfig::Port { .. }
         | RuleConditionConfig::SourceIp { .. }
         | RuleConditionConfig::SourcePort { .. }
+        | RuleConditionConfig::SourceMac { .. }
         | RuleConditionConfig::Network { .. }
         | RuleConditionConfig::Protocol { .. }
         | RuleConditionConfig::ProcessName { .. }

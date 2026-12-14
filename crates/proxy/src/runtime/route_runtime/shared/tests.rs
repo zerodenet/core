@@ -170,3 +170,52 @@ async fn matched_domain_bypass_never_queries_default_dns_even_when_it_is_unavail
         }
     }
 }
+
+#[tokio::test]
+async fn route_trace_for_session_evaluates_source_mac_rules() {
+    let config = zero_config::RuntimeConfig::parse(
+        &serde_json::json!({
+            "outbounds": [
+                { "tag": "media-out", "protocol": { "type": "direct" } }
+            ],
+            "route": {
+                "rules": [
+                    {
+                        "condition": {
+                            "type": "source_mac",
+                            "values": ["AA:BB:CC:DD:EE:01"]
+                        },
+                        "action": { "type": "route", "outbound": "media-out" }
+                    }
+                ],
+                "final": { "type": "reject" }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let proxy = crate::runtime::Proxy::new(config).unwrap();
+    let services = proxy.tcp_runtime_services();
+    assert!(services.snapshot().requires_source_mac());
+
+    let mut matched_session = Session::new(
+        1,
+        Address::Domain("video.example".into()),
+        443,
+        Network::Tcp,
+        ProtocolType::UNKNOWN,
+    );
+    matched_session.source_mac = zero_core::MacAddress::parse("aa-bb-cc-dd-ee-01");
+    let trace = route_trace_for_session(&services, &matched_session).await;
+    assert_eq!(trace.decision, RouteDecision::Route("media-out".to_owned()));
+
+    let unmatched = Session::new(
+        2,
+        Address::Domain("video.example".into()),
+        443,
+        Network::Tcp,
+        ProtocolType::UNKNOWN,
+    );
+    let trace = route_trace_for_session(&services, &unmatched).await;
+    assert_eq!(trace.decision, RouteDecision::Reject);
+}

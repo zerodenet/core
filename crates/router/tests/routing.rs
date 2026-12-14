@@ -444,3 +444,57 @@ fn matches_principal_exact_prefix_and_spiffe_trust_domain_for_zero_trust_microse
         RouteAction::Direct
     );
 }
+
+#[test]
+fn matches_source_mac_and_tracks_on_demand_requirement() {
+    let tv_mac = zero_core::MacAddress::parse("AA:BB:CC:DD:EE:01").expect("colon MAC");
+    let console_mac = zero_core::MacAddress::parse("aa-bb-cc-dd-ee-02").expect("dash MAC");
+    assert_eq!(tv_mac.to_string(), "aa:bb:cc:dd:ee:01");
+    assert_eq!(console_mac.to_string(), "aa:bb:cc:dd:ee:02");
+    assert!(zero_core::MacAddress::parse("aa:bb-cc:dd:ee:01").is_none());
+    assert!(zero_core::MacAddress::parse("zz:bb:cc:dd:ee:01").is_none());
+
+    let plain = RuleSet::new(
+        vec![Rule {
+            condition: RuleCondition::Domain(vec!["example.com".to_owned()]),
+            action: RouteAction::Direct,
+            mode: RouteMode::Auto,
+        }],
+        RouteAction::Reject,
+    );
+    assert!(!plain.requires_source_mac());
+
+    let ruleset = RuleSet::new(
+        vec![Rule {
+            condition: RuleCondition::And(vec![
+                RuleCondition::SourceMac(vec![tv_mac, console_mac]),
+                RuleCondition::Not(Box::new(RuleCondition::Ip(vec!["192.168.0.0/16"
+                    .parse()
+                    .unwrap()]))),
+            ]),
+            action: RouteAction::Route("lan-media".to_owned()),
+            mode: RouteMode::Auto,
+        }],
+        RouteAction::Direct,
+    );
+    assert!(ruleset.requires_source_mac());
+
+    let dst = Address::Ipv4([1, 1, 1, 1]);
+    let trace =
+        ruleset.decide_trace_with_context(RouteContext::new(&dst).with_source_mac(Some(tv_mac)));
+    assert_eq!(trace.action, RouteAction::Route("lan-media".to_owned()));
+    assert!(trace
+        .matched_rule
+        .as_ref()
+        .is_some_and(|m| m.condition.contains("source_mac: aa:bb:cc:dd:ee:01")));
+
+    let other_mac = zero_core::MacAddress::parse("11:22:33:44:55:66").unwrap();
+    assert_eq!(
+        ruleset.decide_with_context(RouteContext::new(&dst).with_source_mac(Some(other_mac))),
+        RouteAction::Direct
+    );
+    assert_eq!(
+        ruleset.decide_with_context(RouteContext::new(&dst)),
+        RouteAction::Direct
+    );
+}

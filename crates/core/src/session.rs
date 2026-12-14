@@ -138,6 +138,8 @@ pub struct Session {
     pub source_ip: Option<Address>,
     /// Client's source port, if available.
     pub source_port: Option<u16>,
+    /// Client's L2 hardware MAC address, if resolved from the OS neighbor table.
+    pub source_mac: Option<crate::MacAddress>,
     /// Local endpoint of the original inbound, when supplied by its carrier.
     pub inbound_local: Option<(Address, u16)>,
     /// Local process ID that initiated this connection, if resolved.
@@ -179,6 +181,7 @@ impl Session {
             sniffed_protocol: None,
             source_ip: None,
             source_port: None,
+            source_mac: None,
             inbound_local: None,
             process_id: None,
             process_name: None,

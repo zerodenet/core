@@ -176,6 +176,9 @@ pub enum RuleConditionConfig {
     SourceIp { values: Vec<IpNet> },
     #[serde(rename = "source_port")]
     SourcePort { values: Vec<PortSpecConfig> },
+    /// Match client L2 hardware MAC address (`aa:bb:cc:dd:ee:ff` or `AA-BB-CC-DD-EE-FF`).
+    #[serde(rename = "source_mac")]
+    SourceMac { values: Vec<String> },
     #[serde(rename = "network")]
     Network { values: Vec<String> },
     #[serde(rename = "protocol")]

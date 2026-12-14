@@ -1,7 +1,7 @@
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use zero_core::Address;
+use zero_core::{Address, MacAddress};
 
 mod condition;
 mod rule_set;
@@ -190,6 +190,13 @@ impl RuleSet {
             .iter()
             .any(|rule| condition::requires_resolved_ip(&rule.condition))
     }
+
+    /// Returns true if any rule in this set matches on client L2 MAC address.
+    pub fn requires_source_mac(&self) -> bool {
+        self.rules
+            .iter()
+            .any(|rule| condition::requires_source_mac(&rule.condition))
+    }
 }
 
 /// The rule that produced a routing decision (for `diagnostics.trace_route`).
@@ -218,6 +225,7 @@ pub struct RouteContext<'a> {
     pub port: Option<u16>,
     pub source_ip: Option<IpAddr>,
     pub source_port: Option<u16>,
+    pub source_mac: Option<MacAddress>,
     pub network: Option<&'a str>,
     pub protocol: Option<&'a str>,
     pub process_name: Option<&'a str>,
@@ -235,6 +243,7 @@ impl<'a> RouteContext<'a> {
             port: None,
             source_ip: None,
             source_port: None,
+            source_mac: None,
             network: None,
             protocol: None,
             process_name: None,
@@ -266,6 +275,11 @@ impl<'a> RouteContext<'a> {
 
     pub const fn with_source_port(mut self, source_port: Option<u16>) -> Self {
         self.source_port = source_port;
+        self
+    }
+
+    pub const fn with_source_mac(mut self, source_mac: Option<MacAddress>) -> Self {
+        self.source_mac = source_mac;
         self
     }
 

@@ -77,6 +77,8 @@ mod cpu;
 pub use cpu::{cpu_topology, CpuTopology};
 mod local_interfaces;
 pub use local_interfaces::{default_ipv4_gateway, host_interface_ips};
+mod neighbor;
+pub use neighbor::{lookup_neighbor_mac, parse_proc_net_arp_line};
 
 mod egress;
 mod process;

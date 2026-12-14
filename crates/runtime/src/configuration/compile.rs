@@ -342,6 +342,19 @@ impl ConditionCompilation for RuleConditionConfig {
                 let ranges = compile_port_ranges("source_port", values)?;
                 Ok(RuleCondition::SourcePort(ranges))
             }
+            Self::SourceMac { values } => {
+                validate_non_empty_values("source_mac", values)?;
+                let mut macs = Vec::with_capacity(values.len());
+                for raw in values {
+                    let mac = zero_core::MacAddress::parse(raw).ok_or_else(|| {
+                        ConfigError::InvalidRuleCondition(format!(
+                            "invalid `source_mac` address `{raw}`: expected 6 hex octets separated by `:` or `-`"
+                        ))
+                    })?;
+                    macs.push(mac);
+                }
+                Ok(RuleCondition::SourceMac(macs))
+            }
             Self::Network { values } => {
                 validate_non_empty_values("network", values)?;
                 Ok(RuleCondition::Network(

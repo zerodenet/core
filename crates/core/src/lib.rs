@@ -14,7 +14,7 @@ pub mod request;
 pub mod session;
 pub mod udp;
 
-pub use address::{Address, AddressFamily};
+pub use address::{Address, AddressFamily, MacAddress, ParseMacAddressError};
 pub use error::Error;
 pub use inbound::{
     InboundClientResponse, InboundDatagramMultiplexer, InboundFallbackCapture,

@@ -77,6 +77,11 @@ impl TcpIngressRuntime {
             });
             session.source_port = Some(addr.port());
         }
+        if session.source_mac.is_none() && self.services.snapshot().requires_source_mac() {
+            if let Some(addr) = self.source_addr {
+                session.source_mac = zero_platform_tokio::lookup_neighbor_mac(addr.ip());
+            }
+        }
         if let Some(addr) = self.source_addr {
             if let Some(info) = self.lookup_local_process(addr).await? {
                 session.process_id = Some(info.pid);

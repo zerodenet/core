@@ -59,6 +59,11 @@ impl UdpIngressRuntime {
                 session.source_port = Some(source_addr.port());
             }
         }
+        if session.source_mac.is_none() && self.tcp_services.snapshot().requires_source_mac() {
+            if let Some(source_addr) = self.source_addr {
+                session.source_mac = zero_platform_tokio::lookup_neighbor_mac(source_addr.ip());
+            }
+        }
         if session.process_id.is_none() {
             if let Some(source_addr) = self.source_addr {
                 let info = match cached_process {
