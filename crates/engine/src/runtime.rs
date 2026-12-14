@@ -26,6 +26,7 @@ use super::session::{CompletedSessionHistory, FlowHook, FlowHookChain, SessionRe
 
 mod configuration;
 mod diagnostics;
+pub use diagnostics::ParsedTraceRoute;
 mod endpoint;
 mod observability;
 pub(crate) mod packet_route;

@@ -46,7 +46,7 @@ pub use runtime::{
     ConfigurationPublication, EndpointAdmission, EndpointChange, Engine, EngineRuntimeSnapshot,
     OutboundHealthObservation, PrincipalRevokeReport, SessionIdentity,
 };
-pub use runtime::{IpRouteCache, RouteDecision, RouteEvaluation, RouteTrace};
+pub use runtime::{IpRouteCache, ParsedTraceRoute, RouteDecision, RouteEvaluation, RouteTrace};
 pub use runtime::{PacketRouteControl, PacketRouteLease};
 pub use session::{
     ActiveSession, AdmittedSession, BlockReason, CompletedSessionRecord,

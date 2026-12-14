@@ -70,11 +70,13 @@ impl CompletedQueryGuard<'_> {
                     sampled_at: record.finished_at_unix_ms,
                 },
                 process_id: record.process_id,
+                process_uid: record.process_uid,
                 process_name: record.process_name.as_deref(),
                 process_path: record.process_path.as_deref(),
                 sni: record.sni.as_deref(),
                 source_ip: record.source_ip.as_ref(),
                 source_port: record.source_port,
+                source_mac: record.source_mac,
                 end: Some(End {
                     finished_at: record.finished_at_unix_ms,
                     duration: record.duration_ms,

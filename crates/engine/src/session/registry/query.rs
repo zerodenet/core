@@ -185,11 +185,13 @@ impl ActiveQueryRows<'_> {
                 started_at: entry.started_at_unix_ms,
                 numbers: row.numbers,
                 process_id: entry.process_id,
+                process_uid: entry.process_uid,
                 process_name: entry.process_name.as_deref(),
                 process_path: entry.process_path.as_deref(),
                 sni: entry.sni.as_deref(),
                 source_ip: entry.source_ip.as_ref(),
                 source_port: entry.source_port,
+                source_mac: entry.source_mac,
                 end: None,
             }
         })

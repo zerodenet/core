@@ -260,10 +260,51 @@ pub struct DiagnosticsTraceRouteCommand {
     pub target: String,
     #[serde(default)]
     pub port: u16,
+    /// Transport network (`"tcp"`, `"udp"`, `"icmp"`). Defaults to `"tcp"`.
     #[serde(default)]
     pub protocol: Option<String>,
     #[serde(default)]
     pub inbound_tag: Option<String>,
+    /// Optional TLS SNI for matching `sni` rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sni: Option<String>,
+    /// Optional client source IP (`"192.168.1.50"` or `"fd00::1"`) for matching
+    /// `source_ip`, `source_ip_is_private`, and `source_geoip` rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ip: Option<String>,
+    /// Optional client source port for matching `source_port` rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_port: Option<u16>,
+    /// Optional client L2 MAC address (`"aa:bb:cc:dd:ee:ff"` or `"AA-BB-CC-DD-EE-FF"`)
+    /// for matching `source_mac` rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_mac: Option<String>,
+    /// Optional sniffed/application protocol (e.g. `"tls"`, `"http"`, `"quic"`)
+    /// for matching `protocol` rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_protocol: Option<String>,
+    /// Optional local process name for matching `process_name` rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_name: Option<String>,
+    /// Optional local process executable path for matching `process_path` and
+    /// `process_path_regex` rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_path: Option<String>,
+    /// Optional local process owner UID for matching `process_uid` rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_uid: Option<u32>,
+    /// Optional authenticated username for matching `user` rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// Optional authenticated principal identity (e.g. SPIFFE URI) for matching
+    /// `principal` and `spiffe_trust_domain` rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal: Option<String>,
+    /// Optional pre-resolved destination IPs for deterministic dry-run evaluation
+    /// of `ip`, `ip_version`, `ip_is_private`, `geoip`, and `asn` rules without
+    /// performing live DNS queries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolved_ips: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -758,3 +758,127 @@ fn engine_evaluates_zero_trust_principal_and_spiffe_trust_domain_rules_from_conf
     );
     assert!(invalid.is_err());
 }
+
+#[test]
+fn diagnostics_trace_route_evaluates_rich_context_bypass_and_validates_inputs() {
+    use zero_api::{ApiErrorCode, CommandRequest, CommandService, DiagnosticsTraceRouteCommand};
+
+    let config = RuntimeConfig::parse(
+        r#"{
+            "outbounds": [
+                { "tag": "media", "protocol": { "type": "direct" } },
+                { "tag": "work", "protocol": { "type": "direct" } },
+                { "tag": "v4-proxy", "protocol": { "type": "direct" } }
+            ],
+            "route": {
+                "bypass": [
+                    { "type": "domain_exact", "values": ["bypass.local"] }
+                ],
+                "rules": [
+                    {
+                        "condition": { "type": "source_mac", "values": ["aa:bb:cc:dd:ee:01"] },
+                        "action": { "type": "route", "outbound": "media" },
+                        "mode": "flow"
+                    },
+                    {
+                        "condition": { "type": "process_uid", "values": [10042] },
+                        "action": { "type": "route", "outbound": "work" }
+                    },
+                    {
+                        "condition": { "type": "ip_version", "values": [4] },
+                        "action": { "type": "route", "outbound": "v4-proxy" }
+                    }
+                ],
+                "final": { "type": "reject" }
+            }
+        }"#,
+    )
+    .expect("parse config");
+    let engine = Engine::new(config).expect("build engine");
+    let handle = zero_engine::EngineHandle::new(engine);
+
+    // 1. Bypass rule takes precedence over normal rules.
+    let bypass_resp = handle
+        .execute(CommandRequest::DiagnosticsTraceRoute(
+            DiagnosticsTraceRouteCommand {
+                target: "bypass.local".to_owned(),
+                port: 443,
+                source_mac: Some("aa:bb:cc:dd:ee:01".to_owned()),
+                ..Default::default()
+            },
+        ))
+        .expect("trace bypass");
+    let bypass_result = bypass_resp.result.expect("result");
+    assert_eq!(bypass_result["route_action"], "direct");
+    assert_eq!(bypass_result["route_mode"], "auto");
+
+    // 2. source_mac matches rule #0 with explicit `flow` route_mode.
+    let mac_resp = handle
+        .execute(CommandRequest::DiagnosticsTraceRoute(
+            DiagnosticsTraceRouteCommand {
+                target: "video.example".to_owned(),
+                port: 443,
+                source_mac: Some("AA-BB-CC-DD-EE-01".to_owned()),
+                ..Default::default()
+            },
+        ))
+        .expect("trace mac");
+    let mac_result = mac_resp.result.expect("result");
+    assert_eq!(mac_result["route_action"]["route"], "media");
+    assert_eq!(mac_result["route_mode"], "flow");
+    assert_eq!(mac_result["matched_rule"]["index"], 0);
+
+    // 3. process_uid matches rule #1.
+    let uid_resp = handle
+        .execute(CommandRequest::DiagnosticsTraceRoute(
+            DiagnosticsTraceRouteCommand {
+                target: "api.example".to_owned(),
+                port: 443,
+                process_uid: Some(10042),
+                ..Default::default()
+            },
+        ))
+        .expect("trace uid");
+    let uid_result = uid_resp.result.expect("result");
+    assert_eq!(uid_result["route_action"]["route"], "work");
+    assert_eq!(uid_result["matched_rule"]["index"], 1);
+
+    // 4. Dry-run resolved_ips evaluates IP-dependent rules without live DNS.
+    let resolved_resp = handle
+        .execute(CommandRequest::DiagnosticsTraceRoute(
+            DiagnosticsTraceRouteCommand {
+                target: "site.example".to_owned(),
+                port: 443,
+                resolved_ips: vec!["1.1.1.1".to_owned()],
+                ..Default::default()
+            },
+        ))
+        .expect("trace resolved_ips");
+    let resolved_result = resolved_resp.result.expect("result");
+    assert_eq!(resolved_result["route_action"]["route"], "v4-proxy");
+    assert_eq!(resolved_result["matched_rule"]["index"], 2);
+
+    // 5. Malformed source_mac / source_ip / resolved_ips fail with InvalidArgument.
+    for bad in [
+        DiagnosticsTraceRouteCommand {
+            target: "a.example".to_owned(),
+            source_mac: Some("not-a-mac".to_owned()),
+            ..Default::default()
+        },
+        DiagnosticsTraceRouteCommand {
+            target: "a.example".to_owned(),
+            source_ip: Some("not-an-ip".to_owned()),
+            ..Default::default()
+        },
+        DiagnosticsTraceRouteCommand {
+            target: "a.example".to_owned(),
+            resolved_ips: vec!["bad-ip".to_owned()],
+            ..Default::default()
+        },
+    ] {
+        let err = handle
+            .execute(CommandRequest::DiagnosticsTraceRoute(bad))
+            .expect_err("malformed trace_route input must be rejected");
+        assert_eq!(err.code, ApiErrorCode::InvalidArgument);
+    }
+}

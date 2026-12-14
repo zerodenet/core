@@ -17,5 +17,5 @@ pub(crate) use stop::{ListenerStop, UdpStopGuard};
 pub(crate) use listener::{InboundListenerRuntime, InboundListenerRuntimeFactory};
 pub(crate) use route::{InboundRouteRuntime, InboundRouteRuntimeFactory};
 pub(crate) use shared::{
-    route_trace_for_session, route_trace_for_target, SharedIngressRuntimeServices,
+    route_trace_for_parsed, route_trace_for_session, SharedIngressRuntimeServices,
 };

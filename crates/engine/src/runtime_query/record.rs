@@ -16,13 +16,23 @@ struct Auth<'a> {
     principal_key: Option<&'a str>,
     attributes: std::collections::BTreeMap<&'a str, &'a str>,
 }
+struct MacView(zero_core::MacAddress);
+impl Serialize for MacView {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(&self.0)
+    }
+}
 #[derive(Serialize)]
 struct Source<'a> {
     ip: Option<Host<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     port: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    mac: Option<MacView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     process_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    process_uid: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     process_name: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -42,8 +52,14 @@ impl Serialize for SourceView<'_> {
         if let Some(v) = r.port {
             m.serialize_entry("port", &v)?;
         }
+        if let Some(v) = &r.mac {
+            m.serialize_entry("mac", v)?;
+        }
         if let Some(v) = r.process_id {
             m.serialize_entry("process_id", &v)?;
+        }
+        if let Some(v) = r.process_uid {
+            m.serialize_entry("process_uid", &v)?;
         }
         if let Some(v) = r.process_name {
             m.serialize_entry("process_name", v)?;
@@ -157,7 +173,9 @@ impl Serialize for Record<'_> {
             )?;
         }
         if r.source_ip.is_some()
+            || r.source_mac.is_some()
             || r.process_id.is_some()
+            || r.process_uid.is_some()
             || r.process_name.is_some()
             || r.process_path.is_some()
         {
@@ -166,7 +184,9 @@ impl Serialize for Record<'_> {
                 &SourceView(Source {
                     ip: r.source_ip.map(Host),
                     port: r.source_port,
+                    mac: r.source_mac.map(MacView),
                     process_id: r.process_id,
+                    process_uid: r.process_uid,
                     process_name: r.process_name,
                     process_path: r.process_path,
                 }),

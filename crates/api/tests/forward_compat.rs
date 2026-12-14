@@ -213,3 +213,79 @@ fn query_response_parses_known_variants() {
         _ => panic!("expected Runtime variant"),
     }
 }
+
+#[test]
+fn flow_source_tolerates_missing_mac_and_uid_and_roundtrips_when_present() {
+    let legacy: zero_api::FlowSource = serde_json::from_value(json!({
+        "ip": "192.168.1.10",
+        "port": 51234,
+        "process_id": 42,
+        "process_name": "curl"
+    }))
+    .expect("legacy FlowSource without mac/process_uid should parse");
+    assert_eq!(legacy.mac, None);
+    assert_eq!(legacy.process_uid, None);
+    let legacy_wire = serde_json::to_value(&legacy).expect("serialize legacy FlowSource");
+    assert!(legacy_wire.get("mac").is_none());
+    assert!(legacy_wire.get("process_uid").is_none());
+
+    let rich: zero_api::FlowSource = serde_json::from_value(json!({
+        "ip": "192.168.1.10",
+        "port": 51234,
+        "mac": "aa:bb:cc:dd:ee:01",
+        "process_id": 42,
+        "process_uid": 1000,
+        "process_name": "curl",
+        "process_path": "/usr/bin/curl"
+    }))
+    .expect("rich FlowSource with mac/process_uid should parse");
+    assert_eq!(rich.mac.as_deref(), Some("aa:bb:cc:dd:ee:01"));
+    assert_eq!(rich.process_uid, Some(1000));
+}
+
+#[test]
+fn diagnostics_trace_route_command_accepts_legacy_and_rich_context_payloads() {
+    let legacy: zero_api::CommandRequest = serde_json::from_value(json!({
+        "method": "diagnostics.trace_route",
+        "params": {
+            "target": "example.com",
+            "port": 443
+        }
+    }))
+    .expect("legacy trace_route payload");
+    let zero_api::CommandRequest::DiagnosticsTraceRoute(cmd) = legacy else {
+        panic!("expected DiagnosticsTraceRoute");
+    };
+    assert_eq!(cmd.target, "example.com");
+    assert_eq!(cmd.port, 443);
+    assert_eq!(cmd.source_mac, None);
+    assert_eq!(cmd.process_uid, None);
+    assert!(cmd.resolved_ips.is_empty());
+
+    let rich: zero_api::CommandRequest = serde_json::from_value(json!({
+        "method": "diagnostics.trace_route",
+        "params": {
+            "target": "api.example.com",
+            "port": 443,
+            "protocol": "tcp",
+            "inbound_tag": "lan-in",
+            "sni": "api.example.com",
+            "source_ip": "192.168.1.50",
+            "source_port": 54321,
+            "source_mac": "AA:BB:CC:DD:EE:01",
+            "app_protocol": "tls",
+            "process_name": "curl",
+            "process_path": "/usr/bin/curl",
+            "process_uid": 1000,
+            "principal": "spiffe://prod.internal/ns/app/sa/web",
+            "resolved_ips": ["1.1.1.1"]
+        }
+    }))
+    .expect("rich trace_route payload");
+    let zero_api::CommandRequest::DiagnosticsTraceRoute(rich_cmd) = rich else {
+        panic!("expected DiagnosticsTraceRoute");
+    };
+    assert_eq!(rich_cmd.source_mac.as_deref(), Some("AA:BB:CC:DD:EE:01"));
+    assert_eq!(rich_cmd.process_uid, Some(1000));
+    assert_eq!(rich_cmd.resolved_ips, vec!["1.1.1.1"]);
+}

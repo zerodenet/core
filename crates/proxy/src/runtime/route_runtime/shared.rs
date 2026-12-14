@@ -210,21 +210,21 @@ pub(crate) async fn route_trace_for_session(
     route_trace_for_context(services, context).await
 }
 
-/// Read-only route facts. Diagnostic requests have no business SessionId or
-/// transport acquisition; real ingress still projects its own original Session.
-pub(crate) async fn route_trace_for_target(
+/// Read-only route facts for `diagnostics.trace_route`. Diagnostic requests
+/// have no business SessionId or transport acquisition; real ingress still
+/// projects its own original Session.
+pub(crate) async fn route_trace_for_parsed(
     services: &TcpRuntimeServices,
-    route_target: &Address,
-    sni: Option<&str>,
-    inbound_tag: Option<&str>,
+    parsed: &zero_engine::ParsedTraceRoute,
 ) -> RouteTrace {
-    route_trace_for_context(
-        services,
-        zero_engine::RouteContext::new(route_target)
-            .with_sni(sni)
-            .with_inbound_tag(inbound_tag),
-    )
-    .await
+    let context = parsed.route_context();
+    if !parsed.resolved_ips.is_empty() {
+        return services
+            .engine()
+            .evaluate_route_context_in_snapshot(services.snapshot(), context, &parsed.resolved_ips)
+            .trace;
+    }
+    route_trace_for_context(services, context).await
 }
 
 async fn route_trace_for_context(

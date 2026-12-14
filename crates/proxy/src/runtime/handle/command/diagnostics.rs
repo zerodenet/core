@@ -1,9 +1,8 @@
 mod maintenance;
 mod resolution;
 use crate::runtime::outbound_probe::{OutboundProbeRequest, OutboundProbeRuntime};
-use crate::runtime::route_runtime::route_trace_for_target;
+use crate::runtime::route_runtime::route_trace_for_parsed;
 use tracing::info;
-use zero_core::Network;
 use zero_dns::DnsQueryRole;
 use zero_traits::IpAddress;
 
@@ -60,26 +59,6 @@ fn ip_address_string(address: IpAddress) -> String {
     match address {
         IpAddress::V4(bytes) => std::net::Ipv4Addr::from(bytes).to_string(),
         IpAddress::V6(bytes) => std::net::Ipv6Addr::from(bytes).to_string(),
-    }
-}
-
-fn trace_protocol(protocol: Option<&str>) -> zero_api::ApiResult<(&'static str, Network)> {
-    match protocol {
-        None => Ok(("tcp", Network::Tcp)),
-        Some(value) if value.eq_ignore_ascii_case("tcp") => Ok(("tcp", Network::Tcp)),
-        Some(value) if value.eq_ignore_ascii_case("udp") => Ok(("udp", Network::Udp)),
-        Some(value) => Err(zero_api::ApiError::new(
-            zero_api::ApiErrorCode::InvalidArgument,
-            format!("invalid protocol `{value}`; expected `tcp` or `udp`"),
-        )),
-    }
-}
-
-fn trace_target_address(target: &str) -> zero_core::Address {
-    match target.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(value)) => zero_core::Address::Ipv4(value.octets()),
-        Ok(std::net::IpAddr::V6(value)) => zero_core::Address::Ipv6(value.octets()),
-        Err(_) => zero_core::Address::Domain(target.to_owned()),
     }
 }
 

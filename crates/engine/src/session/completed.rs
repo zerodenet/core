@@ -86,11 +86,13 @@ pub struct CompletedSessionRecord {
     pub throughput_up_bps: u64,
     pub throughput_down_bps: u64,
     pub process_id: Option<u32>,
+    pub process_uid: Option<u32>,
     pub process_name: Option<String>,
     pub process_path: Option<String>,
     pub sni: Option<String>,
     pub source_ip: Option<Address>,
     pub source_port: Option<u16>,
+    pub source_mac: Option<zero_core::MacAddress>,
     pub outcome: SessionOutcome,
     /// Why the session ended. `None` = normal peer close / unspecified.
     /// Recognised values: `"manual"` (flows.close), `"idle_timeout"`,

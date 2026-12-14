@@ -42,11 +42,13 @@ pub(crate) struct Row<'a> {
     pub started_at: u64,
     pub numbers: Numbers,
     pub process_id: Option<u32>,
+    pub process_uid: Option<u32>,
     pub process_name: Option<&'a str>,
     pub process_path: Option<&'a str>,
     pub sni: Option<&'a str>,
     pub source_ip: Option<&'a Address>,
     pub source_port: Option<u16>,
+    pub source_mac: Option<zero_core::MacAddress>,
     pub end: Option<End<'a>>,
 }
 impl Row<'_> {

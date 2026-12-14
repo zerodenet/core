@@ -71,8 +71,14 @@ pub struct FlowSource {
     pub ip: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
+    /// Client's L2 hardware MAC address (`xx:xx:xx:xx:xx:xx`), when resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_id: Option<u32>,
+    /// Local process owner UID (Linux/macOS/Android), when resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_uid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

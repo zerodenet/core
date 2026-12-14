@@ -783,7 +783,9 @@ pub(crate) fn active_flow_record(
         source: flow_source(
             session.source_ip.as_ref(),
             session.source_port,
+            session.source_mac,
             session.process_id,
+            session.process_uid,
             session.process_name.as_ref(),
             session.process_path.as_ref(),
         ),
@@ -828,7 +830,9 @@ pub(crate) fn completed_flow_record(record: &CompletedSessionRecord) -> FlowReco
         source: flow_source(
             record.source_ip.as_ref(),
             record.source_port,
+            record.source_mac,
             record.process_id,
+            record.process_uid,
             record.process_name.as_ref(),
             record.process_path.as_ref(),
         ),
@@ -882,12 +886,16 @@ fn auth_info(auth: &SessionAuth) -> AuthInfo {
 fn flow_source(
     source_ip: Option<&Address>,
     source_port: Option<u16>,
+    source_mac: Option<zero_core::MacAddress>,
     process_id: Option<u32>,
+    process_uid: Option<u32>,
     process_name: Option<&String>,
     process_path: Option<&String>,
 ) -> Option<FlowSource> {
     if source_ip.is_none()
+        && source_mac.is_none()
         && process_id.is_none()
+        && process_uid.is_none()
         && process_name.is_none()
         && process_path.is_none()
     {
@@ -896,7 +904,9 @@ fn flow_source(
     Some(FlowSource {
         ip: source_ip.map(address_host).unwrap_or_default(),
         port: source_port,
+        mac: source_mac.map(|mac| mac.to_string()),
         process_id,
+        process_uid,
         process_name: process_name.cloned(),
         process_path: process_path.cloned(),
     })

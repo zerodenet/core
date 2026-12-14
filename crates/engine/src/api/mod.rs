@@ -337,14 +337,12 @@ fn execute_engine_command(
             }
         }
         CommandRequest::DiagnosticsTraceRoute(cmd) => {
-            let protocol = cmd.protocol.as_deref().unwrap_or("tcp");
-            match engine.trace_route(&cmd.target, cmd.port, protocol, cmd.inbound_tag.as_deref()) {
-                Ok(result) => Ok(CommandResponse {
-                    accepted: true,
-                    result: Some(result),
-                }),
-                Err(error) => Err(engine_error_to_api(error)),
-            }
+            let parsed = crate::ParsedTraceRoute::parse(&cmd)
+                .map_err(|message| ApiError::new(ApiErrorCode::InvalidArgument, message))?;
+            Ok(CommandResponse {
+                accepted: true,
+                result: Some(engine.trace_route_parsed(&parsed)),
+            })
         }
         CommandRequest::ModeSet(cmd) => {
             let mode = match cmd.mode.as_str() {

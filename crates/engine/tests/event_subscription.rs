@@ -302,7 +302,9 @@ fn flow_subscription_starts_with_self_contained_active_snapshot() {
     );
     session.source_ip = Some(Address::Ipv4([192, 168, 1, 8]));
     session.source_port = Some(49152);
+    session.source_mac = zero_core::MacAddress::parse("AA:BB:CC:DD:EE:08");
     session.process_id = Some(4242);
+    session.process_uid = Some(1000);
     session.process_name = Some("browser".to_owned());
     session.process_path = Some("/opt/browser".to_owned());
     session.original_target = Some(Address::Ipv4([198, 18, 0, 1]));
@@ -329,6 +331,14 @@ fn flow_subscription_starts_with_self_contained_active_snapshot() {
     assert_eq!(
         snapshot.payload["records"][0]["source"]["ip"],
         "192.168.1.8"
+    );
+    assert_eq!(
+        snapshot.payload["records"][0]["source"]["mac"],
+        "aa:bb:cc:dd:ee:08"
+    );
+    assert_eq!(
+        snapshot.payload["records"][0]["source"]["process_uid"],
+        1000
     );
     assert_eq!(
         snapshot.payload["records"][0]["target"]["host"],
@@ -374,7 +384,9 @@ fn flow_subscription_starts_with_self_contained_active_snapshot() {
     let source = active_record.source.as_ref().expect("active flow source");
     assert_eq!(source.ip, "192.168.1.8");
     assert_eq!(source.port, Some(49152));
+    assert_eq!(source.mac.as_deref(), Some("aa:bb:cc:dd:ee:08"));
     assert_eq!(source.process_id, Some(4242));
+    assert_eq!(source.process_uid, Some(1000));
     assert_eq!(source.process_name.as_deref(), Some("browser"));
     assert_eq!(source.process_path.as_deref(), Some("/opt/browser"));
     assert!(active_record.throughput.sampled_at_unix_ms > 0);
@@ -483,6 +495,49 @@ fn flow_subscription_starts_with_self_contained_active_snapshot() {
             .as_ref()
             .and_then(|source| source.process_path.as_deref()),
         Some("/opt/browser")
+    );
+    assert_eq!(
+        completed_record
+            .source
+            .as_ref()
+            .and_then(|source| source.mac.as_deref()),
+        Some("aa:bb:cc:dd:ee:08")
+    );
+    assert_eq!(
+        completed_record
+            .source
+            .as_ref()
+            .and_then(|source| source.process_uid),
+        Some(1000)
+    );
+    let recent_query = QueryRequest::RecentFlows(FlowListQuery {
+        limit: Some(10),
+        filter: Default::default(),
+    });
+    let book = zero_runtime::configuration::ControlBudget::new(
+        zero_runtime::configuration::ControlBudgetLimits::from_runtime(
+            &zero_config::RuntimeOptionsConfig::default(),
+        ),
+    );
+    let mut workspace = book
+        .reserve(zero_runtime::configuration::ControlCharge::ResponseBytes(0))
+        .expect("reserve query workspace");
+    let runtime_query_guard = engine
+        .control_runtime_query(&recent_query)
+        .expect("control runtime query should serve recent flows");
+    let view = runtime_query_guard
+        .freeze(&mut workspace)
+        .expect("freeze recent flows")
+        .expect("recent flows view");
+    let runtime_query_json =
+        serde_json::to_value(&view).expect("serialize zero-copy runtime_query recent flows");
+    assert_eq!(
+        runtime_query_json["recent_flows"][0]["record"]["source"]["mac"],
+        "aa:bb:cc:dd:ee:08"
+    );
+    assert_eq!(
+        runtime_query_json["recent_flows"][0]["record"]["source"]["process_uid"],
+        1000
     );
     assert_eq!(
         completed_record.throughput.sampled_at_unix_ms,
