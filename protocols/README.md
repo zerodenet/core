@@ -6,22 +6,22 @@
 
 ## 当前实现
 
-| Crate | 协议 | 参照 | TCP | UDP | MUX | 传输 |
-|-------|------|------|-----|-----|-----|------|
-| `vless` | VLESS | Xray-core | ✅ | ⚠️ | ⚠️ | TLS / Reality / WS / gRPC / H2 / QUIC |
-| `shadowsocks` | Shadowsocks | shadowsocks-rust | ✅ | ✅ | — | TCP |
-| `trojan` | Trojan | trojan-go | ✅ | ⚠️ | ❌ | TLS |
-| `hysteria2` | Hysteria2 | hysteria | ✅ | ⚠️ | — | QUIC |
-| `mieru` | Mieru | mieru v3.33.0 | ✅ | ✅ | ✅ | TCP / UDP |
-| `socks5` | SOCKS5 | RFC 1928 | ✅ | ✅ | — | TCP |
-| `http` | HTTP / HTTPS CONNECT | RFC 7231 / RFC 9110 | ✅ (入站+出站) | — | — | TCP / TLS |
-| `anytls` | AnyTLS | anytls-go v0.0.13 | ✅ | ✅ (UoT v2) | ✅ | TLS |
-| `tuic` | TUIC v5 | EAimTY/tuic 1.0.0 | ✅ | ✅ (native / quic) | ✅ (QUIC) | QUIC |
-| `masque` | MASQUE | RFC 9298 / RFC 9484 | ✅ (CONNECT-IP) | ✅ (CONNECT-UDP / IP) | ✅ (HTTP/3) | QUIC |
-| `shadowtls` | ShadowTLS v3 | ihciah/shadow-tls v0.2.25 | ✅ | — | — | TLS |
-| `vmess` | VMess | Xray-core | ⚠️ stub | ⚠️ | ⚠️ | — |
-| `wireguard` | WireGuard | wireguard-go | ✅ | ✅ | — | UDP |
-| `tailscale` | Tailscale | tailscale v1.106.4 | ✅ | ✅ | — | UDP / TLS (DERP + ts2021) |
+| Crate | 协议 | 参照 | TCP | UDP | MUX | 传输 | 外部互通测试 |
+|-------|------|------|-----|-----|-----|------|--------------|
+| `vless` | VLESS | Xray-core | ✅ | ✅ | ✅ | TLS / REALITY / WS / gRPC / H2 / XHTTP / mKCP / QUIC | `vless_xray_interop` |
+| `shadowsocks` | Shadowsocks | shadowsocks-rust | ✅ | ✅ | — | TCP / UDP (含 SIP003/2022) | `shadowsocks_xray_interop` |
+| `trojan` | Trojan | trojan-go | ✅ | ✅ | ⚠️ (Mux.Cool; 无 smux) | TLS / WS / gRPC | `trojan_go_interop` / `trojan_xray_interop` |
+| `hysteria2` | Hysteria2 | hysteria | ✅ | ✅ | — | QUIC (H3 / Salamander) | `hysteria2_official_interop` / `hysteria2_sing_box_interop` |
+| `mieru` | Mieru | mieru v3.33.0 | ✅ | ✅ | ✅ | TCP / UDP | `mieru_official_interop` / `mieru_xray_interop` |
+| `socks5` | SOCKS5 | RFC 1928 | ✅ | ✅ | — | TCP / UDP | 内置套件 |
+| `http` | HTTP / HTTPS CONNECT | RFC 7231 / RFC 9110 | ✅ (入站+出站) | — | — | TCP / TLS | 内置套件 |
+| `anytls` | AnyTLS | anytls-go v0.0.13 | ✅ | ✅ (UoT v2) | ✅ | TLS | `anytls_official_interop` |
+| `tuic` | TUIC v5 | EAimTY/tuic 1.0.0 | ✅ | ✅ (native / quic) | ✅ (QUIC) | QUIC | `tuic_official_interop` |
+| `masque` | MASQUE | RFC 9298 / RFC 9484 | ✅ (CONNECT-IP) | ✅ (CONNECT-UDP / IP) | ✅ (HTTP/3) | QUIC | 内置套件 (`proxy_masque_shadowtls`) |
+| `shadowtls` | ShadowTLS v3 | ihciah/shadow-tls v0.2.25 | ✅ | — | — | TLS | `shadowtls_official_interop` |
+| `vmess` | VMess | Xray-core | ✅ | ✅ | ✅ (Mux.Cool) | TCP / TLS / WS / gRPC | `vmess_xray_interop` |
+| `wireguard` | WireGuard | wireguard-go | ✅ | ✅ | — | UDP | `wireguard_go_interop` / `wireguard_xray_interop` |
+| `tailscale` | Tailscale | tailscale v1.106.4 | ✅ | ✅ | — | UDP / TLS (DERP + ts2021) | `tailscale_headscale_interop` / `proxy_tailscale` |
 
 ## 不是外部协议
 

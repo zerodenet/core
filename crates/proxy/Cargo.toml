@@ -296,6 +296,9 @@ name = "proxy_zerotrust"
 path = "tests/suites/proxy_zerotrust.rs"
 
 [[test]]
+name = "anytls_official_interop"
+
+[[test]]
 name = "endpoint_contracts"
 
 [[test]]
@@ -323,10 +326,20 @@ name = "runtime_boundary"
 name = "shadowsocks_xray_interop"
 
 [[test]]
+name = "shadowtls_official_interop"
+
+[[test]]
+name = "tailscale_headscale_interop"
+required-features = ["tailscale"]
+
+[[test]]
 name = "trojan_go_interop"
 
 [[test]]
 name = "trojan_xray_interop"
+
+[[test]]
+name = "tuic_official_interop"
 
 [[test]]
 name = "vless_early_data"
