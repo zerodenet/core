@@ -22,6 +22,7 @@ trait RouteCompilation {
         &self,
         compiled_rule_sets: &CompiledRuleSets,
         geoip: Option<std::sync::Arc<maxminddb::Reader<Vec<u8>>>>,
+        asn: Option<std::sync::Arc<maxminddb::Reader<Vec<u8>>>>,
     ) -> Result<RuleSet, ConfigError>;
 }
 pub trait DnsConfigPreparation {
@@ -63,7 +64,8 @@ impl RuntimeConfigPreparation for RuntimeConfig {
                 CompiledRuleSets::new()
             };
             let geoip = if resources {
-                load_geoip(
+                load_mmdb(
+                    "geoip",
                     self.route.geoip_database.as_deref(),
                     self.source_dir(),
                     owner,
@@ -71,19 +73,36 @@ impl RuntimeConfigPreparation for RuntimeConfig {
             } else {
                 None
             };
-            compile_bypass(&self.route, &compiled, geoip)
+            let asn = if resources {
+                load_mmdb(
+                    "asn",
+                    self.route.asn_database.as_deref(),
+                    self.source_dir(),
+                    owner,
+                )?
+            } else {
+                None
+            };
+            compile_bypass(&self.route, &compiled, geoip, asn)
         })
     }
     fn compile_route(&self) -> Result<RuleSet, ConfigError> {
         super::with_cold_io(|owner| {
             let compiled =
                 compile_rule_sets_owned(&self.route.rule_sets, self.source_dir(), owner)?;
-            let geoip = load_geoip(
+            let geoip = load_mmdb(
+                "geoip",
                 self.route.geoip_database.as_deref(),
                 self.source_dir(),
                 owner,
             )?;
-            compile_route(self, &compiled, geoip)
+            let asn = load_mmdb(
+                "asn",
+                self.route.asn_database.as_deref(),
+                self.source_dir(),
+                owner,
+            )?;
+            compile_route(self, &compiled, geoip, asn)
         })
     }
     fn compile_dns_dispatch(
@@ -101,8 +120,9 @@ fn compile_route(
     config: &RuntimeConfig,
     compiled: &CompiledRuleSets,
     geoip: Option<std::sync::Arc<maxminddb::Reader<Vec<u8>>>>,
+    asn: Option<std::sync::Arc<maxminddb::Reader<Vec<u8>>>>,
 ) -> Result<RuleSet, ConfigError> {
-    let mut router = config.route.compile(compiled, geoip)?;
+    let mut router = config.route.compile(compiled, geoip, asn)?;
     router.rules.extend(
         config
             .automatic_route_prefixes()?
@@ -119,6 +139,7 @@ fn compile_bypass(
     route: &RouteConfig,
     compiled: &CompiledRuleSets,
     geoip: Option<std::sync::Arc<maxminddb::Reader<Vec<u8>>>>,
+    asn: Option<std::sync::Arc<maxminddb::Reader<Vec<u8>>>>,
 ) -> Result<RuleSet, ConfigError> {
     let mut bypass = route.clone();
     bypass.rules = bypass
@@ -133,7 +154,7 @@ fn compile_bypass(
         .collect();
     bypass.final_action = RouteActionConfig::Reject;
     bypass.final_mode = zero_config::RouteModeConfig::Auto;
-    bypass.compile(compiled, geoip)
+    bypass.compile(compiled, geoip, asn)
 }
 
 pub(super) fn prepare(
@@ -141,22 +162,30 @@ pub(super) fn prepare(
     owner: &ConfigurationIo,
 ) -> Result<super::PreparedRouting, ConfigError> {
     let compiled = compile_rule_sets_owned(&config.route.rule_sets, config.source_dir(), owner)?;
-    let geoip = load_geoip(
+    let geoip = load_mmdb(
+        "geoip",
         config.route.geoip_database.as_deref(),
         config.source_dir(),
         owner,
     )?;
-    let router = compile_route(config, &compiled, geoip.clone())?;
-    let bypass_geoip = config
-        .route
-        .bypass
-        .iter()
-        .any(bypass_uses_resources)
-        .then_some(geoip)
-        .flatten();
+    let asn = load_mmdb(
+        "asn",
+        config.route.asn_database.as_deref(),
+        config.source_dir(),
+        owner,
+    )?;
+    let router = compile_route(config, &compiled, geoip.clone(), asn.clone())?;
+    let bypass_needs_resources = config.route.bypass.iter().any(bypass_uses_resources);
+    let bypass_geoip = bypass_needs_resources.then_some(geoip).flatten();
+    let bypass_asn = bypass_needs_resources.then_some(asn).flatten();
     Ok(super::PreparedRouting {
         router: std::sync::Arc::new(router),
-        bypass: std::sync::Arc::new(compile_bypass(&config.route, &compiled, bypass_geoip)?),
+        bypass: std::sync::Arc::new(compile_bypass(
+            &config.route,
+            &compiled,
+            bypass_geoip,
+            bypass_asn,
+        )?),
         dns_dispatch: config
             .runtime
             .dns
@@ -166,7 +195,8 @@ pub(super) fn prepare(
     })
 }
 
-fn load_geoip(
+fn load_mmdb(
+    kind: &str,
     path: Option<&str>,
     base_dir: Option<&Path>,
     owner: &ConfigurationIo,
@@ -175,14 +205,14 @@ fn load_geoip(
         let resolved = resolve_path(path, base_dir);
         let data = owner.read(&resolved).map_err(|source| {
             ConfigError::InvalidRuleSet(format!(
-                "failed to read geoip database at {}: {source}",
+                "failed to read {kind} database at {}: {source}",
                 resolved.display()
             ))
         })?;
         maxminddb::Reader::from_source(data)
             .map(std::sync::Arc::new)
             .map_err(|error| {
-                ConfigError::InvalidRuleSet(format!("invalid geoip database: {error}"))
+                ConfigError::InvalidRuleSet(format!("invalid {kind} database: {error}"))
             })
     })
     .transpose()
@@ -193,6 +223,7 @@ impl RouteCompilation for RouteConfig {
         &self,
         compiled_rule_sets: &CompiledRuleSets,
         geoip: Option<std::sync::Arc<maxminddb::Reader<Vec<u8>>>>,
+        asn: Option<std::sync::Arc<maxminddb::Reader<Vec<u8>>>>,
     ) -> Result<RuleSet, ConfigError> {
         let mut rules = Vec::with_capacity(self.rules.len());
 
@@ -200,15 +231,16 @@ impl RouteCompilation for RouteConfig {
             rules.push(rule.compile(compiled_rule_sets)?);
         }
 
-        if let Some(reader) = geoip {
-            let mut router = RuleSet::with_geoip(rules, self.final_action.compile(), reader);
-            router.final_mode = self.final_mode.compile();
-            Ok(router)
+        let mut router = if let Some(reader) = geoip {
+            RuleSet::with_geoip(rules, self.final_action.compile(), reader)
         } else {
-            let mut router = RuleSet::new(rules, self.final_action.compile());
-            router.final_mode = self.final_mode.compile();
-            Ok(router)
+            RuleSet::new(rules, self.final_action.compile())
+        };
+        if let Some(reader) = asn {
+            router = router.with_asn_db(reader);
         }
+        router.final_mode = self.final_mode.compile();
+        Ok(router)
     }
 }
 
@@ -284,6 +316,10 @@ impl ConditionCompilation for RuleConditionConfig {
                 validate_domain_values(values)?;
                 Ok(RuleCondition::Domain(values.clone()))
             }
+            Self::DomainExact { values } => {
+                validate_non_empty_values("domain_exact", values)?;
+                Ok(RuleCondition::DomainExact(values.clone()))
+            }
             Self::DomainKeyword { values } => {
                 validate_domain_values(values)?;
                 Ok(RuleCondition::DomainKeyword(values.clone()))
@@ -309,6 +345,23 @@ impl ConditionCompilation for RuleConditionConfig {
 
                 Ok(RuleCondition::Ip(values.clone()))
             }
+            Self::IpVersion { values } => {
+                if values.is_empty() {
+                    return Err(ConfigError::InvalidRuleCondition(
+                        "`ip_version` condition requires at least one value (`4` or `6`)"
+                            .to_owned(),
+                    ));
+                }
+                for &version in values {
+                    if version != 4 && version != 6 {
+                        return Err(ConfigError::InvalidRuleCondition(format!(
+                            "invalid `ip_version` value `{version}`: expected `4` or `6`"
+                        )));
+                    }
+                }
+                Ok(RuleCondition::IpVersion(values.clone()))
+            }
+            Self::IpIsPrivate { value } => Ok(RuleCondition::IpIsPrivate(*value)),
             Self::RuleSet { tag } => compiled_rule_sets
                 .get(tag)
                 .cloned()
@@ -321,6 +374,14 @@ impl ConditionCompilation for RuleConditionConfig {
                     ));
                 }
                 Ok(RuleCondition::GeoIp(values.clone()))
+            }
+            Self::Asn { values } => {
+                if values.is_empty() {
+                    return Err(ConfigError::InvalidRuleCondition(
+                        "`asn` condition requires at least one ASN".to_owned(),
+                    ));
+                }
+                Ok(RuleCondition::Asn(values.clone()))
             }
             Self::Sni { values } => {
                 validate_domain_values(values)?;
@@ -337,6 +398,11 @@ impl ConditionCompilation for RuleConditionConfig {
                     ));
                 }
                 Ok(RuleCondition::SourceIp(values.clone()))
+            }
+            Self::SourceIpIsPrivate { value } => Ok(RuleCondition::SourceIpIsPrivate(*value)),
+            Self::SourceGeoIp { values } => {
+                validate_non_empty_values("source_geoip", values)?;
+                Ok(RuleCondition::SourceGeoIp(values.clone()))
             }
             Self::SourcePort { values } => {
                 let ranges = compile_port_ranges("source_port", values)?;
@@ -496,7 +562,10 @@ fn compile_port_ranges(
 
 fn bypass_uses_resources(condition: &RuleConditionConfig) -> bool {
     match condition {
-        RuleConditionConfig::RuleSet { .. } | RuleConditionConfig::GeoIp { .. } => true,
+        RuleConditionConfig::RuleSet { .. }
+        | RuleConditionConfig::GeoIp { .. }
+        | RuleConditionConfig::SourceGeoIp { .. }
+        | RuleConditionConfig::Asn { .. } => true,
         RuleConditionConfig::Not { item } => bypass_uses_resources(item),
         RuleConditionConfig::And { items } | RuleConditionConfig::Or { items } => {
             items.iter().any(bypass_uses_resources)

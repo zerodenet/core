@@ -5,6 +5,10 @@ use ipnet::IpNet;
 use zero_core::{Address, MacAddress};
 use zero_rule::PreparedRuleQuery;
 
+use crate::matcher::{
+    contains_ignore_ascii_case, domain_exact_matches, domain_matches, is_private_or_reserved_ip,
+    path_basename, path_matches, principal_matches, spiffe_trust_domain,
+};
 use crate::{RouteContext, RuleSetMatcher};
 
 pub(crate) struct PreparedRouteQuery {
@@ -127,14 +131,26 @@ impl std::fmt::Display for PortRange {
 pub enum RuleCondition {
     Inbound(Vec<String>),
     Domain(Vec<String>),
+    /// Exact ASCII case-insensitive domain match (no subdomain matching).
+    DomainExact(Vec<String>),
     DomainKeyword(Vec<String>),
     DomainRegex(Vec<CompiledRegex>),
     Ip(Vec<IpNet>),
+    /// Destination IP version (`4` or `6`).
+    IpVersion(Vec<u8>),
+    /// Whether destination IP is private, loopback, link-local, CGNAT, ULA, or reserved.
+    IpIsPrivate(bool),
     RuleSet(RuleSetMatcher),
     GeoIp(Vec<String>),
+    /// Destination Autonomous System Number (requires `asn_database`).
+    Asn(Vec<u32>),
     Sni(Vec<String>),
     Port(Vec<PortRange>),
     SourceIp(Vec<IpNet>),
+    /// Whether client source IP is private/reserved.
+    SourceIpIsPrivate(bool),
+    /// GeoIP country code lookup against client source IP (uses `geoip_database`).
+    SourceGeoIp(Vec<String>),
     SourcePort(Vec<PortRange>),
     /// Match L2 client hardware MAC address (canonicalized 6-octet IEEE 802 address).
     SourceMac(Vec<MacAddress>),
@@ -169,6 +185,7 @@ pub fn condition_describe(condition: &RuleCondition) -> String {
     match condition {
         RuleCondition::Inbound(values) => format!("inbound: {}", join(values)),
         RuleCondition::Domain(values) => format!("domain: {}", join(values)),
+        RuleCondition::DomainExact(values) => format!("domain_exact: {}", join(values)),
         RuleCondition::DomainKeyword(values) => format!("domain_keyword: {}", join(values)),
         RuleCondition::DomainRegex(values) => {
             let patterns: Vec<&str> = values.iter().map(CompiledRegex::pattern).collect();
@@ -178,14 +195,25 @@ pub fn condition_describe(condition: &RuleCondition) -> String {
             let networks: Vec<String> = values.iter().map(ToString::to_string).collect();
             format!("ip: {}", networks.join(", "))
         }
+        RuleCondition::IpVersion(values) => {
+            let versions: Vec<String> = values.iter().map(ToString::to_string).collect();
+            format!("ip_version: {}", versions.join(", "))
+        }
+        RuleCondition::IpIsPrivate(expected) => format!("ip_is_private: {expected}"),
         RuleCondition::RuleSet(rule_set) => format!("rule_set: {}", rule_set.tag()),
         RuleCondition::GeoIp(values) => format!("geoip: {}", join(values)),
+        RuleCondition::Asn(values) => {
+            let asns: Vec<String> = values.iter().map(ToString::to_string).collect();
+            format!("asn: {}", asns.join(", "))
+        }
         RuleCondition::Sni(values) => format!("sni: {}", join(values)),
         RuleCondition::Port(values) => format!("port: {}", join_ports(values)),
         RuleCondition::SourceIp(values) => {
             let networks: Vec<String> = values.iter().map(ToString::to_string).collect();
             format!("source_ip: {}", networks.join(", "))
         }
+        RuleCondition::SourceIpIsPrivate(expected) => format!("source_ip_is_private: {expected}"),
+        RuleCondition::SourceGeoIp(values) => format!("source_geoip: {}", join(values)),
         RuleCondition::SourcePort(values) => format!("source_port: {}", join_ports(values)),
         RuleCondition::SourceMac(values) => {
             let macs: Vec<String> = values.iter().map(ToString::to_string).collect();
@@ -224,6 +252,7 @@ pub(crate) fn condition_matches(
     condition: &RuleCondition,
     context: RouteContext<'_>,
     geoip_db: Option<&maxminddb::Reader<Vec<u8>>>,
+    asn_db: Option<&maxminddb::Reader<Vec<u8>>>,
     rule_query: Option<&PreparedRuleQuery>,
     resolved_ip: Option<IpAddr>,
 ) -> bool {
@@ -238,12 +267,16 @@ pub(crate) fn condition_matches(
                 .any(|pattern| domain_matches(pattern, domain)),
             _ => false,
         },
+        RuleCondition::DomainExact(patterns) => match context.address {
+            Address::Domain(domain) => patterns
+                .iter()
+                .any(|pattern| domain_exact_matches(pattern, domain)),
+            _ => false,
+        },
         RuleCondition::DomainKeyword(keywords) => match context.address {
-            Address::Domain(domain) => keywords.iter().any(|keyword| {
-                domain
-                    .to_ascii_lowercase()
-                    .contains(&keyword.to_ascii_lowercase())
-            }),
+            Address::Domain(domain) => keywords
+                .iter()
+                .any(|keyword| contains_ignore_ascii_case(domain, keyword)),
             _ => false,
         },
         RuleCondition::DomainRegex(patterns) => match context.address {
@@ -253,26 +286,36 @@ pub(crate) fn condition_matches(
         RuleCondition::Ip(networks) => destination_ip(context.address, resolved_ip)
             .map(|address| networks.iter().any(|network| network.contains(&address)))
             .unwrap_or(false),
+        RuleCondition::IpVersion(versions) => destination_ip(context.address, resolved_ip)
+            .map(|address| {
+                let version = match address {
+                    IpAddr::V4(_) => 4u8,
+                    IpAddr::V6(_) => 6u8,
+                };
+                versions.contains(&version)
+            })
+            .unwrap_or(false),
+        RuleCondition::IpIsPrivate(expected) => destination_ip(context.address, resolved_ip)
+            .map(|address| is_private_or_reserved_ip(address) == *expected)
+            .unwrap_or(false),
         RuleCondition::RuleSet(rule_set) => rule_query
             .map(|query| rule_set.matches(query))
             .unwrap_or(false),
         RuleCondition::GeoIp(codes) => geoip_db
-            .map(|database| {
+            .and_then(|database| {
                 destination_ip(context.address, resolved_ip)
-                    .map(|address| {
-                        database
-                            .lookup::<maxminddb::geoip2::Country>(address)
-                            .ok()
-                            .and_then(|country| country.country)
-                            .and_then(|country| country.iso_code)
-                            .map(|code| {
-                                codes
-                                    .iter()
-                                    .any(|candidate| candidate.eq_ignore_ascii_case(code))
-                            })
-                            .unwrap_or(false)
-                    })
-                    .unwrap_or(false)
+                    .map(|address| geoip_matches(database, address, codes))
+            })
+            .unwrap_or(false),
+        RuleCondition::Asn(asns) => asn_db
+            .and_then(|database| {
+                destination_ip(context.address, resolved_ip).map(|address| {
+                    database
+                        .lookup::<maxminddb::geoip2::Asn>(address)
+                        .ok()
+                        .and_then(|entry| entry.autonomous_system_number)
+                        .is_some_and(|asn| asns.contains(&asn))
+                })
             })
             .unwrap_or(false),
         RuleCondition::Sni(patterns) => context
@@ -286,6 +329,17 @@ pub(crate) fn condition_matches(
         RuleCondition::SourceIp(networks) => context
             .source_ip
             .map(|ip| networks.iter().any(|network| network.contains(&ip)))
+            .unwrap_or(false),
+        RuleCondition::SourceIpIsPrivate(expected) => context
+            .source_ip
+            .map(|ip| is_private_or_reserved_ip(ip) == *expected)
+            .unwrap_or(false),
+        RuleCondition::SourceGeoIp(codes) => geoip_db
+            .and_then(|database| {
+                context
+                    .source_ip
+                    .map(|address| geoip_matches(database, address, codes))
+            })
             .unwrap_or(false),
         RuleCondition::SourcePort(ranges) => context
             .source_port
@@ -325,12 +379,7 @@ pub(crate) fn condition_matches(
         }
         RuleCondition::ProcessPath(values) => context
             .process_path
-            .map(|path| {
-                let normalized = normalize_path(path);
-                values
-                    .iter()
-                    .any(|candidate| path_matches(&normalize_path(candidate), &normalized))
-            })
+            .map(|path| values.iter().any(|candidate| path_matches(candidate, path)))
             .unwrap_or(false),
         RuleCondition::ProcessPathRegex(patterns) => context
             .process_path
@@ -375,15 +424,28 @@ pub(crate) fn condition_matches(
             })
             .unwrap_or(false),
         RuleCondition::Not(inner) => {
-            !condition_matches(inner, context, geoip_db, rule_query, resolved_ip)
+            !condition_matches(inner, context, geoip_db, asn_db, rule_query, resolved_ip)
         }
-        RuleCondition::And(conditions) => conditions
-            .iter()
-            .all(|item| condition_matches(item, context, geoip_db, rule_query, resolved_ip)),
-        RuleCondition::Or(conditions) => conditions
-            .iter()
-            .any(|item| condition_matches(item, context, geoip_db, rule_query, resolved_ip)),
+        RuleCondition::And(conditions) => conditions.iter().all(|item| {
+            condition_matches(item, context, geoip_db, asn_db, rule_query, resolved_ip)
+        }),
+        RuleCondition::Or(conditions) => conditions.iter().any(|item| {
+            condition_matches(item, context, geoip_db, asn_db, rule_query, resolved_ip)
+        }),
     }
+}
+
+fn geoip_matches(database: &maxminddb::Reader<Vec<u8>>, address: IpAddr, codes: &[String]) -> bool {
+    database
+        .lookup::<maxminddb::geoip2::Country>(address)
+        .ok()
+        .and_then(|country| country.country)
+        .and_then(|country| country.iso_code)
+        .is_some_and(|code| {
+            codes
+                .iter()
+                .any(|candidate| candidate.eq_ignore_ascii_case(code))
+        })
 }
 
 pub(crate) fn prepare_route_queries(
@@ -419,7 +481,11 @@ fn prepare_ip_route_query(address: IpAddr) -> Vec<PreparedRouteQuery> {
 
 pub(crate) fn requires_resolved_ip(condition: &RuleCondition) -> bool {
     match condition {
-        RuleCondition::Ip(_) | RuleCondition::GeoIp(_) => true,
+        RuleCondition::Ip(_)
+        | RuleCondition::IpVersion(_)
+        | RuleCondition::IpIsPrivate(_)
+        | RuleCondition::GeoIp(_)
+        | RuleCondition::Asn(_) => true,
         RuleCondition::RuleSet(rule_set) => rule_set.requires_destination_ip(),
         RuleCondition::Not(inner) => requires_resolved_ip(inner),
         RuleCondition::And(conditions) | RuleCondition::Or(conditions) => {
@@ -427,11 +493,14 @@ pub(crate) fn requires_resolved_ip(condition: &RuleCondition) -> bool {
         }
         RuleCondition::Inbound(_)
         | RuleCondition::Domain(_)
+        | RuleCondition::DomainExact(_)
         | RuleCondition::DomainKeyword(_)
         | RuleCondition::DomainRegex(_)
         | RuleCondition::Sni(_)
         | RuleCondition::Port(_)
         | RuleCondition::SourceIp(_)
+        | RuleCondition::SourceIpIsPrivate(_)
+        | RuleCondition::SourceGeoIp(_)
         | RuleCondition::SourcePort(_)
         | RuleCondition::SourceMac(_)
         | RuleCondition::Network(_)
@@ -443,6 +512,17 @@ pub(crate) fn requires_resolved_ip(condition: &RuleCondition) -> bool {
         | RuleCondition::User(_)
         | RuleCondition::Principal(_)
         | RuleCondition::SpiffeTrustDomain(_) => false,
+    }
+}
+
+pub(crate) fn uses_rule_set(condition: &RuleCondition) -> bool {
+    match condition {
+        RuleCondition::RuleSet(_) => true,
+        RuleCondition::Not(inner) => uses_rule_set(inner),
+        RuleCondition::And(conditions) | RuleCondition::Or(conditions) => {
+            conditions.iter().any(uses_rule_set)
+        }
+        _ => false,
     }
 }
 
@@ -476,6 +556,8 @@ pub(crate) fn requires_flow_context(condition: &RuleCondition) -> bool {
         RuleCondition::Sni(_)
         | RuleCondition::Port(_)
         | RuleCondition::SourceIp(_)
+        | RuleCondition::SourceIpIsPrivate(_)
+        | RuleCondition::SourceGeoIp(_)
         | RuleCondition::SourcePort(_)
         | RuleCondition::SourceMac(_)
         | RuleCondition::Network(_)
@@ -493,57 +575,16 @@ pub(crate) fn requires_flow_context(condition: &RuleCondition) -> bool {
         }
         RuleCondition::Inbound(_)
         | RuleCondition::Domain(_)
+        | RuleCondition::DomainExact(_)
         | RuleCondition::DomainKeyword(_)
         | RuleCondition::DomainRegex(_)
         | RuleCondition::Ip(_)
+        | RuleCondition::IpVersion(_)
+        | RuleCondition::IpIsPrivate(_)
         | RuleCondition::RuleSet(_)
-        | RuleCondition::GeoIp(_) => false,
+        | RuleCondition::GeoIp(_)
+        | RuleCondition::Asn(_) => false,
     }
-}
-
-fn path_basename(path: &str) -> Option<&str> {
-    path.rsplit(['/', '\\']).find(|segment| !segment.is_empty())
-}
-
-fn normalize_path(path: &str) -> String {
-    path.trim().replace('\\', "/").to_ascii_lowercase()
-}
-
-fn path_matches(pattern: &str, actual: &str) -> bool {
-    if let Some(prefix) = pattern.strip_suffix("/*") {
-        actual == prefix || actual.starts_with(&format!("{prefix}/"))
-    } else if let Some(prefix) = pattern.strip_suffix('/') {
-        actual.starts_with(&format!("{prefix}/"))
-    } else {
-        actual == pattern
-    }
-}
-
-fn principal_matches(pattern: &str, actual: &str) -> bool {
-    if let Some(prefix) = pattern.strip_suffix("/*") {
-        actual == prefix
-            || (actual.len() > prefix.len()
-                && actual.starts_with(prefix)
-                && actual.as_bytes()[prefix.len()] == b'/')
-    } else {
-        actual == pattern
-    }
-}
-
-fn spiffe_trust_domain(principal: &str) -> Option<&str> {
-    let rest = principal.strip_prefix("spiffe://")?;
-    let (domain, workload_path) = rest.split_once('/')?;
-    if domain.is_empty() || workload_path.is_empty() {
-        return None;
-    }
-    Some(domain)
-}
-
-fn domain_matches(pattern: &str, domain: &str) -> bool {
-    let pattern = pattern.trim().trim_start_matches('.').to_ascii_lowercase();
-    let domain = domain.to_ascii_lowercase();
-
-    domain == pattern || domain.ends_with(&format!(".{pattern}"))
 }
 
 fn address_to_ip(address: &Address) -> Option<IpAddr> {

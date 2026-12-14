@@ -3886,6 +3886,13 @@ fn parses_and_validates_rich_route_conditions() {
         r#"{"route":{"rules":[{"condition":{"type":"process_uid","values":[]},"action":{"type":"direct"}}],"final":{"type":"direct"}}}"#,
         r#"{"runtime":{"dns":{"servers":{"d":{"type":"udp","host":"1.1.1.1","port":53}},"default_server":"d","dispatch":[{"condition":{"type":"process_uid","values":[1000]},"server":"d"}]}},"route":{"final":{"type":"direct"}}}"#,
         r#"{"runtime":{"dns":{"servers":{"d":{"type":"udp","host":"1.1.1.1","port":53}},"default_server":"d","dispatch":[{"condition":{"type":"process_path_regex","values":["^/usr/bin/.*"]},"server":"d"}]}},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"route":{"rules":[{"condition":{"type":"domain_exact","values":[]},"action":{"type":"direct"}}],"final":{"type":"direct"}}}"#,
+        r#"{"route":{"rules":[{"condition":{"type":"ip_version","values":[5]},"action":{"type":"direct"}}],"final":{"type":"direct"}}}"#,
+        r#"{"route":{"rules":[{"condition":{"type":"ip_version","values":[]},"action":{"type":"direct"}}],"final":{"type":"direct"}}}"#,
+        r#"{"route":{"rules":[{"condition":{"type":"asn","values":[]},"action":{"type":"direct"}}],"final":{"type":"direct"}}}"#,
+        r#"{"route":{"rules":[{"condition":{"type":"source_geoip","values":[""]},"action":{"type":"direct"}}],"final":{"type":"direct"}}}"#,
+        r#"{"runtime":{"dns":{"servers":{"d":{"type":"udp","host":"1.1.1.1","port":53}},"default_server":"d","dispatch":[{"condition":{"type":"ip_is_private"},"server":"d"}]}},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"runtime":{"dns":{"servers":{"d":{"type":"udp","host":"1.1.1.1","port":53}},"default_server":"d","dispatch":[{"condition":{"type":"asn","values":[13335]},"server":"d"}]}},"route":{"final":{"type":"direct"}}}"#,
     ] {
         assert!(
             RuntimeConfig::parse(invalid).is_err(),
@@ -3895,7 +3902,20 @@ fn parses_and_validates_rich_route_conditions() {
 
     let extended_cfg = RuntimeConfig::parse(
         r#"{
+            "runtime": {
+                "dns": {
+                    "servers": { "d": { "type": "udp", "host": "1.1.1.1", "port": 53 } },
+                    "default_server": "d",
+                    "dispatch": [
+                        {
+                            "condition": { "type": "domain_exact", "values": ["auth.corp.example"] },
+                            "server": "d"
+                        }
+                    ]
+                }
+            },
             "route": {
+                "asn_database": "GeoLite2-ASN.mmdb",
                 "rules": [
                     {
                         "condition": {
@@ -3917,14 +3937,42 @@ fn parses_and_validates_rich_route_conditions() {
                             "values": [0, 1000, 10042]
                         },
                         "action": { "type": "direct" }
+                    },
+                    {
+                        "condition": { "type": "domain_exact", "values": ["login.example.com"] },
+                        "action": { "type": "direct" }
+                    },
+                    {
+                        "condition": { "type": "ip_version", "values": [4, 6] },
+                        "action": { "type": "direct" }
+                    },
+                    {
+                        "condition": { "type": "ip_is_private" },
+                        "action": { "type": "direct" }
+                    },
+                    {
+                        "condition": { "type": "source_ip_is_private", "value": false },
+                        "action": { "type": "reject" }
+                    },
+                    {
+                        "condition": { "type": "source_geoip", "values": ["CN", "US"] },
+                        "action": { "type": "direct" }
+                    },
+                    {
+                        "condition": { "type": "asn", "values": [13335, 15169] },
+                        "action": { "type": "direct" }
                     }
                 ],
                 "final": { "type": "reject" }
             }
         }"#,
     )
-    .expect("valid source_mac, process_path_regex, and process_uid config should parse");
-    assert_eq!(extended_cfg.route.rules.len(), 3);
+    .expect("valid extended route conditions config should parse");
+    assert_eq!(extended_cfg.route.rules.len(), 9);
+    assert_eq!(
+        extended_cfg.route.asn_database.as_deref(),
+        Some("GeoLite2-ASN.mmdb")
+    );
 }
 
 #[test]

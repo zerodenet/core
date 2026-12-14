@@ -346,10 +346,15 @@ fn validate_dns_condition(
     match condition {
         RuleConditionConfig::Inbound { .. }
         | RuleConditionConfig::Ip { .. }
+        | RuleConditionConfig::IpVersion { .. }
+        | RuleConditionConfig::IpIsPrivate { .. }
         | RuleConditionConfig::GeoIp { .. }
+        | RuleConditionConfig::Asn { .. }
         | RuleConditionConfig::Sni { .. }
         | RuleConditionConfig::Port { .. }
         | RuleConditionConfig::SourceIp { .. }
+        | RuleConditionConfig::SourceIpIsPrivate { .. }
+        | RuleConditionConfig::SourceGeoIp { .. }
         | RuleConditionConfig::SourcePort { .. }
         | RuleConditionConfig::SourceMac { .. }
         | RuleConditionConfig::Network { .. }
@@ -387,6 +392,7 @@ fn validate_dns_condition(
             }
         }
         RuleConditionConfig::Domain { .. }
+        | RuleConditionConfig::DomainExact { .. }
         | RuleConditionConfig::DomainKeyword { .. }
         | RuleConditionConfig::DomainRegex { .. }
         | RuleConditionConfig::RuleSet { .. } => {}

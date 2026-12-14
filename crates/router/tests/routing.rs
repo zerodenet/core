@@ -563,3 +563,120 @@ fn matches_process_path_regex_and_process_uid_and_flags_flow_context() {
         RouteAction::Direct
     );
 }
+
+#[test]
+fn matches_domain_exact_ip_version_private_ip_and_zero_alloc_helpers() {
+    let ruleset = RuleSet::new(
+        vec![
+            Rule {
+                condition: RuleCondition::DomainExact(vec!["login.example.com".to_owned()]),
+                action: RouteAction::Route("auth-proxy".to_owned()),
+                mode: RouteMode::Auto,
+            },
+            Rule {
+                condition: RuleCondition::IpIsPrivate(true),
+                action: RouteAction::Direct,
+                mode: RouteMode::Auto,
+            },
+            Rule {
+                condition: RuleCondition::And(vec![
+                    RuleCondition::SourceIpIsPrivate(true),
+                    RuleCondition::IpVersion(vec![6]),
+                ]),
+                action: RouteAction::Route("lan-v6".to_owned()),
+                mode: RouteMode::Auto,
+            },
+            Rule {
+                condition: RuleCondition::IpVersion(vec![4]),
+                action: RouteAction::Route("v4-out".to_owned()),
+                mode: RouteMode::Auto,
+            },
+        ],
+        RouteAction::Reject,
+    );
+    assert!(ruleset.requires_resolved_ip());
+    assert!(ruleset.requires_flow_context());
+
+    // Exact domain matches exact (case-insensitive / trailing dot) but NOT subdomains.
+    assert_eq!(
+        ruleset.decide(&Address::Domain("LOGIN.EXAMPLE.COM.".to_owned()), None),
+        RouteAction::Route("auth-proxy".to_owned())
+    );
+    assert_eq!(
+        ruleset.decide(&Address::Domain("sub.login.example.com".to_owned()), None),
+        RouteAction::Reject
+    );
+
+    // Private / reserved destination IPs (RFC1918, CGNAT, ULA, IPv4-mapped private) go Direct.
+    for private_ip in [
+        Address::Ipv4([10, 0, 0, 1]),
+        Address::Ipv4([100, 64, 1, 2]),
+        Address::Ipv4([172, 16, 5, 1]),
+        Address::Ipv4([192, 168, 1, 1]),
+        Address::Ipv4([198, 18, 0, 10]),
+        Address::Ipv6(
+            "fd12:3456:789a::1"
+                .parse::<std::net::Ipv6Addr>()
+                .unwrap()
+                .octets(),
+        ),
+        Address::Ipv6(
+            "::ffff:192.168.1.10"
+                .parse::<std::net::Ipv6Addr>()
+                .unwrap()
+                .octets(),
+        ),
+    ] {
+        assert_eq!(
+            ruleset.decide(&private_ip, None),
+            RouteAction::Direct,
+            "expected private IP {private_ip:?} to match IpIsPrivate(true)"
+        );
+    }
+
+    // Public IPv6 from a private LAN client hits `lan-v6`; from public source falls to Reject.
+    let public_v6 = Address::Ipv6(
+        "2606:4700:4700::1111"
+            .parse::<std::net::Ipv6Addr>()
+            .unwrap()
+            .octets(),
+    );
+    assert_eq!(
+        ruleset.decide_with_context(
+            RouteContext::new(&public_v6).with_source_ip(Some("192.168.10.20".parse().unwrap()))
+        ),
+        RouteAction::Route("lan-v6".to_owned())
+    );
+    assert_eq!(
+        ruleset.decide_with_context(
+            RouteContext::new(&public_v6).with_source_ip(Some("8.8.8.8".parse().unwrap()))
+        ),
+        RouteAction::Reject
+    );
+
+    // Resolved domain IPv4 matches IpVersion([4]).
+    let domain = Address::Domain("public.example.org".to_owned());
+    assert_eq!(
+        ruleset.decide_with_context_and_resolved_ips(
+            RouteContext::new(&domain),
+            &["1.1.1.1".parse().unwrap()]
+        ),
+        RouteAction::Route("v4-out".to_owned())
+    );
+
+    // ASN and SourceGeoIp fail closed when DB is not attached, and report accurate requirements.
+    let asn_only = RuleSet::new(
+        vec![Rule {
+            condition: RuleCondition::Asn(vec![13335]),
+            action: RouteAction::Direct,
+            mode: RouteMode::Auto,
+        }],
+        RouteAction::Reject,
+    );
+    assert!(asn_only.requires_resolved_ip());
+    assert!(!asn_only.requires_flow_context());
+    assert_eq!(
+        asn_only.decide(&Address::Ipv4([1, 1, 1, 1]), None),
+        RouteAction::Reject
+    );
+}

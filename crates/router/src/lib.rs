@@ -4,6 +4,7 @@ use std::sync::Arc;
 use zero_core::{Address, MacAddress};
 
 mod condition;
+mod matcher;
 mod rule_set;
 
 pub use condition::{condition_describe, CompiledRegex, PortRange, RuleCondition};
@@ -40,6 +41,7 @@ pub struct RuleSet {
     pub final_action: RouteAction,
     pub final_mode: RouteMode,
     pub geoip_db: Option<Arc<maxminddb::Reader<Vec<u8>>>>,
+    pub asn_db: Option<Arc<maxminddb::Reader<Vec<u8>>>>,
 }
 
 impl std::fmt::Debug for RuleSet {
@@ -49,6 +51,7 @@ impl std::fmt::Debug for RuleSet {
             .field("final_action", &self.final_action)
             .field("final_mode", &self.final_mode)
             .field("geoip_db", &self.geoip_db.is_some())
+            .field("asn_db", &self.asn_db.is_some())
             .finish()
     }
 }
@@ -60,6 +63,7 @@ impl RuleSet {
             final_action,
             final_mode: RouteMode::Auto,
             geoip_db: None,
+            asn_db: None,
         }
     }
 
@@ -73,7 +77,75 @@ impl RuleSet {
             final_action,
             final_mode: RouteMode::Auto,
             geoip_db: Some(db),
+            asn_db: None,
         }
+    }
+
+    pub fn with_asn_db(mut self, db: Arc<maxminddb::Reader<Vec<u8>>>) -> Self {
+        self.asn_db = Some(db);
+        self
+    }
+
+    fn find_matching_rule<'a>(
+        &'a self,
+        context: RouteContext<'_>,
+        resolved_ips: &[IpAddr],
+    ) -> Option<(usize, &'a Rule)> {
+        let normalized_address = match context.address {
+            Address::Domain(_) => context.address.as_ip_literal().map(Address::from_ip),
+            _ => None,
+        };
+        let context = match normalized_address.as_ref() {
+            Some(address) => RouteContext { address, ..context },
+            None => context,
+        };
+        let geoip_db = self.geoip_db.as_deref();
+        let asn_db = self.asn_db.as_deref();
+
+        // Zero-allocation fast path when no rule references an external `rule_set` matcher.
+        if !self
+            .rules
+            .iter()
+            .any(|rule| condition::uses_rule_set(&rule.condition))
+        {
+            return self.rules.iter().enumerate().find(|(_, rule)| {
+                if resolved_ips.is_empty() || !matches!(context.address, Address::Domain(_)) {
+                    condition::condition_matches(
+                        &rule.condition,
+                        context,
+                        geoip_db,
+                        asn_db,
+                        None,
+                        None,
+                    )
+                } else {
+                    resolved_ips.iter().any(|&ip| {
+                        condition::condition_matches(
+                            &rule.condition,
+                            context,
+                            geoip_db,
+                            asn_db,
+                            None,
+                            Some(ip),
+                        )
+                    })
+                }
+            });
+        }
+
+        let route_queries = condition::prepare_route_queries(context.address, resolved_ips);
+        self.rules.iter().enumerate().find(|(_, rule)| {
+            route_queries.iter().any(|query| {
+                condition::condition_matches(
+                    &rule.condition,
+                    context,
+                    geoip_db,
+                    asn_db,
+                    query.rule_query(),
+                    query.resolved_ip(),
+                )
+            })
+        })
     }
 
     pub fn decide_ref(&self, address: &Address, sni: Option<&str>) -> &RouteAction {
@@ -89,29 +161,8 @@ impl RuleSet {
         context: RouteContext<'_>,
         resolved_ips: &[IpAddr],
     ) -> &RouteAction {
-        let normalized_address = match context.address {
-            Address::Domain(_) => context.address.as_ip_literal().map(Address::from_ip),
-            _ => None,
-        };
-        let context = match normalized_address.as_ref() {
-            Some(address) => RouteContext { address, ..context },
-            None => context,
-        };
-        let route_queries = condition::prepare_route_queries(context.address, resolved_ips);
-        self.rules
-            .iter()
-            .find(|rule| {
-                route_queries.iter().any(|query| {
-                    condition::condition_matches(
-                        &rule.condition,
-                        context,
-                        self.geoip_db.as_deref(),
-                        query.rule_query(),
-                        query.resolved_ip(),
-                    )
-                })
-            })
-            .map(|rule| &rule.action)
+        self.find_matching_rule(context, resolved_ips)
+            .map(|(_, rule)| &rule.action)
             .unwrap_or(&self.final_action)
     }
 
@@ -148,26 +199,7 @@ impl RuleSet {
         context: RouteContext<'_>,
         resolved_ips: &[IpAddr],
     ) -> RouteDecision {
-        let normalized_address = match context.address {
-            Address::Domain(_) => context.address.as_ip_literal().map(Address::from_ip),
-            _ => None,
-        };
-        let context = match normalized_address.as_ref() {
-            Some(address) => RouteContext { address, ..context },
-            None => context,
-        };
-        let route_queries = condition::prepare_route_queries(context.address, resolved_ips);
-        if let Some((index, rule)) = self.rules.iter().enumerate().find(|(_, rule)| {
-            route_queries.iter().any(|query| {
-                condition::condition_matches(
-                    &rule.condition,
-                    context,
-                    self.geoip_db.as_deref(),
-                    query.rule_query(),
-                    query.resolved_ip(),
-                )
-            })
-        }) {
+        if let Some((index, rule)) = self.find_matching_rule(context, resolved_ips) {
             RouteDecision {
                 action: rule.action.clone(),
                 mode: rule.mode,
@@ -368,20 +400,30 @@ impl<T> DomainDispatcher<T> {
     pub fn select_trace(&self, domain: &str) -> DomainDispatchMatch<'_, T> {
         let address = Address::Domain(domain.to_owned());
         let context = RouteContext::new(&address);
-        let queries = condition::prepare_route_queries(&address, &[]);
+        let queries = if self
+            .rules
+            .iter()
+            .any(|(rule, _)| condition::uses_rule_set(rule))
+        {
+            Some(condition::prepare_route_queries(&address, &[]))
+        } else {
+            None
+        };
         self.rules
             .iter()
             .enumerate()
-            .find(|(_, (rule, _))| {
-                queries.iter().any(|query| {
+            .find(|(_, (rule, _))| match &queries {
+                Some(queries) => queries.iter().any(|query| {
                     condition::condition_matches(
                         rule,
                         context,
                         None,
+                        None,
                         query.rule_query(),
                         query.resolved_ip(),
                     )
-                })
+                }),
+                None => condition::condition_matches(rule, context, None, None, None, None),
             })
             .map(|(index, (_, value))| DomainDispatchMatch {
                 target: value,

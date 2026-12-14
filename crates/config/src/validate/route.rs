@@ -86,6 +86,7 @@ impl RuleConditionConfig {
                 Ok(())
             }
             Self::Domain { values } => validate_values("domain", values),
+            Self::DomainExact { values } => validate_values("domain_exact", values),
             Self::Ip { values } => {
                 if values.is_empty() {
                     return Err(ConfigError::InvalidRuleCondition(
@@ -95,6 +96,23 @@ impl RuleConditionConfig {
 
                 Ok(())
             }
+            Self::IpVersion { values } => {
+                if values.is_empty() {
+                    return Err(ConfigError::InvalidRuleCondition(
+                        "`ip_version` condition requires at least one value (`4` or `6`)"
+                            .to_owned(),
+                    ));
+                }
+                for &version in values {
+                    if version != 4 && version != 6 {
+                        return Err(ConfigError::InvalidRuleCondition(format!(
+                            "invalid `ip_version` value `{version}`: expected `4` or `6`"
+                        )));
+                    }
+                }
+                Ok(())
+            }
+            Self::IpIsPrivate { .. } => Ok(()),
             Self::RuleSet { tag } => {
                 if tag.trim().is_empty() {
                     return Err(ConfigError::InvalidRuleCondition(
@@ -128,6 +146,14 @@ impl RuleConditionConfig {
                 }
                 Ok(())
             }
+            Self::Asn { values } => {
+                if values.is_empty() {
+                    return Err(ConfigError::InvalidRuleCondition(
+                        "`asn` condition requires at least one ASN".to_owned(),
+                    ));
+                }
+                Ok(())
+            }
             Self::Sni { values } => validate_values("domain", values),
             Self::Port { values } => validate_port_values("port", values),
             Self::SourceIp { values } => {
@@ -138,6 +164,8 @@ impl RuleConditionConfig {
                 }
                 Ok(())
             }
+            Self::SourceIpIsPrivate { .. } => Ok(()),
+            Self::SourceGeoIp { values } => validate_values("source_geoip", values),
             Self::SourcePort { values } => validate_port_values("source_port", values),
             Self::SourceMac { values } => {
                 validate_values("source_mac", values)?;

@@ -21,9 +21,12 @@ pub struct RouteConfig {
     pub final_action: RouteActionConfig,
     #[serde(default, skip_serializing_if = "RouteModeConfig::is_auto")]
     pub final_mode: RouteModeConfig,
-    /// Path to a GeoLite2-Country.mmdb file for the `geoip` condition.
+    /// Path to a GeoLite2-Country.mmdb file for `geoip` and `source_geoip` conditions.
     #[serde(default)]
     pub geoip_database: Option<String>,
+    /// Path to a GeoLite2-ASN.mmdb file for the `asn` condition.
+    #[serde(default)]
+    pub asn_database: Option<String>,
     /// URL rewrite rules applied before routing.
     #[serde(default)]
     pub url_rewrite: Vec<UrlRewriteRule>,
@@ -99,6 +102,10 @@ fn default_rule_set_update_interval() -> u64 {
     86400
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RouteRuleConfig {
@@ -158,22 +165,46 @@ pub enum RuleConditionConfig {
     Inbound { values: Vec<String> },
     #[serde(rename = "domain")]
     Domain { values: Vec<String> },
+    /// Exact ASCII case-insensitive domain match (does not match subdomains).
+    #[serde(rename = "domain_exact")]
+    DomainExact { values: Vec<String> },
     #[serde(rename = "domain_keyword")]
     DomainKeyword { values: Vec<String> },
     #[serde(rename = "domain_regex")]
     DomainRegex { values: Vec<String> },
     #[serde(rename = "ip")]
     Ip { values: Vec<IpNet> },
+    /// Match destination IP version (`4` and/or `6`).
+    #[serde(rename = "ip_version")]
+    IpVersion { values: Vec<u8> },
+    /// Match whether destination IP is private, loopback, link-local, CGNAT, ULA, or reserved.
+    #[serde(rename = "ip_is_private")]
+    IpIsPrivate {
+        #[serde(default = "default_true")]
+        value: bool,
+    },
     #[serde(rename = "rule_set")]
     RuleSet { tag: String },
     #[serde(rename = "geoip")]
     GeoIp { values: Vec<String> },
+    /// Match destination Autonomous System Number (requires `route.asn_database`).
+    #[serde(rename = "asn")]
+    Asn { values: Vec<u32> },
     #[serde(rename = "sni")]
     Sni { values: Vec<String> },
     #[serde(rename = "port")]
     Port { values: Vec<PortSpecConfig> },
     #[serde(rename = "source_ip")]
     SourceIp { values: Vec<IpNet> },
+    /// Match whether client source IP is private/reserved.
+    #[serde(rename = "source_ip_is_private")]
+    SourceIpIsPrivate {
+        #[serde(default = "default_true")]
+        value: bool,
+    },
+    /// Match GeoIP country code against client source IP (uses `route.geoip_database`).
+    #[serde(rename = "source_geoip")]
+    SourceGeoIp { values: Vec<String> },
     #[serde(rename = "source_port")]
     SourcePort { values: Vec<PortSpecConfig> },
     /// Match client L2 hardware MAC address (`aa:bb:cc:dd:ee:ff` or `AA-BB-CC-DD-EE-FF`).

@@ -13,3 +13,7 @@ maxminddb.workspace = true
 regex = "1"
 zero-core = { path = "../core" }
 zero-rule = { path = "../rule" }
+
+[[bench]]
+name = "router_matching"
+harness = false
