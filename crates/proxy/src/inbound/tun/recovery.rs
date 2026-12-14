@@ -30,15 +30,13 @@ impl Proxy {
             sender.send(reply).await.map_err(|_| {
                 io::Error::new(io::ErrorKind::BrokenPipe, "TUN route runtime stopped")
             })?;
-            completion
-                .await
-                .map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "TUN route recovery was interrupted",
-                    )
-                })?
-                .map_err(io::Error::other)
+            completion.await.map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "TUN route recovery was interrupted",
+                )
+            })??;
+            Ok::<(), io::Error>(())
         })
         .await
         .map_err(|_| {

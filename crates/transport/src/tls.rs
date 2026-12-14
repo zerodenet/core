@@ -16,6 +16,7 @@ use zero_platform_tokio::TcpRelayStream;
 
 mod authority;
 mod certificates;
+pub mod client_auth;
 mod client_hello;
 mod inbound_stream;
 
@@ -113,9 +114,9 @@ where
             None => TcpRelayStream::new(stream),
         });
     }
-    let config = config::client(tls, base_dir, false)?;
+    let config = config::client_arc(tls, base_dir, false, None)?;
 
-    let connector = TlsConnector::from(Arc::new(config));
+    let connector = TlsConnector::from(config);
     let server_name = rustls::pki_types::ServerName::try_from(server_name.as_str())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid tls server_name"))?
         .to_owned();
@@ -129,6 +130,8 @@ where
         "tls connecting"
     );
 
+    let timing =
+        zero_platform_tokio::net_telemetry::stage(zero_platform_tokio::net_telemetry::Stage::Tls);
     let stream = connector
         .connect(server_name, TlsRecordBoundary::new(socket))
         .await
@@ -142,6 +145,11 @@ where
             e
         })?;
 
+    drop(timing);
+    zero_platform_tokio::net_telemetry::record_rustls_handshake(matches!(
+        stream.get_ref().1.handshake_kind(),
+        Some(rustls::HandshakeKind::Resumed)
+    ));
     let settings = stream.get_ref().1.peer_application_settings().map(|peer| {
         zero_platform_tokio::ApplicationSettings {
             protocol: stream
@@ -195,9 +203,9 @@ where
             None => TcpRelayStream::new(stream),
         });
     }
-    let config = config::client(tls, base_dir, false)?;
+    let config = config::client_arc(tls, base_dir, false, None)?;
 
-    connect_rustls_stream(stream, Arc::new(config), &server_name).await
+    connect_rustls_stream(stream, config, &server_name).await
 }
 
 async fn connect_rustls_stream<S>(
@@ -213,9 +221,16 @@ where
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid tls server_name"))?
         .to_owned();
 
+    let timing =
+        zero_platform_tokio::net_telemetry::stage(zero_platform_tokio::net_telemetry::Stage::Tls);
     let stream = connector
         .connect(server_name, TlsRecordBoundary::new(stream))
         .await?;
+    drop(timing);
+    zero_platform_tokio::net_telemetry::record_rustls_handshake(matches!(
+        stream.get_ref().1.handshake_kind(),
+        Some(rustls::HandshakeKind::Resumed)
+    ));
 
     let settings = stream.get_ref().1.peer_application_settings().map(|peer| {
         zero_platform_tokio::ApplicationSettings {

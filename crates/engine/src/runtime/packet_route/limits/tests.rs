@@ -8,7 +8,6 @@ fn route(engine: &Engine) -> ApiResult<PacketRouteLease> {
     engine.register_packet_route(PacketRouteSnapshot {
         route_id: String::new(),
         core_instance_id: String::new(),
-        config_revision: 0,
         inbound_tag: "tun".into(),
         outbound_tag: "direct".into(),
         endpoints: vec![],
@@ -35,9 +34,9 @@ fn configured_same_route_owner_counts_execution_and_response_return_without_evic
     let second = route(&engine).unwrap();
     let control = second.control();
     control.responses_started();
-    let revision = engine.config_revision();
+    let before = engine.runtime_snapshot();
     busy(engine.reload_runtime_config(config(1)).unwrap_err());
-    assert_eq!(engine.config_revision(), revision);
+    assert!(Arc::ptr_eq(&engine.runtime_snapshot(), &before));
     assert_eq!(engine.config().runtime.packet_route_max_routes, Some(2));
     assert!(!first.control().is_closed());
     assert!(!control.is_closed());

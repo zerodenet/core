@@ -24,7 +24,7 @@ use zero_api::{
     FlowSocketBinding, FlowSource, FlowState, FlowTarget, FlowThroughput, FlowTiming,
     MatchedRuleInfo, Network as ApiNetwork, PassiveRelayHealthChangedPayload,
     PassiveRelayHealthState, PolicyDecision, PolicyProbeCompletedPayload, PolicySelectedPayload,
-    RawApiEvent, RouteDecision, TargetAddress, TrafficStats,
+    PrincipalRevokedPayload, RawApiEvent, RouteDecision, TargetAddress, TrafficStats,
 };
 use zero_core::{Address, Network, ProtocolType, SessionAuth};
 
@@ -38,7 +38,6 @@ pub struct EngineEventLog {
     subscriber_stats_limit: AtomicUsize,
     event_epoch: u128,
     core_instance_id: String,
-    config_revision: Arc<AtomicU64>,
     next_sequence: AtomicU64,
     next_identity: AtomicU64,
     inner: Mutex<budget::History>,
@@ -51,7 +50,43 @@ impl Default for EngineEventLog {
     }
 }
 
+/// Weak handle for pushing live endpoint state-transition events into the
+/// engine event log without retaining `Engine` or configuration snapshots.
+#[derive(Debug, Clone, Default)]
+pub struct EndpointTransitionReporter(Option<std::sync::Weak<EngineEventLog>>);
+
+impl EndpointTransitionReporter {
+    pub fn report(
+        &self,
+        endpoint_id: &str,
+        state: zero_api::EndpointRuntimeState,
+        health: zero_api::EndpointHealthState,
+        reason: &str,
+        detail: serde_json::Value,
+    ) {
+        if let Some(log) = self.0.as_ref().and_then(std::sync::Weak::upgrade) {
+            log.push_endpoint_transition(endpoint_id, state, health, reason, detail);
+        }
+    }
+}
+
 impl EngineEventLog {
+    pub(crate) fn has_readers(&self) -> bool {
+        !self
+            .subscribers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    }
+
+    pub(crate) fn reader_activity(&self) -> tokio::sync::watch::Receiver<()> {
+        self.subscribers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .activity
+            .subscribe()
+    }
+
     pub(crate) fn flow_snapshot_basis(&self) -> SnapshotBasis<'_> {
         SnapshotBasis {
             epoch: self.event_epoch,
@@ -59,7 +94,6 @@ impl EngineEventLog {
             watermark: self.latest_sequence(),
             occurred_at: unix_timestamp_ms(),
             core_instance_id: &self.core_instance_id,
-            config_revision: self.config_revision.load(Ordering::Acquire),
         }
     }
     pub(crate) fn push_endpoint_state_changed(&self, fact: &crate::runtime::EndpointFact) {
@@ -79,7 +113,6 @@ impl EngineEventLog {
                 "endpoint_id": fact.endpoint_id,
                 "state": fact.state,
                 "generation": (fact.generation > 0).then_some(fact.generation),
-                "intent_revision": fact.intent_revision,
                 "enabled": fact.enabled,
                 "started_at_unix_ms": fact.started_at_unix_ms,
                 "last_error": fact.last_error,
@@ -89,6 +122,40 @@ impl EngineEventLog {
         self.push_generated(event);
     }
 
+    pub(crate) fn push_endpoint_transition(
+        &self,
+        endpoint_id: &str,
+        state: zero_api::EndpointRuntimeState,
+        health: zero_api::EndpointHealthState,
+        reason: &str,
+        detail: serde_json::Value,
+    ) {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let event = ApiEvent::new(
+            format!(
+                "endpoint-{endpoint_id}-{now_ms}-{:032x}",
+                rand::random::<u128>()
+            ),
+            event_type::ENDPOINT_STATE_CHANGED,
+            now_ms,
+            json!({
+                "endpoint_id": endpoint_id,
+                "state": state,
+                "health": health,
+                "reason": reason,
+                "detail": detail,
+            }),
+        );
+        self.push_generated(event);
+    }
+
+    pub(crate) fn transition_reporter(self: &Arc<Self>) -> EndpointTransitionReporter {
+        EndpointTransitionReporter(Some(Arc::downgrade(self)))
+    }
+
     fn with_capacity(capacity: usize) -> Self {
         let event_epoch = rand::random();
         Self {
@@ -96,7 +163,6 @@ impl EngineEventLog {
             subscriber_stats_limit: AtomicUsize::new(budget::SUBSCRIBER_STATS_BYTES),
             event_epoch,
             core_instance_id: format!("{event_epoch:032x}"),
-            config_revision: Arc::new(AtomicU64::new(1)),
             next_sequence: AtomicU64::new(1),
             next_identity: AtomicU64::new(1),
             inner: Mutex::new(budget::History::default()),
@@ -104,10 +170,8 @@ impl EngineEventLog {
         }
     }
 
-    pub fn shared(capacity: usize, config_revision: Arc<AtomicU64>) -> Arc<Self> {
-        let mut log = Self::with_capacity(capacity);
-        log.config_revision = config_revision;
-        Arc::new(log)
+    pub fn shared(capacity: usize) -> Arc<Self> {
+        Arc::new(Self::with_capacity(capacity))
     }
 
     pub(crate) fn core_instance_id(&self) -> &str {
@@ -151,6 +215,37 @@ impl EngineEventLog {
         self.push_generated(event);
     }
 
+    pub(crate) fn push_principal_revoked(
+        &self,
+        principal_key: &str,
+        reason: &str,
+        revoked_session_ids: &[u64],
+        revoked_carrier_count: usize,
+        block_reconnect: bool,
+    ) {
+        let now_ms = unix_timestamp_ms();
+        let payload = PrincipalRevokedPayload {
+            principal_key: principal_key.to_owned(),
+            reason: reason.to_owned(),
+            revoked_session_count: revoked_session_ids.len(),
+            revoked_session_ids: revoked_session_ids.to_vec(),
+            revoked_carrier_count,
+            block_reconnect,
+        };
+        let payload = serde_json::to_value(payload)
+            .expect("principal revoked event payload should be serializable");
+        static REVOCATION_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = REVOCATION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut event = ApiEvent::new(
+            format!("principal-revoked-{now_ms}-{seq}"),
+            event_type::PRINCIPAL_REVOKED,
+            now_ms,
+            payload,
+        );
+        event.principal_key = Some(principal_key.to_owned());
+        self.push_generated(event);
+    }
+
     pub fn push_policy_selected(
         &self,
         policy_tag: &str,
@@ -158,6 +253,20 @@ impl EngineEventLog {
         selected: &str,
         previous: Option<&str>,
     ) {
+        if let Some(activity) =
+            self.push_policy_selected_deferred(policy_tag, policy_kind, selected, previous)
+        {
+            activity.send_replace(());
+        }
+    }
+
+    pub(crate) fn push_policy_selected_deferred(
+        &self,
+        policy_tag: &str,
+        policy_kind: &str,
+        selected: &str,
+        previous: Option<&str>,
+    ) -> Option<tokio::sync::watch::Sender<()>> {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -176,7 +285,7 @@ impl EngineEventLog {
             now_ms,
             payload,
         );
-        self.push_generated(event);
+        self.push_deferred(self.qualify_generated(event))
     }
 
     pub fn push_policy_probe_completed(
@@ -184,21 +293,29 @@ impl EngineEventLog {
         policy_tag: &str,
         payload: PolicyProbeCompletedPayload,
     ) {
+        if let Some(activity) = self.push_policy_probe_completed_deferred(policy_tag, &payload) {
+            activity.send_replace(());
+        }
+    }
+
+    pub(crate) fn push_policy_probe_completed_deferred(
+        &self,
+        policy_tag: &str,
+        payload: &PolicyProbeCompletedPayload,
+    ) -> Option<tokio::sync::watch::Sender<()>> {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
-        let config_revision = payload.config_revision;
         let payload = serde_json::to_value(payload)
             .expect("policy probe completed event payload should be serializable");
-        let mut event = ApiEvent::new(
+        let event = ApiEvent::new(
             format!("probe-{}-{}", policy_tag, now_ms),
             event_type::POLICY_PROBE_COMPLETED,
             now_ms,
             payload,
         );
-        event.config_revision = Some(config_revision);
-        self.push_generated(event);
+        self.push_deferred(self.qualify_generated(event))
     }
 
     pub fn push_passive_relay_health_changed(
@@ -233,14 +350,13 @@ impl EngineEventLog {
         self.push_generated(event);
     }
 
-    pub fn push_config_changed(&self, config_revision: u64) {
+    pub fn push_config_changed(&self) {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
         let payload = json!({
             "changed_at_unix_ms": now_ms,
-            "config_revision": config_revision,
         });
         let event = ApiEvent::new(
             format!("config-{}", now_ms),
@@ -300,7 +416,6 @@ impl EngineEventLog {
             .map(|endpoint| {
                 json!({
                     "endpoint_id": endpoint.endpoint_id,
-                    "config_revision": endpoint.config_revision,
                     "generation": endpoint.generation,
                     "observed_at_unix_ms": endpoint.observed_at_unix_ms,
                     "counters": endpoint.counters,
@@ -586,16 +701,19 @@ impl EngineEventLog {
 
     fn qualify_metadata(&self, event: &mut RawApiEvent) {
         event.core_instance_id = Some(self.core_instance_id.clone());
-        if event.config_revision.is_none() {
-            event.config_revision = Some(self.config_revision.load(Ordering::Acquire));
-        }
     }
 
     pub(crate) fn push_generated(&self, event: RawApiEvent) {
         self.push(self.qualify_generated(event));
     }
 
-    fn push(&self, mut event: RawApiEvent) {
+    fn push(&self, event: RawApiEvent) {
+        if let Some(activity) = self.push_deferred(event) {
+            activity.send_replace(());
+        }
+    }
+
+    fn push_deferred(&self, mut event: RawApiEvent) -> Option<tokio::sync::watch::Sender<()>> {
         self.qualify_metadata(&mut event);
         let bytes = budget::size(&event);
         let mut events = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -605,10 +723,14 @@ impl EngineEventLog {
         events.push(event.clone(), bytes, self.capacity.load(Ordering::Relaxed));
         // Preserve sequence order for live delivery as well as replay. All sends
         // are nonblocking; only observation/control producers take this lock.
-        self.subscribers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .send(&event, bytes);
+        let changed = {
+            let mut subscribers = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+            subscribers
+                .send(&event, bytes)
+                .then(|| subscribers.activity.clone())
+        };
+        drop(events);
+        changed
     }
 }
 
@@ -618,7 +740,6 @@ pub(crate) struct SnapshotBasis<'a> {
     pub(crate) watermark: u64,
     pub(crate) occurred_at: u64,
     pub(crate) core_instance_id: &'a str,
-    pub(crate) config_revision: u64,
 }
 
 fn passive_health_target(target: &Address) -> String {

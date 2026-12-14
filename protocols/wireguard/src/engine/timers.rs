@@ -16,6 +16,30 @@ pub(crate) const REKEY_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const COOKIE_EXPIRATION_TIME: Duration = Duration::from_secs(120);
 
+/// Observable protocol-level scheduling phase of a WireGuard peer timer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerTimerPhase {
+    /// Active session or idle waiting on normal session timers.
+    Active,
+    /// Handshake initiation or rekey is in flight and retrying on `rekey_timeout`.
+    Retrying,
+    /// Session expired and persistent keepalive is disabled; parked until I/O revives it.
+    ParkedExpired,
+    /// Session expired; bounded persistent-keepalive probes are active.
+    KeepaliveProbing,
+}
+
+impl PeerTimerPhase {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Retrying => "retrying",
+            Self::ParkedExpired => "parked_expired",
+            Self::KeepaliveProbing => "keepalive_probing",
+        }
+    }
+}
+
 pub(crate) struct Timers {
     origin: Instant,
     is_initiator: bool,
@@ -35,6 +59,7 @@ pub(crate) struct Timers {
     pub(crate) rekey_after_time: Duration,
     pub(crate) keepalive_timeout: Duration,
     pub(crate) new_handshake_timeout: Duration,
+    pub(crate) last_transition_reason: &'static str,
 }
 
 impl Timers {
@@ -60,6 +85,7 @@ impl Timers {
             rekey_after_time: REKEY_AFTER_TIME,
             keepalive_timeout: KEEPALIVE_TIMEOUT,
             new_handshake_timeout: KEEPALIVE_TIMEOUT + REKEY_TIMEOUT,
+            last_transition_reason: "initial",
         };
         timers.resample_rekey_timeout();
         timers
@@ -67,6 +93,11 @@ impl Timers {
 
     pub(crate) fn now(&self) -> Duration {
         self.origin.elapsed()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn advance_clock_for_test(&mut self, delta: Duration) {
+        self.origin = self.origin.checked_sub(delta).unwrap_or(self.origin);
     }
 
     pub(crate) fn is_initiator(&self) -> bool {
@@ -134,6 +165,20 @@ impl Timers {
         self.want_handshake = None;
         self.want_keepalive = None;
     }
+
+    pub(crate) fn set_persistent_keepalive(&mut self, keepalive_secs: Option<u16>) {
+        let next = keepalive_secs.map(|s| Duration::from_secs(u64::from(s)));
+        if self.persistent_keepalive == next {
+            return;
+        }
+        let was_disabled = self.persistent_keepalive.is_none();
+        self.persistent_keepalive = next;
+        if next.is_none() {
+            self.persistent_keepalive_due = false;
+        } else if was_disabled {
+            self.persistent_keepalive_due = true;
+        }
+    }
 }
 
 impl Tunn {
@@ -165,9 +210,31 @@ impl Tunn {
         if old_keys || attempts_exhausted {
             self.handshake.set_expired();
             self.clear_all();
+            self.timers.time_persistent_keepalive = now;
+            self.timers.persistent_keepalive_due = false;
+            self.timers.last_transition_reason = if attempts_exhausted {
+                "rekey_attempts_exhausted"
+            } else {
+                "session_keys_expired"
+            };
             return true;
         }
         false
+    }
+
+    pub(crate) fn timer_phase(&self) -> (PeerTimerPhase, &'static str) {
+        let phase = if self.handshake.is_expired() {
+            if self.timers.persistent_keepalive.is_some() {
+                PeerTimerPhase::KeepaliveProbing
+            } else {
+                PeerTimerPhase::ParkedExpired
+            }
+        } else if self.handshake.timer().is_some() {
+            PeerTimerPhase::Retrying
+        } else {
+            PeerTimerPhase::Active
+        };
+        (phase, self.timers.last_transition_reason)
     }
 
     fn wipe_expired_sessions(&mut self, now: Duration) {
@@ -181,12 +248,17 @@ impl Tunn {
     }
 
     /// Exact protocol-owned delay until `update_timers` next has work, or `None`
-    /// when expired and only incoming authentication or outgoing demand can revive it.
+    /// when expired without persistent keepalive (only incoming auth or outgoing
+    /// demand can revive it).
     pub(crate) fn next_timer_delay(&self) -> Option<Duration> {
-        if self.handshake.is_expired() {
-            return None;
-        }
         let now = self.timers.now();
+        if self.handshake.is_expired() {
+            let interval = self.timers.persistent_keepalive?;
+            if self.timers.persistent_keepalive_due {
+                return Some(Duration::ZERO);
+            }
+            return Some((self.timers.time_persistent_keepalive + interval).saturating_sub(now));
+        }
         let established = self.timers.time_session_established;
         let mut delay = (established + REJECT_AFTER_TIME * 3).saturating_sub(now);
         let mut include = |deadline: Duration| {
@@ -206,13 +278,18 @@ impl Tunn {
             include(self.timers.time_last_handshake_started + REKEY_ATTEMPT_TIME);
             return Some(delay.min(self.timers.rekey_timeout.saturating_sub(sent.elapsed())));
         }
+        let keepalive_sent_since_established = self.timers.persistent_keepalive.is_some()
+            && self.current_session().is_some()
+            && established < self.timers.time_persistent_keepalive;
         if self.timers.is_initiator() {
-            if established < self.timers.time_last_data_sent {
+            if established < self.timers.time_last_data_sent || keepalive_sent_since_established {
                 include(established + self.timers.rekey_after_time);
             }
             if established < self.timers.time_last_data_received {
                 include(established + REJECT_AFTER_TIME - KEEPALIVE_TIMEOUT - REKEY_TIMEOUT);
             }
+        } else if keepalive_sent_since_established {
+            include(established + REJECT_AFTER_TIME - KEEPALIVE_TIMEOUT - REKEY_TIMEOUT);
         }
         if let Some(since) = self.timers.want_handshake {
             include(since + self.timers.new_handshake_timeout);
@@ -232,12 +309,25 @@ impl Tunn {
     pub(crate) fn update_timers(&mut self) -> Result<Option<WgKind>, WireGuardError> {
         let now = self.timers.now();
         if self.refresh_expiration_at(now) {
+            if let Some(interval) = self.timers.persistent_keepalive {
+                let due = self.timers.persistent_keepalive_due
+                    || now.saturating_sub(self.timers.time_persistent_keepalive) >= interval;
+                if due {
+                    self.timers.persistent_keepalive_due = false;
+                    self.timers.time_persistent_keepalive = now;
+                    return self
+                        .format_expired_keepalive_probe()
+                        .map(|opt| opt.map(WgKind::HandshakeInit));
+                }
+                return Ok(None);
+            }
             return Err(WireGuardError::ConnectionExpired);
         }
 
         // Retransmit an in-flight handshake initiation after rekey_timeout.
         if let Some(sent) = self.handshake.timer() {
             if sent.elapsed() >= self.timers.rekey_timeout {
+                self.timers.last_transition_reason = "rekey_timeout_retry";
                 return self
                     .format_handshake_initiation_inner(true, false)
                     .map(|opt| opt.map(WgKind::HandshakeInit));
@@ -245,25 +335,45 @@ impl Tunn {
             return Ok(None);
         }
 
-        // Initiator time-based rekeying.
+        // Time-based rekeying. Persistent keepalive frames encrypt under the
+        // current session key, so an idle peer with keepalive enabled must
+        // proactively rekey before the 180s session rejection cliff.
         let established = self.timers.time_session_established;
+        let keepalive_sent_since_established = self.timers.persistent_keepalive.is_some()
+            && self.current_session().is_some()
+            && established < self.timers.time_persistent_keepalive;
         if self.timers.is_initiator() {
-            let need_rekey_send = established < self.timers.time_last_data_sent
+            let need_rekey_send = (established < self.timers.time_last_data_sent
+                || keepalive_sent_since_established)
                 && now.saturating_sub(established) >= self.timers.rekey_after_time;
             let need_rekey_recv = established < self.timers.time_last_data_received
                 && now.saturating_sub(established)
                     >= REJECT_AFTER_TIME - KEEPALIVE_TIMEOUT - REKEY_TIMEOUT;
             if need_rekey_send || need_rekey_recv {
+                self.timers.last_transition_reason = if need_rekey_send {
+                    "rekey_after_time"
+                } else {
+                    "rekey_after_recv_time"
+                };
                 return self
                     .format_handshake_initiation_inner(false, true)
                     .map(|opt| opt.map(WgKind::HandshakeInit));
             }
+        } else if keepalive_sent_since_established
+            && now.saturating_sub(established)
+                >= REJECT_AFTER_TIME - KEEPALIVE_TIMEOUT - REKEY_TIMEOUT
+        {
+            self.timers.last_transition_reason = "responder_keepalive_rekey";
+            return self
+                .format_handshake_initiation_inner(false, true)
+                .map(|opt| opt.map(WgKind::HandshakeInit));
         }
 
         // Unanswered outgoing data triggers a new handshake.
         if let Some(since) = self.timers.want_handshake {
             if now.saturating_sub(since) >= self.timers.new_handshake_timeout {
                 self.timers.want_handshake = None;
+                self.timers.last_transition_reason = "unanswered_outbound_data";
                 return self
                     .format_handshake_initiation_inner(false, true)
                     .map(|opt| opt.map(WgKind::HandshakeInit));
@@ -287,6 +397,7 @@ impl Tunn {
                 if self.current_session().is_some() {
                     return self.emit_keepalive(now);
                 }
+                self.timers.last_transition_reason = "persistent_keepalive_handshake";
                 return self
                     .format_handshake_initiation_inner(false, true)
                     .map(|opt| opt.map(WgKind::HandshakeInit));

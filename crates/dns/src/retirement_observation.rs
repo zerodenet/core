@@ -36,6 +36,15 @@ pub(crate) fn deadline(
         },
     )
 }
+
+/// True only when the top-level payload is this crate's own
+/// [`DnsRetirementPending`] deadline observation, never inspecting arbitrary
+/// nested source chains that could hide an independent work/cleanup failure.
+pub(crate) fn is_pending(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|actual| actual.is::<DnsRetirementPending>())
+}
 #[cfg(test)]
 #[path = "tests/retirement_observation.rs"]
 mod tests;

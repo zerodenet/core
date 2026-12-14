@@ -12,6 +12,7 @@ impl PacketRoutes {
             next: AtomicU64::new(0),
             limit: AtomicUsize::new(limit),
             entries: Mutex::new(BTreeMap::new()),
+            policy: PolicyGeneration::default(),
         }
     }
     pub(in crate::runtime) fn prepare_limit(

@@ -15,6 +15,7 @@ impl VlessInboundListenerRequest {
             effective_source: Some(source),
             local_endpoint: Some(local),
             sni: metadata.0,
+            verified_client_identity: connection.verified_client_identity(),
         };
         if self.hysteria.is_some() || self.transport.split_http.is_some() {
             let caller = context.accepted.as_ref().ok_or_else(|| {
@@ -41,6 +42,7 @@ impl VlessInboundListenerRequest {
             let metadata = VlessInboundStreamMetadata {
                 sni: facts.sni.clone(),
                 alpn: metadata.1,
+                verified_client_identity: facts.verified_client_identity.clone(),
                 source: facts.effective_source,
                 destination: facts.local_endpoint,
             };

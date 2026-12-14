@@ -14,12 +14,21 @@ pub struct RunningProxy {
 }
 
 impl RunningProxy {
-    pub fn engine(&self) -> &Engine {
-        self.proxy.engine()
+    /// Explicit owner selection, including when multiple hosts are active.
+    pub fn network_telemetry(&self) -> crate::net_telemetry::Handle {
+        crate::net_telemetry::for_root(self.proxy.host.original_budgets().packet.telemetry())
     }
 
-    pub fn proxy(&self) -> &Proxy {
-        &self.proxy
+    /// Snapshot of this instance's live standard TCP listener, including an OS-assigned port.
+    pub fn local_inbound_addr(&self, tag: &str) -> Option<std::net::SocketAddr> {
+        if !*self.proxy.orchestration_ready.borrow() || self.task.is_finished() {
+            return None;
+        }
+        self.proxy.inbound_owners.owner(tag)?.live_tcp_addr()
+    }
+
+    pub fn engine(&self) -> &Engine {
+        self.proxy.engine()
     }
 
     /// Observe the original startup publication, after Sources are ready and

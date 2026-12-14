@@ -36,6 +36,9 @@ impl Actor {
     pub(super) fn idle(&self) -> bool {
         self.job.is_none() && !self.failed && !self.sealed
     }
+    pub(super) fn needs_retirement_recheck(&self) -> bool {
+        self.job.as_ref().is_some_and(|job| job.joined.is_some())
+    }
     pub(super) fn drained(&self) -> bool {
         self.sealed && self.job.is_none() && self.scope.is_drained()
     }

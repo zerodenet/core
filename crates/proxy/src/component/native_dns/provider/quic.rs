@@ -90,7 +90,7 @@ impl Query {
     fn closed(&self) -> bool {
         self.origin.closed().is_some()
     }
-    fn start(
+    async fn start(
         &self,
         client: quinn::ClientConfig,
         egress: &zero_platform_tokio::EgressInterfaceControl,
@@ -100,7 +100,8 @@ impl Query {
         let mut state = self.state.try_lock().map_err(std::io::Error::other)?;
         let mut grant = state
             .permit
-            .open(&self.task, egress, generation, end)
+            .open_async(&self.task, egress, generation, end)
+            .await
             .map_err(std::io::Error::other)?;
         let claim = grant
             .users_claim
@@ -212,12 +213,15 @@ impl Provider {
             .expect("DNS QUIC users poisoned")
             .push(query.clone());
         OwnedDnsQueryTasks::record_metadata(&query.origin)?;
-        let handle = match query.start(
-            client,
-            &self.egress,
-            zero_core::component::NetworkGeneration(current),
-            end,
-        ) {
+        let handle = match query
+            .start(
+                client,
+                &self.egress,
+                zero_core::component::NetworkGeneration(current),
+                end,
+            )
+            .await
+        {
             Ok(handle) => handle,
             Err(opening) => {
                 drop(epoch);

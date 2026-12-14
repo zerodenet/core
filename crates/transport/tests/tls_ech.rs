@@ -1,3 +1,4 @@
+#![cfg(feature = "tls")]
 use base64::Engine;
 use std::sync::Arc;
 use tokio::io::AsyncReadExt;

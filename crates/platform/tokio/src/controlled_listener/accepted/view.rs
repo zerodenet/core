@@ -15,11 +15,19 @@ impl AcceptedTcpStream {
     pub(crate) async fn peek(&self, bytes: &mut [u8]) -> io::Result<usize> {
         self.io.peek_accepted(bytes).await
     }
+    #[cfg(target_os = "linux")]
+    pub fn zero_copy_tcp_handle(&self) -> Option<crate::splice::SpliceTcpHandle> {
+        self.io.zero_copy_tcp_handle()
+    }
+
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.io.local_addr()
     }
     pub fn peer_addr(&self) -> io::Result<SocketAddr> {
         self.io.peer_addr()
+    }
+    pub fn original_dst(&self) -> io::Result<SocketAddr> {
+        self.io.original_dst()
     }
 }
 impl AsyncRead for AcceptedTcpStream {

@@ -124,6 +124,20 @@ impl PacketMetadataCounter {
     ) -> Result<PacketMetadataCredit, PacketMemoryError> {
         self.reserve_for(layout, wake, None)
     }
+    /// Ordinary TX leaves room for native receive/control headers inside this
+    /// same counter. An impossible request is Capacity, never a retryable Busy.
+    pub fn reserve_tx(
+        self: &Arc<Self>,
+        layout: PacketMetadataLayout,
+        wake: Waker,
+    ) -> Result<PacketMetadataCredit, PacketMemoryError> {
+        self.admit_for_inner(layout, None, true)?;
+        Ok(PacketMetadataCredit {
+            counter: self.clone(),
+            layout,
+            wake,
+        })
+    }
     fn reserve_for(
         self: &Arc<Self>,
         layout: PacketMetadataLayout,

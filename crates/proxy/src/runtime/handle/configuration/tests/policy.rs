@@ -10,8 +10,6 @@ fn operation_facts(proxy: &Proxy, reconciler: &super::owned::Paused) -> String {
         .map(|pending| {
             pending.as_ref().map(|pending| {
                 (
-                    pending.expected.config_revision(),
-                    pending.previous.config_revision(),
                     pending.expected.configuration_publication().is_committed(),
                     pending.compensating,
                 )
@@ -23,9 +21,8 @@ fn operation_facts(proxy: &Proxy, reconciler: &super::owned::Paused) -> String {
         });
     let owner = proxy.inbound_owners.owner("reload-test");
     format!(
-        "ready={}, revision={}, host={:?}, pending_ack={pending:?}, calls={:?}, original={:?}",
+        "ready={}, host={:?}, pending_ack={pending:?}, calls={:?}, original={:?}",
         *proxy.orchestration_ready.borrow(),
-        proxy.engine().config_revision(),
         proxy.host.apply(),
         reconciler.calls.lock().unwrap(),
         owner.map(|owner| (
@@ -178,7 +175,7 @@ async fn selector_ack_during_actual_pending_transaction_survives_plan_id_remappi
 }
 
 #[tokio::test]
-async fn mode_ack_during_pending_configuration_conflicts_without_rolling_back_its_revision() {
+async fn mode_ack_during_pending_configuration_conflicts_without_rolling_back_committed_mode() {
     let reserved = crate::socket_fixture::tcp_udp();
     let port = reserved.0.local_addr().unwrap().port();
     let proxy = Proxy::new(config("198.18.0.0/24", port)).unwrap();
@@ -193,7 +190,7 @@ async fn mode_ack_during_pending_configuration_conflicts_without_rolling_back_it
             .await
     });
     wait_entered(&proxy, &reconciler, &mut request, &mut running).await;
-    let before = proxy.engine().config_revision();
+    let before = proxy.engine().runtime_snapshot();
     let ack = handle
         .execute(CommandRequest::ModeSet(ModeSetCommand {
             mode: "direct".into(),
@@ -202,7 +199,7 @@ async fn mode_ack_during_pending_configuration_conflicts_without_rolling_back_it
         .unwrap();
     assert!(ack.accepted);
     let committed_mode = proxy.engine().runtime_snapshot();
-    assert_eq!(committed_mode.config_revision(), before + 1);
+    assert!(!committed_mode.same_committed_baseline(&before));
     reconciler.release.notify_one();
     let error = request.await.unwrap().unwrap_err();
     assert!(
@@ -213,7 +210,10 @@ async fn mode_ack_during_pending_configuration_conflicts_without_rolling_back_it
         &proxy.engine().runtime_snapshot(),
         &committed_mode
     ));
-    assert_eq!(proxy.engine().config_revision(), before + 1);
+    assert!(proxy
+        .engine()
+        .runtime_snapshot()
+        .same_committed_baseline(&committed_mode));
     assert_eq!(proxy.engine().mode_kind(), "direct");
     running.shutdown().await.unwrap();
 }

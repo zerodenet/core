@@ -49,6 +49,7 @@ struct State {
     internal_driver_joined: Option<bool>,
     owner: ControlledDatagramOwner,
     next_binding: u64,
+    source: Option<Arc<dyn DatagramBindingAuthorization>>,
     bindings: BTreeMap<u64, Arc<Binding>>,
     // At most the native bound; removed only after the actual owner reaps its
     // confirmed-close/no-native entry. Neither handle Drop nor timeout removes.
@@ -133,6 +134,7 @@ impl HostBoundDatagramResources {
                 internal_driver_joined: None,
                 owner: ControlledDatagramOwner::new(*max_sockets),
                 next_binding: 0,
+                source: None,
                 bindings: BTreeMap::new(),
                 originals: BTreeMap::new(),
                 retired_originals: Vec::new(),
@@ -211,6 +213,7 @@ impl HostBoundDatagramResources {
             )
         })?;
         let token = self.issuer.issue(sequence);
+        state.source.get_or_insert_with(|| source.clone());
         state.bindings.insert(
             sequence,
             Arc::new(Binding::new(source, expected, self.cancel.clone())),

@@ -9,6 +9,10 @@ mod doh;
 #[path = "network_change/wireguard.rs"]
 mod wireguard;
 
+#[cfg(all(feature = "shadowsocks", feature = "wireguard", feature = "socks5"))]
+#[path = "network_change/shadowsocks_wg.rs"]
+mod shadowsocks_wg;
+
 async fn poll_once<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
     std::future::poll_fn(|cx| Poll::Ready(std::pin::Pin::new(&mut *future).poll(cx))).await
 }

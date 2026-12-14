@@ -12,6 +12,7 @@ use zero_platform_tokio::contract::component::RoleKind;
 fn retains_file_material(previous: &RuntimeConfig, candidate: &RuntimeConfig) -> bool {
     let RuntimeConfig {
         schema_version,
+        hosts,
         endpoints,
         inbounds,
         outbounds,
@@ -32,11 +33,13 @@ fn retains_file_material(previous: &RuntimeConfig, candidate: &RuntimeConfig) ->
     if !same_file_inputs {
         return false;
     }
-    let routing_changed = previous.route != *route || previous.outbound_groups != *outbound_groups;
+    let routing_or_hosts_changed = previous.route != *route
+        || previous.outbound_groups != *outbound_groups
+        || previous.hosts != *hosts;
     if previous.runtime == *runtime {
-        return routing_changed;
+        return routing_or_hosts_changed;
     }
-    if routing_changed
+    if routing_or_hosts_changed
         || previous.runtime.effective_native_dns_max_h2_drivers()
             == runtime.effective_native_dns_max_h2_drivers()
     {

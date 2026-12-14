@@ -19,7 +19,6 @@ enum Kind {
 pub struct EngineConfigQuery<'a> {
     snapshot: &'a EngineRuntimeSnapshot,
     state: GroupQueryBorrow<'a>,
-    revision: u64,
     kind: Kind,
 }
 /// The original policy lookup failure, borrowing the already owned request.
@@ -85,7 +84,6 @@ impl EngineRuntimeSnapshot {
         Some(Ok(EngineConfigQuery {
             snapshot: self,
             state: self.outbound_group_state.query_borrow(),
-            revision: self.config_revision(),
             kind,
         }))
     }

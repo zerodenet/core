@@ -74,8 +74,9 @@ pub(crate) fn filtered_iter<'a>(
         .qname
         .as_deref()
         .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_ascii_lowercase);
+        .filter(|value| !value.is_empty());
+    let mut folded_needle = None;
+    let mut scratch = String::new();
     entries
         .iter()
         .rev()
@@ -85,10 +86,16 @@ pub(crate) fn filtered_iter<'a>(
                     return false;
                 }
             }
-            if let Some(needle) = &qname_filter {
-                if !record.qname.to_ascii_lowercase().contains(needle) {
+            if let Some(needle) = qname_filter {
+                if record.qname.len() < needle.len() {
                     return false;
                 }
+                let needle = folded_needle.get_or_insert_with(|| needle.to_ascii_lowercase());
+                // Keep str::contains' search strategy and reuse storage across records.
+                scratch.clear();
+                scratch.push_str(&record.qname);
+                scratch.make_ascii_lowercase();
+                return scratch.contains(needle.as_str());
             }
             true
         })

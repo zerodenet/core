@@ -252,7 +252,7 @@ impl<P: QuicPoolProtocol> QuicPoolGeneration<P> {
         }
         self.retain_failed_candidate(&mut state)
             .map_err(SetupFailure::terminal)?;
-        let connection = self
+        let (connection, zero_rtt) = self
             .open_candidate(
                 &mut state,
                 candidate.profile,
@@ -267,8 +267,9 @@ impl<P: QuicPoolProtocol> QuicPoolGeneration<P> {
             })?;
         state.selected_candidate = Some(candidate.index);
         state.pending = Some(
-            P::prepare_session(
+            P::prepare_session_with_zero_rtt(
                 connection,
+                zero_rtt,
                 state.owner.as_ref().unwrap(),
                 profile,
                 &self.limits,

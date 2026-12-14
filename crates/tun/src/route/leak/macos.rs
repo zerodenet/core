@@ -34,9 +34,14 @@ impl SystemLeakGuard {
             .expect("same installed leak-protection original"))
     }
 
-    pub fn reconcile(&mut self, protected: &[IpNet], excluded: &[IpAddr]) -> io::Result<bool> {
+    pub fn reconcile(
+        &mut self,
+        protected: &[IpNet],
+        excluded: &[IpAddr],
+    ) -> io::Result<crate::route::RouteReconcileOutcome> {
         let protected = normalized_prefixes(protected);
         let excluded = normalized_exclusions(excluded);
+        let policy_changed = protected != self.protected || excluded != self.excluded;
         // Audit activation and the actual anchor even when desired configuration
         // is unchanged. A retained but flushed anchor is not leak protection.
         verify_anchor_namespace()?;
@@ -51,7 +56,7 @@ impl SystemLeakGuard {
         let repaired = super::audit::repair_policy(
             &self.installed_rules,
             observed_matches.then_some(self.installed_rules.as_str()),
-            protected != self.protected || excluded != self.excluded,
+            policy_changed,
             || {
                 apply_policy(&self.anchor, &self.tun_name, &protected, &excluded)?;
                 super::audit::snapshot(&anchor_rules(&self.anchor)?)
@@ -72,7 +77,11 @@ impl SystemLeakGuard {
         }
         self.protected = protected;
         self.excluded = excluded;
-        Ok(repaired.is_some() || reenabled)
+        Ok(crate::route::RouteReconcileOutcome {
+            egress_or_gateway_changed: false,
+            exclusions_changed: policy_changed,
+            routes_repaired: (!policy_changed && repaired.is_some()) || reenabled,
+        })
     }
 
     pub fn close(mut self) -> io::Result<()> {

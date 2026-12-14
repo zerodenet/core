@@ -15,12 +15,20 @@ http_client = ["dep:tower-service", "dep:hyper", "dep:hyper-util", "dep:hyper-ru
 grpc = []
 h2 = []
 http_upgrade = []
-split_http = ["h2", "ws", "http_server", "dep:h3"]
+split_http = ["h2", "ws", "http_server", "dep:h3", "dep:httparse"]
 mkcp = []
 hysteria = ["quic", "http_server", "dep:h3"]
 quic = ["tls"]
 quic_h3 = ["quic", "dep:h3"]
-tls = ["dep:aws-lc-rs", "dep:rcgen", "http_client"]
+tls = [
+    "dep:aws-lc-rs",
+    "dep:rcgen",
+    "http_client",
+    "dep:openssl",
+    "dep:openssl-sys",
+    "dep:tokio-openssl",
+    "dep:foreign-types",
+]
 ws = []
 
 [dependencies]
@@ -32,6 +40,7 @@ data-encoding = "2"
 url = "2"
 percent-encoding = "2"
 httpdate = "1"
+httparse = { version = "1", optional = true }
 tower-service = { version = "0.3", optional = true }
 async-trait = "0.1"
 http-body-util = { version = "0.1", optional = true }
@@ -41,7 +50,7 @@ hyper-util = { version = "0.1", default-features = false, features = ["client-le
 aes = "0.8"
 bytes = "1"
 futures-util = "0.3"
-foreign-types = "0.3"
+foreign-types = { version = "0.3", optional = true }
 h2 = "=0.4.14"
 hpke = { version = "0.14", default-features = false, features = ["alloc", "getrandom", "x25519", "aes", "chacha"] }
 http = "1"
@@ -59,9 +68,9 @@ x509-parser = { version = "0.18", default-features = false }
 tokio.workspace = true
 tokio-util = { version = "0.7", features = ["rt"] }
 tokio-rustls = { version = "0.26", default-features = false }
-openssl = { version = "=0.10.81", features = ["vendored"] }
-openssl-sys = "=0.9.117"
-tokio-openssl = "=0.6.5"
+openssl = { version = "=0.10.81", features = ["vendored"], optional = true }
+openssl-sys = { version = "=0.9.117", optional = true }
+tokio-openssl = { version = "=0.6.5", optional = true }
 tokio-tungstenite = "0.23"
 tracing = { workspace = true }
 x25519-dalek = { version = "2.0.1", default-features = false, features = ["static_secrets"] }

@@ -48,6 +48,7 @@ pub(crate) struct PacketSessionPins {
     meters: Option<MeterProvider>,
     management: Option<(zero_engine::Engine, String)>,
     management_changed: std::sync::Arc<tokio::sync::Notify>,
+    policy_generation: u64,
 }
 
 #[cfg(test)]

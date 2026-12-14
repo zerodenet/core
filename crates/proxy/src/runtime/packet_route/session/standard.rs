@@ -52,7 +52,6 @@ impl PacketSessionPins {
         let lease = match engine.register_packet_route(zero_api::PacketRouteSnapshot {
             route_id: String::new(),
             core_instance_id: String::new(),
-            config_revision: 0,
             endpoints: Vec::new(),
             inbound_tag: inbound,
             outbound_tag: tag.clone(),

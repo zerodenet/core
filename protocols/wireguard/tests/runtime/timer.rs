@@ -1,9 +1,11 @@
 use super::*;
+use crate::engine::PeerTimerPhase;
 use crate::validation::{validate_outbound, OutboundInput, PeerInput};
 use crate::x25519::{PublicKey, StaticSecret};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use std::time::Duration;
 
-fn tunnel(private: u8, remote: u8) -> PeerTunnel {
+fn tunnel_with_keepalive(private: u8, remote: u8, keepalive_secs: u16) -> PeerTunnel {
     let key = STANDARD.encode([private; 32]);
     let remote = STANDARD.encode(PublicKey::from(&StaticSecret::from([remote; 32])).as_bytes());
     let peers = [PeerInput {
@@ -11,7 +13,7 @@ fn tunnel(private: u8, remote: u8) -> PeerTunnel {
         pre_shared_key: None,
         endpoint: "127.0.0.1:51820",
         allowed_ips: &["0.0.0.0/0"],
-        keepalive_secs: 20,
+        keepalive_secs,
         reserved: &[],
     }];
     let profile = validate_outbound(OutboundInput {
@@ -22,6 +24,46 @@ fn tunnel(private: u8, remote: u8) -> PeerTunnel {
     })
     .unwrap();
     PeerTunnel::from_validated(&profile, 0).unwrap()
+}
+
+fn tunnel(private: u8, remote: u8) -> PeerTunnel {
+    tunnel_with_keepalive(private, remote, 20)
+}
+
+fn sample_ipv4_packet() -> Vec<u8> {
+    let mut packet = vec![0; 20];
+    packet[0] = 0x45;
+    packet[2..4].copy_from_slice(&20_u16.to_be_bytes());
+    packet[8] = 64;
+    packet[12..16].copy_from_slice(&[10, 0, 0, 1]);
+    packet[16..20].copy_from_slice(&[10, 0, 0, 2]);
+    packet
+}
+
+fn complete_handshake(client: &mut PeerTunnel, server: &mut PeerTunnel) {
+    let source = Some("127.0.0.1:51820".parse().unwrap());
+    let initiation = wire(client.initiate_handshake().unwrap());
+    let resp_recv = server
+        .receive_datagram_with_authentication(source, &initiation)
+        .unwrap();
+    assert!(resp_recv.authenticated);
+    assert!(!resp_recv.authenticated_data);
+    let response = wire(resp_recv.actions);
+
+    let ka_recv = client
+        .receive_datagram_with_authentication(source, &response)
+        .unwrap();
+    assert!(ka_recv.authenticated);
+    assert!(!ka_recv.authenticated_data);
+    let keepalive = wire(ka_recv.actions);
+    assert_eq!(keepalive.len(), 32);
+
+    let done = server
+        .receive_datagram_with_authentication(source, &keepalive)
+        .unwrap();
+    assert!(done.authenticated);
+    assert!(done.authenticated_data);
+    assert!(done.actions.is_empty());
 }
 
 fn wire(actions: Vec<TunnelAction>) -> zero_traits::PacketBuffer {
@@ -71,8 +113,8 @@ fn repeated_expired_timer_results_allow_handshake_and_ip_exchange() {
 #[test]
 #[ignore = "uses the pinned engine's real 90-second handshake expiration clock"]
 fn actual_engine_expiration_parks_until_authenticated_input_or_outgoing_demand() {
-    let mut client = tunnel(11, 22);
-    let mut server = tunnel(22, 11);
+    let mut client = tunnel_with_keepalive(11, 22, 0);
+    let mut server = tunnel_with_keepalive(22, 11, 0);
     client.initiate_handshake().unwrap();
     server.initiate_handshake().unwrap();
     std::thread::sleep(std::time::Duration::from_secs(91));
@@ -92,6 +134,271 @@ fn actual_engine_expiration_parks_until_authenticated_input_or_outgoing_demand()
     server.receive_datagram(source, &keepalive).unwrap();
     assert!(client.time_since_last_handshake().is_some());
     assert!(server.time_since_last_handshake().is_some());
+}
+
+#[test]
+fn idle_keepalive_peer_proactively_rekeys_before_180s_cliff() {
+    let source = Some("127.0.0.1:51820".parse().unwrap());
+    let mut client = tunnel_with_keepalive(11, 22, 20);
+    let mut server = tunnel_with_keepalive(22, 11, 20);
+    complete_handshake(&mut client, &mut server);
+    assert_eq!(
+        client.timer_phase(),
+        (PeerTimerPhase::Active, "authenticated_handshake_response")
+    );
+
+    let mut rekeys_completed = 0usize;
+    let mut keepalives_received = 0usize;
+    for step in 1..=12 {
+        client.advance_clock_for_test(Duration::from_secs(20));
+        server.advance_clock_for_test(Duration::from_secs(20));
+        let actions = client.tick().unwrap();
+        assert_eq!(
+            actions.len(),
+            1,
+            "expected keepalive or rekey at step {step}"
+        );
+        let packet = wire(actions);
+        if packet.len() == 32 {
+            let recv = server
+                .receive_datagram_with_authentication(source, &packet)
+                .unwrap();
+            assert!(recv.authenticated);
+            assert!(recv.authenticated_data);
+            assert!(server.time_since_last_authenticated_keepalive().is_some());
+            keepalives_received += 1;
+        } else {
+            assert_eq!(
+                packet.len(),
+                148,
+                "expected HandshakeInit rekey at step {step}"
+            );
+            assert_eq!(
+                client.timer_phase(),
+                (PeerTimerPhase::Retrying, "rekey_after_time")
+            );
+            let resp_recv = server
+                .receive_datagram_with_authentication(source, &packet)
+                .unwrap();
+            assert!(resp_recv.authenticated);
+            assert!(!resp_recv.authenticated_data);
+            let response = wire(resp_recv.actions);
+
+            let ka_recv = client
+                .receive_datagram_with_authentication(source, &response)
+                .unwrap();
+            assert!(ka_recv.authenticated);
+            assert!(!ka_recv.authenticated_data);
+            let confirm = wire(ka_recv.actions);
+            assert_eq!(confirm.len(), 32);
+            let done = server
+                .receive_datagram_with_authentication(source, &confirm)
+                .unwrap();
+            assert!(done.authenticated_data);
+            assert_eq!(
+                client.timer_phase(),
+                (PeerTimerPhase::Active, "authenticated_handshake_response")
+            );
+            rekeys_completed += 1;
+        }
+        assert!(
+            client.time_since_last_handshake().unwrap() < Duration::from_secs(180),
+            "idle keepalive peer crossed 180s handshake threshold at step {step}"
+        );
+    }
+    assert!(keepalives_received >= 10);
+    assert_eq!(
+        rekeys_completed, 2,
+        "expected proactive rekey at 120s and 240s"
+    );
+
+    // Verify responder-side fallback rekey at 165s when initiator goes quiet.
+    let mut quiet_initiator = tunnel_with_keepalive(31, 32, 0);
+    let mut keepalive_responder = tunnel_with_keepalive(32, 31, 20);
+    complete_handshake(&mut quiet_initiator, &mut keepalive_responder);
+    keepalive_responder.advance_clock_for_test(Duration::from_secs(20));
+    let first_ka = wire(keepalive_responder.tick().unwrap());
+    assert_eq!(first_ka.len(), 32);
+    keepalive_responder.advance_clock_for_test(Duration::from_secs(145));
+    let responder_rekey = wire(keepalive_responder.tick().unwrap());
+    assert_eq!(responder_rekey.len(), 148);
+    assert_eq!(
+        keepalive_responder.timer_phase(),
+        (PeerTimerPhase::Retrying, "responder_keepalive_rekey")
+    );
+}
+
+#[test]
+fn keepalive_peer_recovers_while_idle_after_rekey_attempts_exhausted() {
+    let source = Some("127.0.0.1:51820".parse().unwrap());
+    let mut client = tunnel_with_keepalive(41, 42, 20);
+    let mut server = tunnel_with_keepalive(42, 41, 20);
+    complete_handshake(&mut client, &mut server);
+
+    // Trigger proactive rekey at 120s after at least one keepalive was sent.
+    client.advance_clock_for_test(Duration::from_secs(20));
+    let _ = wire(client.tick().unwrap());
+    client.advance_clock_for_test(Duration::from_secs(100));
+    let dropped_rekey = wire(client.tick().unwrap());
+    assert_eq!(dropped_rekey.len(), 148);
+    assert_eq!(
+        client.timer_phase(),
+        (PeerTimerPhase::Retrying, "rekey_after_time")
+    );
+
+    // Simulate outer UDP outage for 91s until REKEY_ATTEMPT_TIME is exhausted.
+    client.advance_clock_for_test(Duration::from_secs(91));
+    assert!(client.tick().unwrap().is_empty());
+    assert_eq!(
+        client.timer_phase(),
+        (PeerTimerPhase::KeepaliveProbing, "rekey_attempts_exhausted")
+    );
+    assert!(client.timer_enabled());
+    let delay = client.next_timer_delay().unwrap();
+    assert!(
+        delay > Duration::from_secs(18) && delay <= Duration::from_secs(20),
+        "expected ~20s bounded probe delay, got {delay:?}"
+    );
+
+    // No 5s retry storm while expired and probing.
+    for _ in 0..3 {
+        client.advance_clock_for_test(Duration::from_secs(5));
+        assert!(client.tick().unwrap().is_empty());
+    }
+
+    // At +20s, a single HandshakeInit probe is emitted while remaining in KeepaliveProbing.
+    client.advance_clock_for_test(Duration::from_secs(5));
+    let probe1 = wire(client.tick().unwrap());
+    assert_eq!(probe1.len(), 148);
+    assert_eq!(client.timer_phase().0, PeerTimerPhase::KeepaliveProbing);
+    assert!(
+        client.next_timer_delay().unwrap() > Duration::from_secs(18),
+        "unanswered probe must wait full keepalive interval"
+    );
+
+    // Network restores while still idle: next keepalive probe recovers handshake with 0 business traffic.
+    client.advance_clock_for_test(Duration::from_secs(20));
+    server.advance_clock_for_test(Duration::from_secs(231));
+    let probe2 = wire(client.tick().unwrap());
+    assert_eq!(probe2.len(), 148);
+    let resp = wire(server.receive_datagram(source, &probe2).unwrap());
+    let confirm = wire(client.receive_datagram(source, &resp).unwrap());
+    assert_eq!(confirm.len(), 32);
+    assert!(server
+        .receive_datagram(source, &confirm)
+        .unwrap()
+        .is_empty());
+
+    assert_eq!(
+        client.timer_phase(),
+        (
+            PeerTimerPhase::Active,
+            "authenticated_handshake_response_revived"
+        )
+    );
+    assert!(client.time_since_last_handshake().unwrap() < Duration::from_secs(5));
+
+    // Inner IP traffic flows immediately after idle auto-recovery.
+    let ip = sample_ipv4_packet();
+    let encrypted = wire(client.send_ip_packet(&ip).unwrap());
+    let received = server.receive_datagram(source, &encrypted).unwrap();
+    assert!(matches!(
+        received.as_slice(),
+        [TunnelAction::ReceiveIp { packet, .. }] if packet.as_ref() == ip
+    ));
+}
+
+#[test]
+fn first_outbound_packet_revives_parked_and_probing_peers_immediately() {
+    let source = Some("127.0.0.1:51820".parse().unwrap());
+    let ip = sample_ipv4_packet();
+
+    for keepalive_secs in [0_u16, 20_u16] {
+        let mut client = tunnel_with_keepalive(51 + keepalive_secs as u8, 52, keepalive_secs);
+        let mut server = tunnel_with_keepalive(52, 51 + keepalive_secs as u8, keepalive_secs);
+        let _ = wire(client.initiate_handshake().unwrap());
+        client.advance_clock_for_test(Duration::from_secs(91));
+        assert!(client.tick().unwrap().is_empty());
+        let expected_expired_phase = if keepalive_secs == 0 {
+            PeerTimerPhase::ParkedExpired
+        } else {
+            PeerTimerPhase::KeepaliveProbing
+        };
+        assert_eq!(
+            client.timer_phase(),
+            (expected_expired_phase, "rekey_attempts_exhausted")
+        );
+
+        // Even mid-interval (3s after expiration), business demand immediately initiates handshake.
+        client.advance_clock_for_test(Duration::from_secs(3));
+        let init = wire(client.send_ip_packet(&ip).unwrap());
+        assert_eq!(init.len(), 148);
+        assert_eq!(
+            client.timer_phase(),
+            (PeerTimerPhase::Retrying, "outbound_demand_revived")
+        );
+
+        let resp = wire(server.receive_datagram(source, &init).unwrap());
+        let after_resp = client.receive_datagram(source, &resp).unwrap();
+        assert_eq!(
+            client.timer_phase(),
+            (PeerTimerPhase::Active, "authenticated_handshake_response")
+        );
+        let mut delivered_ip = false;
+        for action in after_resp {
+            if let TunnelAction::SendNetwork(packet) = action {
+                for server_action in server.receive_datagram(source, &packet).unwrap() {
+                    if let TunnelAction::ReceiveIp { packet: plain, .. } = server_action {
+                        assert_eq!(plain.as_ref(), ip.as_slice());
+                        delivered_ip = true;
+                    }
+                }
+            }
+        }
+        assert!(
+            delivered_ip,
+            "queued first business packet must drain on revival"
+        );
+    }
+}
+
+#[test]
+fn offline_peer_probes_at_bounded_keepalive_rate_and_parks_without_keepalive() {
+    // Offline peer with keepalive_secs = 20: strictly 1 probe per 20s after initial 90s exhaustion.
+    let mut offline_ka = tunnel_with_keepalive(61, 62, 20);
+    let _ = wire(offline_ka.initiate_handshake().unwrap());
+    offline_ka.advance_clock_for_test(Duration::from_secs(91));
+    assert!(offline_ka.tick().unwrap().is_empty());
+    assert_eq!(
+        offline_ka.timer_phase(),
+        (PeerTimerPhase::KeepaliveProbing, "rekey_attempts_exhausted")
+    );
+
+    let mut probes_in_10_min = 0usize;
+    for _ in 0..600 {
+        offline_ka.advance_clock_for_test(Duration::from_secs(1));
+        if offline_ka.next_timer_delay() == Some(Duration::ZERO) {
+            let actions = offline_ka.tick().unwrap();
+            probes_in_10_min += actions.len();
+        }
+    }
+    assert_eq!(
+        probes_in_10_min, 30,
+        "expected exactly 1 probe per 20s over 600s"
+    );
+    assert_eq!(offline_ka.timer_phase().0, PeerTimerPhase::KeepaliveProbing);
+
+    // Offline peer with keepalive_secs = 0: parks completely after 90s with 0 probes.
+    let mut offline_no_ka = tunnel_with_keepalive(63, 64, 0);
+    let _ = wire(offline_no_ka.initiate_handshake().unwrap());
+    offline_no_ka.advance_clock_for_test(Duration::from_secs(91));
+    assert!(offline_no_ka.tick().unwrap().is_empty());
+    assert_eq!(
+        offline_no_ka.timer_phase(),
+        (PeerTimerPhase::ParkedExpired, "rekey_attempts_exhausted")
+    );
+    assert!(!offline_no_ka.timer_enabled());
+    assert_eq!(offline_no_ka.next_timer_delay(), None);
 }
 
 #[test]

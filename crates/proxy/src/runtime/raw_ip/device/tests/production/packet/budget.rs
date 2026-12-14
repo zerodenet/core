@@ -69,7 +69,6 @@ async fn exercise_source_budget(work_rows: bool) {
             zero_api::PacketRouteCloseCommand {
                 route_id: routes.routes[0].route_id.clone(),
                 expected_core_instance_id: proxy.engine().core_instance_id().into(),
-                expected_config_revision: None,
             },
         ))
         .await

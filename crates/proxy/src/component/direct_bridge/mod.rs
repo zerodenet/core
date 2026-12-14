@@ -1,6 +1,6 @@
 //! One temporary boundary from existing probe callers to standard Stream roles.
 pub(in crate::component) mod background;
-pub(super) mod controlled;
+pub(crate) mod controlled;
 pub(super) mod network;
 mod source;
 use super::instance::invalid;

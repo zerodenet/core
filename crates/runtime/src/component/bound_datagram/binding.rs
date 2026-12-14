@@ -29,6 +29,9 @@ impl Binding {
     pub(super) fn revoke(&self) {
         self.revoked.store(true, Ordering::Release);
     }
+    pub(super) fn source(&self) -> Arc<dyn DatagramBindingAuthorization> {
+        self.source.clone()
+    }
     pub(super) fn retired(&self) -> bool {
         if self.revoked.load(Ordering::Acquire) || self.cancel.is_cancelled() {
             return true;
@@ -92,5 +95,8 @@ impl DatagramBindingAuthorization for Binding {
             return false;
         }
         self.source.note_stale_selection(expected)
+    }
+    fn egress_control(&self) -> Option<&zero_platform_tokio::EgressInterfaceControl> {
+        self.source.egress_control()
     }
 }

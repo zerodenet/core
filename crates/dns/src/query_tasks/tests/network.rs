@@ -110,3 +110,76 @@ async fn network_fence_waits_for_the_original_blocking_child_after_its_query_is_
     closed.unwrap();
     assert!(report.is_complete());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn blocking_system_lookup_rechecks_socket_protector_before_executing_os_work() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use zero_platform_tokio::{EgressInterfaceControl, RawSocketDescriptor, SocketProtector};
+
+    struct AllowProtector;
+    impl SocketProtector for AllowProtector {
+        fn protect_fd(&self, _fd: RawSocketDescriptor) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut scope = TaskScope::new(Handle::current(), NonZeroUsize::new(3).unwrap());
+    let tasks = OwnedDnsQueryTasks::new_critical(&scope.registrar(), NonZeroUsize::new(2).unwrap());
+    let egress = EgressInterfaceControl::default();
+    egress
+        .set_socket_protector(Some(Arc::new(AllowProtector)))
+        .unwrap();
+    tasks.bind_egress(egress);
+
+    let executed = Arc::new(AtomicBool::new(false));
+    let executed_bg = executed.clone();
+    let (done_tx, mut done_rx) = oneshot::channel();
+    let tasks_bg = tasks.clone();
+    tasks
+        .spawn_in_network(
+            async move {
+                let outcome = tasks_bg
+                    .lookup_system_with(
+                        OwnedDnsQueryTasks::current_witness().unwrap(),
+                        OwnedDnsQueryTasks::current_cancellation().unwrap(),
+                        Instant::now() + Duration::from_secs(5),
+                        move || {
+                            executed_bg.store(true, Ordering::SeqCst);
+                            Ok(vec![zero_traits::IpAddress::V4([127, 0, 0, 1])])
+                        },
+                    )
+                    .await;
+                let _ = done_tx.send(outcome);
+            },
+            CancellationToken::new(),
+            Some(1),
+        )
+        .unwrap();
+
+    let outcome = loop {
+        tokio::select! {
+            biased;
+            res = &mut done_rx => break res.unwrap().unwrap(),
+            _ = scope.next_exit() => {},
+        }
+    };
+    assert_eq!(
+        outcome
+            .result
+            .expect_err("blocking worker must reject OS lookup when protector is active")
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert!(
+        !executed.load(Ordering::SeqCst),
+        "blocking OS lookup closure must never execute when SocketProtector is active"
+    );
+
+    let (closed, report) = tokio::join!(
+        tasks.close(Instant::now() + Duration::from_secs(2)),
+        scope.shutdown(Instant::now() + Duration::from_secs(2))
+    );
+    closed.unwrap();
+    assert!(report.is_complete());
+}

@@ -213,6 +213,11 @@ impl HostResources {
                     destination,
                     max_bind_attempts,
                     accepted,
+                }
+                | ResourceDeclaration::TransparentTcpListener {
+                    destination,
+                    max_bind_attempts,
+                    accepted,
                 } => {
                     let address = sockets::literal(component, destination)?;
                     let mut native = if let Some(limits) = accepted {
@@ -246,6 +251,7 @@ impl HostResources {
                             tasks,
                             &originals.packet.driver_metadata_view(),
                         )?;
+                        failures.set_retained_failure_limit(8);
                         native.bind_task_failure_receiver(&failures)?;
                         native
                     } else {
@@ -292,12 +298,23 @@ impl HostResources {
                     max_bind_attempts,
                     max_pending_sends,
                     ..
+                }
+                | ResourceDeclaration::TransparentDatagramListener {
+                    destination,
+                    max_bind_attempts,
+                    max_pending_sends,
+                    ..
                 } => {
+                    let transparent = matches!(
+                        declaration,
+                        ResourceDeclaration::TransparentDatagramListener { .. }
+                    );
                     let address = sockets::literal(component, destination)?;
-                    let mut owner = sockets::DatagramGrant::new(
+                    let mut owner = sockets::DatagramGrant::new_with_transparent(
                         component,
                         *max_bind_attempts,
                         *max_pending_sends,
+                        transparent,
                     )?;
                     if let (Some((instance, _)), Some(tasks)) = (&identity, &original_tasks) {
                         let scope = tasks.retirement_observation().ok_or_else(|| {
@@ -388,6 +405,7 @@ impl HostResources {
             declared_failures: Arc::default(),
             protocol_failures,
             protocol_supervision: std::sync::OnceLock::new(),
+            egress: std::sync::OnceLock::new(),
             #[cfg(any(unix, windows))]
             processes,
             cancel,

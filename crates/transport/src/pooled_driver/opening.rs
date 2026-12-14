@@ -2,6 +2,7 @@
 use super::{failure, Driver, ManagedPool, Physical};
 use std::{
     future::Future,
+    pin::Pin,
     sync::{Arc, Mutex},
 };
 use zero_platform_tokio::{
@@ -12,6 +13,22 @@ use zero_platform_tokio::{
     },
     controlled_carrier::{CarrierDriver, CarrierGrant, CarrierIo},
 };
+// Private, per-opening envelope. The connection always travels with the
+// original tagged driver, even when a cancelled caller drops the receiver.
+pub(super) type Connection = Box<dyn std::any::Any + Send>;
+type Handshake =
+    Pin<Box<dyn Future<Output = Result<(Connection, Driver), crate::RuntimeError>> + Send>>;
+pub(super) type Prepare = Box<dyn FnOnce(CarrierIo) -> Handshake + Send>;
+
+pub(super) fn handshake<C: Send + 'static>(
+    future: impl Future<Output = Result<(C, Driver), crate::RuntimeError>> + Send + 'static,
+) -> Handshake {
+    Box::pin(async move {
+        let (connection, driver) = future.await?;
+        Ok((Box::new(connection) as Connection, driver))
+    })
+}
+
 pub(super) struct OriginalOpening {
     pub(super) physical: Arc<Physical>,
     pub(super) binding: UpstreamBinding,
@@ -58,16 +75,11 @@ impl ManagedPool {
         Ok(())
     }
 
-    pub(super) async fn prepare_original<C, F, Fut>(
+    pub(super) async fn prepare_original(
         self: Arc<Self>,
         opening: OriginalOpening,
-        prepare: Arc<Mutex<Option<F>>>,
-    ) -> Result<CarrierDriver<(C, Driver)>, ChannelError>
-    where
-        C: Send + 'static,
-        F: FnOnce(CarrierIo) -> Fut + Send + 'static,
-        Fut: Future<Output = Result<(C, Driver), crate::RuntimeError>> + Send + 'static,
-    {
+        prepare: Arc<Mutex<Option<Prepare>>>,
+    ) -> Result<CarrierDriver<(Connection, Driver)>, ChannelError> {
         let OriginalOpening {
             physical,
             binding,

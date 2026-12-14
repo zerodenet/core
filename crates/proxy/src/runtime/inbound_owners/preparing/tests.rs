@@ -13,7 +13,14 @@ async fn phase_stop_targets_only_real_unready_candidates_and_fences_late_install
         zero_config::RuntimeConfig::parse(r#"{"route":{"final":{"type":"direct"}}}"#).unwrap(),
     )
     .unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    // Linux allocates 127.0.0.1:0 for many parallel fixtures. Keep the
+    // last-good endpoint off that address across the close/rebind gap.
+    let endpoint = if cfg!(target_os = "linux") {
+        "127.28.0.1:0"
+    } else {
+        "127.0.0.1:0"
+    };
+    let listener = TcpListener::bind(endpoint).await.unwrap();
     let address = listener.local_addr().unwrap();
     let (stop, mut stopping) = watch::channel(false);
     let old = proxy

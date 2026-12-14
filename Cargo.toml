@@ -9,7 +9,14 @@ repository.workspace = true
 homepage.workspace = true
 
 [features]
-default = ["full", "status-api", "host-network-stats"]
+default = [
+    "full",
+    "status-api",
+    "connector",
+    "sink-jsonl",
+    "grpc-api",
+    "host-network-stats",
+]
 full = [
     "socks5",
     "http",
@@ -20,7 +27,43 @@ full = [
     "trojan",
     "vmess",
     "mieru",
+    "wireguard",
+    "tailscale",
+    "anytls",
+    "tuic",
+    "masque",
+    "shadowtls",
     "dns",
+]
+client-lite = [
+    "socks5",
+    "http",
+    "mixed",
+    "vless",
+    "trojan",
+    "shadowsocks",
+    "wireguard",
+    "tailscale",
+    "dns",
+    "status-api",
+    "host-network-stats",
+]
+server-gateway = [
+    "vless",
+    "trojan",
+    "shadowsocks",
+    "hysteria2",
+    "tuic",
+    "anytls",
+    "shadowtls",
+    "wireguard",
+    "tailscale",
+    "dns",
+    "status-api",
+    "connector",
+    "sink-jsonl",
+    "grpc-api",
+    "host-network-stats",
 ]
 dns = ["zero-proxy/dns"]
 socks5 = ["zero-proxy/socks5"]
@@ -32,7 +75,12 @@ shadowsocks = ["zero-proxy/shadowsocks"]
 trojan = ["zero-proxy/trojan"]
 vmess = ["zero-proxy/vmess"]
 mieru = ["zero-proxy/mieru"]
+anytls = ["zero-proxy/anytls"]
+tuic = ["zero-proxy/tuic"]
+masque = ["zero-proxy/masque"]
+shadowtls = ["zero-proxy/shadowtls"]
 wireguard = ["zero-proxy/wireguard"]
+tailscale = ["zero-proxy/tailscale"]
 host-network-stats = ["zero-proxy/host-network-stats"]
 status-api = ["dep:percent-encoding"]
 event-dispatcher = [
@@ -41,7 +89,12 @@ event-dispatcher = [
     "zero-connector/kernel-events",
 ]
 sink-jsonl = ["event-dispatcher", "zero-connector/sink-jsonl"]
-connector = ["event-dispatcher", "zero-connector/webhook"]
+connector = [
+    "event-dispatcher",
+    "zero-connector/webhook",
+    "zero-connector/control-link-ws",
+    "zero-grpc?/reverse-control",
+]
 grpc-api = ["dep:zero-grpc", "zero-grpc/proxy-control"]
 
 [workspace]
@@ -72,6 +125,11 @@ members = [
     "protocols/mieru",
     "protocols/mieru/config",
     "protocols/wireguard",
+    "protocols/tailscale",
+    "protocols/anytls",
+    "protocols/tuic",
+    "protocols/masque",
+    "protocols/shadowtls",
     "crates/dns",
     "crates/engine",
     "crates/ffi",
@@ -83,7 +141,7 @@ exclude = ["vendor/quinn", "vendor/quinn-proto", "vendor/h2"]
 resolver = "2"
 
 [workspace.package]
-version = "0.0.3-dev.202612050148"
+version = "0.0.3-dev.202612121159"
 edition = "2021"
 authors = ["zerodenet <https://zerodenet.org>"]
 license = "MPL-2.0"
@@ -91,8 +149,9 @@ repository = "https://github.com/zerodenet/zero"
 homepage = "https://zerodenet.org"
 
 # Keep hot data-plane and dependency crates at opt-level = 3 with unwind-based
-# hook isolation, while applying ThinLTO and size-aware inlining across
-# orchestration/control workspace crates to prevent monomorphization bloat.
+# hook isolation, while applying parallel ThinLTO and size-aware inlining across
+# orchestration/control workspace crates to prevent monomorphization bloat
+# without regressing release build latency.
 [profile.release]
 opt-level = "s"
 lto = "thin"
@@ -102,6 +161,12 @@ strip = "symbols"
 opt-level = 3
 
 [profile.release.package.zero-stack]
+opt-level = 3
+
+[profile.release.package.wireguard]
+opt-level = 3
+
+[profile.release.package.tailscale]
 opt-level = 3
 
 [workspace.dependencies]
@@ -115,7 +180,7 @@ ipnet = { version = "2.11", features = ["serde"] }
 idna = "1"
 maxminddb = "0.24"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
+serde_json = { version = "1.0.157", features = ["raw_value"] }
 sha2 = "0.10"
 tempfile = "3"
 thiserror = "1"
@@ -165,9 +230,11 @@ zero-tun = { path = "crates/tun" }
 
 [dev-dependencies]
 zero-proxy = { path = "crates/proxy", default-features = false, features = ["test-support"] }
+futures-util = "0.3"
 rcgen = "0.14"
 socket2 = "0.6"
 tempfile.workspace = true
+tokio-tungstenite = "0.23"
 zero-platform-tokio = { path = "crates/platform/tokio" }
 
 [patch.crates-io]

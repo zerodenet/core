@@ -90,7 +90,7 @@ async fn cancelled_originals_keep_capacity_until_confirmed_completion() {
 async fn resolver_replacement_waits_for_the_default_system_original() {
     let dns = crate::DnsSystem::build(None).unwrap();
     let resolver = match &*dns.inner.read().unwrap() {
-        crate::DnsSystemInner::System(backend) => match backend.as_ref() {
+        crate::DnsSystemInner::System { backend, .. } => match backend.as_ref() {
             crate::ResolverBackend::System(resolver) => resolver.clone(),
             _ => unreachable!(),
         },

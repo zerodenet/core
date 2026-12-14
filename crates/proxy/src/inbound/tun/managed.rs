@@ -14,6 +14,8 @@ pub(super) struct Start {
     pub options: TunRuntimeOptions,
     pub managed_config: Option<zero_config::TunConfig>,
     pub dns_hijacked_queries: Arc<AtomicU64>,
+    pub external_fd: Option<zero_platform_tokio::contract::component::ExternalPacketFd>,
+    pub protector_pin: Option<Arc<zero_platform_tokio::SocketProtectorPin>>,
     pub binding_override: Option<PacketDeviceBinding>,
 }
 impl Proxy {
@@ -61,16 +63,7 @@ impl Proxy {
             .iter()
             .map(|address| (address.address, address.netmask))
             .collect::<Vec<_>>();
-        let binding =
-            start
-                .binding_override
-                .clone()
-                .unwrap_or_else(|| PacketDeviceBinding::Create {
-                    name: start.name.clone().map(Into::into),
-                    addresses: address_pairs.clone(),
-                    mtu: start.mtu,
-                });
-        let creates_native_device = matches!(binding, PacketDeviceBinding::Create { .. });
+        let creates_native_device = start.external_fd.is_none() && start.binding_override.is_none();
         let actual_tasks =
             crate::runtime::inbound_operation::raw_ip::RawIpSourceLimits::from_runtime(
                 &config.runtime,
@@ -99,6 +92,24 @@ impl Proxy {
         let limit = NonZeroUsize::new(config.runtime.effective_system_tun_task_limit(actual_tasks))
             .ok_or_else(|| io::Error::other("System TUN task ceiling must be positive"))?;
         let native_io = statistics::TunTraffic::prepare(self.engine(), &start.tag);
+        let binding = match start.external_fd.clone() {
+            Some(fd) => PacketDeviceBinding::ExternalPacketFd {
+                fd,
+                interface: start
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| "tun0".to_owned())
+                    .into(),
+            },
+            None => start
+                .binding_override
+                .clone()
+                .unwrap_or_else(|| PacketDeviceBinding::Create {
+                    name: start.name.clone().map(Into::into),
+                    addresses: address_pairs.clone(),
+                    mtu: start.mtu,
+                }),
+        };
         let source = source::SystemTunSourceOptions::new(
             "system.tun.original".into(),
             binding,
@@ -142,31 +153,57 @@ impl Proxy {
         )?;
         let original = lease.owner();
         let routes = if start.options.auto_route {
-            Some(
-                routes::owned::OwnedRoutes::from_prepaid(
-                    self.clone(),
-                    routes::RouteRuntimeSpec {
-                        id,
-                        tun_name: String::new(),
-                        recovery_key: routes::owned::copy_key(&start.tag),
-                        primary_ipv6: start.addresses[0].address.is_ipv6(),
-                        addresses: routes::owned::copy_addresses(&start.route_addresses),
-                        include_cidrs: routes::owned::copy_prefixes(&start.options.include_cidrs),
-                        exclude_cidrs: routes::owned::copy_prefixes(&start.options.exclude_cidrs),
-                        dns_hijack: start.options.dns_hijack,
-                        strict_route: start.options.strict_route,
-                    },
-                    metadata.clone(),
-                    original.task_access().cancellation().child_token(),
-                    route_credit.take().expect("same prepaid auto-route source"),
-                )
-                .map_err(io::Error::other)?,
+            match routes::owned::OwnedRoutes::from_prepaid(
+                self.clone(),
+                routes::RouteRuntimeSpec {
+                    id,
+                    tun_name: String::new(),
+                    recovery_key: routes::owned::copy_key(&start.tag),
+                    primary_ipv6: start.addresses[0].address.is_ipv6(),
+                    addresses: routes::owned::copy_addresses(&start.route_addresses),
+                    include_cidrs: routes::owned::copy_prefixes(&start.options.include_cidrs),
+                    exclude_cidrs: routes::owned::copy_prefixes(&start.options.exclude_cidrs),
+                    dns_hijack: start.options.dns_hijack,
+                    strict_route: start.options.strict_route,
+                },
+                metadata.clone(),
+                original.task_access().cancellation().child_token(),
+                route_credit.take().expect("same prepaid auto-route source"),
             )
+            .map_err(io::Error::other)
+            {
+                Ok(routes) => Some(routes),
+                Err(source) => {
+                    drop(lease);
+                    if let Ok(Some(receipt)) = registry
+                        .confirm_shutdown(
+                            crate::runtime::inbound_owners::system_tun::SYSTEM_TUN_OWNER,
+                            deadline(),
+                        )
+                        .await
+                    {
+                        let _ = registry.release_closed(receipt, |_| Ok(()));
+                    }
+                    return Err(source.into());
+                }
+            }
         } else {
             None
         };
         if let Some(routes) = &routes {
-            lease.register_after_scope(routes.resource())?;
+            if let Err(source) = lease.register_after_scope(routes.resource()) {
+                drop(lease);
+                if let Ok(Some(receipt)) = registry
+                    .confirm_shutdown(
+                        crate::runtime::inbound_owners::system_tun::SYSTEM_TUN_OWNER,
+                        deadline(),
+                    )
+                    .await
+                {
+                    let _ = registry.release_closed(receipt, |_| Ok(()));
+                }
+                return Err(source);
+            }
         }
         let completion = completion::TunCompletion::for_source(
             registry.clone(),
@@ -174,7 +211,9 @@ impl Proxy {
             routes.clone(),
             metadata.clone(),
         );
-        completion.install_restart(Arc::new(start.clone()));
+        if creates_native_device {
+            completion.install_restart(Arc::new(start.clone()));
+        }
         // Same exact native/Scope owner and cleanup path are durable before
         // discovery, driver registration, device acquisition or any await.
         *self.tun_control.lock().unwrap() = Some(TunControl {
@@ -183,7 +222,16 @@ impl Proxy {
             completion: completion.clone(),
             budget_recovery: recovery,
             route_recovery: None,
+            protector_pin: start.protector_pin.clone(),
         });
+        let mut cancel_guard = StartCancelGuard {
+            proxy: self.clone(),
+            runtime: tokio::runtime::Handle::current(),
+            id,
+            shutdown: shutdown.clone(),
+            completion: completion.clone(),
+            armed: true,
+        };
         let result=async {
             #[cfg(target_os="macos")]
             if creates_native_device {
@@ -196,14 +244,10 @@ impl Proxy {
                 routes.prepare(&tasks,config.clone(),recovery).map_err(io::Error::other)?;
                 routes.prepared(deadline()).await.map_err(io::Error::other)?
             }else{
-                let prepared=config::prepare_dns_routes(config.as_ref(),start.options.dns_hijack,false,||{
+                let (dns_hijack,route_exclusions)=config::prepare_dns_routes(config.as_ref(),start.options.dns_hijack,false,||{
                     unreachable!("automatic routes disabled: no system DNS discovery is needed")
-                });
-                match prepared{
-                    Ok((dns_hijack,route_exclusions))=>PreparedTunNetwork{dns_hijack,route_exclusions},
-                    Err(source)if start.options.strict_route=>return Err(EngineError::Io(source)),
-                    Err(source)=>{tracing::warn!(%source,"TUN DNS interception disabled after preparation failure");PreparedTunNetwork{dns_hijack:false,route_exclusions:vec![]}},
-                }
+                })?;
+                PreparedTunNetwork{dns_hijack,route_exclusions}
             };
             let dns_hijacked_queries=start.dns_hijacked_queries.clone();
             let (sniff, sniff_override_destination) = start
@@ -230,9 +274,12 @@ impl Proxy {
             if provider.instance()!=owner.identity()||metadata.driver().is_none_or(|driver|!driver.same_registration(provider.driver())){
                 return Err(io::Error::other("System TUN ready facts differ from the original native owner/driver").into());
             }
-            let before=self.egress_interface.generation();
-            self.egress_interface.replace_tunnel_addresses(start.addresses.iter().map(|address|address.address));
-            log_tun_generation_change(&self.egress_interface,before,"tun_addresses_published",None);
+            if start.options.auto_route || start.external_fd.is_some() {
+                let before=self.egress_interface.generation();
+                self.egress_interface.replace_tunnel_addresses(start.addresses.iter().map(|address|address.address));
+                log_tun_generation_change(&self.egress_interface,before,"tun_addresses_published",None);
+            }
+            let route_state=routes.as_ref().and_then(|routes|routes.latest_snapshot()).or(route_state);
             let v4=route_state.as_ref().and_then(|state|state.v4.clone());
             let v6=route_state.as_ref().and_then(|state|state.v6.clone());
             let egress=if start.addresses[0].address.is_ipv6(){v6.clone().or_else(||v4.clone())}else{v4.clone().or_else(||v6.clone())};
@@ -262,7 +309,10 @@ impl Proxy {
             Ok(())
         }.await;
         match result {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                cancel_guard.disarm();
+                Ok(())
+            }
             Err(source) => {
                 shutdown.send_replace(true);
                 completion.request_source_stop();
@@ -278,18 +328,85 @@ impl Proxy {
                             None
                         }
                     };
+                    let matched_control = retired.is_some();
                     drop(retired);
-                    clear_egress_after_route_cleanup(&self.egress_interface, true);
-                    clear_matching_tun_info(self, id);
+                    if matched_control {
+                        clear_egress_after_route_cleanup(&self.egress_interface, true);
+                        clear_matching_tun_info(self, id);
+                    }
                 }
-                *self.tun_last_error.lock().unwrap() = Some(source.to_string());
-                let failure = match closed {
+                cancel_guard.disarm();
+                let failure: EngineError = match closed {
                     Ok(()) => source,
                     Err(cleanup) => io::Error::other(StartFailure { source, cleanup }).into(),
                 };
+                *self.tun_last_error.lock().unwrap() = Some(failure.to_string());
                 Err(completion.observe_start_failure(failure))
             }
         }
+    }
+}
+struct StartCancelGuard {
+    proxy: Proxy,
+    runtime: tokio::runtime::Handle,
+    id: u64,
+    shutdown: tokio::sync::watch::Sender<bool>,
+    completion: Arc<completion::TunCompletion>,
+    armed: bool,
+}
+impl StartCancelGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+impl Drop for StartCancelGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        // Synchronously request stop on the exact original owner so a dropped
+        // startup future never leaves a live TUN worker, FD, or protector pin.
+        self.shutdown.send_replace(true);
+        self.completion.request_source_stop();
+        // Always spawn onto the captured Tokio runtime handle so dropping the
+        // suspended startup future on a non-Tokio thread still drains cleanup.
+        let proxy = self.proxy.clone();
+        let id = self.id;
+        let shutdown = self.shutdown.clone();
+        let completion = self.completion.clone();
+        let operation_lock = Arc::clone(&proxy.tun_operation_lock);
+        self.runtime.spawn(async move {
+            let _operation = operation_lock.lock().await;
+            shutdown.send_replace(true);
+            completion.request_source_stop();
+            let _ = completion.wait_main(deadline()).await;
+            let _ = completion.wait_routes(deadline()).await;
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "macos",
+                target_os = "windows"
+            ))]
+            let _ = completion.wait_native(deadline()).await;
+            if completion.resources_complete().await {
+                let retired = {
+                    let mut control = proxy.tun_control.lock().unwrap();
+                    if control.as_ref().is_some_and(|control| {
+                        control.id == id && control.budget_recovery.is_none()
+                    }) {
+                        control.take()
+                    } else {
+                        None
+                    }
+                };
+                let matched_control = retired.is_some();
+                drop(retired);
+                if matched_control {
+                    clear_egress_after_route_cleanup(&proxy.egress_interface, true);
+                    clear_matching_tun_info(&proxy, id);
+                }
+            }
+        });
     }
 }
 fn deadline() -> Instant {

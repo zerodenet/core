@@ -66,12 +66,15 @@ async fn reload_alias(remove: bool) {
         assert_eq!(observed.retained(), 1);
         let native = observed.slots()[0].original().clone();
         let driver = observed.slots()[0].driver().unwrap().1.clone();
-        let revision = proxy.config_revision();
+        let before = proxy.engine().runtime_snapshot();
         handle
             .apply_runtime_config_and_wait(next.clone(), Duration::from_secs(5))
             .await
             .unwrap();
-        assert!(proxy.config_revision() > revision);
+        assert!(!proxy
+            .engine()
+            .runtime_snapshot()
+            .same_committed_baseline(&before));
         assert_eq!(proxy.engine().runtime_snapshot().config().as_ref(), &next);
         let next_plan = proxy.tcp_runtime_services().components.clone().unwrap();
         assert_eq!(

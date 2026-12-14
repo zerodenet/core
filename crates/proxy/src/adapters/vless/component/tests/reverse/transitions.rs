@@ -132,3 +132,46 @@ async fn source_budget_replacement_retires_reverse_originals_before_building_suc
     .await
     .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bridge_reload_retires_the_old_worker_and_serves_on_a_new_connection() {
+    timeout(Duration::from_secs(30), async {
+        let (portal, running, socks, bridge, bridge_running) =
+            pair(serde_json::json!({}), None).await;
+        let plan = portal.tcp_runtime_services().components.clone().unwrap();
+        let provider = plan
+            .configured("portal")
+            .unwrap()
+            .accepted_carrier_provider()
+            .unwrap();
+        framed::exercise_tcp(socks).await;
+        let old = provider.originals();
+
+        crate::ProxyHandle::new(
+            zero_engine::EngineHandle::new(bridge.engine().clone()),
+            bridge.clone(),
+        )
+        .apply_runtime_config_and_wait((*bridge.engine().config()).clone(), Duration::from_secs(10))
+        .await
+        .unwrap();
+
+        timeout(Duration::from_secs(5), async {
+            while !provider.originals().iter().any(|current| {
+                provider.contains(current)
+                    && !old.iter().any(|previous| previous.same_original(current))
+            }) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a live connection from the replacement bridge");
+        framed::exercise(socks).await;
+        running.shutdown().await.unwrap();
+        bridge_running.shutdown().await.unwrap();
+        for original in old {
+            assert!(original.closed().unwrap().matches(&original));
+        }
+    })
+    .await
+    .unwrap();
+}

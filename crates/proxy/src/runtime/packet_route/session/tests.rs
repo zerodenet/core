@@ -330,7 +330,6 @@ async fn closing_one_managed_packet_lease_cancels_its_response_queue_and_preserv
         .begin_close_packet_route(&zero_api::PacketRouteCloseCommand {
             route_id: list.routes[0].route_id.clone(),
             expected_core_instance_id: engine.core_instance_id().into(),
-            expected_config_revision: None,
         })
         .unwrap();
     timeout(Duration::from_secs(1), pins.management_changed())
@@ -437,7 +436,6 @@ async fn close_wakes_idle_owner_even_when_the_response_consumer_is_blocked() {
         .begin_close_packet_route(&zero_api::PacketRouteCloseCommand {
             route_id: route.route_id,
             expected_core_instance_id: engine.core_instance_id().into(),
-            expected_config_revision: None,
         })
         .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(1), pins.management_changed())
@@ -453,6 +451,58 @@ async fn close_wakes_idle_owner_even_when_the_response_consumer_is_blocked() {
             .packet_routes_snapshot(&zero_api::PacketRouteListQuery::default())
             .total,
         0
+    );
+}
+
+#[tokio::test]
+async fn config_commit_wakes_management_changed_immediately_and_evicts_removed_outbound_pins() {
+    let initial = zero_config::RuntimeConfig::parse(
+        r#"{
+            "outbounds": [{ "tag": "wg-old", "protocol": { "type": "direct" } }],
+            "route": { "rules": [], "final": { "type": "direct" } }
+        }"#,
+    )
+    .unwrap();
+    let proxy = crate::Proxy::new(initial).unwrap();
+    let engine = proxy.engine().clone();
+    let runtime = crate::runtime::route_runtime::InboundRouteRuntimeFactory::new(
+        crate::runtime::route_runtime::SharedIngressRuntimeServices::new(
+            proxy.tcp_runtime_services().for_inbound("tun".into()),
+        ),
+        "tun".into(),
+    );
+    let mut pins = runtime.packet_statistics_pins();
+    let packet = zero_stack::packet::build_udp(
+        "10.0.0.2".parse().unwrap(),
+        "10.0.0.3".parse().unwrap(),
+        41000,
+        443,
+        b"payload",
+    );
+    let old_plane = PacketPlane::Packet("wg-old".into());
+    assert!(pins.record(&packet, old_plane.clone()));
+    assert!(!pins.permits(&packet, &PacketPlane::Flow));
+
+    // Reload removing `wg-old` must wake `management_changed()` immediately without waiting for
+    // the 5-second maintenance timer, and `retain_admitted_packet_pins` must evict the dead pin.
+    let reloaded =
+        zero_config::RuntimeConfig::parse(r#"{"route":{"rules":[],"final":{"type":"direct"}}}"#)
+            .unwrap();
+    let wait = tokio::spawn({
+        let engine = engine.clone();
+        async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            engine.reload_runtime_config(reloaded).unwrap();
+        }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(1), pins.management_changed())
+        .await
+        .expect("config reload must immediately wake PacketSessionPins::management_changed");
+    wait.await.unwrap();
+    runtime.retain_admitted_packet_pins(&mut pins);
+    assert!(
+        pins.permits(&packet, &PacketPlane::Flow),
+        "pin for removed outbound must be evicted immediately instead of blackholing traffic"
     );
 }
 

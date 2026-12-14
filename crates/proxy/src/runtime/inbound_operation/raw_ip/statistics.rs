@@ -1,5 +1,9 @@
 //! The protocol supplies identities; runtime binds and updates neutral meters.
 use crate::runtime::{raw_ip::RawIpTraffic, route_runtime::InboundRouteRuntimeFactory};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex,
+};
 
 pub(super) struct IngressTraffic {
     pub aggregate: RawIpTraffic,
@@ -7,6 +11,8 @@ pub(super) struct IngressTraffic {
     identities: Vec<Option<std::sync::Arc<str>>>,
     role: Option<zero_engine::TrafficMeter>,
     native_io: Option<std::sync::Arc<dyn zero_traits::IoObserver>>,
+    has_pending_publish: AtomicBool,
+    pending_publish: Mutex<Option<zero_engine::PreparedEndpointTraffic>>,
 }
 impl IngressTraffic {
     pub fn pending() -> Self {
@@ -16,6 +22,8 @@ impl IngressTraffic {
             identities: vec![],
             role: None,
             native_io: None,
+            has_pending_publish: AtomicBool::new(false),
+            pending_publish: Mutex::new(None),
         }
     }
 
@@ -51,6 +59,7 @@ impl IngressTraffic {
         }
         let ids = identities.iter().flatten().cloned().collect::<Vec<_>>();
         let mut peers = Vec::new();
+        let mut pending_publish = None;
         let aggregate = if let Some(prepared) = runtime.endpoint_traffic(&ids) {
             let meters = prepared.peers();
             peers = identities
@@ -67,11 +76,16 @@ impl IngressTraffic {
                 .collect();
             let aggregate =
                 RawIpTraffic::new(prepared.endpoint(), None).with_global(global.clone());
-            prepared.publish();
+            if runtime.ensure_configuration_committed().is_ok() {
+                prepared.publish();
+            } else {
+                pending_publish = Some(prepared);
+            }
             aggregate
         } else {
             RawIpTraffic::default().with_global(global)
         };
+        let has_pending_publish = AtomicBool::new(pending_publish.is_some());
         Self {
             aggregate,
             peers,
@@ -81,6 +95,25 @@ impl IngressTraffic {
                 .collect(),
             role,
             native_io,
+            has_pending_publish,
+            pending_publish: Mutex::new(pending_publish),
+        }
+    }
+    pub fn flush_published(&self, runtime: &InboundRouteRuntimeFactory) {
+        if !self.has_pending_publish.load(Ordering::Acquire) {
+            return;
+        }
+        if runtime.ensure_configuration_committed().is_err() {
+            return;
+        }
+        let prepared = self
+            .pending_publish
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(prepared) = prepared {
+            self.has_pending_publish.store(false, Ordering::Release);
+            prepared.publish();
         }
     }
     pub fn drop_inner(&self, identity: Option<&str>, reason: zero_api::TrafficDropReason) {

@@ -56,7 +56,20 @@ where
                         })
                         .await;
                     }
-                    Err(error) => tracing::warn!(error = %error, "datagram udp upstream response error"),
+                    Err(error) => {
+                        if let Some(closed) = dispatch.drop_upstream_association() {
+                            context.runtime.services().record_udp_upstream_recv_failure();
+                            crate::logging::log_udp_upstream_association_dropped(
+                                dispatch.inbound_tag(),
+                                &closed.outbound_tag,
+                                &closed.server,
+                                closed.port,
+                                &error,
+                            );
+                        } else {
+                            tracing::warn!(error = %error, "datagram udp upstream response error");
+                        }
+                    }
                 }
             }
             _ = wait_for_upstream_idle(upstream_idle_deadline) => {

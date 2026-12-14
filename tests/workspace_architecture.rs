@@ -32,6 +32,65 @@ fn read(path: &Path) -> String {
     fs::read_to_string(path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
 }
 
+#[test]
+fn mobile_ffi_uses_an_explicit_protocol_allowlist_not_cli_full_defaults() {
+    let manifest = read(&workspace_root().join("crates/ffi/Cargo.toml"));
+    let mobile = manifest
+        .split("mobile = [")
+        .nth(1)
+        .unwrap()
+        .split(']')
+        .next()
+        .unwrap();
+    let mut actual: Vec<_> = mobile
+        .lines()
+        .filter_map(|line| {
+            line.trim()
+                .strip_prefix('"')
+                .and_then(|line| line.strip_suffix("\","))
+        })
+        .collect();
+    actual.sort_unstable();
+    let mut expected = vec![
+        "zero-proxy/socks5",
+        "zero-proxy/http",
+        "zero-proxy/mixed",
+        "zero-proxy/vless",
+        "zero-proxy/shadowsocks",
+        "zero-proxy/trojan",
+        "zero-proxy/vmess",
+        "zero-proxy/hysteria2",
+        "zero-proxy/wireguard",
+        "zero-proxy/dns",
+    ];
+    expected.sort_unstable();
+    assert_eq!(
+        actual, expected,
+        "mobile protocol additions require an explicit size review"
+    );
+    assert!(manifest.contains("zero-proxy = { path = \"../proxy\", default-features = false }"));
+    let script = read(&workspace_root().join("bindings/android/scripts/build-android.sh"));
+    assert!(script.contains("-p zero-ffi --no-default-features --features"));
+}
+
+#[test]
+fn ffi_full_explicitly_exposes_new_protocols_without_expanding_mobile() {
+    let manifest = read(&workspace_root().join("crates/ffi/Cargo.toml"));
+    let full = manifest
+        .split("full = [")
+        .nth(1)
+        .unwrap()
+        .split(']')
+        .next()
+        .unwrap();
+    for protocol in ["tailscale", "anytls", "tuic", "masque", "shadowtls"] {
+        assert!(
+            full.contains(&format!("\"zero-proxy/{protocol}\"")),
+            "{protocol}"
+        );
+    }
+}
+
 // These ownership checks cover executable production sources. Config fixtures
 // exercise real protocol options and may name those ADTs without dispatching them.
 fn is_test_source(path: &Path) -> bool {
@@ -111,7 +170,8 @@ fn dns_owned_udp_and_dot_sockets_follow_the_shared_egress_authority() {
     assert!(dns_root.contains("build_with_egress"));
     assert!(proxy_runtime.contains("DnsSystem::build_with_native_queries"));
     assert!(udp.contains("TokioDatagramSocket::bind_for_peer_on"));
-    assert!(udp.contains("current_for_peer"));
+    assert!(udp.contains("select_for_peer"));
+    assert!(udp.contains("ensure_connectable"));
     assert!(!udp.contains("tokio::net::UdpSocket"));
     assert!(backends.contains("TokioSocket::connect_addr_on"));
     assert!(backends.contains("select_for_peer"));
@@ -159,6 +219,43 @@ fn connector_webhooks_cross_the_application_egress_boundary() {
     assert!(dial.contains("self.originals"));
     assert!(dial.contains("control"));
     assert!(proxy.contains("pub fn egress_interface_control"));
+}
+
+#[test]
+fn reverse_control_link_shares_control_request_and_crosses_the_dialer_boundary() {
+    let root = workspace_root();
+    let ipc_protocol = read(&root.join("src/ipc/protocol.rs"));
+    assert!(
+        ipc_protocol.contains("pub use zero_api::ControlRequest as IpcRequest;"),
+        "local IPC and outbound control-link must share zero_api::ControlRequest"
+    );
+
+    let ws_transport = read(&root.join("crates/connector/src/control_link/ws.rs"));
+    let grpc_transport = read(&root.join("crates/grpc/src/reverse.rs"));
+    for (name, source) in [
+        ("control-link WS transport", ws_transport),
+        ("control-link gRPC transport", grpc_transport),
+    ] {
+        assert!(
+            source.contains("dialer"),
+            "{name} must dial through ControlLinkDialer"
+        );
+        assert!(
+            !source.contains("TcpStream::connect") && !source.contains("reqwest"),
+            "{name} must not bypass ControlLinkDialer with direct sockets or reqwest"
+        );
+    }
+
+    let app_control_link = read(&root.join("src/application/services/control_link.rs"));
+    assert!(
+        app_control_link.contains("connect_outbound_tcp"),
+        "Zero application must inject ProxyHandle's underlay-safe and detour-capable dialer"
+    );
+    let connector_manifest = read(&root.join("crates/connector/Cargo.toml"));
+    assert!(
+        !connector_manifest.contains("zero-proxy"),
+        "zero-connector must remain decoupled from zero-proxy"
+    );
 }
 
 #[test]
@@ -700,8 +797,16 @@ fn engine_and_transport_sources_do_not_name_concrete_proxy_protocols() {
                 {
                     continue;
                 }
+                // The English word "masquerade" (used by Hysteria's cover HTTP
+                // responder) shares the prefix "masque"; strip it so any actual
+                // reference to the MASQUE protocol is still rejected everywhere.
+                let checked = if protocol == "masque" {
+                    source.replace("masquerade", "")
+                } else {
+                    source.clone()
+                };
                 assert!(
-                    !source.contains(protocol.as_str()),
+                    !checked.contains(protocol.as_str()),
                     "{} must not know concrete protocol `{protocol}`",
                     path.display()
                 );

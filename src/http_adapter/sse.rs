@@ -32,6 +32,9 @@ const SSE_HEADERS: &str = concat!(
     "Cache-Control: no-cache\r\n",
     "Connection: keep-alive\r\n",
     "Access-Control-Allow-Origin: *\r\n",
+    "X-Zero-Version: ",
+    env!("CARGO_PKG_VERSION"),
+    "\r\n",
     "\r\n"
 );
 pub(crate) fn frame_len(event: &RawApiEvent) -> io::Result<usize> {

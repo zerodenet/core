@@ -12,7 +12,7 @@ mod close;
 struct Entry {
     provider: Arc<HostBoundDatagramResources>,
     scope: TaskScopeIdentity,
-    binding: std::sync::OnceLock<DatagramBindingId>,
+    binding: std::sync::Mutex<Option<DatagramBindingId>>,
 }
 pub(super) struct BoundDeclarations {
     component: ComponentId,
@@ -52,7 +52,7 @@ impl BoundDeclarations {
                         totals.clone(),
                     )?,
                     scope: scope.clone(),
-                    binding: std::sync::OnceLock::new(),
+                    binding: std::sync::Mutex::new(None),
                 },
             );
         }
@@ -81,17 +81,38 @@ impl BoundDeclarations {
         })?;
         let binding = entry
             .binding
-            .get()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
             .ok_or_else(|| {
                 error(
                     self.component,
                     Reason::Revoked,
                     "host has not issued this Bound UDP source",
                 )
-            })?
-            .clone();
+            })?;
         entry.provider.activate_driver(witness)?;
         Ok(binding)
+    }
+    pub(super) fn rebind(
+        &self,
+        ordinal: usize,
+        peer: std::net::SocketAddr,
+        expected: NetworkGeneration,
+    ) -> Result<zero_platform_tokio::contract::component::GrantedBoundDatagram, ChannelError> {
+        let entry = self.entries.get(&ordinal).ok_or_else(|| {
+            error(
+                self.component,
+                Reason::InvalidConfig,
+                "no such actual Bound UDP declaration",
+            )
+        })?;
+        let (token, granted) = entry.provider.rebind(peer, expected)?;
+        *entry
+            .binding
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(token);
+        Ok(granted)
     }
     pub(super) fn owner_for(
         &self,
@@ -100,7 +121,13 @@ impl BoundDeclarations {
         self.entries
             .values()
             .find(|entry| {
-                entry.provider.owns_binding(binding) && entry.binding.get() == Some(binding)
+                entry.provider.owns_binding(binding)
+                    && entry
+                        .binding
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .as_ref()
+                        == Some(binding)
             })
             .map(|entry| entry.provider.as_ref())
             .ok_or_else(|| {
@@ -151,7 +178,13 @@ impl HostResources {
             .entries
             .get(&ordinal)
             .ok_or_else(|| self.denied())?;
-        if !entry.scope.matches(tasks) || entry.binding.get().is_some() {
+        if !entry.scope.matches(tasks)
+            || entry
+                .binding
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_some()
+        {
             return Err(self.denied());
         }
         {
@@ -164,10 +197,14 @@ impl HostResources {
             }
         }
         let binding = entry.provider.authorize(source, expected)?;
-        entry
+        let mut slot = entry
             .binding
-            .set(binding.clone())
-            .map_err(|_| self.denied())?;
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_some() {
+            return Err(self.denied());
+        }
+        *slot = Some(binding.clone());
         Ok(binding)
     }
 }

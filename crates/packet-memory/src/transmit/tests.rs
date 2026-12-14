@@ -23,6 +23,75 @@ fn received(grant: &NativeReadGrant) -> PacketBuffer {
     read.into_packet(5)
         .unwrap_or_else(|_| panic!("valid actual read length"))
 }
+
+#[test]
+fn saturated_outbound_keeps_native_control_admission_inside_the_same_ceiling() {
+    let root = roots(16, 256 * 1024);
+    let read = root.native_grant(64).unwrap();
+    let outbound = root.reserve_transmit_envelope(14, 192 * 1024).unwrap();
+    assert!(matches!(
+        root.reserve_transmit(&[1]),
+        Err(PacketMemoryError::Busy)
+    ));
+    let mut control = received(&read);
+    control.prepare_transmit(1, 64).unwrap();
+    let occupied = root.transmit().occupied;
+    assert_eq!(occupied.frames, 16);
+    assert!(occupied.bytes <= root.transmit().limit.bytes);
+    drop(control);
+    drop(outbound);
+    assert_eq!(root.transmit().occupied.frames, 0);
+    assert_eq!(root.transmit().occupied.bytes, 0);
+}
+
+#[test]
+fn impossible_outbound_requests_never_wait_for_reserved_rx_capacity() {
+    let root = roots(16, 256 * 1024);
+    assert!(matches!(
+        root.reserve_transmit_envelope(15, 1),
+        Err(PacketMemoryError::Capacity)
+    ));
+    assert!(matches!(
+        root.reserve_transmit(&[192 * 1024 + 1]),
+        Err(PacketMemoryError::Capacity)
+    ));
+    assert_eq!(root.transmit().occupied.frames, 0);
+    assert_eq!(root.transmit().occupied.bytes, 0);
+}
+
+#[test]
+fn transmit_metadata_reserves_control_headers_without_growing_the_counter() {
+    let root = roots(16, 256 * 1024);
+    let metadata = zero_traits::packet_metadata::PacketMetadataCounter::new_owned(
+        PacketMetadataLayout::new(64, 8192),
+    )
+    .unwrap();
+    let wake = std::task::Waker::from(root);
+    let original_header = metadata.snapshot().occupied;
+    assert!(matches!(
+        metadata.reserve_tx(PacketMetadataLayout::new(61, 1), wake.clone()),
+        Err(PacketMemoryError::Capacity)
+    ));
+    let tx = metadata
+        .reserve_tx(
+            PacketMetadataLayout::new(
+                60 - original_header.allocations(),
+                6144 - original_header.bytes(),
+            ),
+            wake.clone(),
+        )
+        .unwrap();
+    assert!(matches!(
+        metadata.reserve_tx(PacketMetadataLayout::new(1, 1), wake.clone()),
+        Err(PacketMemoryError::Busy)
+    ));
+    let rx = metadata
+        .reserve(PacketMetadataLayout::new(4, 2048), wake)
+        .unwrap();
+    drop(rx);
+    drop(tx);
+    assert_eq!(metadata.snapshot().occupied, original_header);
+}
 #[tokio::test]
 async fn whole_transmit_reservation_preserves_read_promise_while_actual_write_is_pending() {
     let root = roots(3, 224);

@@ -131,6 +131,17 @@ fn remove_with(
     if rows.is_empty() {
         return Ok(());
     }
+    if scoped
+        && !rows
+            .iter()
+            .any(|row| row.interface == interface && same_gateway(row))
+    {
+        // macOS DHCP / configd already replaced this interface's scoped default
+        // route with a newer gateway. Our original scoped route is no longer
+        // present, so leave the replacement intact and allow recovery/cleanup
+        // to proceed.
+        return Ok(());
+    }
     if rows
         .iter()
         .any(|row| row.interface != interface || !same_gateway(row))

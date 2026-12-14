@@ -3,8 +3,8 @@ use super::*;
 mod carrier;
 mod native;
 pub(super) use carrier::Carrier;
-pub(crate) use native::PendingNativeWire;
-pub(super) use native::{NativeWireInput, WireReads};
+pub(super) use native::{HostedWireRebind, NativeWireInput, WireReads};
+pub(crate) use native::{PendingNativeWire, WireRebindRequest};
 enum WireOriginal {
     #[cfg(test)]
     Existing(Arc<dyn RawIpWireCarrier>),
@@ -225,6 +225,8 @@ impl SharedRawIpDevice {
         let closed = Arc::new(AtomicBool::new(false));
         let health = Arc::new(Mutex::new(DeviceHealth::default()));
         let (ready_tx, ready) = watch::channel(None);
+        let (rehandshake_tx, rehandshake_rx) = watch::channel(0_u64);
+        let transition = traffic.transition_reporter();
         let driver = Device {
             users: task.flow_users(),
             input,
@@ -238,11 +240,13 @@ impl SharedRawIpDevice {
             fragments: FragmentReassembler::new(),
             raw_packets,
             forwarded_packets: forwarded_rx,
+            rehandshake_rx,
             closed: closed.clone(),
             health: health.clone(),
             stale_send_logged: false,
+            last_timer_phase: None,
         };
-        task.spawn_driver(run_device(driver, ready_tx))?;
+        task.spawn_driver_named("wire_driver", run_device(driver, ready_tx))?;
         Ok(Arc::new(Self {
             incarnation: super::super::next_incarnation(),
             udp,
@@ -253,6 +257,8 @@ impl SharedRawIpDevice {
             health,
             retired: AtomicBool::new(false),
             ready,
+            rehandshake_tx: Some(rehandshake_tx),
+            transition,
             task,
             carrier: Some(carrier),
             packet_wire_memory: options.packet_wire_memory,

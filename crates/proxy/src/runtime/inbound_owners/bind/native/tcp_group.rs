@@ -11,6 +11,7 @@ pub(super) fn prepare(
     attempts: NonZeroUsize,
     cancel: CancellationToken,
     registrar: &zero_platform_tokio::contract::scope::TaskRegistrar,
+    egress: Option<zero_platform_tokio::EgressInterfaceControl>,
 ) -> Result<Vec<(Destination, Arc<grant::NativeTcpGrant>)>, ChannelError> {
     declarations
         .iter()
@@ -37,7 +38,12 @@ pub(super) fn prepare(
                     cancel.clone(),
                     registrar,
                 )
-                .map(|grant| (destination.clone(), Arc::new(grant))),
+                .map(|grant| {
+                    (
+                        destination.clone(),
+                        Arc::new(grant.with_egress(egress.clone())),
+                    )
+                }),
             )
         })
         .collect()

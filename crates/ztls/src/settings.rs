@@ -252,6 +252,82 @@ pub fn validate_server(options: &ServerTlsOptions, quic: bool) -> Result<(), Str
             return Err("TLS certificate paths must not be empty".into());
         }
     }
+    validate_server_client_auth(options)?;
+    Ok(())
+}
+
+fn validate_server_client_auth(options: &ServerTlsOptions) -> Result<(), String> {
+    if options
+        .client_ca_paths
+        .iter()
+        .any(|path| path.trim().is_empty())
+    {
+        return Err("TLS client_ca_paths entries must not be empty".into());
+    }
+    for domain in &options.allowed_spiffe_trust_domains {
+        validate_spiffe_trust_domain(domain)?;
+    }
+    for san in &options.allowed_client_sans {
+        validate_allowed_client_san(san)?;
+    }
+    if (options.require_client_cert
+        || !options.allowed_spiffe_trust_domains.is_empty()
+        || !options.allowed_client_sans.is_empty())
+        && options.client_ca_paths.is_empty()
+    {
+        return Err(
+            "TLS client certificate authentication requires at least one client_ca_paths entry"
+                .into(),
+        );
+    }
+    if !options.client_ca_paths.is_empty() {
+        if options.backend == zero_traits::TlsBackend::OpenSsl {
+            return Err(
+                "OpenSSL TLS backend does not support client certificate authentication; use rustls"
+                    .into(),
+            );
+        }
+        if needs_openssl_parameters(&options.parameters)? || !options.ech_server_keys.is_empty() {
+            return Err(
+                "TLS client certificate authentication requires the rustls backend and cannot be combined with legacy TLS parameters or ECH server keys"
+                    .into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_spiffe_trust_domain(domain: &str) -> Result<(), String> {
+    if domain.is_empty()
+        || domain.len() > 255
+        || domain.contains("://")
+        || domain.contains('/')
+        || !domain.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'_' | b'-')
+        })
+    {
+        return Err(format!(
+            "invalid SPIFFE trust domain {domain:?}; must be 1..=255 ASCII [a-z0-9._-] characters without scheme or slashes"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_allowed_client_san(san: &str) -> Result<(), String> {
+    if san.is_empty() || san.bytes().any(|byte| byte <= 32 || byte >= 127) {
+        return Err(format!(
+            "invalid allowed_client_sans entry {san:?}; must be non-empty ASCII without whitespace or control characters"
+        ));
+    }
+    if san.starts_with("spiffe://") {
+        if let Some(prefix) = san.strip_suffix('*') {
+            if !prefix.ends_with('/') {
+                return Err(format!(
+                    "invalid SPIFFE wildcard SAN {san:?}; wildcard must terminate a path segment with `/*`"
+                ));
+            }
+        }
+    }
     Ok(())
 }
 

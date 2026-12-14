@@ -17,14 +17,13 @@ impl CommandCleanupAccepted {
             return None;
         }
         let original = self.source.upgrade()?;
-        let same = receiver
-            .state
-            .lock()
-            .expect("command observation poisoned")
-            .faults
-            .cleanup[self.kind.index()]
-        .as_ref()
-        .is_some_and(|source| Arc::ptr_eq(source, &original));
+        let state = receiver.state.lock().expect("command observation poisoned");
+        let matches = |slot: &Option<Arc<io::Error>>| {
+            slot.as_ref()
+                .is_some_and(|source| Arc::ptr_eq(source, &original))
+        };
+        let same = matches(&state.faults.cleanup[self.kind.index()])
+            || matches(&state.faults.pending_cleanup[self.kind.index()]);
         same.then_some(original)
     }
 }
@@ -58,6 +57,7 @@ impl BlockingCommandOutcome {
 pub(super) struct FaultState {
     blocking: Option<BlockingCommandOutcome>,
     cleanup: [Option<Arc<io::Error>>; 2],
+    pending_cleanup: [Option<Arc<io::Error>>; 2],
 }
 #[derive(Clone, Debug)]
 pub enum CommandInvocationFault {
@@ -149,6 +149,56 @@ impl ApplyObservation {
             source: Arc::downgrade(&source),
             kind,
         })
+    }
+    /// Record an unsettled cleanup that is purely awaiting an in-flight
+    /// original task (such as a non-cancellable blocking OS DNS lookup) to
+    /// finish. Unlike [`Self::retain_cleanup_failure`], this does NOT publish
+    /// an ownership fault or trigger `stop_host`; the command wrapper continues
+    /// bounded settlement while retaining its control-budget credit and only
+    /// escalates if a real failure subsequently occurs.
+    pub fn retain_pending_cleanup(
+        kind: CommandCleanupKind,
+        source: Arc<io::Error>,
+    ) -> Result<CommandCleanupAccepted, Arc<io::Error>> {
+        let Some(receiver) = Self::current().filter(|owner| owner.0.receives_faults) else {
+            return Err(source);
+        };
+        let mut state = receiver
+            .0
+            .state
+            .lock()
+            .expect("command observation poisoned");
+        let slot = &mut state.faults.pending_cleanup[kind.index()];
+        match slot {
+            Some(old) if !Arc::ptr_eq(old, &source) => return Err(source),
+            Some(_) => {}
+            None => {
+                *slot = Some(source.clone());
+            }
+        }
+        drop(state);
+        Ok(CommandCleanupAccepted {
+            receiver: Arc::downgrade(&receiver.0),
+            source: Arc::downgrade(&source),
+            kind,
+        })
+    }
+    /// Return any non-faulted pending cleanup observations attached to this
+    /// command invocation so the command wrapper can continue bounded
+    /// settlement until real completion or real failure.
+    pub fn pending_cleanups(&self) -> Vec<(CommandCleanupKind, Arc<io::Error>)> {
+        let state = self.0.state.lock().expect("command observation poisoned");
+        [
+            state.faults.pending_cleanup[0]
+                .clone()
+                .map(|e| (CommandCleanupKind::Probe, e)),
+            state.faults.pending_cleanup[1]
+                .clone()
+                .map(|e| (CommandCleanupKind::Resolution, e)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
     }
     /// Called only after consuming this exact raw JoinHandle. It records that
     /// actual Tokio ID/result, never a TaskJoined/Scope/native closure receipt.

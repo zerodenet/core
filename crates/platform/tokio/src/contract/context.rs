@@ -205,6 +205,7 @@ pub struct InboundConnectionFacts {
     pub effective_source: Option<std::net::SocketAddr>,
     pub local_endpoint: Option<std::net::SocketAddr>,
     pub sni: Option<String>,
+    pub verified_client_identity: Option<String>,
 }
 impl InboundConnectionFacts {
     pub fn from_stream(stream: &impl crate::ClientStream) -> Self {
@@ -214,6 +215,28 @@ impl InboundConnectionFacts {
             effective_source: peer,
             local_endpoint: stream.local_addr().ok(),
             sni: None,
+            verified_client_identity: None,
+        }
+    }
+    pub fn bind_client_identity(
+        &self,
+        auth: Option<zero_core::SessionAuth>,
+    ) -> Option<zero_core::SessionAuth> {
+        let Some(identity) = self.verified_client_identity.as_ref() else {
+            return auth;
+        };
+        match auth {
+            Some(mut auth) => {
+                if auth.principal_key.is_none() {
+                    auth.principal_key = Some(identity.clone());
+                }
+                Some(auth)
+            }
+            None => {
+                let mut auth = zero_core::SessionAuth::new("mtls");
+                auth.principal_key = Some(identity.clone());
+                Some(auth)
+            }
         }
     }
     pub fn request(
@@ -223,6 +246,7 @@ impl InboundConnectionFacts {
         target: Option<zero_core::request::Destination>,
         authentication: Option<zero_core::SessionAuth>,
     ) -> Result<RequestFacts, super::ChannelError> {
+        let authentication = self.bind_client_identity(authentication);
         let subject = authentication
             .as_ref()
             .and_then(|auth| auth.principal_key.as_ref())

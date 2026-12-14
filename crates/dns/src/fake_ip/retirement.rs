@@ -91,7 +91,18 @@ pub(super) fn retire_domain_in_memory(
 }
 
 pub(super) fn prune_retired(state: &mut AllocatorState, now: Instant) {
-    state.retired.retain(|_, retired| retired.reusable_at > now);
+    let bytes = &mut state.checkpoint_bytes;
+    state.retired.retain(|ip, retired| {
+        if retired.reusable_at > now {
+            return true;
+        }
+        if let Some(old) = *bytes {
+            *bytes = super::checkpoint::retired_record_bytes(*ip, retired.reusable_after_unix_ms)
+                .ok()
+                .and_then(|removed| old.checked_sub(removed));
+        }
+        false
+    });
 }
 
 pub(super) fn restore_retired_addresses(

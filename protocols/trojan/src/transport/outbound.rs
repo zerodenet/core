@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use zero_platform_tokio::TokioSocket;
 use zero_traits::{GrpcTransportProfile, WebSocketTransportProfile};
-use zero_transport::outbound_stack::{
+use zero_transport::outbound_stack::owned::{
     connect_relay_transport_stack, connect_socket_transport_stack, StreamTransportStack,
 };
 use zero_transport::profile::{

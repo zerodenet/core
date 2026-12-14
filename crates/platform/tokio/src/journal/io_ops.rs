@@ -8,6 +8,21 @@ use std::{
     io::{Read, Write},
 };
 impl JournalGrant {
+    /// A previously committed lease is usable only while this exact journal
+    /// is open and no uncertain append can make its recovery image invalid.
+    pub fn check_committed_prefix(&self) -> io::Result<()> {
+        self.0.require_scope()?;
+        let state = self.0.call_state()?;
+        self.0.require_open(&state)?;
+        if state.append_dirty {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "partial journal append requires replacement",
+            ));
+        }
+        Ok(())
+    }
+
     /// Borrow this actual bounded reader for the complete parse. No descriptor
     /// or reader can escape in T. NotFound has no acquired read original.
     pub fn read_snapshot<T>(

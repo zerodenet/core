@@ -1,8 +1,12 @@
 #![cfg(all(feature = "wireguard", feature = "socks5"))]
 #[path = "wireguard_traffic/inbound.rs"]
 mod inbound;
+#[path = "wireguard_traffic/outbound_endpoint.rs"]
+mod outbound_endpoint;
 #[path = "wireguard_traffic/peer.rs"]
 pub(super) mod peer;
+#[path = "wireguard_traffic/peer_recovery.rs"]
+mod peer_recovery;
 use crate::support;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use tokio::{

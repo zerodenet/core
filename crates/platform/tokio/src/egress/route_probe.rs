@@ -1,10 +1,13 @@
 //! Reuse native probe storage, never a route/source decision. Each connect
 //! consults the OS after the previous source, peer and route have been cleared.
+#[cfg(not(target_os = "android"))]
+use std::net::UdpSocket;
 use std::{
     io,
-    net::{IpAddr, SocketAddr, UdpSocket},
+    net::{IpAddr, SocketAddr},
 };
 
+#[cfg(not(target_os = "android"))]
 fn wildcard(peer: SocketAddr) -> SocketAddr {
     SocketAddr::new(
         if peer.is_ipv6() {
@@ -16,6 +19,7 @@ fn wildcard(peer: SocketAddr) -> SocketAddr {
     )
 }
 
+#[cfg(not(target_os = "android"))]
 fn fresh_source(peer: SocketAddr) -> io::Result<IpAddr> {
     let socket = UdpSocket::bind(wildcard(peer))?;
     socket.connect(peer)?;
@@ -76,27 +80,38 @@ impl ProbeSockets {
 }
 
 pub(super) fn route_source_for(peer: SocketAddr) -> io::Result<IpAddr> {
-    // Dual-stack mapped connects can switch native UDP protocol state. Direct
-    // canonicalizes them before this boundary; preserve the one-shot behavior
-    // for other callers rather than reuse a mixed-family probe descriptor.
-    if matches!(peer.ip(), IpAddr::V6(address) if address.to_ipv4_mapped().is_some()) {
-        return fresh_source(peer);
-    }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "android")]
     {
-        // At most two descriptors per calling OS thread. No shared hot lock,
-        // per-destination labels, timers or background workers. Thread exit
-        // closes them; no protocol/config/policy values are retained here.
-        thread_local! { static PROBES: std::cell::RefCell<ProbeSockets> = const {
-            std::cell::RefCell::new(ProbeSockets { ipv4: None, ipv6: None })
-        }; }
-        PROBES.with(|probes| match probes.try_borrow_mut() {
-            Ok(mut probes) => probes.source_for(peer),
-            Err(_) => fresh_source(peer),
-        })
+        let _ = peer;
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "unprotected UDP route probe is disabled on Android",
+        ));
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    fresh_source(peer)
+    #[cfg(not(target_os = "android"))]
+    {
+        // Dual-stack mapped connects can switch native UDP protocol state. Direct
+        // canonicalizes them before this boundary; preserve the one-shot behavior
+        // for other callers rather than reuse a mixed-family probe descriptor.
+        if matches!(peer.ip(), IpAddr::V6(address) if address.to_ipv4_mapped().is_some()) {
+            return fresh_source(peer);
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            // At most two descriptors per calling OS thread. No shared hot lock,
+            // per-destination labels, timers or background workers. Thread exit
+            // closes them; no protocol/config/policy values are retained here.
+            thread_local! { static PROBES: std::cell::RefCell<ProbeSockets> = const {
+                std::cell::RefCell::new(ProbeSockets { ipv4: None, ipv6: None })
+            }; }
+            PROBES.with(|probes| match probes.try_borrow_mut() {
+                Ok(mut probes) => probes.source_for(peer),
+                Err(_) => fresh_source(peer),
+            })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        fresh_source(peer)
+    }
 }
 
 #[cfg(target_os = "linux")]

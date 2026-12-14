@@ -25,7 +25,7 @@ fn authority(
     Ok(Arc::new(value))
 }
 impl PreparedServer {
-    pub(super) async fn load_initial(
+    pub(in crate::tls) async fn load_initial(
         &self,
         resources: &dyn ResourceAccess,
     ) -> Result<(), ChannelError> {
@@ -33,10 +33,12 @@ impl PreparedServer {
         for files in &self.files {
             material.push(self.material(resources, files).await?);
         }
+        let client_ca_materials = self.read_client_ca_materials(resources).await?;
         match &self.backend {
             Backend::Rustls {
                 certificates,
                 authorities,
+                client_verifier,
                 provider,
                 ..
             } => {
@@ -49,12 +51,56 @@ impl PreparedServer {
                         certs.push(server::from_material(material, provider).map_err(invalid)?);
                     }
                 }
+                let built_verifier = match client_verifier {
+                    Some(verifier) => Some(
+                        verifier
+                            .build_from_pem_materials(&client_ca_materials)
+                            .map_err(invalid)?,
+                    ),
+                    None => None,
+                };
                 certificates.publish(certs);
                 authorities.publish(cas);
+                if let (Some(verifier), Some(built)) = (client_verifier, built_verifier) {
+                    verifier.publish_built(built);
+                }
             }
             Backend::OpenSsl(context) => context
                 .publish_material(&self.profile, &material)
                 .map_err(invalid)?,
+        }
+        Ok(())
+    }
+    async fn read_client_ca_materials(
+        &self,
+        resources: &dyn ResourceAccess,
+    ) -> Result<Vec<(std::path::PathBuf, Vec<u8>)>, ChannelError> {
+        let limit = self.max_file_bytes.load(Ordering::Acquire);
+        let mut materials = Vec::with_capacity(self.client_ca_paths.len());
+        for path in &self.client_ca_paths {
+            let bytes = resources.read_file(path.clone(), limit).await?;
+            materials.push((path.clone(), bytes));
+        }
+        Ok(materials)
+    }
+    async fn reload_client_cas(
+        &self,
+        resources: &dyn ResourceAccess,
+        stop: &CancellationToken,
+    ) -> Result<(), ChannelError> {
+        let Backend::Rustls {
+            client_verifier: Some(verifier),
+            ..
+        } = &self.backend
+        else {
+            return Ok(());
+        };
+        let materials = self.read_client_ca_materials(resources).await?;
+        let built = verifier
+            .build_from_pem_materials(&materials)
+            .map_err(invalid)?;
+        if !stop.is_cancelled() {
+            verifier.publish_built(built);
         }
         Ok(())
     }
@@ -146,10 +192,12 @@ impl PreparedServer {
             .collect();
         let now = tokio::time::Instant::now();
         let mut due: Vec<_> = intervals.iter().map(|interval| now + *interval).collect();
+        let mut client_ca_due = (!self.client_ca_paths.is_empty()).then(|| now + reload);
         loop {
             let next = due
                 .iter()
                 .copied()
+                .chain(client_ca_due)
                 .min()
                 .expect("nonempty actual TLS files");
             tokio::select! {biased;_=stop.cancelled()=>return,_=tokio::time::sleep_until(next)=>{}}
@@ -171,6 +219,12 @@ impl PreparedServer {
                         }
                         due[index] = tokio::time::Instant::now() + intervals[index];
                     }
+                }
+                if client_ca_due.is_some_and(|next_ca| next_ca <= now) {
+                    if let Err(error) = self.reload_client_cas(resources, stop).await {
+                        tracing::warn!(%error,"hosted TLS refresh retained its previous client CA store");
+                    }
+                    client_ca_due = Some(tokio::time::Instant::now() + reload);
                 }
             }
         }

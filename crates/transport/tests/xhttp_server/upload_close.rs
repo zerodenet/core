@@ -30,6 +30,11 @@ impl AsyncWrite for ClosedReplyPeer {
 }
 #[tokio::test]
 async fn closed_packet_reply_peer_does_not_discard_pipelined_uploads() {
+    for method in ["POST", "GET"] {
+        closed_packet_reply_peer(method).await;
+    }
+}
+async fn closed_packet_reply_peer(method: &str) {
     let config = OwnedSplitHttpProfile {
         host: None,
         path: "/upload/".into(),
@@ -37,6 +42,8 @@ async fn closed_packet_reply_peer_does_not_discard_pipelined_uploads() {
         options: zero_traits::SplitHttpOptions {
             sc_max_buffered_posts: 8,
             uplink_data_placement: "header".into(),
+            uplink_http_method: method.into(),
+            seq_placement: "query".into(),
             ..Default::default()
         },
     };
@@ -45,12 +52,13 @@ async fn closed_packet_reply_peer_does_not_discard_pipelined_uploads() {
     let session = registry.sessions.get_with_limit("session", 8).unwrap();
     let (mut client, server) = tokio::io::duplex(16 * 1024);
     let source = accept_xhttp_connection(ClosedReplyPeer(server), &config, &registry);
+    let method = method.to_owned();
     let writer = tokio::spawn(async move {
         for seq in 0..64u64 {
             let request = profile
                 .packet_request("session", seq, &seq.to_be_bytes())
                 .unwrap();
-            let mut wire = format!("POST {} HTTP/1.1\r\n", request.uri());
+            let mut wire = format!("{method} {} HTTP/1.1\r\n", request.uri());
             for (name, value) in request.headers() {
                 wire.push_str(&format!("{}: {}\r\n", name, value.to_str().unwrap()));
             }

@@ -59,6 +59,47 @@ impl OwnedEndpointHandle {
         drop(endpoint);
         Ok(OwnedConnection { connection, permit })
     }
+    pub async fn connect_0rtt(
+        &self,
+        peer: std::net::SocketAddr,
+        server_name: &str,
+    ) -> Result<(OwnedConnection, Option<OwnedZeroRttAccepted>), ChannelError> {
+        let (state, pending) = self.pending()?;
+        let connecting = pending
+            .endpoint
+            .connect(peer, server_name)
+            .map_err(|source| protocol(Stage::Prepare, source))?;
+        state.admission.check()?;
+        match connecting.into_0rtt() {
+            Ok((connection, accepted)) => {
+                if let Err(failure) = state.check() {
+                    connection.close(0u32.into(), b"owner no longer admits users");
+                    return Err(failure);
+                }
+                let cancel = state.users.cancellation().clone();
+                let Pending { endpoint, permit } = pending;
+                drop(endpoint);
+                Ok((
+                    OwnedConnection { connection, permit },
+                    Some(OwnedZeroRttAccepted { accepted, cancel }),
+                ))
+            }
+            Err(connecting) => {
+                let result = tokio::select! { biased;
+                    _ = state.users.cancellation().cancelled() => Err(error(Stage::Handshake, Reason::Cancelled)),
+                    result = connecting => result.map_err(|source| protocol(Stage::Handshake, source)),
+                };
+                let connection = result?;
+                if let Err(failure) = state.check() {
+                    connection.close(0u32.into(), b"owner no longer admits users");
+                    return Err(failure);
+                }
+                let Pending { endpoint, permit } = pending;
+                drop(endpoint);
+                Ok((OwnedConnection { connection, permit }, None))
+            }
+        }
+    }
     pub async fn accept_incoming(&self) -> Result<OwnedIncoming, ChannelError> {
         let (state, pending) = self.pending()?;
         Self::accept_pending(state, pending).await
@@ -156,5 +197,28 @@ impl OwnedIncoming {
         let Pending { endpoint, permit } = pending;
         drop(endpoint);
         Ok(OwnedConnection { connection, permit })
+    }
+    pub fn establish_0rtt(self) -> Result<(OwnedConnection, OwnedZeroRttAccepted), ChannelError> {
+        let Self {
+            connecting,
+            state,
+            pending,
+            ..
+        } = self;
+        state.check()?;
+        let (connection, accepted) = connecting
+            .into_0rtt()
+            .map_err(|_| error(Stage::Handshake, Reason::Unsupported))?;
+        if let Err(failure) = state.check() {
+            connection.close(0u32.into(), b"owner retired");
+            return Err(failure);
+        }
+        let cancel = state.users.cancellation().clone();
+        let Pending { endpoint, permit } = pending;
+        drop(endpoint);
+        Ok((
+            OwnedConnection { connection, permit },
+            OwnedZeroRttAccepted { accepted, cancel },
+        ))
     }
 }

@@ -114,8 +114,19 @@ impl<S> Tls13Stream<S> {
         self.conn.alpn_protocol()
     }
 
+    pub fn server_random(&self) -> Option<[u8; 32]> {
+        self.conn.server_random()
+    }
+
     pub fn get_ref(&self) -> &S {
         &self.inner
+    }
+
+    /// Unwrap the underlying stream together with any unread ciphertext bytes
+    /// buffered during the handshake.
+    pub fn into_inner(mut self) -> (S, Vec<u8>) {
+        let buffered = self.conn.take_buffered_ciphertext();
+        (self.inner, buffered)
     }
 }
 

@@ -51,7 +51,7 @@ pub trait ConfigApplyReconciler: Send + Sync {
 
     /// Finalize only the already Ready application attempt after the actual
     /// host commit. Failure reports a committed operation and cannot roll back
-    /// its published configuration revision.
+    /// its published configuration snapshot.
     async fn committed(&self, _target: Arc<RuntimeConfig>) -> Result<(), String> {
         Ok(())
     }

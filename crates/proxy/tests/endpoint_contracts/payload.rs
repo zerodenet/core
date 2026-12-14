@@ -5,7 +5,7 @@ use crate::{host, support};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
 use std::net::Ipv4Addr;
-use support::{free_port, free_udp_port, spawn_engine, wait_for_listener};
+use support::{free_port, free_udp_port, spawn_engine};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
@@ -112,8 +112,13 @@ async fn stopping_a_ends_its_existing_business_while_b_keeps_its_tcp_flow() {
         true,
     )));
     let running = spawn_engine(local);
-    wait_for_listener(sa).await;
-    wait_for_listener(sb).await;
+    let ready_by = tokio::time::Instant::now() + Duration::from_secs(10);
+    tokio::try_join!(
+        remote_a.wait_ready(ready_by),
+        remote_b.wait_ready(ready_by),
+        running.wait_ready(ready_by),
+    )
+    .expect("local and remote WireGuard sources ready");
     let listener = TcpListener::bind((host, 0)).await.unwrap();
     let target = listener.local_addr().unwrap().port();
     let server = tokio::spawn(async move {
@@ -149,7 +154,6 @@ async fn stopping_a_ends_its_existing_business_while_b_keeps_its_tcp_flow() {
             endpoint_id: "endpoint:a".into(),
             enabled: false,
             persistence: EndpointPersistence::RuntimeOnly,
-            expected_intent_revision: None,
             expected_core_instance_id: None,
         }))
         .await

@@ -1,7 +1,8 @@
 //! Finite existing endpoint operation facts, without owned maps or Strings.
 use super::*;
+use zero_api::EndpointCapabilities;
+
 pub(super) struct Capabilities<'a>(pub(super) &'a Observed<'a>);
-const READ: [&str; 3] = ["list", "get", "details"];
 const CONTROL: [&str; 4] = ["set_state", "set_directions", "restart", "clear_overrides"];
 struct Operations {
     observed: bool,
@@ -10,12 +11,12 @@ struct Operations {
 impl Serialize for Operations {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let mut out = s.serialize_seq(Some(if self.observed {
-            3 + usize::from(self.control) * 4
+            EndpointCapabilities::QUERY_OPERATIONS.len() + usize::from(self.control) * CONTROL.len()
         } else {
             0
         }))?;
         if self.observed {
-            for op in READ {
+            for op in EndpointCapabilities::QUERY_OPERATIONS {
                 out.serialize_element(op)?;
             }
             if self.control {
@@ -53,10 +54,7 @@ impl Serialize for Operation {
                 source: self.source,
             },
         )?;
-        out.serialize_entry(
-            "preconditions",
-            &["expected_core_instance_id", "expected_intent_revision"],
-        )?;
+        out.serialize_entry("preconditions", &["expected_core_instance_id"])?;
         if let Some(direction) = self.contraction {
             out.serialize_entry("live_direction_contraction", &direction)?;
         }

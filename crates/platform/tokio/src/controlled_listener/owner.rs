@@ -19,6 +19,7 @@ mod create;
 pub struct ControlledTcpListenerOwner {
     addresses: Arc<[SocketAddr]>,
     resolution_port: Option<u16>,
+    transparent: bool,
     remaining: usize,
     acquired: bool,
     pub(super) control: ControlledTcpListenerControl,
@@ -39,16 +40,23 @@ impl ControlledTcpListenerOwner {
         max_bind_attempts: NonZeroUsize,
         parent: CancellationToken,
     ) -> Result<Self, ChannelError> {
-        let ResourceDeclaration::TcpListener {
-            destination,
-            max_bind_attempts: ceiling,
-            ..
-        } = declaration
-        else {
-            return Err(denied(
-                Reason::InvalidConfig,
-                "not a TCP listener declaration",
-            ));
+        let (destination, ceiling) = match declaration {
+            ResourceDeclaration::TcpListener {
+                destination,
+                max_bind_attempts: ceiling,
+                ..
+            }
+            | ResourceDeclaration::TransparentTcpListener {
+                destination,
+                max_bind_attempts: ceiling,
+                ..
+            } => (destination, ceiling),
+            _ => {
+                return Err(denied(
+                    Reason::InvalidConfig,
+                    "not a TCP listener declaration",
+                ));
+            }
         };
         if max_bind_attempts > *ceiling {
             return Err(denied(
@@ -114,16 +122,23 @@ impl ControlledTcpListenerOwner {
         addresses: Arc<[SocketAddr]>,
         resolution_port: Option<u16>,
     ) -> Result<Self, ChannelError> {
-        let ResourceDeclaration::TcpListener {
-            max_bind_attempts: ceiling,
-            destination,
-            ..
-        } = declaration
-        else {
-            return Err(denied(
-                Reason::InvalidConfig,
-                "not a TCP listener declaration",
-            ));
+        let (destination, ceiling, transparent) = match declaration {
+            ResourceDeclaration::TcpListener {
+                max_bind_attempts: ceiling,
+                destination,
+                ..
+            } => (destination, ceiling, false),
+            ResourceDeclaration::TransparentTcpListener {
+                max_bind_attempts: ceiling,
+                destination,
+                ..
+            } => (destination, ceiling, true),
+            _ => {
+                return Err(denied(
+                    Reason::InvalidConfig,
+                    "not a TCP listener declaration",
+                ));
+            }
         };
         if max_bind_attempts > *ceiling {
             return Err(denied(
@@ -149,6 +164,7 @@ impl ControlledTcpListenerOwner {
         Ok(Self {
             addresses,
             resolution_port,
+            transparent,
             remaining: max_bind_attempts.get(),
             acquired: false,
             control: ControlledTcpListenerControl {
@@ -212,7 +228,7 @@ impl ControlledTcpListenerOwner {
             .transpose()?;
         state.attempt = Some(Arc::downgrade(&attempt));
         self.remaining -= 1;
-        if let Err((stage, source)) = acquire::bind(&mut state, address) {
+        if let Err((stage, source)) = acquire::bind(&mut state, address, self.transparent) {
             let source = Arc::new(source);
             self.acquisition_source = Some(source.clone());
             // Successful explicit close is stored before returning the bind

@@ -64,6 +64,7 @@ impl NativeServiceOperation {
                 .driver_metadata_view(),
         )
         .map_err(std::io::Error::other)?;
+        failures.set_retained_failure_limit(8);
         let resources = crate::component::instance::HostResources::new_hosted(
             identity,
             &[],

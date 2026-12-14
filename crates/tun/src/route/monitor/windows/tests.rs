@@ -114,6 +114,7 @@ fn topology_cache_ignores_noop_parameter_refreshes_and_signals_real_link_flaps()
     let mut cache = TopologyCache::default();
     let key = (42_u64, AF_INET);
     let up = InterfaceState {
+        interface_index: 11,
         connected: true,
         metric: 25,
         nl_mtu: 1500,
@@ -134,6 +135,14 @@ fn topology_cache_ignores_noop_parameter_refreshes_and_signals_real_link_flaps()
     let remetric = InterfaceState { metric: 5, ..up };
     assert!(cache.observe_interface(key, MibParameterNotification, Some(remetric)));
     assert!(!cache.observe_interface(key, MibParameterNotification, Some(remetric)));
+
+    // Interface index re-enumeration (e.g. hibernate/resume or Wintun reset) must signal.
+    let reindexed = InterfaceState {
+        interface_index: 29,
+        ..remetric
+    };
+    assert!(cache.observe_interface(key, MibParameterNotification, Some(reindexed)));
+    assert!(!cache.observe_interface(key, MibParameterNotification, Some(reindexed)));
     assert!(cache.observe_interface(key, MibDeleteInstance, None));
 
     let route = RouteKey {

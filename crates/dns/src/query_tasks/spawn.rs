@@ -164,18 +164,40 @@ impl OwnedDnsQueryTasks {
                     )
                 })?;
                 let cleanup = provider.finish_query(caller.clone()).await;
-                if cleanup.is_ok() || provider.query_native_retirement_complete(&caller) {
+                let native_complete =
+                    cleanup.is_ok() || provider.query_native_retirement_complete(&caller);
+                if native_complete {
                     original_retirement.returned_native();
                 }
-                cleanup.map_err(|source| {
-                    let source = original_retirement.retain_cleanup_failure(source);
-                    ChannelError::new(
-                        zero_platform_tokio::contract::Stage::Close,
-                        zero_platform_tokio::contract::Reason::Io,
-                        zero_platform_tokio::contract::Impact::Component,
-                    )
-                    .with_source(source)
-                })?;
+                match cleanup {
+                    Ok(()) => {}
+                    Err(source)
+                        if native_complete
+                            && crate::retirement_observation::is_pending(&source)
+                            && provider.tasks().has_only_pending_descendants(&caller) =>
+                    {
+                        // All native carriers owned by this query are closed; only
+                        // an already-registered descendant (such as a non-cancellable
+                        // blocking OS lookup) remains owned by `OwnedDnsQueryTasks`,
+                        // `OwnedDnsQueryBudget`, and the Host `TaskScope`. Do not
+                        // convert this observation deadline into a permanent critical
+                        // worker fault on the shared DNS owner.
+                        tracing::warn!(
+                            kind = "cleanup_pending",
+                            error = %source,
+                            "DNS query cleanup observation deadline elapsed while original descendant remains pending; retaining task and budget ownership until actual completion"
+                        );
+                    }
+                    Err(source) => {
+                        let source = original_retirement.retain_cleanup_failure(source);
+                        return Err(ChannelError::new(
+                            zero_platform_tokio::contract::Stage::Close,
+                            zero_platform_tokio::contract::Reason::Io,
+                            zero_platform_tokio::contract::Impact::Component,
+                        )
+                        .with_source(source));
+                    }
+                }
             }
             Ok(())
         });

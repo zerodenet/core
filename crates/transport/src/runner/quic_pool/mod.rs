@@ -18,7 +18,7 @@ mod setup;
 pub use protocol::{default_metadata_limits, QuicPoolLimits, QuicPoolProtocol};
 pub use role::{
     NoQuicPoolDatagram, QuicPoolDatagramProtocol, QuicPoolRoleFactory, QuicPoolRoleOptions,
-    QuicPoolRoleProtocol, QuicPooledStream,
+    QuicPoolRoleProtocol, QuicPooledIo, QuicPooledStream,
 };
 
 use entry::{error, Entry, EntryState, Key, OriginalChannel};
@@ -48,7 +48,7 @@ use zero_platform_tokio::{
 
 use crate::quic::owned::{
     packet::{PacketSegment, PacketSocket},
-    DriverDelivery, OwnedConnection, OwnedEndpointLimits, OwnedEndpointOwner,
+    DriverDelivery, OwnedConnection, OwnedEndpointLimits, OwnedEndpointOwner, OwnedZeroRttAccepted,
 };
 
 pub struct QuicPool<P: QuicPoolProtocol> {
@@ -218,7 +218,7 @@ impl<P: QuicPoolProtocol> QuicPoolFactory<P> {
             cancel: context.cancel,
             entries: Mutex::new(HashMap::new()),
             entry_admission: tokio::sync::Mutex::new(()),
-            entry_released: tokio::sync::Notify::new(),
+            entry_changed: Arc::new(tokio::sync::Notify::new()),
             failures: Mutex::new(Vec::new()),
             maintenance: Mutex::new(None),
             maintenance_cursor: Mutex::new(0),
@@ -262,7 +262,7 @@ pub struct QuicPoolGeneration<P: QuicPoolProtocol> {
     cancel: CancellationToken,
     entries: Mutex<HashMap<Key, Arc<Entry<P>>>>,
     entry_admission: tokio::sync::Mutex<()>,
-    entry_released: tokio::sync::Notify,
+    entry_changed: Arc<tokio::sync::Notify>,
     failures: Mutex<Vec<ledger::FailedGroup>>,
     maintenance: Mutex<Option<TaskJoinWitness>>,
     maintenance_cursor: Mutex<usize>,

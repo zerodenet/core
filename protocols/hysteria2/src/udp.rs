@@ -10,10 +10,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use zero_core::{
-    Address, DatagramUdpResponder, Error, InboundDatagramUdpRelay, InboundUdpDispatch,
-    ProtocolType, SessionAuth, UdpFlowPacket,
-};
+use zero_core::{Address, Error, InboundUdpDispatch, ProtocolType, UdpFlowPacket};
+#[cfg(feature = "tokio")]
+use zero_core::{DatagramUdpResponder, InboundDatagramUdpRelay, SessionAuth};
 use zero_traits::DatagramCodec;
 mod buffered;
 
@@ -184,7 +183,9 @@ pub struct Hysteria2InboundUdpTrackedDispatch {
 
 #[derive(Debug, Clone, Copy)]
 pub struct Hysteria2InboundUdpClientResponse<'a> {
+    #[cfg_attr(not(feature = "tokio"), allow(dead_code))]
     target: &'a Address,
+    #[cfg_attr(not(feature = "tokio"), allow(dead_code))]
     port: u16,
     payload: &'a [u8],
 }
@@ -202,14 +203,17 @@ impl<'a> Hysteria2InboundUdpClientResponse<'a> {
         self.payload.len()
     }
 
+    #[cfg(feature = "tokio")]
     fn target(&self) -> &'a Address {
         self.target
     }
 
+    #[cfg(feature = "tokio")]
     fn port(&self) -> u16 {
         self.port
     }
 
+    #[cfg(feature = "tokio")]
     fn payload(&self) -> &'a [u8] {
         self.payload
     }
@@ -222,6 +226,7 @@ impl Hysteria2InboundUdpTrackedDispatch {
 }
 
 impl Hysteria2InboundUdpRequest {
+    #[cfg(feature = "tokio")]
     fn from_packet(packet: Hysteria2UdpPacket) -> Self {
         let (session_id, _, target, port, payload) = packet.into_parts();
         Self {
@@ -582,8 +587,10 @@ fn build_udp_fragment(
     Ok(buf)
 }
 
+#[cfg(feature = "tokio")]
 static NEXT_UDP_PACKET_ID: AtomicU32 = AtomicU32::new(1);
 
+#[cfg(feature = "tokio")]
 pub(crate) fn build_udp_fragments(
     session_id: u32,
     address: &Address,
@@ -1437,6 +1444,7 @@ impl Hysteria2UdpConnectorProfile {
         self.insecure
     }
 
+    #[cfg(feature = "runtime")]
     pub(crate) fn password(&self) -> &str {
         &self.password
     }

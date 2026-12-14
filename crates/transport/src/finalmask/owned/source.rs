@@ -210,6 +210,7 @@ impl<H: InboundHandshake, Make: Fn(Peer) -> H + Send + 'static> InboundSource fo
                 effective_source: Some(remote),
                 local_endpoint: Some(local),
                 sni: None,
+                verified_client_identity: None,
             };
             let peer = Peer::new(socket.clone(), remote, packets, permit, facts.clone());
             return Ok(Some({

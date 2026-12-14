@@ -97,11 +97,27 @@ where
                 .await;
             }
         }
-        Err(error) => warn!(
-            error = %error,
-            protocol = context.protocol,
-            "packet session udp upstream recv failed"
-        ),
+        Err(error) => {
+            if let Some(closed) = dispatch.drop_upstream_association() {
+                context
+                    .runtime
+                    .services()
+                    .record_udp_upstream_recv_failure();
+                crate::logging::log_udp_upstream_association_dropped(
+                    dispatch.inbound_tag(),
+                    &closed.outbound_tag,
+                    &closed.server,
+                    closed.port,
+                    &error,
+                );
+            } else {
+                warn!(
+                    error = %error,
+                    protocol = context.protocol,
+                    "packet session udp upstream recv failed"
+                );
+            }
+        }
     }
 
     Ok(())
@@ -110,7 +126,7 @@ where
 pub(super) async fn handle_chain_result<H>(
     context: &PacketSessionUdpLoopContext<'_>,
     handler: &mut H,
-    dispatch: &UdpDispatch,
+    dispatch: &mut UdpDispatch,
     last_activity: &mut TokioInstant,
     chain_result: ChainUdpResponseResult,
 ) -> Result<(), EngineError>
@@ -146,11 +162,15 @@ where
                 .await;
             }
         }
-        Ok(Err(error)) => warn!(
-            error = %error,
-            protocol = context.protocol,
-            "packet session udp chain response failed"
-        ),
+        Ok(Err(error)) => {
+            let released = dispatch.release_revoked_logical_flows(&error);
+            warn!(
+                error = %error,
+                protocol = context.protocol,
+                released_logical_flows = released,
+                "packet session udp chain response failed"
+            );
+        }
         Err(error) => warn!(
             error = %error,
             protocol = context.protocol,

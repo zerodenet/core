@@ -19,7 +19,6 @@ fn persist_stop(current: &zero_api::EndpointSnapshot) -> CommandRequest {
     };
     command.persistence = EndpointPersistence::SourceFile;
     command.expected_core_instance_id = Some(current.core_instance_id.clone());
-    command.expected_intent_revision = Some(current.intent_revision);
     CommandRequest::EndpointSetState(command)
 }
 
@@ -46,7 +45,7 @@ async fn failed_first_source_write_recovers_a_new_generation_and_can_retry() {
     assert!(error.message.contains("restored previous"), "{error:?}");
     let restored = endpoint(&controlled, "a");
     assert_eq!(restored.state, EndpointRuntimeState::Running);
-    assert_eq!(restored.intent_revision, before.intent_revision);
+    assert!(restored.enabled);
     assert!(restored.generation > before.generation);
     assert_eq!(endpoint(&controlled, "b").generation, untouched.generation);
     assert!(restored.effective.outbound);
@@ -131,7 +130,6 @@ async fn application_failure_before_persistence_preserves_source_and_restores_re
     ready(&plain).await;
     let before = endpoint(&plain, "a");
     let untouched = endpoint(&plain, "b");
-    let revision = proxy.engine().config_revision();
     let snapshot = proxy.engine().runtime_snapshot();
     let observation = proxy.engine().configuration_source().observation();
     let error = controlled
@@ -142,8 +140,7 @@ async fn application_failure_before_persistence_preserves_source_and_restores_re
     assert!(error.message.contains("restored previous"), "{error:?}");
     let restored = endpoint(&plain, "a");
     assert_eq!(restored.state, EndpointRuntimeState::Running);
-    assert_eq!(restored.intent_revision, before.intent_revision);
-    assert_eq!(proxy.engine().config_revision(), revision);
+    assert!(restored.enabled);
     assert!(Arc::ptr_eq(&proxy.engine().runtime_snapshot(), &snapshot));
     assert_eq!(std::fs::read(&path).unwrap(), original_bytes);
     assert!(

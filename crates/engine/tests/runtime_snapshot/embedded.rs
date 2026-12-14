@@ -33,7 +33,6 @@ fn embedded_stale_domain_publication_restores_source_without_replacing_current_r
         zero_engine::EngineError::InvalidPlan { .. }
     ));
     assert!(Arc::ptr_eq(&engine.runtime_snapshot(), &committed));
-    assert_eq!(engine.config_revision(), 2);
     assert_eq!(engine.config().outbounds.len(), 3);
     assert_eq!(std::fs::read(&path).unwrap(), original_bytes);
     source.confirm_original_io_closed().unwrap();

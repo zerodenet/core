@@ -40,8 +40,13 @@ export function selectScope(paths) {
     'crates/ffi/', 'bindings/',
     'src/application/inspect.rs', 'crates/proxy/src/validation.rs',
     'crates/proxy/src/adapters/wireguard',
+    'crates/proxy/src/adapters/tailscale',
+    'crates/proxy/src/adapters/transparent',
+    'crates/proxy/src/component/direct_bridge/controlled',
     'crates/proxy/src/runtime/inbound_operation/raw_ip',
     'crates/proxy/src/runtime/raw_ip',
+    'crates/proxy/src/runtime/tcp_ingress',
+    'crates/proxy/src/transport/tcp_relay.rs',
     'tests/validate_isolation.rs',
   ])) || relevant.includes('scripts/prepare-wintun.ps1') || qualificationPolicyChanged;
   // TUN qualification is intentionally narrower than the ordinary Linux gate.

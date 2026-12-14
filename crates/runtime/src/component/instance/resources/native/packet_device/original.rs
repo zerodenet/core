@@ -70,6 +70,12 @@ impl Original {
                         .all(|(address, mask)| address.is_ipv4() == mask.is_ipv4())
                     && *mtu > 0
             }
+            PacketDeviceBinding::ExternalPacketFd { fd, interface } => {
+                cfg!(any(target_os = "linux", target_os = "android"))
+                    && fd.peek_raw_fd().is_some_and(|fd| fd >= 3)
+                    && !interface.is_empty()
+                    && !interface.contains('\0')
+            }
             PacketDeviceBinding::ExistingWindows {
                 interface,
                 addresses,
@@ -159,15 +165,15 @@ impl Original {
     pub(super) fn stop_reader(&self) {
         if let Some(bridge) = &self.host_bridge {
             bridge.stop();
-            return;
+        } else {
+            #[cfg(target_os = "macos")]
+            {
+                self.stop_macos();
+                self.owner.return_unacquired_macos_workspaces();
+            }
+            #[cfg(target_os = "windows")]
+            self.owner.stop();
         }
-        #[cfg(target_os = "macos")]
-        {
-            self.stop_macos();
-            self.owner.return_unacquired_macos_workspaces();
-        }
-        #[cfg(target_os = "windows")]
-        self.owner.stop();
     }
     pub(super) async fn acquire(
         &self,
@@ -199,8 +205,39 @@ impl Original {
         #[cfg(any(target_os = "linux", target_os = "android", target_os = "ios"))]
         {
             let acquired = match binding {
+                #[cfg(target_os = "android")]
+                PacketDeviceBinding::Descriptor { .. } => {
+                    return Err(error(
+                        component,
+                        Reason::Unsupported,
+                        "raw Descriptor binding is unsupported on Android; use start_tun_with_fd",
+                    ));
+                }
+                #[cfg(not(target_os = "android"))]
                 PacketDeviceBinding::Descriptor { fd, interface } => {
                     self.owner.acquire(*fd, interface)
+                }
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                PacketDeviceBinding::ExternalPacketFd { fd, interface } => {
+                    use std::os::fd::AsRawFd;
+                    let owned = fd.take().ok_or_else(|| {
+                        error(
+                            component,
+                            Reason::Revoked,
+                            "external Packet FD was already consumed or closed",
+                        )
+                    })?;
+                    let acquired = self.owner.acquire_external_fd(owned.as_raw_fd(), interface);
+                    drop(owned);
+                    acquired
+                }
+                #[cfg(target_os = "ios")]
+                PacketDeviceBinding::ExternalPacketFd { .. } => {
+                    return Err(error(
+                        component,
+                        Reason::Unsupported,
+                        "raw-IP external FD unavailable on iOS",
+                    ));
                 }
                 #[cfg(target_os = "linux")]
                 PacketDeviceBinding::Create { name, .. } => self.owner.create(name.as_deref()),
@@ -262,7 +299,9 @@ impl Original {
                     addresses: addresses.clone(),
                     mtu: *mtu,
                 },
-                PacketDeviceBinding::Descriptor { .. } | PacketDeviceBinding::HostBridge { .. } => {
+                PacketDeviceBinding::Descriptor { .. }
+                | PacketDeviceBinding::ExternalPacketFd { .. }
+                | PacketDeviceBinding::HostBridge { .. } => {
                     return Err(error(
                         component,
                         Reason::Unsupported,

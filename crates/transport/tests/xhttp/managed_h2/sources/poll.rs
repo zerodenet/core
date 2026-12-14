@@ -55,7 +55,7 @@ async fn every_original_poll_error_retains_the_same_native_object_and_vectored_b
         let code = native.raw_os_error().expect("real native bind collision");
         let kind = native.kind();
         let failure = Arc::new(Failure::new(instance()));
-        let mut io = ObservedIo::new(Fault(Some(native)), failure.clone());
+        let mut io = ObservedIo::new(Fault(Some(native)), managed_failure(failure.clone()));
         assert!(io.is_write_vectored());
         let facade = match operation {
             IoOperation::Read => io.read(&mut [0]).await.unwrap_err(),
@@ -110,7 +110,7 @@ async fn actual_hyper_handshake_error_and_original_injected_payload_survive_in_t
     let failure = Arc::new(Failure::new(instance()));
     let io = ObservedIo::new(
         Fault(Some(io::Error::other(payload.clone()))),
-        failure.clone(),
+        managed_failure(failure.clone()),
     );
     let inbox =
         super::super::super::executor::Inbox::new(NonZeroUsize::new(1).unwrap(), failure.clone());
@@ -158,10 +158,10 @@ async fn actual_hyper_handshake_error_and_original_injected_payload_survive_in_t
 #[tokio::test]
 async fn eof_and_pending_reads_never_fabricate_an_original_io_failure() {
     let failure = Arc::new(Failure::new(instance()));
-    let mut empty = ObservedIo::new(tokio::io::empty(), failure.clone());
+    let mut empty = ObservedIo::new(tokio::io::empty(), managed_failure(failure.clone()));
     assert_eq!(empty.read(&mut [0]).await.unwrap(), 0);
     let (io, _held) = tokio::io::duplex(1);
-    let mut io = ObservedIo::new(io, failure.clone());
+    let mut io = ObservedIo::new(io, managed_failure(failure.clone()));
     let mut bytes = [0];
     let mut reading = Box::pin(io.read(&mut bytes));
     pending_once(reading.as_mut()).await;

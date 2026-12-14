@@ -168,7 +168,7 @@ impl DoqDnsResolver {
         let _close = owner::CloseOnDrop(owner.clone());
         let work = async {
             let _user = owner.query_user()?;
-            owner.setup(addr, self.client.clone(), &self.egress)?;
+            owner.setup(addr, self.client.clone(), &self.egress).await?;
             self.exchange_owned(&owner, addr, query).await
         };
         let result = tokio::select! {biased;

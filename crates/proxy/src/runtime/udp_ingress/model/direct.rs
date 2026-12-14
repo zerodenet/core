@@ -33,7 +33,7 @@ impl UdpIngressRuntime {
     /// The dispatcher original is already retained by this accepted/peer owner.
     /// The same actual caller polls native I/O; no task or fallback owner is created.
     #[cfg(feature = "managed-datagram-runtime")]
-    pub(in crate::runtime) fn with_inline_direct_driver(
+    pub(crate) fn with_inline_direct_driver(
         mut self,
         slot: crate::runtime::udp_socket::endpoint::peer::DirectPeerDriverSlot,
         cancel: zero_platform_tokio::contract::CancellationToken,

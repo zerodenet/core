@@ -71,10 +71,11 @@ impl Profile {
             rand::rng().random_range(self.min..self.max)
         })
     }
-    pub(crate) fn open(
+    pub(crate) fn open_with_selection(
         &self,
         factory: crate::OutboundDatagramSocketFactory,
         logical: SocketAddr,
+        initial_selection: Option<&zero_platform_tokio::EgressSelection>,
     ) -> io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
         if factory.is_relay() {
             return Err(io::Error::new(
@@ -83,7 +84,10 @@ impl Profile {
             ));
         }
         let peer = self.peer(logical);
-        let socket = native(&factory, peer)?;
+        let socket = match initial_selection {
+            Some(selection) => factory.open_native_socket_with_selection(peer, selection)?,
+            None => native(&factory, peer)?,
+        };
         let local = socket.local_addr()?;
         let profile = self.clone();
         datagram_queue::spawn_with(

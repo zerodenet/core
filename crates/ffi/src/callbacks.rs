@@ -3,7 +3,6 @@
 
 use std::ffi::c_void;
 use std::io;
-use std::os::raw::c_char;
 use std::sync::Arc;
 
 use zero_platform_tokio::SocketProtector;
@@ -12,12 +11,6 @@ use zero_tun::OutboundPacketCallback;
 pub type ZeroProtectFdFn = unsafe extern "C" fn(fd: i32, user_data: *mut c_void) -> i32;
 pub type ZeroPacketOutFn =
     unsafe extern "C" fn(data: *const u8, len: usize, user_data: *mut c_void);
-pub type ZeroLogFn = unsafe extern "C" fn(
-    level: i32,
-    target: *const c_char,
-    message: *const c_char,
-    user_data: *mut c_void,
-);
 
 /// C-compatible callback table supplied to `zero_start_with_options()`.
 #[repr(C)]
@@ -25,7 +18,6 @@ pub type ZeroLogFn = unsafe extern "C" fn(
 pub struct ZeroHostCallbacks {
     pub protect_fd: Option<ZeroProtectFdFn>,
     pub packet_out: Option<ZeroPacketOutFn>,
-    pub log: Option<ZeroLogFn>,
     pub user_data: *mut c_void,
 }
 

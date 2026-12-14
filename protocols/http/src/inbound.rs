@@ -100,6 +100,7 @@ pub enum HttpConnectResponse {
     BadRequest,
     MethodNotAllowed,
     Forbidden,
+    ProxyAuthenticationRequired,
     BadGateway,
 }
 
@@ -117,6 +118,9 @@ impl HttpConnectResponse {
             Self::Forbidden => {
                 "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
             }
+            Self::ProxyAuthenticationRequired => {
+                "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"Zero\"\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+            }
             Self::BadGateway => {
                 "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
             }
@@ -126,6 +130,23 @@ impl HttpConnectResponse {
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct HttpConnectInbound;
+
+const AUTH_REQUIRED: Error = Error::Protocol("HTTP proxy authentication required");
+
+fn basic_matches(value: &[u8], expected: &[u8]) -> bool {
+    let Some((scheme, token)) = value.split_at_checked(6) else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case(b"Basic ") || token.len() != expected.len() {
+        return false;
+    }
+    // Reject mismatches without inspecting a secret-dependent prefix length.
+    let mut diff = 0;
+    for (&actual, &expected) in token.iter().zip(expected) {
+        diff |= core::hint::black_box(actual ^ expected);
+    }
+    diff == 0
+}
 
 impl HttpConnectInbound {
     pub fn protocol(&self) -> ProtocolType {
@@ -160,10 +181,27 @@ impl HttpConnectInbound {
     where
         S: AsyncSocket,
     {
+        self.accept_next_command_with_auth(stream, None).await
+    }
+
+    pub(crate) async fn accept_next_command_with_auth<S>(
+        &self,
+        stream: &mut S,
+        basic_token: Option<&[u8]>,
+    ) -> Result<Option<HttpInboundCommand>, Error>
+    where
+        S: AsyncSocket,
+    {
         let Some(head) = read_head(stream).await? else {
             return Ok(None);
         };
         let (line, headers) = parse_head(&head)?;
+        if let Some(expected) = basic_token {
+            let credentials = header_values(&headers, b"proxy-authorization");
+            if !matches!(&credentials[..], [value] if basic_matches(value, expected)) {
+                return Err(AUTH_REQUIRED);
+            }
+        }
         let line = core::str::from_utf8(line)
             .map_err(|_| Error::Protocol("HTTP request line is not ASCII"))?;
 
@@ -376,6 +414,11 @@ impl HttpConnectInbound {
     where
         S: AsyncSocket,
     {
+        if *error == AUTH_REQUIRED {
+            self.send_response(stream, HttpConnectResponse::ProxyAuthenticationRequired)
+                .await?;
+            return Ok(true);
+        }
         match error {
             Error::Unsupported(_) => {
                 self.send_method_not_allowed_response(stream).await?;

@@ -192,7 +192,7 @@ impl TrojanInboundListenerRequest {
         zero_platform_tokio::contract::ChannelError,
     > {
         use zero_platform_tokio::contract::{context::InboundConnectionFacts, inbound::*};
-        let connection = InboundConnectionFacts::from_stream(&socket);
+        let mut connection = InboundConnectionFacts::from_stream(&socket);
         let caller = context.accepted.as_ref().ok_or_else(|| {
             zero_platform_tokio::contract::ChannelError::new(
                 zero_platform_tokio::contract::Stage::Prepare,
@@ -200,28 +200,33 @@ impl TrojanInboundListenerRequest {
                 zero_platform_tokio::contract::Impact::Session,
             )
         })?;
-        let mut stream = zero_transport::inbound_stack::accept_tls_inbound_stream_stack_scoped(
-            socket,
-            &self.tls_acceptor,
-            InboundStreamStack {
-                ws: self.ws.as_ref(),
-                grpc: self.grpc.as_ref(),
-                h2: None::<&OwnedH2Profile>,
-            },
-            "trojan: ws and grpc are mutually exclusive",
-            caller,
-        )
-        .await
-        .map_err(crate::component::inbound::datagram::failure)?;
+        let (mut stream, tls_metadata) =
+            zero_transport::inbound_stack::accept_tls_inbound_stream_stack_scoped_with_metadata(
+                socket,
+                &self.tls_acceptor,
+                InboundStreamStack {
+                    ws: self.ws.as_ref(),
+                    grpc: self.grpc.as_ref(),
+                    h2: None::<&OwnedH2Profile>,
+                },
+                "trojan: ws and grpc are mutually exclusive",
+                caller,
+            )
+            .await
+            .map_err(crate::component::inbound::datagram::failure)?;
+        connection.verified_client_identity = tls_metadata.verified_client_identity;
         let request = self
             .profile
             .accept_request_facts(crate::inbound::TrojanInbound, &mut stream)
             .await
             .map_err(crate::component::inbound::datagram::failure)?;
         if request.is_mux() {
+            let auth = connection
+                .bind_client_identity(Some(request.auth))
+                .expect("client identity binding preserves Some(SessionAuth)");
             return crate::mux::standard_source(
                 stream,
-                request.auth,
+                auth,
                 self.mux_response_backlog,
                 &context,
                 connection,

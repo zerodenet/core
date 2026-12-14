@@ -343,8 +343,6 @@ pub struct PolicyProbeCompletedPayload {
     pub operation_id: String,
     #[serde(default)]
     pub core_instance_id: String,
-    #[serde(default)]
-    pub config_revision: u64,
     pub policy_tag: String,
     #[serde(default)]
     pub trigger: String,

@@ -11,6 +11,17 @@ impl UdpFlowState {
         self.registered.release_session(session_id);
     }
 
+    #[cfg(feature = "managed-stream-runtime")]
+    pub(crate) fn revoked_logical_sessions_for_error(
+        &self,
+        error: &zero_engine::EngineError,
+    ) -> Vec<u64> {
+        if !crate::runtime::udp_flow::registered::logical::receiver::is_terminal_revocation(error) {
+            return Vec::new();
+        }
+        self.registered.revoked_logical_sessions()
+    }
+
     #[cfg(feature = "upstream-association-runtime")]
     pub(crate) async fn start_upstream_flow(
         &mut self,

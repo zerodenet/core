@@ -1,6 +1,6 @@
 //! Pure protocol customization trait and cold limit defaults for [`super::QuicPool`].
 
-use crate::quic::owned::{OwnedConnection, OwnedEndpointOwner};
+use crate::quic::owned::{OwnedConnection, OwnedEndpointOwner, OwnedZeroRttAccepted};
 use std::{num::NonZeroUsize, path::PathBuf, sync::Arc, time::Duration};
 use zero_core::request::Destination;
 use zero_platform_tokio::{
@@ -68,6 +68,10 @@ pub trait QuicPoolProtocol: Send + Sync + 'static {
         Vec::new()
     }
 
+    fn profile_zero_rtt(_profile: &Self::Profile) -> bool {
+        false
+    }
+
     fn profile_max_idle_timeout(profile: &Self::Profile) -> Duration;
 
     fn build_client_config(
@@ -81,6 +85,16 @@ pub trait QuicPoolProtocol: Send + Sync + 'static {
         profile: &Self::Profile,
         limits: &QuicPoolLimits,
     ) -> Result<Self::Pending, ChannelError>;
+
+    fn prepare_session_with_zero_rtt(
+        connection: OwnedConnection,
+        _zero_rtt: Option<OwnedZeroRttAccepted>,
+        owner: &OwnedEndpointOwner,
+        profile: &Self::Profile,
+        limits: &QuicPoolLimits,
+    ) -> Result<Self::Pending, ChannelError> {
+        Self::prepare_session(connection, owner, profile, limits)
+    }
 
     fn authenticate<'a>(
         pending: &'a mut Self::Pending,

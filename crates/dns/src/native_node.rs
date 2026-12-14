@@ -16,7 +16,7 @@ pub(crate) async fn during_detour<T>(work: impl core::future::Future<Output = T>
 }
 pub(super) struct NodeQueries {
     pub(super) source: Arc<native::NativeDnsSource>,
-    pub(super) coordinator: QueryCoordinator<Vec<IpAddress>>,
+    pub(super) coordinator: QueryCoordinator<crate::lookup_trace::ResolvedRecordSet>,
     pub(super) wire: QueryCoordinator<crate::DnsWireResponse>,
 }
 impl DnsSystem {
@@ -137,6 +137,9 @@ impl DnsService for NodeService {
         context: DnsQueryContext,
     ) -> BoxFuture<'_, Result<DnsResolution, ChannelError>> {
         Box::pin(async move {
+            let _timing = zero_platform_tokio::net_telemetry::stage(
+                zero_platform_tokio::net_telemetry::Stage::Dns,
+            );
             let dns = self.0.upgrade().ok_or_else(|| failure(Reason::Revoked))?;
             if request.role != DnsQueryRole::Node {
                 return Err(failure(Reason::Unsupported));

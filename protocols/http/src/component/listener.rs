@@ -20,8 +20,8 @@ use zero_transport::runner::{
 pub struct HttpStandardInbound;
 
 impl StandardTcpInboundProtocol for HttpStandardInbound {
-    type Staged = ();
-    type Active = ();
+    type Staged = Option<Arc<[u8]>>;
+    type Active = Option<Arc<[u8]>>;
 
     fn default_work_tasks(_staged: &Self::Staged) -> NonZeroUsize {
         NonZeroUsize::new(1).unwrap()
@@ -36,7 +36,7 @@ impl StandardTcpInboundProtocol for HttpStandardInbound {
     }
 
     fn accept(
-        _active: Self::Active,
+        active: Self::Active,
         socket: zero_platform_tokio::TokioSocket,
         _resources: Arc<dyn ResourceAccess>,
         _context: HandshakeContext,
@@ -46,7 +46,7 @@ impl StandardTcpInboundProtocol for HttpStandardInbound {
         // This is a real request source, not a business exchange hidden in Control.
         Box::pin(async move {
             Ok(AcceptedRequest::Multiplex(Box::new(
-                super::Requests::from_stream(io, facts),
+                super::Requests::from_stream(io, facts).with_basic_token(active),
             )))
         })
     }
@@ -60,8 +60,31 @@ impl InboundOptions {
         accepted: AcceptedTcpLimits,
         max_bind_attempts: NonZeroUsize,
     ) -> Result<Self, BuildError> {
-        let inner = StandardTcpInboundOptions::new(listen, (), b"http-inbound-v1")
-            .with_accepted_limits(accepted, max_bind_attempts, NonZeroUsize::new(1).unwrap());
+        Self::with_basic_token(listen, accepted, max_bind_attempts, None)
+    }
+
+    pub fn with_basic_token(
+        listen: Destination,
+        accepted: AcceptedTcpLimits,
+        max_bind_attempts: NonZeroUsize,
+        basic_token: Option<&str>,
+    ) -> Result<Self, BuildError> {
+        if let Some(token) = basic_token {
+            crate::validation::validate_basic_token(token).map_err(|source| {
+                ChannelError::new(Stage::Prepare, Reason::InvalidConfig, Impact::Component)
+                    .with_source(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        source,
+                    ))
+            })?;
+        }
+        let identity = basic_token.map_or(&b"http-inbound-v1"[..], str::as_bytes);
+        let inner = StandardTcpInboundOptions::new(
+            listen,
+            basic_token.map(|v| Arc::from(v.as_bytes())),
+            identity,
+        )
+        .with_accepted_limits(accepted, max_bind_attempts, NonZeroUsize::new(1).unwrap());
         Ok(Self(inner))
     }
 

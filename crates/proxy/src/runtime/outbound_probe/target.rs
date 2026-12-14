@@ -75,12 +75,29 @@ impl OutboundProbeRuntime {
         match cleanup {
             Ok(closed) if closed.matches(&resolution) => result,
             cleanup => {
-                let source = Arc::new(match cleanup {
+                let raw_error = match cleanup {
                     Err(source) => source,
                     Ok(_) => std::io::Error::other(
                         "fixed target DNS returned another resolution's original",
                     ),
-                });
+                };
+                let pending_only =
+                    zero_dns::DnsResolutionUnsettled::is_pending_only_error(&raw_error);
+                let source = Arc::new(raw_error);
+                if pending_only
+                    && zero_runtime::ApplyObservation::retain_pending_cleanup(
+                        zero_runtime::CommandCleanupKind::Resolution,
+                        source.clone(),
+                    )
+                    .is_ok()
+                {
+                    tracing::warn!(
+                        kind = "cleanup_pending",
+                        error = %source,
+                        "probe_target DNS cleanup remains pending past observation window; continuing bounded settlement without escalating to Host fault"
+                    );
+                    return result;
+                }
                 let _ = zero_runtime::ApplyObservation::retain_cleanup_failure(
                     zero_runtime::CommandCleanupKind::Resolution,
                     source.clone(),

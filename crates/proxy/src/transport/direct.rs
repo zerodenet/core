@@ -23,6 +23,7 @@ mod host;
 mod observation;
 mod policy;
 mod resolve;
+mod staged;
 
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct DirectConnector;
@@ -130,7 +131,7 @@ impl DirectConnector {
             resolver,
             egress,
             policy,
-            Some(std::time::Duration::from_millis(250)),
+            Some(zero_platform_tokio::dial::DEFAULT_CONNECTION_ATTEMPT_DELAY),
             opener,
         )
         .await
@@ -145,11 +146,30 @@ impl DirectConnector {
         candidate_delay: Option<std::time::Duration>,
         opener: &D,
     ) -> Result<DirectTcpConnection<D::Socket>, DirectTcpConnectFailure> {
-        let resolution = match self
-            .resolve_target_addrs_using(session, resolver.as_ref(), egress, policy, Some(opener))
-            .await
+        // No second original is prepaid by the production controlled opener.
+        // DNS can overlap its native connect, but another socket cannot.
+        let stagger = candidate_delay.filter(|_| opener.can_overlap_direct_attempts());
+        let resolved_and_dialed = if let Some(domain) =
+            self.staged_domain(session, resolver, egress, policy, candidate_delay)
         {
-            Ok(resolution) => resolution,
+            Box::pin(
+                self.connect_staged(session, domain, resolver, egress, policy, stagger, opener),
+            )
+            .await
+            .map(|(resolution, dial)| (resolution, Some(dial)))
+        } else {
+            self.resolve_target_addrs_using(
+                session,
+                resolver.as_ref(),
+                egress,
+                policy,
+                Some(opener),
+            )
+            .await
+            .map(|resolution| (resolution, None))
+        };
+        let (resolution, staged_dial) = match resolved_and_dialed {
+            Ok(resolved) => resolved,
             Err(error) => {
                 return Err(DirectTcpConnectFailure {
                     stage: "resolve_direct_target",
@@ -162,15 +182,20 @@ impl DirectConnector {
             }
         };
 
-        let dial = match dial_tcp_candidates_with_delay(
-            resolution.candidates.clone(),
-            egress,
-            policy,
-            candidate_delay,
-            opener,
-        )
-        .await
-        {
+        let attempted = match staged_dial {
+            Some(dial) => dial,
+            None => {
+                dial_tcp_candidates_with_delay(
+                    resolution.candidates.clone(),
+                    egress,
+                    policy,
+                    stagger,
+                    opener,
+                )
+                .await
+            }
+        };
+        let dial = match attempted {
             Ok(success) => Ok(success),
             Err(failure) => {
                 Box::pin(self.retry_recovered_candidates(
@@ -179,7 +204,7 @@ impl DirectConnector {
                     egress,
                     &resolution,
                     failure,
-                    candidate_delay,
+                    stagger,
                     opener,
                 ))
                 .await

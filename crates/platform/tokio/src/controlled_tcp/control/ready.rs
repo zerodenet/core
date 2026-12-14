@@ -11,7 +11,7 @@ impl ControlledTcpControl {
                 flight.returned(TokioSocket::retry_close(&source))
             }
             CloseAction::Fault(source) => return Err(self.shared.close_fault(source)),
-            CloseAction::Unfinished => {
+            CloseAction::Unfinished | CloseAction::Protecting => {
                 return Ok(CloseReport {
                     unfinished: vec![Unfinished::Io(self.shared.label.clone())],
                     ..Default::default()

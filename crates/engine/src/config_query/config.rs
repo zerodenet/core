@@ -11,8 +11,7 @@ impl Serialize for Config<'_, '_> {
             #[serde(skip_serializing_if = "Option::is_none")]
             outbound: Option<&'a str>,
         }
-        let mut out = serializer.serialize_struct("ConfigSnapshot", 6)?;
-        out.serialize_field("config_revision", &self.0.revision)?;
+        let mut out = serializer.serialize_struct("ConfigSnapshot", 5)?;
         out.serialize_field(
             "mode",
             &Mode {

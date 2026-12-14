@@ -21,13 +21,33 @@ fn only_platform_events_are_debounced() {
 }
 
 #[test]
-fn unchanged_platform_routes_preserve_the_current_generation() {
-    assert!(!ReconcileTrigger::PlatformEvent.invalidates_network(false));
-    assert!(ReconcileTrigger::PlatformEvent.invalidates_network(true));
-    assert!(ReconcileTrigger::Manual.invalidates_network(false));
-    assert!(!ReconcileTrigger::Watchdog.invalidates_network(false));
-    assert!(!ReconcileTrigger::Retry.invalidates_network(false));
-    assert!(ReconcileTrigger::Watchdog.invalidates_network(true));
+fn unchanged_and_locally_repaired_routes_preserve_the_current_generation() {
+    let unchanged = zero_tun::RouteReconcileOutcome::default();
+    let local_repair = zero_tun::RouteReconcileOutcome {
+        egress_or_gateway_changed: false,
+        exclusions_changed: false,
+        routes_repaired: true,
+    };
+    let egress_changed = zero_tun::RouteReconcileOutcome {
+        egress_or_gateway_changed: true,
+        exclusions_changed: false,
+        routes_repaired: false,
+    };
+    let exclusions_changed = zero_tun::RouteReconcileOutcome {
+        egress_or_gateway_changed: false,
+        exclusions_changed: true,
+        routes_repaired: false,
+    };
+
+    assert!(!ReconcileTrigger::PlatformEvent.invalidates_network(unchanged));
+    assert!(!ReconcileTrigger::PlatformEvent.invalidates_network(local_repair));
+    assert!(!ReconcileTrigger::Watchdog.invalidates_network(local_repair));
+    assert!(!ReconcileTrigger::Retry.invalidates_network(local_repair));
+    assert!(ReconcileTrigger::PlatformEvent.invalidates_network(egress_changed));
+    assert!(ReconcileTrigger::PlatformEvent.invalidates_network(exclusions_changed));
+    assert!(ReconcileTrigger::Watchdog.invalidates_network(egress_changed));
+    assert!(ReconcileTrigger::Manual.invalidates_network(unchanged));
+    assert!(ReconcileTrigger::Manual.invalidates_network(local_repair));
 }
 
 #[test]

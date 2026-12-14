@@ -15,5 +15,7 @@ mod schema_version;
 mod listener_addresses;
 #[path = "../outbound_dial.rs"]
 mod outbound_dial;
+#[path = "../transparent_proxy.rs"]
+mod transparent_proxy;
 #[path = "../udp_receive_queue.rs"]
 mod udp_receive_queue;

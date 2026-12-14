@@ -37,7 +37,7 @@ fn policy_probe_command_returns_the_effective_operation_identity() {
     assert_eq!(result["operation_id"], "client-operation");
     assert_eq!(result["coalesced"], false);
     assert_eq!(result["core_instance_id"], engine.core_instance_id());
-    assert_eq!(result["config_revision"], 1);
+    assert!(result.get("config_revision").is_none());
 }
 
 #[test]
@@ -81,7 +81,6 @@ fn generated_event_ids_do_not_collide_across_engine_instances() {
             event.core_instance_id.as_deref(),
             Some(engine.core_instance_id())
         );
-        assert_eq!(event.config_revision, Some(1));
     }
 
     let replay = second
@@ -147,8 +146,7 @@ fn live_reload_resizes_the_runtime_event_log() {
         events[1].core_instance_id.as_deref(),
         Some(engine.core_instance_id())
     );
-    assert_eq!(events[1].config_revision, Some(2));
-    assert_eq!(events[1].payload["config_revision"], 2);
+    assert!(events[1].payload.get("config_revision").is_none());
 }
 
 #[test]
@@ -173,14 +171,12 @@ fn streams_policy_probe_events_from_the_engine_event_log() {
     engine
         .reload_runtime_config(config)
         .expect("activate a newer configuration generation");
-    assert_eq!(engine.config_revision(), 2);
 
     engine.push_policy_probe_completed(
         "auto",
         PolicyProbeCompletedPayload {
             operation_id: "manual-1".to_owned(),
             core_instance_id: String::new(),
-            config_revision: 1,
             policy_tag: "auto".to_owned(),
             trigger: "manual".to_owned(),
             url: "http://example.com/".to_owned(),
@@ -207,10 +203,8 @@ fn streams_policy_probe_events_from_the_engine_event_log() {
     assert_eq!(event.payload["trigger"], "manual");
     assert_eq!(event.payload["operation_id"], "manual-1");
     assert_eq!(event.payload["core_instance_id"], engine.core_instance_id());
-    assert_eq!(event.payload["config_revision"], 1);
+    assert!(event.payload.get("config_revision").is_none());
     assert_eq!(event.payload["terminal_status"], "succeeded");
-    assert_eq!(event.config_revision, Some(1));
-    assert_eq!(engine.config_revision(), 2);
     assert_eq!(event.payload["started_at_unix_ms"], 100);
     assert_eq!(event.payload["completed_at_unix_ms"], 125);
     assert_eq!(event.payload["duration_ms"], 25);

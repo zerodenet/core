@@ -45,18 +45,85 @@ impl zero_api::QueryService for ProxyHandle {
         if let Some(response) = self.query_endpoint(&request) {
             return response;
         }
-        #[cfg(feature = "raw-ip-runtime")]
         if let zero_api::QueryRequest::Health(_) = &request {
             let response = self.inner.query(request)?;
             let zero_api::QueryResponse::Health(mut health) = response else {
                 return Ok(response);
             };
-            let snapshot = self.proxy.engine().runtime_snapshot();
-            health.outbound_devices = self
-                .proxy
-                .protocols
-                .outbound_device_health(snapshot.config());
+            let metadata_budget = super::control_query::metadata_budget_health(&self.proxy);
+            let mut inbound_listeners = Vec::new();
+            self.proxy
+                .inbound_owners
+                .fill_listener_health(&mut inbound_listeners);
+            let degraded_reasons = super::control_query::compute_degraded_reasons(
+                &metadata_budget,
+                &inbound_listeners,
+            );
+            let forwarding_ready = degraded_reasons.is_empty();
+            health.healthy = forwarding_ready;
+            health.process_alive = Some(true);
+            health.forwarding_ready = Some(forwarding_ready);
+            health.degraded_reasons = degraded_reasons;
+            health.metadata_budget = Some(metadata_budget);
+            health.inbound_listeners = inbound_listeners;
+            #[cfg(feature = "raw-ip-runtime")]
+            {
+                let snapshot = self.proxy.engine().runtime_snapshot();
+                health.outbound_devices = self
+                    .proxy
+                    .protocols
+                    .outbound_device_health(snapshot.config());
+            }
             return Ok(zero_api::QueryResponse::Health(health));
+        }
+        if let zero_api::QueryRequest::Diagnostics(_) = &request {
+            let stats = self.proxy.engine().stats_snapshot();
+            let metadata_budget = super::control_query::metadata_budget_health(&self.proxy);
+            let mut inbound_listeners = Vec::new();
+            self.proxy
+                .inbound_owners
+                .fill_listener_health(&mut inbound_listeners);
+            let degraded_reasons = super::control_query::compute_degraded_reasons(
+                &metadata_budget,
+                &inbound_listeners,
+            );
+            let forwarding_ready = degraded_reasons.is_empty();
+            let mut body = serde_json::Map::new();
+            body.insert("healthy".into(), serde_json::json!(forwarding_ready));
+            body.insert("process_alive".into(), serde_json::json!(true));
+            body.insert(
+                "forwarding_ready".into(),
+                serde_json::json!(forwarding_ready),
+            );
+            if !degraded_reasons.is_empty() {
+                body.insert(
+                    "degraded_reasons".into(),
+                    serde_json::json!(degraded_reasons),
+                );
+            }
+            body.insert(
+                "active_sessions".into(),
+                serde_json::json!(stats.active_sessions),
+            );
+            body.insert(
+                "completed_sessions".into(),
+                serde_json::json!(stats.completed_sessions),
+            );
+            body.insert(
+                "failed_sessions".into(),
+                serde_json::json!(stats.failed_sessions),
+            );
+            body.insert("udp_upstream".into(), serde_json::json!(stats.udp_upstream));
+            body.insert("metadata_budget".into(), serde_json::json!(metadata_budget));
+            if !inbound_listeners.is_empty() {
+                body.insert(
+                    "inbound_listeners".into(),
+                    serde_json::json!(inbound_listeners),
+                );
+            }
+            return Ok(zero_api::QueryResponse::Diagnostics(
+                serde_json::Value::Object(body),
+            ));
         }
         if let zero_api::QueryRequest::Capabilities(_) = &request {
             let response = self.inner.query(request)?;

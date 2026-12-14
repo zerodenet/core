@@ -23,7 +23,44 @@ impl NativeTcpGrant {
         let host = host.clone();
         let port = self.destination.port;
         let limit = self.resolution_limit;
+        let egress = self.egress.clone();
+        let expected_generation = egress.as_ref().map(|control| control.generation());
         self.start_lookup(registrar, move || {
+            let _os_dns_guard = if let Some(egress) = &egress {
+                let guard = match expected_generation {
+                    Some(gen) => egress.try_acquire_os_dns_guard_for_generation(gen),
+                    None => egress.try_acquire_os_dns_guard(),
+                };
+                match guard {
+                    Ok(guard) => Some(guard),
+                    Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                        if let Some(mut addresses) =
+                            zero_platform_tokio::resolve_local_literal_or_localhost(&host, port)
+                        {
+                            addresses.truncate(limit);
+                            return Ok(addresses.into());
+                        }
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "listener hostname OS DNS resolution is disabled on Android or while SocketProtector is active; bind an IP literal or localhost",
+                        ));
+                    }
+                    Err(error) => return Err(error),
+                }
+            } else if cfg!(target_os = "android") {
+                if let Some(mut addresses) =
+                    zero_platform_tokio::resolve_local_literal_or_localhost(&host, port)
+                {
+                    addresses.truncate(limit);
+                    return Ok(addresses.into());
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "listener hostname OS DNS resolution is disabled on Android or while SocketProtector is active; bind an IP literal or localhost",
+                ));
+            } else {
+                None
+            };
             let mut addresses = Vec::new();
             for address in (host.as_str(), port).to_socket_addrs()? {
                 if !addresses.contains(&address) {

@@ -6,7 +6,7 @@ pub(crate) struct Retirement {
     pub(super) kind: TaskKind,
     pub(super) registration: Arc<OnceLock<Option<QueryRegistration>>>,
     pub(super) capacity: Arc<Mutex<Option<OwnedSemaphorePermit>>>,
-    ancestors: Vec<TaskJoinWitness>,
+    pub(super) ancestors: Vec<TaskJoinWitness>,
     finalizer: Option<std::sync::Weak<dyn crate::native::NativeDnsProvider>>,
     native_returned: AtomicBool,
     cleanup_failure: OnceLock<Arc<io::Error>>,

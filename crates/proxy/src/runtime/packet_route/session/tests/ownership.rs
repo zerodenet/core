@@ -101,7 +101,6 @@ async fn closing_blocked_managed_route_releases_external_reply_once() {
         .begin_close_packet_route(&zero_api::PacketRouteCloseCommand {
             route_id: route.route_id,
             expected_core_instance_id: engine.core_instance_id().into(),
-            expected_config_revision: None,
         })
         .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(1), pins.management_changed())

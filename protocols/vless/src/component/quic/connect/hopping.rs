@@ -231,8 +231,9 @@ async fn rotate(generation: &Generation, entry: &Entry) -> Result<(), ChannelErr
             return Err(error(Stage::Prepare, Reason::Revoked));
         }
         let permit = state.hopping.as_ref().unwrap().permit.as_ref().unwrap();
-        let (wire, grant) =
-            candidates.open_metadata_with_deadline(index, Some(port), permit, &caller, None)?;
+        let (wire, grant) = candidates
+            .open_metadata_with_deadline_async(index, Some(port), permit, &caller, None)
+            .await?;
         state.unbound = Some(grant);
         let grant = state.unbound.take().unwrap();
         let queues = state.queues.take().unwrap();

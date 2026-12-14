@@ -8,6 +8,8 @@ mod packet_batch;
 mod packet_buffer;
 pub use packet_batch::{PacketBatch, PacketBatchIntoIter};
 pub mod packet_metadata;
+#[cfg(target_has_atomic = "64")]
+pub mod tun_telemetry;
 pub use packet_buffer::{PacketBuffer, PacketDerivation, PacketDeriveError, PacketStorage};
 mod observation;
 pub use observation::{IoObserver, PacketDropReason};

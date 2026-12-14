@@ -38,6 +38,7 @@ pub(super) fn bytes(raw: &[u8], book: &Arc<ControlBudget>, query: bool) -> io::R
     )
 }
 /// Held by this original HTTP request through accepted work/real joins.
+#[cfg(feature = "status-api")]
 pub(crate) fn http(
     method: &str,
     path: &str,

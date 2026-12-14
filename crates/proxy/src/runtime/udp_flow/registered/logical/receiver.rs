@@ -37,6 +37,11 @@ async fn read(io: Arc<DatagramConnection>, session: u64) -> Result<Reply, Engine
     Ok((target, port, payload, Some(session)))
 }
 
+pub(crate) fn is_terminal_revocation(error: &EngineError) -> bool {
+    crate::transport::channel_failure(error)
+        .is_some_and(|failure| matches!(failure.reason, Reason::Revoked | Reason::Cancelled))
+}
+
 fn failure(reason: Reason, message: &'static str) -> ChannelError {
     ChannelError::new(Stage::Receive, reason, Impact::Session)
         .with_source(std::io::Error::other(message))

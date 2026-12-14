@@ -1,12 +1,21 @@
-//! Bounded TLS session context reuse, isolated by complete verification policy and CA bytes.
+//! Bounded TLS configuration reuse, isolated by verification policy and CA bytes.
 use std::{
     collections::VecDeque,
     path::PathBuf,
     sync::{Arc, LazyLock, Mutex},
 };
-static CONFIGS: LazyLock<Mutex<VecDeque<(String, rustls::ClientConfig)>>> =
-    LazyLock::new(|| Mutex::new(VecDeque::new()));
-pub(super) fn get(key: &str) -> Option<rustls::ClientConfig> {
+#[derive(PartialEq, Eq)]
+pub(super) struct RustlsKey {
+    pub(super) profile: crate::profile::OwnedClientTlsProfile,
+    pub(super) quic: bool,
+    pub(super) base_dir: Option<PathBuf>,
+    pub(super) ca_digest: Option<[u8; 32]>,
+}
+
+type RustlsConfigs = VecDeque<(RustlsKey, Arc<rustls::ClientConfig>)>;
+static CONFIGS: LazyLock<Mutex<RustlsConfigs>> = LazyLock::new(|| Mutex::new(VecDeque::new()));
+
+pub(super) fn get(key: &RustlsKey) -> Option<Arc<rustls::ClientConfig>> {
     let mut configs = CONFIGS.lock().unwrap_or_else(|e| e.into_inner());
     let index = configs.iter().position(|(candidate, _)| candidate == key)?;
     let entry = configs.remove(index)?;
@@ -14,7 +23,10 @@ pub(super) fn get(key: &str) -> Option<rustls::ClientConfig> {
     configs.push_back(entry);
     Some(config)
 }
-pub(super) fn insert(key: String, config: rustls::ClientConfig) -> rustls::ClientConfig {
+pub(super) fn insert(
+    key: RustlsKey,
+    config: Arc<rustls::ClientConfig>,
+) -> Arc<rustls::ClientConfig> {
     let mut configs = CONFIGS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, existing)) = configs.iter().find(|(candidate, _)| candidate == &key) {
         return existing.clone();

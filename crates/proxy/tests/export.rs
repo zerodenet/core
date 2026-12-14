@@ -579,7 +579,7 @@ fn proxy_handle_capabilities_use_protocol_inventory() {
         .find(|protocol| protocol.protocol == "http")
         .expect("http capability");
     assert_eq!(http.inbound.udp.level, "not_applicable");
-    assert_eq!(http.outbound.tcp.level, "unsupported");
+    assert_eq!(http.outbound.tcp.level, "supported");
 
     let vless = capabilities
         .protocols

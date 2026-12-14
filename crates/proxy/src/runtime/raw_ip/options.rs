@@ -185,7 +185,7 @@ impl RawIpStackOptions {
         }
         hash.finalize().into()
     }
-    #[cfg(all(test, feature = "peer-raw-ip-runtime"))]
+    #[cfg(feature = "peer-raw-ip-runtime")]
     pub(crate) fn with_traffic(mut self, traffic: super::RawIpTraffic) -> Self {
         self.traffic = traffic;
         self

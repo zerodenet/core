@@ -47,6 +47,7 @@ pub struct HostResources {
     protocol_failures: Arc<failures::DeclaredReceiver>,
     protocol_supervision:
         std::sync::OnceLock<std::sync::Weak<crate::component::admission::HostAdmission>>,
+    egress: std::sync::OnceLock<zero_platform_tokio::EgressInterfaceControl>,
     #[cfg(any(unix, windows))]
     processes: process::ProcessDeclarations,
     cancel: CancellationToken,
@@ -55,6 +56,10 @@ pub struct HostResources {
     cleanup: AsyncMutex<()>,
 }
 impl HostResources {
+    pub fn install_egress(&self, egress: zero_platform_tokio::EgressInterfaceControl) {
+        let _ = self.egress.set(egress);
+    }
+
     /// Install the same actual System TUN source metadata before factory build.
     pub fn install_packet_source_pause(
         &self,
@@ -543,6 +548,24 @@ impl ResourceAccess for HostResources {
         self.reads.prepare_driver(ordinal, driver)?;
         Ok(binding)
     }
+    fn rebind_bound_datagram(
+        &self,
+        ordinal: usize,
+        peer: std::net::SocketAddr,
+        expected_network_generation: zero_core::component::NetworkGeneration,
+    ) -> Result<zero_platform_tokio::contract::component::GrantedBoundDatagram, ChannelError> {
+        if self.cancel.is_cancelled()
+            || self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .closed
+        {
+            return Err(self.denied());
+        }
+        self.bounds
+            .rebind(ordinal, peer, expected_network_generation)
+    }
     fn select_bound_outbound_datagram(
         &self,
         request: zero_platform_tokio::contract::component::BoundDatagramRequest,
@@ -602,7 +625,7 @@ impl ResourceAccess for HostResources {
             .as_ref()
             .ok_or_else(|| self.denied())?
             .grant()
-            .bind(source, None)
+            .bind_with_egress(source, self.egress.get())
     }
 
     fn register_metadata_pool(

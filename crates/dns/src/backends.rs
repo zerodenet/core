@@ -64,7 +64,7 @@ impl ResolverBackend {
     ) -> io::Result<Self> {
         let _ = &egress;
         match server {
-            DnsServerConfig::System => Ok(Self::System(TokioSystemResolver::default())),
+            DnsServerConfig::System => Ok(Self::System(TokioSystemResolver::with_egress(egress))),
             #[cfg(feature = "udp")]
             DnsServerConfig::Udp { port, .. } => {
                 let addrs = server_endpoints(server, *port)?;
@@ -438,12 +438,16 @@ async fn connect_tcp_carrier(
         interface_index = interface.as_ref().map(|value| value.index()),
         "selected DNS physical egress"
     );
-    zero_platform_tokio::TokioSocket::connect_addr_on(addr, interface.as_ref())
-        .await
-        .map(|stream| crate::DnsOutboundCarrier {
-            stream: stream.into(),
-            binding: None,
-        })
+    zero_platform_tokio::TokioSocket::connect_addr_on_with_protector(
+        addr,
+        interface.as_ref(),
+        selection.socket_protector(),
+    )
+    .await
+    .map(|stream| crate::DnsOutboundCarrier {
+        stream: stream.into(),
+        binding: None,
+    })
 }
 
 pub(crate) async fn write_framed<S: tokio::io::AsyncWrite + Unpin>(
@@ -460,6 +464,7 @@ pub(crate) async fn write_framed<S: tokio::io::AsyncWrite + Unpin>(
     stream.flush().await
 }
 
+#[cfg(any(test, feature = "udp", feature = "dot"))]
 pub(crate) async fn read_framed<S: tokio::io::AsyncRead + Unpin>(
     stream: &mut S,
 ) -> io::Result<Vec<u8>> {

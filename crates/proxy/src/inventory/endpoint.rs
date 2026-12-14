@@ -1,7 +1,7 @@
 use super::ProtocolInventory;
 use zero_api::{
-    EndpointDirections, EndpointOperationCapability, EndpointPersistence, EndpointRuntimeState,
-    EndpointSnapshot,
+    EndpointDirections, EndpointHealthState, EndpointOperationCapability, EndpointPersistence,
+    EndpointRecoveryPhase, EndpointRuntimeState, EndpointSnapshot,
 };
 use zero_config::RuntimeConfig;
 
@@ -49,10 +49,7 @@ impl ProtocolInventory {
                     operation.into(),
                     EndpointOperationCapability {
                         persistence,
-                        preconditions: vec![
-                            "expected_core_instance_id".into(),
-                            "expected_intent_revision".into(),
-                        ],
+                        preconditions: vec!["expected_core_instance_id".into()],
                         live_direction_contraction: matches!(
                             operation,
                             "set_directions" | "clear_overrides"
@@ -71,6 +68,17 @@ impl ProtocolInventory {
             endpoint.state = observed.state;
         }
         endpoint.health = observed.health;
+        if endpoint.enabled
+            && endpoint.state != EndpointRuntimeState::Failed
+            && endpoint.recovery.as_ref().is_some_and(|recovery| {
+                matches!(
+                    recovery.phase,
+                    EndpointRecoveryPhase::Preparing | EndpointRecoveryPhase::Retrying
+                )
+            })
+        {
+            endpoint.health = EndpointHealthState::Degraded;
+        }
         endpoint.generation = observed.generation.or(endpoint.generation);
         endpoint.effective = if endpoint.enabled && endpoint.state == EndpointRuntimeState::Running
         {
@@ -100,5 +108,26 @@ impl ProtocolInventory {
     ) -> std::io::Result<Option<crate::adapters::devices::EndpointDeviceRows>> {
         self.devices
             .control_endpoint_rows(binding, config, workspace)
+    }
+    pub(crate) async fn diagnose_endpoint_async(
+        &self,
+        binding: &zero_config::EndpointBindingConfig,
+        config: &RuntimeConfig,
+        action: &str,
+        peer: Option<&str>,
+    ) -> zero_api::ApiResult<serde_json::Value> {
+        self.devices
+            .diagnose_endpoint_async(binding, config, action, peer)
+            .await
+    }
+    pub(crate) fn diagnose_endpoint(
+        &self,
+        binding: &zero_config::EndpointBindingConfig,
+        config: &RuntimeConfig,
+        action: &str,
+        peer: Option<&str>,
+    ) -> zero_api::ApiResult<serde_json::Value> {
+        self.devices
+            .diagnose_endpoint(binding, config, action, peer)
     }
 }

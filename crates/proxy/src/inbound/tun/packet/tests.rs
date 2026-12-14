@@ -154,22 +154,29 @@ async fn warmed_flow_routes_observe_uncommitted_config_and_rollback() {
         }
     }
     let original = fixture.proxy.engine().runtime_snapshot();
-    let revision = fixture.proxy.engine().config_revision();
     fixture
         .proxy
         .engine()
         .stage_runtime_config(config(reject_packet()))
         .unwrap();
-    assert_eq!(fixture.proxy.engine().config_revision(), revision);
+    assert!(fixture
+        .proxy
+        .engine()
+        .runtime_snapshot()
+        .same_committed_baseline(&original));
     for packet in &packets {
         assert!(fixture.forward(packet, 1500, false).await);
     }
     fixture
         .proxy
         .engine()
-        .restore_staged_snapshot(original, false)
+        .restore_staged_snapshot(original.clone(), false)
         .unwrap();
-    assert_eq!(fixture.proxy.engine().config_revision(), revision);
+    assert!(fixture
+        .proxy
+        .engine()
+        .runtime_snapshot()
+        .same_committed_baseline(&original));
     for packet in &packets {
         assert!(!fixture.forward(packet, 1500, false).await);
     }
@@ -178,7 +185,11 @@ async fn warmed_flow_routes_observe_uncommitted_config_and_rollback() {
         .engine()
         .reload_runtime_config(config(reject_packet()))
         .unwrap();
-    assert!(fixture.proxy.engine().config_revision() > revision);
+    assert!(!fixture
+        .proxy
+        .engine()
+        .runtime_snapshot()
+        .same_committed_baseline(&original));
     for packet in &packets {
         assert!(fixture.forward(packet, 1500, false).await);
     }

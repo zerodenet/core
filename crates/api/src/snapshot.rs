@@ -19,8 +19,6 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigSnapshot {
     #[serde(default)]
-    pub config_revision: u64,
-    #[serde(default)]
     pub mode: ModeSnapshot,
     #[serde(default)]
     pub rule_count: usize,
@@ -36,8 +34,6 @@ pub struct ConfigSnapshot {
 pub struct RuntimeSnapshot {
     #[serde(default)]
     pub core_instance_id: String,
-    #[serde(default)]
-    pub config_revision: u64,
     #[serde(default)]
     pub stats: StatsSnapshot,
     #[serde(default)]
@@ -302,6 +298,40 @@ pub struct PrincipalFlowSnapshot {
     pub principal_key: String,
     #[serde(default)]
     pub active_flows: u64,
+    #[serde(default)]
+    pub last_transition_revision: u64,
+    #[serde(default)]
+    pub observed_at_unix_ms: u64,
+}
+
+/// Complete snapshot of observed principals, active sessions, distinct devices,
+/// traffic totals, and policy/revocation state for one running core instance.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrincipalsSnapshot {
+    #[serde(default)]
+    pub core_instance_id: String,
+    #[serde(default)]
+    pub session_registry_revision: u64,
+    #[serde(default)]
+    pub principals: Vec<PrincipalSnapshot>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrincipalSnapshot {
+    #[serde(default)]
+    pub principal_key: String,
+    #[serde(default)]
+    pub active_sessions: u64,
+    #[serde(default)]
+    pub unique_devices: u32,
+    #[serde(default)]
+    pub bytes_up: u64,
+    #[serde(default)]
+    pub bytes_down: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_revision: Option<u64>,
+    #[serde(default)]
+    pub disabled: bool,
     #[serde(default)]
     pub last_transition_revision: u64,
     #[serde(default)]

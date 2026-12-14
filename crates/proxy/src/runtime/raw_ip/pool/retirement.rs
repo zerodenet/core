@@ -1,4 +1,6 @@
 use super::*;
+use futures_util::stream::{FuturesUnordered, StreamExt};
+
 impl RawIpDevicePool {
     /// Drain only originals already abandoned by a dropped staging guard.
     /// Published healthy entries stay admitted; no replacement is allocated.
@@ -41,25 +43,48 @@ impl RawIpDevicePool {
         self.drain_retired().await
     }
     async fn drain_retired(&self) -> Result<(), EngineError> {
+        // Only one drain may drive a given original. A cancelled drain leaves
+        // all unconfirmed originals in the pool for the next caller.
+        let _retirement = self.retirement.lock().await;
         loop {
-            let original = self
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retiring
-                .front()
-                .cloned();
-            let Some(original) = original else {
-                return Ok(());
+            let batch = {
+                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut seen = std::collections::HashSet::new();
+                state
+                    .retiring
+                    .iter()
+                    .filter(|original| seen.insert(Arc::as_ptr(original)))
+                    .cloned()
+                    .collect::<Vec<_>>()
             };
-            original.wait_closed().await?;
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state
-                .retiring
-                .front()
-                .is_some_and(|first| Arc::ptr_eq(first, &original))
-            {
-                state.retiring.pop_front();
+            if batch.is_empty() {
+                return Ok(());
+            }
+            let mut closing: FuturesUnordered<_> = batch
+                .into_iter()
+                .map(|original| async move {
+                    // Keep the peer's worker/view/native receipt order. Shared
+                    // dependencies still have to release each actual receipt.
+                    let result = original.wait_closed().await;
+                    (original, result)
+                })
+                .collect();
+            let mut first_failure = None;
+            while let Some((original, result)) = closing.next().await {
+                match result {
+                    Ok(()) => self
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .retiring
+                        .retain(|pending| !Arc::ptr_eq(pending, &original)),
+                    Err(error) => {
+                        first_failure.get_or_insert(error);
+                    }
+                }
+            }
+            if let Some(error) = first_failure {
+                return Err(error);
             }
         }
     }

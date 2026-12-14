@@ -48,24 +48,34 @@ pub(super) fn validate_dns_config(
     validate_fake_ip_tun_overlap(runtime, dns)
 }
 
-fn validate_hosts(dns: &DnsConfig) -> Result<(), ConfigError> {
-    for (host, addresses) in &dns.hosts {
-        let normalized = host.trim().trim_end_matches('.');
-        if normalized.is_empty()
-            || normalized.len() > 253
-            || normalized.chars().any(char::is_whitespace)
-        {
-            return Err(ConfigError::InvalidDns(format!(
-                "`dns.hosts` contains invalid domain `{host}`"
+pub(super) fn validate_hosts_map<F>(
+    field: &str,
+    hosts: &std::collections::BTreeMap<String, Vec<std::net::IpAddr>>,
+    make_error: F,
+) -> Result<(), ConfigError>
+where
+    F: Fn(String) -> ConfigError,
+{
+    let mut seen = HashSet::with_capacity(hosts.len());
+    for (host, addresses) in hosts {
+        let normalized = crate::normalize_host_pattern(host)
+            .map_err(|reason| make_error(format!("`{field}` contains {reason}")))?;
+        if !seen.insert(normalized.clone()) {
+            return Err(make_error(format!(
+                "`{field}` contains duplicate host entry `{host}` (normalized `{normalized}`)"
             )));
         }
         if addresses.is_empty() {
-            return Err(ConfigError::InvalidDns(format!(
-                "`dns.hosts.{host}` must contain at least one IP address"
+            return Err(make_error(format!(
+                "`{field}.{host}` must contain at least one IP address"
             )));
         }
     }
     Ok(())
+}
+
+fn validate_hosts(dns: &DnsConfig) -> Result<(), ConfigError> {
+    validate_hosts_map("dns.hosts", &dns.hosts, ConfigError::InvalidDns)
 }
 
 fn validate_policy(dns: &DnsConfig) -> Result<(), ConfigError> {

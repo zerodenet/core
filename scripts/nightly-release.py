@@ -8,6 +8,7 @@ import argparse
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tomllib
 
@@ -30,7 +31,10 @@ def ancestor(ref, head):
 
 
 def release(*args):
-    return subprocess.check_output(["bash", "scripts/release.sh", *args], text=True).strip()
+    return subprocess.check_output(
+        [shutil.which("bash") or "bash", "scripts/release.sh", *args],
+        text=True,
+    ).strip()
 
 
 def workspace_version():
@@ -49,6 +53,8 @@ def retry_candidate(branch, head, tag):
 
 
 def plan(branch):
+    if branch != "main":
+        raise ValueError(f"Unsupported nightly branch: {branch}")
     head = git("rev-parse", "HEAD")
     current = workspace_version()
     result = {"branch": branch, "sha": head, "version": current, "tag": "v" + current}
@@ -57,7 +63,7 @@ def plan(branch):
         if re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", current):
             return dict(result, mode="skip", reason="stable requires manual promotion")
         raise ValueError(f"Unsupported branch version: {current}")
-    stage = "dev" if branch == "develop" else "rc"
+    stage = "rc"
     if match[4] != stage:
         raise ValueError(f"{branch} cannot automatically publish {current}")
     base = match.group(1, 2, 3)
@@ -91,12 +97,8 @@ def prepare(branch, expected_sha):
         raise ValueError("Source commit changed since planning")
     if result["mode"] != "prepare":
         return dict(result, pushed_candidate=False)
-    stage = "dev" if branch == "develop" else "rc"
-    version = release("--next", stage)
-    if stage == "dev":
-        release(version, "--start-development")
-    else:
-        release(version, "--seal-only")
+    version = release("--next", "rc")
+    release(version, "--seal-only")
     Path("release/promotion-source").write_text(f"{branch}@{expected_sha}\n")
     release("--check")
     changed = set(git("diff", "--name-only").splitlines())
@@ -112,7 +114,7 @@ def prepare(branch, expected_sha):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("operation", choices=["plan", "prepare"])
-    parser.add_argument("--branch", choices=["main", "develop"], required=True)
+    parser.add_argument("--branch", choices=["main"], required=True)
     parser.add_argument("--expected-sha")
     args = parser.parse_args()
     if args.operation == "prepare" and not args.expected_sha:

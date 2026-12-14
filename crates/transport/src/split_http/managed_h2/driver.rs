@@ -1,7 +1,7 @@
 use super::{
     executor::{Inbox, Work},
     failure::{self, Failure},
-    observed_io::ObservedIo,
+    observed_io::{managed_failure, ObservedIo},
     Options,
 };
 use crate::split_http::xmux::prepared::{self, PreparedH2};
@@ -54,7 +54,7 @@ where
     };
     let observer = Arc::downgrade(&failure);
     let mut handshake = Some(Box::pin(prepared::http2_with_body::<_, B, _>(
-        ObservedIo::new(io, failure.clone()),
+        ObservedIo::new(io, managed_failure(failure.clone())),
         options.settings.as_deref(),
         options.keepalive,
         inbox.executor(),

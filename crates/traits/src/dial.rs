@@ -27,6 +27,7 @@ pub struct DialPolicy {
     pub address_family: AddressFamily,
     pub interface: Option<String>,
     pub source_ip: Option<IpAddr>,
+    pub routing_mark: Option<u32>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DialPolicyError {
@@ -47,6 +48,10 @@ impl fmt::Display for DialPolicyError {
 }
 impl core::error::Error for DialPolicyError {}
 impl DialPolicy {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
     /// Structural validation only. The platform validates local ownership.
     pub fn validate(&self) -> Result<(), DialPolicyError> {
         if self.interface.as_ref().is_some_and(|name| {

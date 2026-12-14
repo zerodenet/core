@@ -61,6 +61,14 @@ impl Actor {
         witness: TaskJoinWitness,
         deadline: Instant,
     ) -> Result<(), ChannelError> {
+        process::ensure_supported().map_err(|source| {
+            error(
+                Stage::Prepare,
+                Reason::Unsupported,
+                "shadowsocks external plugin subprocesses are unsupported on this platform",
+            )
+            .with_source(source)
+        })?;
         let endpoints = self.resources.inbound_endpoints()?;
         let local = if self.config.mode.tcp() {
             endpoints.stream

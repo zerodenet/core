@@ -28,7 +28,63 @@ pub(super) struct State {
     pub(super) next: u64,
     pub(super) binding: Option<Arc<super::binding::BoundAuthority>>,
     pub(super) slots: Vec<Arc<Slot>>,
-    pub(super) confirmed: CloseReport,
+    confirmed: CloseReport,
+    surplus: [usize; 3],
+}
+
+const RETAINED_CLOSE_LABELS: usize = 64;
+
+impl State {
+    pub(super) fn record_confirmed(&mut self, mut report: CloseReport) {
+        // The actual original has already confirmed. Bound only the human
+        // labels from successful churn, never failure identities or task ACKs.
+        fn cap(current: usize, added: &mut Vec<String>, surplus: &mut usize) {
+            let keep = added
+                .len()
+                .min(RETAINED_CLOSE_LABELS.saturating_sub(current));
+            *surplus = surplus.saturating_add(added.len() - keep);
+            added.truncate(keep);
+        }
+        cap(
+            self.confirmed.closed_io.len(),
+            &mut report.closed_io,
+            &mut self.surplus[0],
+        );
+        cap(
+            self.confirmed.released_resources.len(),
+            &mut report.released_resources,
+            &mut self.surplus[1],
+        );
+        cap(
+            self.confirmed.recovered_resources.len(),
+            &mut report.recovered_resources,
+            &mut self.surplus[2],
+        );
+        self.confirmed.append(report);
+    }
+
+    fn take_confirmed(&mut self) -> CloseReport {
+        let mut report = std::mem::take(&mut self.confirmed);
+        let [closed, released, recovered] = std::mem::take(&mut self.surplus);
+        for (labels, count, what) in [
+            (&mut report.closed_io, closed, "native I/O closes"),
+            (
+                &mut report.released_resources,
+                released,
+                "resource releases",
+            ),
+            (
+                &mut report.recovered_resources,
+                recovered,
+                "resource recoveries",
+            ),
+        ] {
+            if count > 0 {
+                labels.push(format!("{count} additional confirmed carrier {what}"));
+            }
+        }
+        report
+    }
 }
 impl Shared {
     pub(super) fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -136,7 +192,7 @@ impl ResourceLifecycle for CarrierOwner {
         for slot in slots {
             match close_slot(&slot, deadline).await {
                 Ok(report) if report.is_complete() => {
-                    self.0.state().confirmed.append(report);
+                    self.0.state().record_confirmed(report);
                 }
                 Ok(report) => unfinished.append(report),
                 Err(source) => {
@@ -149,7 +205,7 @@ impl ResourceLifecycle for CarrierOwner {
         if let Some(failure) = failure {
             return Err(failure);
         }
-        let mut report = std::mem::take(&mut self.0.state().confirmed);
+        let mut report = self.0.state().take_confirmed();
         report.append(unfinished);
         if report.is_complete() && !self.0.state().slots.is_empty() {
             report.unfinished.push(Unfinished::Resource(
@@ -169,3 +225,7 @@ mod ready;
 mod task_report;
 pub(super) use close::{close_native_slot, close_slot};
 pub(super) use ready::{try_close_native_slot, try_close_slot};
+
+#[cfg(test)]
+#[path = "../../tests/controlled_carrier/confirmed_labels.rs"]
+mod tests;

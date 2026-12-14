@@ -148,7 +148,19 @@ pub(super) fn decode(
         // Content used to inspect every numeric value, including unknown root
         // fields. Preserve that validation without allocating Content nodes.
         validate::literal(raw.as_bytes())?;
-        let envelope: Envelope<'_> = serde_json::from_str(raw)?;
+        let envelope: Envelope<'_> = match serde_json::from_str(raw) {
+            Ok(envelope) => envelope,
+            Err(source) if zero_runtime::configuration::raw_json_requires_owned_decode(&source) => {
+                // The original tagged decoder can hold Content and the
+                // returned fields at the same time. Pay both first.
+                storage.grow(sum(
+                    estimate::content(raw.as_bytes(), book)?,
+                    body::bytes(raw.as_bytes(), book, false)?,
+                )?)?;
+                return Ok(serde_json::from_str(raw)?);
+            }
+            Err(source) => return Err(source.into()),
+        };
         let kind = envelope.kind()?;
         let id = match envelope.id {
             Some(raw) if raw.get() != "null" => Some(value(raw, book, &mut storage)?),

@@ -13,13 +13,15 @@ extern "C" {
  * Mobile wrappers should verify `zero_abi_version() == ZERO_FFI_ABI_VERSION`
  * during initialization.
  */
-#define ZERO_FFI_ABI_VERSION 2U
+#define ZERO_FFI_ABI_VERSION 3U
 
 /** Opaque handle to a running Zero proxy instance. */
 typedef struct ZeroHandle ZeroHandle;
 
 /**
- * Callback invoked for every outbound kernel socket before connect/send_to.
+ * On Unix (including Android), invoked with a borrowed socket fd before
+ * bind/connect/send_to. Not invoked on non-Unix targets: a Windows SOCKET
+ * is not a Unix file descriptor.
  *
  * Android hosts wire this to `VpnService.protect(fd)`.
  * Return 0 on success, or non-zero to abort the socket before connecting.
@@ -33,17 +35,6 @@ typedef int32_t (*zero_protect_fd_fn)(int32_t fd, void *user_data);
 typedef void (*zero_packet_out_fn)(const uint8_t *data, size_t len, void *user_data);
 
 /**
- * Optional host log callback.
- * level: 1=ERROR, 2=WARN, 3=INFO, 4=DEBUG, 5=TRACE.
- */
-typedef void (*zero_log_fn)(
-    int32_t level,
-    const char *target,
-    const char *message,
-    void *user_data
-);
-
-/**
  * Optional host callbacks supplied to `zero_start_with_options()`.
  * Any function pointer may be NULL. When provided, callbacks must remain valid
  * until `zero_shutdown()` returns.
@@ -51,7 +42,6 @@ typedef void (*zero_log_fn)(
 typedef struct ZeroHostCallbacks {
     zero_protect_fd_fn protect_fd;
     zero_packet_out_fn packet_out;
-    zero_log_fn log;
     void *user_data;
 } ZeroHostCallbacks;
 
@@ -155,14 +145,14 @@ int32_t zero_reload_config_json(
 int64_t zero_notify_network_change(ZeroHandle *handle, const char *network_json);
 
 /**
- * Update or clear the host-injected system DNS server list.
+ * Update or clear this instance's host-injected system DNS discovery list.
  *
  * Pass a JSON array of IP strings (e.g. `["1.1.1.1","8.8.8.8"]`), or NULL /
  * empty JSON array to clear the override.
  *
  * @return 0 on success, or -1 on error.
  */
-int32_t zero_set_system_dns(const char *dns_servers_json);
+int32_t zero_set_system_dns(ZeroHandle *handle, const char *dns_servers_json);
 
 /**
  * Flush non-essential cached state (such as DNS caches) in response to mobile

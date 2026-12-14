@@ -1,0 +1,54 @@
+{
+  "inbounds": [
+    {
+      "tag": "shadowtls-in",
+      "listen": { "address": "0.0.0.0", "port": 8443 },
+      "protocol": {
+        "type": "shadowtls",
+        "version": 3,
+        "users": [
+          { "password": "change-me-shadowtls-password" }
+        ],
+        "handshake": {
+          "server": "www.microsoft.com",
+          "port": 443
+        },
+        "handshake_for_server_name": {
+          "cdn.example.com": {
+            "server": "cdn.example.com",
+            "port": 443
+          }
+        },
+        "detour_server": "127.0.0.1",
+        "detour_port": 8388
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "direct",
+      "protocol": { "type": "direct" }
+    },
+    {
+      "tag": "block",
+      "protocol": { "type": "block" }
+    },
+    {
+      "tag": "shadowtls-out",
+      "protocol": {
+        "type": "shadowtls",
+        "server": "example.com",
+        "port": 8443,
+        "version": 3,
+        "password": "change-me-shadowtls-password",
+        "sni": "www.microsoft.com",
+        "strict_mode": true,
+        "client_fingerprint": "chrome"
+      }
+    }
+  ],
+  "route": {
+    "rules": [],
+    "final": { "type": "direct" }
+  }
+}

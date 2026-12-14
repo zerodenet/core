@@ -10,6 +10,7 @@ pub(in crate::adapters::wireguard) struct PendingEntries {
     pub(super) traffic: std::sync::Mutex<HashMap<String, zero_engine::PreparedEndpointTraffic>>,
     pub(super) invocations:
         tokio::sync::Mutex<HashMap<String, super::recipe::retained::RetainedInvocation>>,
+    prepared_generations: std::sync::Mutex<HashMap<String, u64>>,
 }
 impl PendingEntries {
     pub(in crate::adapters::wireguard) fn new(
@@ -21,7 +22,21 @@ impl PendingEntries {
             candidate: None,
             traffic: std::sync::Mutex::new(HashMap::new()),
             invocations: tokio::sync::Mutex::new(HashMap::new()),
+            prepared_generations: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+    pub(super) fn record_generation(&self, tag: String, generation: u64) {
+        self.prepared_generations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(tag, generation);
+    }
+    pub(super) fn prepared_generation(&self, tag: &str) -> Option<u64> {
+        self.prepared_generations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(tag)
+            .copied()
     }
     pub(super) fn candidate_matches(&self, config: &zero_config::RuntimeConfig) -> bool {
         self.candidate

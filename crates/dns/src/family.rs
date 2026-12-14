@@ -37,7 +37,7 @@ impl DnsSystem {
             return self.resolve_real_for_role(domain, role).await;
         }
         let domain = message::normalize_domain(domain)?;
-        let (snapshot, config_generation) = self.snapshot_with_generation();
+        let (snapshot, hosts, config_generation) = self.snapshot_with_hosts_and_generation();
         match snapshot {
             Some(mut snapshot) => {
                 snapshot.ensure_query_role(role)?;
@@ -50,11 +50,20 @@ impl DnsSystem {
                 resolve_snapshot(&domain, role, snapshot).await
             }
             None => {
-                let query_type = match family {
-                    AddressFamily::OnlyIpv4 => message::TYPE_A,
-                    AddressFamily::OnlyIpv6 => message::TYPE_AAAA,
+                let (query_type, policy) = match family {
+                    AddressFamily::OnlyIpv4 => (message::TYPE_A, DnsAddressFamilyPolicy::Ipv4Only),
+                    AddressFamily::OnlyIpv6 => {
+                        (message::TYPE_AAAA, DnsAddressFamilyPolicy::Ipv6Only)
+                    }
                     AddressFamily::Auto => unreachable!("automatic family returned above"),
                 };
+                if !crate::localhost::is_localhost(&domain) {
+                    if let Some(result) =
+                        hosts.resolve_addresses(&domain, Some(query_type), policy, family)
+                    {
+                        return result;
+                    }
+                }
                 self.resolve_system_type_with_family_coordinated(
                     &domain,
                     query_type,

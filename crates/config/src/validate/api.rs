@@ -7,7 +7,10 @@ use crate::{
 
 use super::validate_tag;
 
-pub(super) fn validate_api(api: &ApiConfig) -> Result<(), ConfigError> {
+pub(super) fn validate_api(
+    api: &ApiConfig,
+    route_target_tags: &HashSet<String>,
+) -> Result<(), ConfigError> {
     for (field, value) in [
         (
             "max_worker_tasks",
@@ -177,7 +180,7 @@ pub(super) fn validate_api(api: &ApiConfig) -> Result<(), ConfigError> {
         validate_optional_non_empty("outbox_path", path)?;
     }
 
-    validate_control_api(&api.control)
+    validate_control_api(&api.control, route_target_tags)
 }
 
 fn validate_event_sink_events(tag: &str, events: &[String]) -> Result<(), ConfigError> {
@@ -230,7 +233,14 @@ fn validate_webhook_url(url: &str, allow_insecure: bool) -> Result<(), ConfigErr
     ))
 }
 
-fn validate_control_api(control: &ControlApiConfig) -> Result<(), ConfigError> {
+fn validate_control_api(
+    control: &ControlApiConfig,
+    route_target_tags: &HashSet<String>,
+) -> Result<(), ConfigError> {
+    if let Some(connect) = &control.connect {
+        super::api_connect::validate_control_connect(connect, route_target_tags)?;
+    }
+
     let has_control_fields = control.listen.is_some()
         || control.api_key.is_some()
         || control.api_key_env.is_some()

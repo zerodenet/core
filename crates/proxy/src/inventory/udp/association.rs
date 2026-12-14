@@ -109,7 +109,13 @@ pub(super) fn prepare_flow(
     }
     // The actual device Datagram owns conversion, flow users and original
     // receiver joins; no compatibility worker or plan/pool projection escapes.
-    let logical = slot.accepted_carrier_provider().is_some();
+    let logical = slot.accepted_carrier_provider().is_some()
+        || slot.recipe.spec().resources.iter().any(|resource| {
+            matches!(
+                resource,
+                zero_platform_tokio::contract::component::ResourceDeclaration::LogicalPacketWorkspaces { .. }
+            )
+        });
     if endpoint.is_none()
         && !logical
         && (![
@@ -226,8 +232,15 @@ impl DatagramAssociationTarget {
                 "upstream Datagram generation was retired",
             ));
         }
+        let has_logical_packet_workspaces = slot.recipe.spec().resources.iter().any(|resource| {
+            matches!(
+                resource,
+                zero_platform_tokio::contract::component::ResourceDeclaration::LogicalPacketWorkspaces { .. }
+            )
+        });
         if self.endpoint.is_none()
             && slot.accepted_carrier_provider().is_none()
+            && !has_logical_packet_workspaces
             && !plan.has_device_carrier_provider(slot.role_id())
         {
             return Err(invalid(

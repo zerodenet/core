@@ -75,6 +75,7 @@ pub(crate) struct InboundOwner {
         OnceLock<std::sync::Weak<super::bind::native::udp::NativeDatagramGrant>>,
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) original_listener_address: Arc<OnceLock<std::net::SocketAddr>>,
+    pub(super) bound_tcp: OnceLock<std::net::SocketAddr>,
     #[cfg(test)]
     last_accepted_join: Mutex<Option<zero_platform_tokio::contract::scope::TaskJoined>>,
     #[cfg(feature = "raw-ip-runtime")]
@@ -373,6 +374,7 @@ impl InboundOwner {
             observation: Arc::new(observation::ObservationDisposition::new(identity)),
             #[cfg(any(test, feature = "test-support"))]
             original_listener_address: Arc::new(OnceLock::new()),
+            bound_tcp: OnceLock::new(),
             #[cfg(test)]
             last_accepted_join: Mutex::new(None),
             ready: InboundReady::new(),
@@ -444,6 +446,11 @@ impl InboundOwner {
             .first()
             .expect("actual peer group installed")
             .clone()
+    }
+    pub(crate) fn live_tcp_addr(&self) -> Option<std::net::SocketAddr> {
+        let address = *self.bound_tcp.get()?;
+        (self.is_ready() && self.is_running() && !*self.shutdown.borrow() && self.result().is_ok())
+            .then_some(address)
     }
     pub(crate) fn is_running(&self) -> bool {
         !self.cancel.is_cancelled()

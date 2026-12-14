@@ -89,6 +89,7 @@ impl serde::Serialize for Flat<'_> {
             QueryResponse::DeviceLoad(value) => value.serialize(serializer),
             QueryResponse::RecentDnsQueries(value) => value.serialize(serializer),
             QueryResponse::PrincipalFlows(value) => value.serialize(serializer),
+            QueryResponse::Principals(value) => value.serialize(serializer),
             QueryResponse::ActiveFlows(value) => value.serialize(serializer),
             QueryResponse::RecentFlows(value) => value.serialize(serializer),
             QueryResponse::Flow(value) => value.serialize(serializer),

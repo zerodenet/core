@@ -11,6 +11,7 @@ fn strip_volatile_ages(value: &mut Value) {
         Value::Object(map) => {
             map.remove("last_handshake_age_ms");
             map.remove("last_authenticated_packet_age_ms");
+            map.remove("observed_at_unix_ms");
             for child in map.values_mut() {
                 strip_volatile_ages(child);
             }

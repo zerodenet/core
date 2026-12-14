@@ -1,4 +1,5 @@
 //! Actual packet I/O preserves native ancillary facts without another worker.
+#![cfg_attr(not(any(test, feature = "quic")), allow(dead_code))]
 use super::*;
 pub(crate) async fn receive(socket: &dyn AsyncUdpSocket) -> io::Result<Vec<Packet>> {
     receive_with_metadata(socket, false).await

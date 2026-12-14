@@ -4,8 +4,8 @@ use crate::adapters::identity::NamedProtocolAdapter;
 
 #[cfg(feature = "http")]
 pub(super) mod inbound;
-#[cfg(all(test, feature = "http"))]
-pub(crate) use inbound::component_options;
+#[cfg(feature = "http")]
+pub(crate) mod outbound;
 #[cfg(feature = "http")]
 pub(crate) use inbound::component_options_in_runtime;
 
@@ -17,7 +17,6 @@ pub(crate) struct HttpConnectAdapter;
 impl NamedProtocolAdapter for HttpConnectAdapter {
     const PROTOCOL_NAME: &'static str = "http";
     const FEATURE_NAME: &'static str = "http";
-    const HAS_OUTBOUND: bool = false;
 }
 
 #[cfg(feature = "http")]

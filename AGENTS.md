@@ -19,7 +19,7 @@ Root `src/main.rs` builds the `zero` binary and is limited to process initializa
 - `zero-tls-legacy-crypto` (`crates/tls-legacy-crypto`) — internal legacy TLS 1.2 CBC/SHA-1 cipher-suite crypto provider used by `rustls` fingerprint profiles.
 - `zero-runtime` — common component catalog, resource generations, lifecycle/task ownership, confirmed shared-resource replacement, prepared routing/configuration resources, source persistence/recovery and configuration-operation ownership. Depends on config/core/platform/traits; optional `raw-ip-runtime` also uses the neutral `zero-tun` original provider. Never depends on proxy or concrete protocol runtimes in production. Proxy injects its actual factory registry and publication-receipt type.
 - `zero-proxy` — the orchestration layer: `Proxy`, `ProxyHandle`, `RunningProxy`, reload/reconcile, `ProtocolRegistry` capability dispatch, protocol-local inbound listener entrypoints, `serve_inbound` unified TCP pipeline, TCP/UDP dispatch, upstream connect helpers. Depends on runtime/config/core/dns/engine/platform/traits/transport/tun/stack.
-- `zero-connector` — controller-neutral event dispatcher and outbound sink delivery (`event-dispatcher`, `sink-jsonl`, `connector` features). Registers webhooks via `api.event_sinks` (`tag`, `url`, `events`, optional `source_id`), sends the `zero.event.v1` envelope, and owns retry/outbox/dead-letter state. It must not prescribe panel/node/user/billing dialects or a second configuration API.
+- `zero-connector` — controller-neutral event dispatcher and outbound sink delivery (`event-dispatcher`, `sink-jsonl`, `connector` features). Registers webhooks via `api.event_sinks` (`tag`, `url`, `events`, optional `source_id`), sends the `zero.event.v2` envelope, and owns retry/outbox/dead-letter state. It must not prescribe panel/node/user/billing dialects or a second configuration API.
 - `zero-grpc` — gRPC control plane adapter (`grpc-api` feature). Optional `proxy-control` consumes the same `ProxyHandle` and `Engine` for borrowed control views without creating a second Host or executor.
 - `zero-ffi` — C-compatible FFI bindings.
 - `zero-packet-memory` (`crates/packet-memory`) — neutral prepaid packet/metadata memory accounting and read-buffer leasing shared by `zero-stack`, `zero-tun`, `zero-platform-tokio`, and `zero-runtime`. Depends only on `zero-traits` and `tokio`.
@@ -29,7 +29,7 @@ Root `src/main.rs` builds the `zero` binary and is limited to process initializa
 
 ### Protocols
 
-External protocol implementations under `protocols/`: `socks5`, `http`, `vless`, `hysteria2`, `shadowsocks`, `trojan`, `vmess`, `mieru`, `wireguard`. Runtime-neutral surfaces use `zero-core` and `zero-traits` plus protocol crypto. Optional `runtime` features may consume `zero-platform-tokio` contracts and generic `zero-transport` carriers/runners without depending on `zero-config`, `zero-engine`, `zero-proxy` or `zero-runtime`; validation-only consumers must not enable `runtime` modules.
+External protocol implementations under `protocols/`: `socks5`, `http`, `vless`, `hysteria2`, `shadowsocks`, `trojan`, `vmess`, `mieru`, `wireguard`, `tailscale`, `anytls`, `tuic`, `masque`, `shadowtls`. Runtime-neutral surfaces use `zero-core` and `zero-traits` plus protocol crypto. Optional `runtime` features may consume `zero-platform-tokio` contracts and generic `zero-transport` carriers/runners without depending on `zero-config`, `zero-engine`, `zero-proxy` or `zero-runtime`; validation-only consumers must not enable `runtime` modules.
 
 Protocol package versions track the explicitly selected upstream implementation version one-to-one; they do not inherit the Zero product version. Compare feature completeness against that exact upstream tag and immutable commit, keeping lockfile versions, reference docs, interop tooling and CI aligned. RFC-only protocols have no upstream implementation release to mirror.
 
@@ -73,8 +73,10 @@ To keep protocol crates focused on wire handshakes, framing, and cryptography �
 
 ## Features & Build
 
-Default build is `--features full,status-api`. Optional features:
-- `socks5`, `http`, `mixed`, `vless`, `hysteria2`, `shadowsocks`, `trojan`, `vmess`, `mieru`, `dns`
+Default build compiles all features (`full`, `status-api`, `connector`, `sink-jsonl`, `grpc-api`, `host-network-stats`). Use `--no-default-features --features ...` for custom minimal builds:
+- `full` — `socks5`, `http`, `mixed`, `vless`, `hysteria2`, `shadowsocks`, `trojan`, `vmess`, `mieru`, `wireguard`, `tailscale`, `anytls`, `tuic`, `masque`, `shadowtls`, `dns`
+- `client-lite` — lean desktop/client profile (`socks5`, `http`, `mixed`, `vless`, `trojan`, `shadowsocks`, `wireguard`, `tailscale`, `dns`, `status-api`, `host-network-stats`)
+- `server-gateway` — server/edge node profile (`vless`, `trojan`, `shadowsocks`, `hysteria2`, `tuic`, `anytls`, `shadowtls`, `wireguard`, `tailscale`, `dns`, `status-api`, `connector`, `sink-jsonl`, `grpc-api`, `host-network-stats`)
 - `status-api` — runtime control endpoint and selector switching
 - `event-dispatcher`, `sink-jsonl`, `connector` — kernel event delivery (independent of `status-api` / `grpc-api`)
 - `grpc-api` — gRPC control plane adapter

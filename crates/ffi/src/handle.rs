@@ -1,14 +1,13 @@
 //! Concrete `ZeroHandle` backed by a real `zero-proxy` runtime.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 use tokio::time::Instant;
 use zero_api::{CommandRequest, CommandService, QueryRequest, QueryService};
-use zero_config::RuntimeConfig;
+use zero_config::{RuntimeConfig, RuntimeProfile};
 use zero_engine::EngineHandle;
-use zero_platform_tokio::{set_socket_protector, set_system_dns_override, SocketProtector};
 use zero_proxy::{Proxy, ProxyHandle, RunningProxy, TunInterfaceOptions};
 use zero_tun::{HostPacketBridge, HostPacketEndpoint, HostPacketError};
 
@@ -17,12 +16,15 @@ use crate::options::{
     parse_dns_servers, ZeroNetworkChangeOptions, ZeroStartOptions, ZeroTunMode, ZeroTunOptions,
 };
 
+#[cfg(test)]
+mod tests;
+
 pub struct ZeroHandle {
     rt: Runtime,
     running: Mutex<Option<RunningProxy>>,
     proxy_handle: ProxyHandle,
     packet_endpoint: Mutex<Option<HostPacketEndpoint>>,
-    installed_protector: Option<Arc<dyn SocketProtector>>,
+    profile: Option<RuntimeProfile>,
 }
 
 impl ZeroHandle {
@@ -31,18 +33,16 @@ impl ZeroHandle {
         callbacks: Option<ZeroHostCallbacks>,
     ) -> Result<Self, String> {
         let mut config = load_config(&options)?;
-        if let Some(profile) = options.profile {
-            config.runtime.apply_profile(profile);
-        } else {
-            config.runtime.apply_configured_profile();
-        }
+        config.runtime.profile = config.runtime.profile.or(options.profile);
+        config.runtime.apply_configured_profile();
         config.validate().map_err(|err| err.to_string())?;
         zero_proxy::validate_config(&config).map_err(|err| err.to_string())?;
 
-        if let Some(raw_dns) = &options.system_dns {
-            let servers = parse_dns_servers(raw_dns)?;
-            set_system_dns_override((!servers.is_empty()).then_some(servers));
-        }
+        let system_dns = options
+            .system_dns
+            .as_deref()
+            .map(parse_dns_servers)
+            .transpose()?;
 
         let worker_threads = options.effective_worker_threads(config.runtime.profile);
         let rt = RuntimeBuilder::new_multi_thread()
@@ -55,24 +55,29 @@ impl ZeroHandle {
         let installed_protector = callbacks
             .as_ref()
             .and_then(ZeroHostCallbacks::socket_protector);
-        let previous_protector = installed_protector
-            .as_ref()
-            .map(|protector| set_socket_protector(Some(protector.clone())));
-
         let startup =
             (|| -> Result<(RunningProxy, ProxyHandle, Option<HostPacketEndpoint>), String> {
+                let _entered = rt.enter();
                 let proxy = Proxy::new(config)
                     .map_err(|err| format!("failed to initialize proxy: {err}"))?;
+                if let Some(servers) = system_dns {
+                    proxy
+                        .egress_interface_control()
+                        .set_system_dns_override((!servers.is_empty()).then_some(servers));
+                }
+                proxy
+                    .set_socket_protector(installed_protector)
+                    .map_err(|err| format!("failed to install socket protector: {err}"))?;
                 let proxy_handle =
                     ProxyHandle::new(EngineHandle::new(proxy.engine().clone()), proxy.clone());
 
                 let ready_timeout = Duration::from_millis(options.ready_timeout_ms.max(100));
                 let running = rt.block_on(async {
                     let running = proxy.spawn();
-                    running
-                        .wait_ready(Instant::now() + ready_timeout)
-                        .await
-                        .map_err(|err| format!("proxy failed to become ready: {err}"))?;
+                    if let Err(err) = running.wait_ready(Instant::now() + ready_timeout).await {
+                        let _ = running.shutdown().await;
+                        return Err(format!("proxy failed to become ready: {err}"));
+                    }
                     Ok::<RunningProxy, String>(running)
                 })?;
 
@@ -98,21 +103,17 @@ impl ZeroHandle {
                 running: Mutex::new(Some(running)),
                 proxy_handle,
                 packet_endpoint: Mutex::new(packet_endpoint),
-                installed_protector,
+                profile: options.profile,
             }),
-            Err(err) => {
-                if let Some(prev) = previous_protector {
-                    set_socket_protector(prev);
-                }
-                Err(err)
-            }
+            Err(err) => Err(err),
         }
     }
 
     pub(crate) fn query(&self, request_json: &str) -> Result<String, String> {
         let request: QueryRequest =
             serde_json::from_str(request_json).map_err(|err| format!("invalid query: {err}"))?;
-        let response = self.rt.block_on(async { self.proxy_handle.query(request) });
+        let _entered = self.rt.enter();
+        let response = self.proxy_handle.query(request);
         serde_json::to_string(&response)
             .map_err(|err| format!("failed to serialize query response: {err}"))
     }
@@ -120,9 +121,10 @@ impl ZeroHandle {
     pub(crate) fn execute(&self, command_json: &str) -> Result<String, String> {
         let command: CommandRequest =
             serde_json::from_str(command_json).map_err(|err| format!("invalid command: {err}"))?;
-        let response = self
-            .rt
-            .block_on(async { self.proxy_handle.execute(command) });
+        // Synchronous control commands drive their own async work through the
+        // current Handle. Enter it without nesting Runtime::block_on.
+        let _entered = self.rt.enter();
+        let response = self.proxy_handle.execute(command);
         serde_json::to_string(&response)
             .map_err(|err| format!("failed to serialize command response: {err}"))
     }
@@ -134,6 +136,7 @@ impl ZeroHandle {
     ) -> Result<(), String> {
         let mut config = RuntimeConfig::parse(config_json)
             .map_err(|err| format!("invalid RuntimeConfig JSON: {err}"))?;
+        config.runtime.profile = config.runtime.profile.or(self.profile);
         config.runtime.apply_configured_profile();
         let timeout = Duration::from_millis(if timeout_ms == 0 { 15_000 } else { timeout_ms });
         self.rt.block_on(
@@ -170,6 +173,10 @@ impl ZeroHandle {
         let report = self.rt.block_on(self.proxy_handle.trim_memory());
         serde_json::to_string(&report)
             .map_err(|err| format!("failed to serialize memory trim report: {err}"))
+    }
+
+    pub(crate) fn set_system_dns(&self, servers: Option<Vec<std::net::IpAddr>>) {
+        self.rt.block_on(self.proxy_handle.set_system_dns(servers));
     }
 
     pub(crate) fn tun_push_packet(&self, packet: &[u8]) -> Result<i32, String> {
@@ -236,15 +243,14 @@ impl ZeroHandle {
             target_os = "ios"
         ))]
         {
-            let mut tun: ZeroTunOptions = match tun_options_json {
+            let tun: ZeroTunOptions = match tun_options_json {
                 Some(raw) if !raw.trim().is_empty() => serde_json::from_str(raw)
                     .map_err(|err| format!("invalid TUN options JSON: {err}"))?,
                 _ => ZeroTunOptions::default(),
             };
-            tun.mode = ZeroTunMode::Fd;
-            tun.fd = Some(fd);
             self.rt
-                .block_on(self.proxy_handle.start_adopted_tun(
+                .block_on(super::tun::start_fd(
+                    &self.proxy_handle,
                     fd,
                     TunInterfaceOptions {
                         name: tun.interface.as_deref(),
@@ -290,7 +296,7 @@ impl ZeroHandle {
         stop_result
     }
 
-    pub(crate) fn shutdown(mut self) {
+    pub(crate) fn shutdown(self) {
         let _ = self.rt.block_on(self.proxy_handle.stop_tun());
         if let Some(endpoint) = self
             .packet_endpoint
@@ -307,13 +313,6 @@ impl ZeroHandle {
             .take()
         {
             let _ = self.rt.block_on(running.shutdown());
-        }
-        if let Some(installed) = self.installed_protector.take() {
-            if zero_platform_tokio::current_socket_protector()
-                .is_some_and(|current| Arc::ptr_eq(&current, &installed))
-            {
-                set_socket_protector(None);
-            }
         }
     }
 }
@@ -384,7 +383,8 @@ fn start_initial_tun(
                 target_os = "ios"
             ))]
             {
-                rt.block_on(proxy_handle.start_adopted_tun(
+                rt.block_on(super::tun::start_fd(
+                    proxy_handle,
                     fd,
                     TunInterfaceOptions {
                         name: tun.interface.as_deref(),

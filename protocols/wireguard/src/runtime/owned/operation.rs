@@ -112,6 +112,23 @@ impl PeerTunnel {
         let result = self.initiate_handshake().map_err(protocol_failure);
         self.finish_owned_operation(result)
     }
+    pub fn reinitiate_handshake_owned(
+        &mut self,
+        control: PacketBuffer,
+    ) -> OwnedTunnelResult<Vec<TunnelAction>> {
+        if let Err((storage, control)) = self.install_control(control) {
+            return OwnedTunnelResult {
+                result: Err(OwnedTunnelFailure {
+                    error: TunnelError::Engine,
+                    storage: Some(storage),
+                    original: None,
+                }),
+                unused_control: Some(control),
+            };
+        }
+        let result = self.reinitiate_handshake().map_err(protocol_failure);
+        self.finish_owned_operation(result)
+    }
 }
 fn protocol_failure(error: TunnelError) -> OwnedTunnelFailure {
     OwnedTunnelFailure {

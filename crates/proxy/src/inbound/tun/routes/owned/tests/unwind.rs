@@ -27,6 +27,8 @@ fn routes() -> OwnedRoutes {
         },
         managed_config: None,
         dns_hijacked_queries: Arc::default(),
+        external_fd: None,
+        protector_pin: None,
         binding_override: None,
     };
     let credit = proxy

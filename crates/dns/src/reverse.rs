@@ -33,6 +33,7 @@ struct ReverseIndexInner {
 struct ReverseIndexState {
     entries: HashMap<IpAddress, ReverseEntry>,
     clock: u64,
+    generation: Option<u64>,
 }
 
 struct ReverseEntry {
@@ -66,7 +67,19 @@ impl RealIpReverseIndex {
 
     #[cfg(test)]
     pub(crate) async fn record(&self, domain: &str, addresses: &[IpAddress], ttl_seconds: u32) {
-        self.record_if(domain, addresses, ttl_seconds, || true)
+        self.record_for_generation(domain, addresses, ttl_seconds, 0)
+            .await;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn record_for_generation(
+        &self,
+        domain: &str,
+        addresses: &[IpAddress],
+        ttl_seconds: u32,
+        egress_generation: u64,
+    ) {
+        self.record_if(domain, addresses, ttl_seconds, egress_generation, || true)
             .await;
     }
 
@@ -75,6 +88,7 @@ impl RealIpReverseIndex {
         domain: &str,
         addresses: &[IpAddress],
         ttl_seconds: u32,
+        egress_generation: u64,
         current: impl FnOnce() -> bool,
     ) {
         let Ok(domain) = normalize_domain(domain) else {
@@ -91,6 +105,16 @@ impl RealIpReverseIndex {
         let mut state = self.inner.state.lock().await;
         if !crate::coordinator::query_is_observed() || !current() {
             return;
+        }
+        if state
+            .generation
+            .is_some_and(|existing| egress_generation < existing)
+        {
+            return;
+        }
+        if state.generation != Some(egress_generation) {
+            state.entries.clear();
+            state.generation = Some(egress_generation);
         }
         remove_expired(&mut state);
         for address in addresses.iter().copied() {
@@ -137,8 +161,22 @@ impl RealIpReverseIndex {
         }
     }
 
-    pub(crate) async fn lookup(&self, address: IpAddress) -> RealIpReverseLookup {
+    pub(crate) async fn lookup(
+        &self,
+        address: IpAddress,
+        egress_generation: u64,
+    ) -> RealIpReverseLookup {
         let mut state = self.inner.state.lock().await;
+        if state.generation != Some(egress_generation) {
+            if state
+                .generation
+                .is_some_and(|existing| egress_generation > existing)
+            {
+                state.entries.clear();
+                state.generation = Some(egress_generation);
+            }
+            return RealIpReverseLookup::Missing;
+        }
         remove_expired(&mut state);
         state.clock = state.clock.wrapping_add(1);
         let clock = state.clock;

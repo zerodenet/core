@@ -101,6 +101,7 @@ impl FakeIpAllocator {
             reverse: HashMap::new(),
             retired: HashMap::new(),
             persistence,
+            checkpoint_bytes: None,
         };
         let restored = restore_mappings(
             &mut state,

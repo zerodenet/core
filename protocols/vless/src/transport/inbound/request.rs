@@ -72,8 +72,14 @@ impl VlessInboundListenerRequest {
                     .map_err(datagram::failure)?;
                 Ok(AcceptedRequest::Fallback(fallback::accepted(replay)?))
             }
-            plan::VlessTcpInboundAcceptResult::Stream { stream, sni, alpn } => {
+            plan::VlessTcpInboundAcceptResult::Stream {
+                stream,
+                sni,
+                alpn,
+                verified_client_identity,
+            } => {
                 facts.sni = sni;
+                facts.verified_client_identity = verified_client_identity;
                 let stream =
                     session::decrypt_standard_stream(self.transport.decryption.as_ref(), stream)
                         .await
@@ -127,12 +133,15 @@ impl VlessInboundListenerRequest {
             )?));
         }
         if accepted.request.command == crate::shared::CMD_MUX {
+            let auth = facts
+                .bind_client_identity(Some(accepted.auth))
+                .expect("client identity binding preserves Some(SessionAuth)");
             return crate::mux::standard::source(
                 stream,
                 accepted.request.id,
                 accepted.request.flow,
                 accepted.testseed,
-                accepted.auth,
+                auth,
                 self.mux_response_backlog,
                 &context,
                 facts,

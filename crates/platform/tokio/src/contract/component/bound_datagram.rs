@@ -77,6 +77,11 @@ pub trait DatagramBindingAuthorization: Send + Sync {
     fn note_stale_selection(&self, _expected: NetworkGeneration) -> bool {
         false
     }
+    /// Return the host egress control handle used to guard non-blocking sends
+    /// against concurrent `SocketProtector` transitions.
+    fn egress_control(&self) -> Option<&crate::EgressInterfaceControl> {
+        None
+    }
 }
 #[derive(Debug)]
 pub struct GrantedBoundDatagram {

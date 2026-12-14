@@ -12,6 +12,17 @@ use tokio::{io::AsyncReadExt, net::TcpStream};
 #[tokio::test]
 async fn accepted_metadata_uses_real_same_entry_helper_and_keeps_original_until_native_join_and_ack(
 ) {
+    exercise_metadata_pressure(false).await;
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[tokio::test]
+async fn dropping_routed_wait_releases_the_only_slot_for_the_queued_peer() {
+    exercise_metadata_pressure(true).await;
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+async fn exercise_metadata_pressure(cancel_first: bool) {
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         let one = NonZeroUsize::MIN;
         let mut scope =
@@ -60,10 +71,47 @@ async fn accepted_metadata_uses_real_same_entry_helper_and_keeps_original_until_
         let endpoint = listener.local_addr().unwrap();
         let receiver = owner.accepted_task_receiver().unwrap();
         scope.enable_registration().unwrap();
-        let (peer, accepted) = tokio::join!(TcpStream::connect(endpoint), listener.accept_owned());
-        let peer = peer.unwrap();
+        let memory = packet_totals.driver_metadata_view();
+        let occupy_free_slots = || {
+            let snap = memory.snapshot();
+            memory
+                .reserve(zero_traits::packet_metadata::PacketMetadataLayout::new(
+                    snap.limit.allocations() - snap.occupied.allocations(),
+                    0,
+                ))
+                .unwrap()
+        };
+        let pressure = occupy_free_slots();
+        let peer = TcpStream::connect(endpoint).await.unwrap();
         let source = peer.local_addr().unwrap();
-        let (accepted, actual_source) = accepted.unwrap();
+        assert!(!receiver.capacity_health().unwrap().capacity_waiting);
+        let before = memory.snapshot().occupied;
+        let mut accept = Box::pin(listener.accept_routed());
+        std::future::poll_fn(|cx| {
+            assert!(accept.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        assert!(receiver.capacity_health().unwrap().capacity_waiting);
+        assert_eq!(
+            roots.snapshot().charged,
+            1,
+            "peer stays in the kernel backlog"
+        );
+        if cancel_first {
+            drop(accept);
+            assert_eq!(roots.snapshot().charged, 1);
+            assert_eq!(memory.snapshot().occupied, before);
+            // Waiting health is sticky. Only admission of this peer through
+            // the sole slot proves that dropping the first wait freed it.
+            accept = Box::pin(listener.accept_routed());
+        }
+        drop(pressure);
+        let (accepted, actual_source) = accept.await.unwrap();
+        assert!(!receiver.capacity_health().unwrap().capacity_waiting);
+        // A competing caller takes all remaining slots after native admission.
+        // The first real process helper must use this connection's prepaid cell.
+        let pressure = occupy_free_slots();
         assert_eq!(source, actual_source);
         let claim = accepted.claim();
         let (sent, ready) = tokio::sync::oneshot::channel();
@@ -88,6 +136,7 @@ async fn accepted_metadata_uses_real_same_entry_helper_and_keeps_original_until_
             })
             .unwrap();
         let caller = ready.await.unwrap();
+        drop(pressure);
         let users = caller.users.upgrade().unwrap();
         let original = users.process_lookups().pop().unwrap();
         assert!(original.caller().same_registration(&caller_witness));

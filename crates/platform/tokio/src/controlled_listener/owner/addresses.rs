@@ -7,11 +7,15 @@ impl ControlledTcpListenerOwner {
         attempts: NonZeroUsize,
         parent: CancellationToken,
     ) -> Result<Self, ChannelError> {
-        let ResourceDeclaration::TcpListener { destination, .. } = declaration else {
-            return Err(denied(
-                Reason::InvalidConfig,
-                "not a TCP listener declaration",
-            ));
+        let destination = match declaration {
+            ResourceDeclaration::TcpListener { destination, .. }
+            | ResourceDeclaration::TransparentTcpListener { destination, .. } => destination,
+            _ => {
+                return Err(denied(
+                    Reason::InvalidConfig,
+                    "not a TCP listener declaration",
+                ));
+            }
         };
         if !matches!(&destination.address, Address::Domain(host) if !host.is_empty()) {
             return Err(denied(

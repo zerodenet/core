@@ -52,4 +52,6 @@ pub enum ConfigError {
     UndefinedRuleSetTag { tag: String },
     #[error("invalid dns config: {0}")]
     InvalidDns(String),
+    #[error("invalid hosts config: {0}")]
+    InvalidHosts(String),
 }

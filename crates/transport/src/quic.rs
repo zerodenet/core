@@ -225,6 +225,18 @@ pub fn handshake_metadata(connection: &QuicConnection) -> (Option<String>, Optio
     }
 }
 
+/// Extract a verified client identity (SPIFFE URI / SAN / CN) from a QUIC peer certificate chain.
+pub fn verified_client_identity(connection: &QuicConnection) -> Option<String> {
+    let certs = connection
+        .peer_identity()?
+        .downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
+        .ok()?;
+    let leaf = certs.first()?;
+    crate::tls::client_auth::extract_client_identity(leaf.as_ref())
+        .ok()
+        .flatten()
+}
+
 /// Cold TLS/transport preparation, before any native acquisition.
 pub fn server_config(
     profile: &(impl zero_traits::ServerTlsProfile + ?Sized),

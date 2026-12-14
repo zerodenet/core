@@ -55,6 +55,7 @@ class NightlyReleaseTests(unittest.TestCase):
         self.release("0.0.3-dev.202610071200", "--start-development")
         self.commit("release: next development line")
         self.git("tag", "-a", "v0.0.3-dev.202610071200", "-m", "dev seed")
+        self.git("checkout", "main")
 
     def run_cmd(self, *args, check=True):
         env = dict(os.environ, ZERO_RELEASE_TIMESTAMP="202610091917")
@@ -67,7 +68,7 @@ class NightlyReleaseTests(unittest.TestCase):
         return self.run_cmd("git", *args).stdout.strip()
 
     def release(self, *args, check=True):
-        return self.run_cmd("bash", "scripts/release.sh", *args, check=check)
+        return self.run_cmd(shutil.which("bash") or "bash", "scripts/release.sh", *args, check=check)
 
     def commit(self, message):
         self.git("add", ".")
@@ -85,46 +86,53 @@ class NightlyReleaseTests(unittest.TestCase):
         result = self.run_cmd(*args, check=check)
         return json.loads(result.stdout) if check else result
 
-    def test_unchanged_branches_resolve_their_own_annotated_tag(self):
-        for branch, expected in [("main", "v0.0.2-rc.202610071100"),
-                                 ("develop", "v0.0.3-dev.202610071200")]:
-            self.git("checkout", branch)
-            result = self.nightly("plan", branch)
-            self.assertEqual((result["mode"], result["tag"]), ("existing", expected))
+    def test_unchanged_main_resolves_its_own_annotated_tag(self):
+        result = self.nightly("plan", "main")
+        self.assertEqual((result["mode"], result["tag"]), ("existing", "v0.0.2-rc.202610071100"))
 
-    def test_parallel_branches_prepare_versions_without_cross_line_blocking(self):
-        for branch, expected in [("develop", "v0.0.3-dev.202610091917"),
-                                 ("main", "v0.0.2-rc.202610091917")]:
-            self.git("checkout", branch)
-            self.change()
-            source = self.git("rev-parse", "HEAD")
-            self.assertEqual(self.nightly("plan", branch)["mode"], "prepare")
-            result = self.nightly("prepare", branch, expected_sha=source)
-            self.assertEqual(result["tag"], expected)
-            self.assertTrue(result["pushed_candidate"])
-            self.assertEqual(self.git("rev-parse", "HEAD^"), source)
-            self.assertEqual(self.git("status", "--porcelain"), "")
-            self.assertEqual((self.repo / "release/promotion-source").read_text(), f"{branch}@{source}\n")
-            self.assertEqual(self.git("tag", "--list", expected), "")
-            self.release("--verify-tag", expected)
-            self.git("tag", "-a", expected, "-m", expected)
+    def test_develop_branch_is_rejected(self):
+        self.git("checkout", "develop")
+        self.assertNotEqual(self.nightly("plan", "develop", check=False).returncode, 0)
+        self.assertNotEqual(
+            self.nightly(
+                "prepare",
+                "develop",
+                check=False,
+                expected_sha=self.git("rev-parse", "HEAD"),
+            ).returncode,
+            0,
+        )
+
+    def test_main_prepares_version_without_develop_line_blocking(self):
+        self.change()
+        source = self.git("rev-parse", "HEAD")
+        self.assertEqual(self.nightly("plan", "main")["mode"], "prepare")
+        result = self.nightly("prepare", "main", expected_sha=source)
+        self.assertEqual(result["tag"], "v0.0.2-rc.202610091917")
+        self.assertTrue(result["pushed_candidate"])
+        self.assertEqual(self.git("rev-parse", "HEAD^"), source)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertEqual((self.repo / "release/promotion-source").read_text(), f"main@{source}\n")
+        self.assertEqual(self.git("tag", "--list", "v0.0.2-rc.202610091917"), "")
+        self.release("--verify-tag", "v0.0.2-rc.202610091917")
+        self.git("tag", "-a", "v0.0.2-rc.202610091917", "-m", "v0.0.2-rc.202610091917")
 
     def test_ci_failure_reuses_version_commit_instead_of_daily_bumping(self):
         self.change()
-        candidate = self.nightly("prepare", "develop", expected_sha=self.git("rev-parse", "HEAD"))
-        retry = self.nightly("plan", "develop")
+        candidate = self.nightly("prepare", "main", expected_sha=self.git("rev-parse", "HEAD"))
+        retry = self.nightly("plan", "main")
         self.assertEqual(retry["mode"], "retry")
-        result = self.nightly("prepare", "develop", expected_sha=retry["sha"])
+        result = self.nightly("prepare", "main", expected_sha=retry["sha"])
         self.assertFalse(result["pushed_candidate"])
         self.assertEqual((result["sha"], result["tag"]), (candidate["sha"], candidate["tag"]))
 
     def test_existing_tag_is_reused_for_incomplete_release(self):
-        result = self.nightly("prepare", "develop", expected_sha=self.git("rev-parse", "HEAD"))
+        result = self.nightly("prepare", "main", expected_sha=self.git("rev-parse", "HEAD"))
         self.assertEqual(result["mode"], "existing")
         self.assertFalse(result["pushed_candidate"])
 
     def test_non_ancestral_future_tag_does_not_override_branch_series(self):
-        self.git("checkout", "-b", "unrelated")
+        self.git("checkout", "-b", "unrelated", "develop")
         self.change()
         self.git("tag", "v9.0.0-dev.209901010000")
         self.git("checkout", "main")
@@ -133,7 +141,6 @@ class NightlyReleaseTests(unittest.TestCase):
         self.assertEqual(result["tag"], "v0.0.2-rc.202610091917")
 
     def test_stable_is_never_automatically_bumped_or_published(self):
-        self.git("checkout", "main")
         self.release("0.0.2", "--seal-only")
         self.commit("release: stable")
         self.git("tag", "v0.0.2")
@@ -141,7 +148,6 @@ class NightlyReleaseTests(unittest.TestCase):
         self.assertEqual(self.nightly("plan", "main")["mode"], "skip")
 
     def test_main_follows_new_rc_line_after_stable_without_workflow_changes(self):
-        self.git("checkout", "main")
         self.release("0.0.2", "--seal-only")
         self.commit("release: stable")
         self.git("tag", "v0.0.2")
@@ -163,40 +169,44 @@ class NightlyReleaseTests(unittest.TestCase):
         result = self.nightly("prepare", "main", expected_sha=plan["sha"])
         self.assertEqual(result["tag"], "v0.0.3-rc.202610091917")
 
-    def test_develop_follows_patch_minor_and_major_line_changes(self):
+    def test_main_follows_patch_minor_and_major_rc_line_changes(self):
         for base in ("0.0.4", "0.1.0", "1.0.0"):
             with self.subTest(base=base):
                 self.release(f"{base}-dev.202610080800", "--start-development")
                 self.commit("release: change development line")
                 self.git("tag", "-a", f"v{base}-dev.202610080800", "-m", "new dev line")
+                self.release(f"{base}-rc.202610080900", "--seal-only")
+                self.commit("release: change rc line")
+                self.git("tag", "-a", f"v{base}-rc.202610080900", "-m", "new rc line")
                 self.change()
-                plan = self.nightly("plan", "develop")
-                self.assertEqual(plan["previous_tag"], f"v{base}-dev.202610080800")
-                result = self.nightly("prepare", "develop", expected_sha=plan["sha"])
-                self.assertEqual(result["tag"], f"v{base}-dev.202610091917")
+                plan = self.nightly("plan", "main")
+                self.assertEqual(plan["previous_tag"], f"v{base}-rc.202610080900")
+                result = self.nightly("prepare", "main", expected_sha=plan["sha"])
+                self.assertEqual(result["tag"], f"v{base}-rc.202610091917")
                 self.git("tag", "-a", result["tag"], "-m", result["tag"])
 
     def test_source_change_or_dirty_checkout_rejects_preparation(self):
         self.change()
         stale = self.git("rev-parse", "HEAD^")
-        result = self.nightly("prepare", "develop", check=False, expected_sha=stale)
+        result = self.nightly("prepare", "main", check=False, expected_sha=stale)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Source commit changed", result.stderr)
         (self.repo / "feature.txt").write_text("uncommitted")
-        result = self.nightly("prepare", "develop", check=False,
+        result = self.nightly("prepare", "main", check=False,
                               expected_sha=self.git("rev-parse", "HEAD"))
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("must be clean", result.stderr)
 
     def test_stage_mismatch_and_unseeded_line_are_rejected(self):
+        self.git("checkout", "develop")
         self.assertNotEqual(self.nightly("plan", "main", check=False).returncode, 0)
-        self.git("tag", "-d", "v0.0.3-dev.202610071200")
-        result = self.nightly("plan", "develop", check=False)
+        self.git("checkout", "main")
+        self.git("tag", "-d", "v0.0.2-rc.202610071100")
+        result = self.nightly("plan", "main", check=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("seed this line manually", result.stderr)
 
     def test_version_rollback_and_same_minute_reuse_remain_rejected(self):
-        self.git("checkout", "main")
         self.assertNotEqual(self.release("0.0.2-rc.202610071059", "--seal-only", check=False).returncode, 0)
         self.change()
         result = self.nightly("prepare", "main", expected_sha=self.git("rev-parse", "HEAD"))
@@ -208,7 +218,6 @@ class NightlyReleaseTests(unittest.TestCase):
         self.assertIn("wait for the next UTC minute", result.stderr)
 
     def test_foreign_stable_tag_still_closes_its_entire_version_line(self):
-        self.git("checkout", "main")
         self.git("checkout", "-b", "published-stable")
         self.release("0.0.2", "--seal-only")
         self.commit("release: stable")

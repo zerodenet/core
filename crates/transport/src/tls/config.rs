@@ -1,7 +1,11 @@
 //! Shared TLS policy materialization for TCP, relays and QUIC.
 use super::certificates::{load_certs, parse_certs, resolve_path};
-use rustls::{ClientConfig, RootCertStore};
-use std::{io, path::Path, sync::Arc};
+use rustls::{pki_types::CertificateDer, ClientConfig, RootCertStore};
+use std::{
+    io,
+    path::Path,
+    sync::{Arc, LazyLock},
+};
 use zero_traits::{ClientTlsProfile, TlsParameters};
 
 pub(super) fn invalid(error: impl ToString) -> io::Error {
@@ -99,32 +103,37 @@ pub(super) fn versions(
         .collect())
 }
 
-fn roots_with_material(
+fn roots(disable_system_roots: bool) -> &'static Arc<RootCertStore> {
+    static WEBPKI: LazyLock<Arc<RootCertStore>> = LazyLock::new(|| {
+        Arc::new(RootCertStore::from_iter(
+            webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+        ))
+    });
+    static EMPTY: LazyLock<Arc<RootCertStore>> = LazyLock::new(|| Arc::new(RootCertStore::empty()));
+    if disable_system_roots {
+        &EMPTY
+    } else {
+        &WEBPKI
+    }
+}
+
+fn ca_certs(
     profile: &(impl ClientTlsProfile + ?Sized),
     base_dir: Option<&Path>,
     ca_pem: Option<&[u8]>,
-) -> io::Result<(RootCertStore, Vec<u8>)> {
-    let options = profile.tls_options();
-    let mut roots = if options.disable_system_roots {
-        RootCertStore::empty()
-    } else {
-        RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
+) -> io::Result<Vec<CertificateDer<'static>>> {
+    let Some(path) = profile.ca_cert_path() else {
+        if ca_pem.is_some() {
+            return Err(invalid("CA PEM material requires a declared CA file path"));
+        }
+        return Ok(Vec::new());
     };
-    let mut ca_hash = ring::digest::Context::new(&ring::digest::SHA256);
-    if let Some(path) = profile.ca_cert_path() {
-        let path = resolve_path(base_dir, path);
-        let certs = match ca_pem {
-            Some(bytes) => parse_certs(std::io::Cursor::new(bytes), &path),
-            None => load_certs(&path),
-        }
-        .map_err(|source| io::Error::new(io::ErrorKind::InvalidInput, source))?;
-        for cert in certs {
-            ca_hash.update(&(cert.len() as u64).to_be_bytes());
-            ca_hash.update(cert.as_ref());
-            roots.add(cert).map_err(invalid)?;
-        }
+    let path = resolve_path(base_dir, path);
+    match ca_pem {
+        Some(bytes) => parse_certs(std::io::Cursor::new(bytes), &path),
+        None => load_certs(&path),
     }
-    Ok((roots, ca_hash.finish().as_ref().to_vec()))
+    .map_err(|source| io::Error::new(io::ErrorKind::InvalidInput, source))
 }
 
 pub fn client(
@@ -132,7 +141,7 @@ pub fn client(
     base_dir: Option<&Path>,
     quic: bool,
 ) -> io::Result<ClientConfig> {
-    client_with_material(profile, base_dir, quic, None)
+    client_arc(profile, base_dir, quic, None).map(arc_into_config)
 }
 
 /// Build the same Rustls policy from material read by an owning File grant.
@@ -144,20 +153,101 @@ pub fn client_with_ca_pem(
     quic: bool,
     ca_pem: &[u8],
 ) -> io::Result<ClientConfig> {
-    if profile.ca_cert_path().is_none() {
-        return Err(invalid("CA PEM material requires a declared CA file path"));
-    }
-    client_with_material(profile, base_dir, quic, Some(ca_pem))
+    client_arc(profile, base_dir, quic, Some(ca_pem)).map(arc_into_config)
 }
-fn client_with_material(
+
+fn arc_into_config(config: Arc<ClientConfig>) -> ClientConfig {
+    Arc::unwrap_or_clone(config)
+}
+
+pub(super) fn client_arc(
     profile: &(impl ClientTlsProfile + ?Sized),
     base_dir: Option<&Path>,
     quic: bool,
     ca_pem: Option<&[u8]>,
-) -> io::Result<ClientConfig> {
+) -> io::Result<Arc<ClientConfig>> {
     let options = profile.tls_options();
     ztls::settings::validate_client(&options, quic).map_err(invalid)?;
     let ech_configured = options.ech.source().map_err(invalid)?.is_some();
+    let resumption = options.parameters.enable_session_resumption;
+    // Read the authorized CA material before looking up a session config. A
+    // hit must not hide a missing grant, unreadable file or certificate change.
+    let certs = ca_certs(profile, base_dir, ca_pem)?;
+    let share_stateless = !quic
+        && !ech_configured
+        && certs.is_empty()
+        && profile
+            .client_fingerprint()
+            .is_none_or(|name| name == "none");
+    let key = (resumption || share_stateless).then(|| {
+        let profile = crate::profile::OwnedClientTlsProfile {
+            options: options.clone(),
+            // ServerName is supplied per handshake; no ticket or KX hint is shared.
+            server_name: profile
+                .server_name()
+                .filter(|_| resumption)
+                .map(str::to_owned),
+            disable_sni: profile.disable_sni(),
+            ca_cert_path: profile.ca_cert_path().map(str::to_owned),
+            insecure: profile.insecure(),
+            alpn: profile.alpn().to_vec(),
+            client_fingerprint: profile
+                .client_fingerprint()
+                .filter(|_| resumption)
+                .map(str::to_owned),
+        };
+        let ca_digest = (!certs.is_empty()).then(|| {
+            let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+            for cert in &certs {
+                hash.update(&(cert.len() as u64).to_be_bytes());
+                hash.update(cert.as_ref());
+            }
+            let mut digest = [0; 32];
+            digest.copy_from_slice(hash.finish().as_ref());
+            digest
+        });
+        super::cache::RustlsKey {
+            profile,
+            quic,
+            base_dir: if resumption {
+                base_dir.map(Path::to_owned)
+            } else {
+                None
+            },
+            ca_digest,
+        }
+    });
+    if let Some(config) = key.as_ref().and_then(super::cache::get) {
+        return Ok(config);
+    }
+
+    let mut roots = roots(options.disable_system_roots).clone();
+    if !certs.is_empty() {
+        let roots = Arc::make_mut(&mut roots);
+        for cert in certs {
+            roots.add(cert).map_err(invalid)?;
+        }
+    }
+    let config = Arc::new(build_client(
+        profile,
+        &options,
+        quic,
+        ech_configured,
+        roots,
+    )?);
+    Ok(match key {
+        Some(key) => super::cache::insert(key, config),
+        None => config,
+    })
+}
+
+fn build_client(
+    profile: &(impl ClientTlsProfile + ?Sized),
+    options: &zero_traits::ClientTlsOptions,
+    quic: bool,
+    ech_configured: bool,
+    roots: Arc<RootCertStore>,
+) -> io::Result<ClientConfig> {
     let mut provider_parameters = options.parameters.clone();
     if ech_configured {
         // ECH always negotiates TLS 1.3. Go's CipherSuites setting only
@@ -165,22 +255,9 @@ fn client_with_material(
         provider_parameters.cipher_suites.clear();
     }
     let provider = provider(&provider_parameters, profile.client_fingerprint(), true)?;
-    let (roots, ca_hash) = roots_with_material(profile, base_dir, ca_pem)?;
-    let cache_key = options.parameters.enable_session_resumption.then(|| {
-        format!(
-            "{:?}|{:?}|{}|{:?}",
-            crate::profile::OwnedClientTlsProfile::from_profile(profile),
-            base_dir,
-            quic,
-            ca_hash
-        )
-    });
-    if let Some(config) = cache_key.as_deref().and_then(super::cache::get) {
-        return Ok(config);
-    }
     let verifier =
-        super::verifier::Verifier::new(provider.clone(), roots, profile.insecure(), &options)?;
-    let ech = super::ech::config_list(&options)?;
+        super::verifier::Verifier::new(provider.clone(), roots, profile.insecure(), options)?;
+    let ech = super::ech::config_list(options)?;
     let builder = ClientConfig::builder_with_provider(provider);
     let builder = match ech {
         Some(bytes) => {
@@ -214,8 +291,9 @@ fn client_with_material(
     if !quic {
         super::fingerprint::install(&mut config, profile)?;
     }
-    Ok(match cache_key {
-        Some(key) => super::cache::insert(key, config),
-        None => config,
-    })
+    Ok(config)
 }
+
+#[cfg(test)]
+#[path = "../../tests/tls/client_cache.rs"]
+mod tests;

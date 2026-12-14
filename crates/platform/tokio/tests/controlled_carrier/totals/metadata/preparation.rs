@@ -97,7 +97,8 @@ async fn original_setup_reserves_before_actor_and_keeps_real_udp_until_original_
             .await
             .unwrap();
         let (_, mut grant) = candidates
-            .open_metadata(0, None, &permit, &caller, deadline())
+            .open_metadata_async(0, None, &permit, &caller, deadline())
+            .await
             .unwrap();
         let message = MetadataTransmit {
             destination: remote,

@@ -1,17 +1,84 @@
 //! OS raw ICMP I/O. Echo framing, identifiers and polling belong to the carrier.
-use crate::EgressInterface;
+use crate::{EgressInterface, EgressInterfaceControl};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
+    future::poll_fn,
     io,
     net::{IpAddr, SocketAddr},
+    sync::RwLock,
+    task::Poll,
 };
+#[cfg(all(test, unix))]
+mod test_udp;
+
 pub struct IcmpSocket {
     socket: tokio::net::UdpSocket,
     ipv6: bool,
     ping_datagram: bool,
+    egress_control: Option<EgressInterfaceControl>,
+    bound_protector: Option<crate::socket_protector::SocketProtectorHandle>,
+    protected_at_bind: bool,
+    /// Strict lock order: `connected_peer` -> `egress_control` send guard.
+    /// `connect` holds write access across OS `connect` + peer update;
+    /// `send` holds read access across peer verification + single send syscall.
+    connected_peer: RwLock<Option<IpAddr>>,
+    #[cfg(all(test, unix))]
+    test_udp: Option<test_udp::Fixture>,
 }
 impl IcmpSocket {
     pub fn bind(address: IpAddr, egress: Option<&EgressInterface>) -> io::Result<Self> {
+        Self::bind_with_protector(address, egress, None)
+    }
+
+    pub fn bind_with_protector(
+        address: IpAddr,
+        egress: Option<&EgressInterface>,
+        protector: Option<&dyn crate::SocketProtector>,
+    ) -> io::Result<Self> {
+        #[cfg(target_os = "android")]
+        if !address.is_loopback() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Android non-loopback bare IcmpSocket requires EgressInterfaceControl and SocketProtector",
+            ));
+        }
+        Self::bind_internal(address, egress, None, protector, None)
+    }
+
+    pub fn bind_with_egress(
+        address: IpAddr,
+        egress: Option<&EgressInterface>,
+        egress_control: Option<&EgressInterfaceControl>,
+    ) -> io::Result<Self> {
+        let bound_protector = egress_control
+            .and_then(EgressInterfaceControl::socket_protector_handle)
+            .filter(|_| crate::socket_protector::SOCKET_PROTECTOR_EFFECTIVE);
+        #[cfg(target_os = "android")]
+        if !address.is_loopback() && bound_protector.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Android non-loopback ICMP socket requires an installed SocketProtector",
+            ));
+        }
+        let protector_ref = bound_protector
+            .as_ref()
+            .map(crate::socket_protector::SocketProtectorHandle::as_dyn);
+        Self::bind_internal(
+            address,
+            egress,
+            egress_control.cloned(),
+            protector_ref,
+            bound_protector.clone(),
+        )
+    }
+
+    fn bind_internal(
+        address: IpAddr,
+        egress: Option<&EgressInterface>,
+        egress_control: Option<EgressInterfaceControl>,
+        protector: Option<&dyn crate::SocketProtector>,
+        bound_protector: Option<crate::socket_protector::SocketProtectorHandle>,
+    ) -> io::Result<Self> {
         let ipv6 = address.is_ipv6();
         let domain = if ipv6 { Domain::IPV6 } else { Domain::IPV4 };
         let protocol = if ipv6 {
@@ -28,19 +95,60 @@ impl IcmpSocket {
             }
             Err(error) => return Err(error),
         };
-        crate::socket_protect::protect_socket2(&socket)?;
+        // Fail-closed: protect strictly before bind or any network I/O.
+        crate::socket_protector::protect_socket(&socket, protector)?;
         socket.bind(&SocketAddr::new(address, 0).into())?;
         socket.set_nonblocking(true)?;
         let socket: std::net::UdpSocket = socket.into();
         if let Some(interface) = egress {
             crate::egress::bind_udp_to_interface(&socket, SocketAddr::new(address, 0), interface)?;
         }
+        let protected_at_bind = crate::socket_protector::SOCKET_PROTECTOR_EFFECTIVE
+            && (protector.is_some() || bound_protector.is_some());
         Ok(Self {
             socket: tokio::net::UdpSocket::from_std(socket)?,
             ipv6,
             ping_datagram,
+            egress_control,
+            bound_protector,
+            protected_at_bind,
+            connected_peer: RwLock::new(None),
+            #[cfg(all(test, unix))]
+            test_udp: None,
         })
     }
+
+    fn guard_peer_send(&self, peer: IpAddr) -> io::Result<Option<crate::BoundFdSendGuard<'_>>> {
+        Self::guard_peer_send_with_policy(
+            self.egress_control.as_ref(),
+            self.bound_protector.as_ref(),
+            self.protected_at_bind,
+            peer,
+            cfg!(target_os = "android"),
+        )
+    }
+
+    pub(crate) fn guard_peer_send_with_policy<'a>(
+        egress: Option<&'a EgressInterfaceControl>,
+        bound_protector: Option<&crate::socket_protector::SocketProtectorHandle>,
+        _protected_at_bind: bool,
+        peer: IpAddr,
+        require_managed_for_non_loopback: bool,
+    ) -> io::Result<Option<crate::BoundFdSendGuard<'a>>> {
+        if let Some(control) = egress {
+            control
+                .guard_bound_fd_send(SocketAddr::new(peer, 0), bound_protector)
+                .map(Some)
+        } else if require_managed_for_non_loopback && !peer.is_loopback() {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Android bare IcmpSocket requires EgressInterfaceControl with SocketProtector for non-loopback peer",
+            ))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Linux ping datagram sockets replace the sent echo identifier with the
     /// socket's assigned port. Raw sockets preserve the caller's identifier.
     pub fn reply_identifier(&self, sent_identifier: u16) -> io::Result<u16> {
@@ -50,6 +158,14 @@ impl IcmpSocket {
             Ok(sent_identifier)
         }
     }
+    fn target(&self, peer: IpAddr) -> SocketAddr {
+        #[cfg(all(test, unix))]
+        if let Some(fixture) = &self.test_udp {
+            return SocketAddr::new(peer, fixture.port.get());
+        }
+        SocketAddr::new(peer, 0)
+    }
+
     pub fn local_addr(&self) -> io::Result<IpAddr> {
         self.socket.local_addr().map(|addr| addr.ip())
     }
@@ -60,11 +176,65 @@ impl IcmpSocket {
                 "ICMP address family mismatch",
             ));
         }
-        self.socket.connect(SocketAddr::new(peer, 0)).await?;
+        {
+            // Strict lock order: `connected_peer.write()` -> `_send_guard`.
+            // Hold write access across peer validation, OS `connect`, and
+            // updating `connected_peer` so concurrent `send(&self)` calls
+            // cannot validate an old loopback peer and send to a new remote peer.
+            let mut connected_peer = self
+                .connected_peer
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            #[cfg(all(test, unix))]
+            self.pause_test_connect_under_peer_lock();
+            let _send_guard = self.guard_peer_send(peer)?;
+            socket2::SockRef::from(&self.socket).connect(&self.target(peer).into())?;
+            *connected_peer = Some(peer);
+        }
         self.local_addr()
     }
     pub async fn send(&self, bytes: &[u8]) -> io::Result<usize> {
-        self.socket.send(bytes).await
+        poll_fn(|cx| loop {
+            // Wait for writable readiness outside both locks.
+            match self.socket.poll_send_ready(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Ready(Ok(())) => {}
+            }
+            let send_result = {
+                // Strict lock order: `connected_peer.read()` -> `_send_guard`.
+                #[cfg(all(test, unix))]
+                self.observe_test_send_waiting_for_peer_lock();
+                let connected_peer = self
+                    .connected_peer
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let peer = match *connected_peer {
+                    Some(peer) => peer,
+                    None => match self.socket.peer_addr() {
+                        Ok(addr) => addr.ip(),
+                        Err(error) => return Poll::Ready(Err(error)),
+                    },
+                };
+                let _send_guard = match self.guard_peer_send(peer) {
+                    Ok(guard) => guard,
+                    Err(error) => return Poll::Ready(Err(error)),
+                };
+                crate::datagram::try_single_send(&self.socket, bytes)
+            };
+            match send_result {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                result => return Poll::Ready(result),
+            }
+        })
+        .await
     }
     pub async fn send_to(&self, bytes: &[u8], peer: IpAddr) -> io::Result<usize> {
         if peer.is_ipv6() != self.ipv6 {
@@ -73,7 +243,34 @@ impl IcmpSocket {
                 "ICMP address family mismatch",
             ));
         }
-        self.socket.send_to(bytes, SocketAddr::new(peer, 0)).await
+        let target = self.target(peer);
+        poll_fn(|cx| loop {
+            // Wait for writable readiness outside `_send_guard`.
+            match self.socket.poll_send_ready(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Ready(Ok(())) => {}
+            }
+            let send_result = {
+                let _send_guard = match self.guard_peer_send(peer) {
+                    Ok(guard) => guard,
+                    Err(error) => return Poll::Ready(Err(error)),
+                };
+                crate::datagram::try_single_send_to(&self.socket, bytes, target)
+            };
+            match send_result {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                result => return Poll::Ready(result),
+            }
+        })
+        .await
     }
     pub async fn recv_from(&self, bytes: &mut [u8]) -> io::Result<(usize, IpAddr)> {
         loop {

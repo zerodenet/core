@@ -111,4 +111,6 @@ mod queued_events;
 
 mod commands;
 mod retirement;
+#[cfg(feature = "reverse-control")]
+mod reverse_control;
 mod subscription_reap;

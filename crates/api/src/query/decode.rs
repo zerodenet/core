@@ -38,6 +38,7 @@ impl<'de> Deserialize<'de> for QueryRequest {
                 .map(Self::TrafficStats)
                 .map_err(D::Error::custom),
             "principal_flows" => Ok(Self::PrincipalFlows(PrincipalFlowsQuery)),
+            "principals" => Ok(Self::Principals(PrincipalsQuery)),
             "active_flows" => serde_json::from_value(std::mem::take(inner))
                 .map(Self::ActiveFlows)
                 .map_err(D::Error::custom),
@@ -115,6 +116,9 @@ impl<'de> Deserialize<'de> for QueryResponse {
                 .map_err(D::Error::custom),
             "principal_flows" => serde_json::from_value(std::mem::take(inner))
                 .map(Self::PrincipalFlows)
+                .map_err(D::Error::custom),
+            "principals" => serde_json::from_value(std::mem::take(inner))
+                .map(Self::Principals)
                 .map_err(D::Error::custom),
             "active_flows" => serde_json::from_value(std::mem::take(inner))
                 .map(Self::ActiveFlows)

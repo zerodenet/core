@@ -29,9 +29,7 @@ impl PreparedClient {
     ) -> io::Result<Self> {
         Self::validate_profile(profile)?;
         Ok(Self {
-            config: Arc::new(super::config::client_with_ca_pem(
-                profile, base_dir, false, ca_pem,
-            )?),
+            config: super::config::client_arc(profile, base_dir, false, Some(ca_pem))?,
             server_name: profile.server_name().map(str::to_owned),
         })
     }

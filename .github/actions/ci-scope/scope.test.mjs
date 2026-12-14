@@ -104,6 +104,23 @@ test('mobile FFI and host bindings keep the cross-platform build gate', () => {
   ]) assert.equal(selectScope([path]).compatibility, true, path);
 });
 
+test('Tailscale endpoint changes keep the cross-platform build gate', () => {
+  for (const path of [
+    'crates/proxy/src/adapters/tailscale/component.rs',
+    'protocols/tailscale/src/lib.rs',
+  ]) assert.equal(selectScope([path]).compatibility, true, path);
+});
+
+test('transparent proxy and splice relay changes keep the cross-platform build gate', () => {
+  for (const path of [
+    'crates/proxy/src/adapters/transparent.rs',
+    'crates/proxy/src/adapters/transparent/udp.rs',
+    'crates/proxy/src/component/direct_bridge/controlled/io.rs',
+    'crates/proxy/src/runtime/tcp_ingress/runtime/standard/io.rs',
+    'crates/proxy/src/transport/tcp_relay.rs',
+  ]) assert.equal(selectScope([path]).compatibility, true, path);
+});
+
 test('manual and scheduled qualification always run everything', () => {
   const noGit = () => assert.fail('full qualification must not depend on a diff');
   assert.deepEqual(scopeForEvent('workflow_dispatch', {}, noGit), full);
@@ -186,6 +203,7 @@ test('workflow contracts preserve coverage and avoid root-owned build artifacts'
   assert.match(ci, /cargo clippy --workspace --all-targets --all-features/);
   assert.match(ci, /cargo clippy --locked --all-targets --all-features --no-deps -p zero-tun -p zero-platform-tokio -- -D warnings/);
   assert.match(ci, /cargo test --locked -p zero-ffi --test mobile_ffi/);
+  assert.match(ci, /cargo check -p zero-proxy --no-default-features --features tailscale/);
   assert.match(ci, /Check representative minimal feature surfaces/);
   assert.equal(ci.match(/if: needs\.scope\.outputs\.exhaustive == 'true'/g)?.length, 1);
   assert.match(ci, /proxy-feature-compat:[^]*?if: needs.scope.outputs.code == 'true'/);
@@ -304,8 +322,8 @@ test('minimal feature checks report every result after an earlier failure', () =
     });
     assert.equal(child.status, failedFeature ? 1 : 0, child.stderr || child.stdout);
     const checks = child.stdout.replaceAll('\r\n', '\n').split('\n').filter(line => line.startsWith('MOCK_CHECK '));
-    assert.equal(checks.length, 12);
-    for (const feature of ['hysteria2', 'trojan', 'vless', 'vmess', 'mieru', 'wireguard', 'dns']) {
+    assert.equal(checks.length, 17);
+    for (const feature of ['hysteria2', 'trojan', 'vless', 'vmess', 'mieru', 'wireguard', 'tailscale', 'anytls', 'tuic', 'masque', 'shadowtls', 'dns']) {
       assert.ok(checks.some(line => line.endsWith(`--features ${feature}`)), feature);
     }
   }

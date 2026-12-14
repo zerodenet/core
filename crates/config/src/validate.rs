@@ -4,6 +4,7 @@ use std::path::{Component, Path, PathBuf};
 use crate::{ConfigError, EventSinkConfig, ModeConfig, RuntimeConfig, RuntimeOptionsConfig};
 
 mod api;
+mod api_connect;
 mod control_messages;
 mod dial;
 mod dns;
@@ -42,6 +43,16 @@ impl RuntimeConfig {
             validate_inbound_protocol(&inbound.protocol).map_err(|e| {
                 ConfigError::InvalidInbound(format!("inbounds[{i}] `{}`: {e}", inbound.tag))
             })?;
+            if matches!(
+                inbound.protocol,
+                crate::InboundProtocolConfig::HttpConnectAuthenticated { .. }
+            ) && inbound.listen.address != "127.0.0.1"
+            {
+                return Err(ConfigError::InvalidInbound(format!(
+                    "inbounds[{i}] `{}`: HTTP Basic proxy requires IPv4 loopback",
+                    inbound.tag,
+                )));
+            }
         }
         listeners::validate_auxiliary_listeners(self)?;
         if let Some(tun) = &self.runtime.tun {
@@ -188,6 +199,7 @@ impl RuntimeConfig {
             }
         }
 
+        dns::validate_hosts_map("hosts", &self.hosts, ConfigError::InvalidHosts)?;
         let rule_set_tags = validate_rule_sets(&self.route.rule_sets)?;
         self.route
             .validate(&route_target_tags, &inbound_tags, &rule_set_tags)?;
@@ -198,7 +210,7 @@ impl RuntimeConfig {
             &route_target_tags,
         )?;
         validate_mode(&self.mode, &route_target_tags)?;
-        validate_api(&self.api)?;
+        validate_api(&self.api, &route_target_tags)?;
         validate_connector_state_paths(self)?;
         self.automatic_route_prefixes()?;
 
@@ -221,6 +233,19 @@ fn validate_connector_state_paths(config: &RuntimeConfig) -> Result<(), ConfigEr
         if let EventSinkConfig::JsonLines { path, .. } = sink {
             paths.push((
                 format!("api.event_sinks[{index}].path"),
+                path.as_str(),
+                true,
+            ));
+        }
+    }
+    for (index, endpoint) in config.endpoints.iter().enumerate() {
+        if let crate::EndpointProtocolConfig::Tailscale {
+            state_path: Some(path),
+            ..
+        } = &endpoint.protocol
+        {
+            paths.push((
+                format!("endpoints[{index}].protocol.state_path"),
                 path.as_str(),
                 true,
             ));
@@ -1181,17 +1206,21 @@ fn validate_tun_config(
             )));
         }
     }
-    if tun.dns_hijack && tun.strict_route {
-        runtime
-            .dns
-            .as_ref()
-            .ok_or_else(|| {
-                ConfigError::InvalidRuntime(
-                    "TUN DNS hijack requires a configured DNS server".to_owned(),
-                )
-            })?
-            .tun_route_exclusion_addresses()
-            .map_err(ConfigError::InvalidRuntime)?;
+    if tun.dns_hijack {
+        let dns = runtime.dns.as_ref().ok_or_else(|| {
+            ConfigError::InvalidRuntime(
+                "TUN DNS hijack requires a configured DNS server".to_owned(),
+            )
+        })?;
+        if !tun.auto_route && dns.uses_system_dns() {
+            return Err(ConfigError::InvalidRuntime(
+                "TUN DNS hijack with `type: \"system\"` DNS requires `auto_route: true` to install physical bypass routes; configure an explicit UDP, DoH, DoT, or DoQ upstream or enable `auto_route`".to_owned(),
+            ));
+        }
+        if tun.strict_route {
+            dns.tun_route_exclusion_addresses()
+                .map_err(ConfigError::InvalidRuntime)?;
+        }
     }
     Ok(())
 }

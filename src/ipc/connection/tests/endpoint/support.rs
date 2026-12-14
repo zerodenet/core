@@ -235,7 +235,6 @@ pub fn state(enabled: bool) -> Value {
 
 pub fn conditional(endpoint: &Value, mut params: Value) -> Value {
     params["expected_core_instance_id"] = endpoint["core_instance_id"].clone();
-    params["expected_intent_revision"] = endpoint["intent_revision"].clone();
     params
 }
 

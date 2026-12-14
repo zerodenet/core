@@ -45,13 +45,22 @@ pub(super) struct OrchestrationState {
 }
 
 impl OrchestrationState {
+    pub(super) fn stop_urltest_schedules(&mut self) {
+        // These futures are polled by the orchestrator itself; do not wait
+        // for them while the orchestrator drains an accepted transaction.
+        self.engine.probe_trigger_registry().clear();
+        self.urltests.clear();
+    }
+
     pub(super) fn propagate_shutdown(&self) {
         // Dynamic API Sources share the actual observer set but have no
         // configured listener stop sender. Fence/notify every original before
         // waiting on that set, including interrupted orchestration cleanup.
         self.inbound_runtime_factory.owners().request_stop_all();
         #[cfg(feature = "raw-ip-runtime")]
-        self.outbound_devices.request_device_shutdown();
+        if !self.draining_device_borrowers {
+            self.outbound_devices.request_device_shutdown();
+        }
         self.orchestration_ready.send_replace(false);
         let _ = self.shutdown_tx.send(true);
         for tx in self.listener_stops.values() {

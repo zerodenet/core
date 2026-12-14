@@ -9,26 +9,33 @@ use std::{
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// A unique view of the same original IO; no descriptor duplication or piping.
-pub(super) struct ObservedIo<S> {
+pub(in crate::split_http) struct ObservedIo<S, F> {
     io: S,
-    failure: Arc<Failure>,
+    observe: F,
 }
-impl<S> ObservedIo<S> {
-    pub(super) fn new(io: S, failure: Arc<Failure>) -> Self {
-        Self { io, failure }
+impl<S, F> ObservedIo<S, F>
+where
+    F: Fn(IoOperation, io::Error) -> io::Error,
+{
+    pub(in crate::split_http) fn new(io: S, observe: F) -> Self {
+        Self { io, observe }
     }
     fn capture<T>(
         &self,
         operation: IoOperation,
         result: Poll<io::Result<T>>,
     ) -> Poll<io::Result<T>> {
-        result.map(|result| {
-            result.map_err(|error| {
-                let original = Arc::new(error);
-                self.failure.observe_io(operation, original.clone());
-                io::Error::new(original.kind(), SharedIo(original))
-            })
-        })
+        result.map(|result| result.map_err(|error| (self.observe)(operation, error)))
+    }
+}
+
+pub(super) fn managed_failure(
+    failure: Arc<Failure>,
+) -> impl Fn(IoOperation, io::Error) -> io::Error {
+    move |operation, error| {
+        let original = Arc::new(error);
+        failure.observe_io(operation, original.clone());
+        io::Error::new(original.kind(), SharedIo(original))
     }
 }
 #[derive(Debug)]
@@ -43,7 +50,11 @@ impl Error for SharedIo {
         Some(self.0.as_ref())
     }
 }
-impl<S: AsyncRead + Unpin> AsyncRead for ObservedIo<S> {
+impl<S, F> AsyncRead for ObservedIo<S, F>
+where
+    S: AsyncRead + Unpin,
+    F: Fn(IoOperation, io::Error) -> io::Error + Unpin,
+{
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -54,7 +65,11 @@ impl<S: AsyncRead + Unpin> AsyncRead for ObservedIo<S> {
         this.capture(IoOperation::Read, result)
     }
 }
-impl<S: AsyncWrite + Unpin> AsyncWrite for ObservedIo<S> {
+impl<S, F> AsyncWrite for ObservedIo<S, F>
+where
+    S: AsyncWrite + Unpin,
+    F: Fn(IoOperation, io::Error) -> io::Error + Unpin,
+{
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,

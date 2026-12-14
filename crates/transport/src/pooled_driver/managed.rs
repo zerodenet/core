@@ -1,5 +1,6 @@
 use super::{
     failure,
+    opening::{Connection, Prepare},
     physical::{Body, Opening},
     Driver, Physical, PoolOptions,
 };
@@ -148,6 +149,39 @@ impl ManagedPool {
             call.deadline
                 .map_or(deadline, |actual| actual.min(deadline)),
         );
+        // Only the one-shot protocol handshake and its result are typed. Do
+        // not specialize the entire retry, setup task and driver publication
+        // graph per protocol. No erased value escapes to stream or packet IO.
+        let prepare: Prepare = Box::new(move |io| super::opening::handshake(prepare(io)));
+        let (connection, record) = self
+            .open_shared(profile, binding, call, waiting, prepare)
+            .await?;
+        let connection = connection.downcast::<C>().map_err(|_| {
+            std::io::Error::other(failure(self.instance, Stage::Prepare, Reason::Internal))
+        })?;
+        Ok((*connection, record))
+    }
+
+    #[inline(never)]
+    fn open_shared<'a>(
+        self: &'a Arc<Self>,
+        profile: &'a str,
+        binding: &'a UpstreamBinding,
+        call: CarrierContext,
+        waiting: Option<PendingCarrierObserver>,
+        prepare: Prepare,
+    ) -> impl Future<Output = Result<(Connection, Arc<Physical>), crate::RuntimeError>> + 'a {
+        crate::local_poll(self.open_physical(profile, binding, call, waiting, prepare))
+    }
+
+    async fn open_physical(
+        self: &Arc<Self>,
+        profile: &str,
+        binding: &UpstreamBinding,
+        call: CarrierContext,
+        waiting: Option<PendingCarrierObserver>,
+        prepare: Prepare,
+    ) -> Result<(Connection, Arc<Physical>), crate::RuntimeError> {
         let deadline = call.deadline.unwrap();
         let candidates =
             (binding.prefix.is_empty() && self.stream_dependency.is_none()).then(|| {

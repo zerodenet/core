@@ -8,6 +8,7 @@ pub(super) fn handles(request: &zero_api::QueryRequest) -> bool {
             | zero_api::QueryRequest::Policy(_)
             | zero_api::QueryRequest::Runtime(_)
             | zero_api::QueryRequest::PrincipalFlows(_)
+            | zero_api::QueryRequest::Principals(_)
             | zero_api::QueryRequest::Sinks(_)
             | zero_api::QueryRequest::Stats(_)
             | zero_api::QueryRequest::DeviceLoad(_)
@@ -51,6 +52,7 @@ fn prepare_original(
         request,
         zero_api::QueryRequest::TunStatus(_)
             | zero_api::QueryRequest::Health(_)
+            | zero_api::QueryRequest::Diagnostics(_)
             | zero_api::QueryRequest::Capabilities(_)
     ) {
         return proxy::prepare(handle, request, id, budget);

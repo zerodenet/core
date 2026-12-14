@@ -236,15 +236,4 @@ impl InboundRouteRuntimeFactory {
     pub(crate) fn datagram_egress(&self) -> zero_platform_tokio::EgressInterfaceControl {
         self.shared.tcp_services().upstream().egress_control()
     }
-
-    #[cfg(feature = "raw-ip-runtime")]
-    pub(crate) fn icmp_egress(
-        &self,
-        destination: IpAddr,
-    ) -> Option<zero_platform_tokio::EgressInterface> {
-        self.shared
-            .tcp_services()
-            .upstream()
-            .egress_for_ip(destination)
-    }
 }

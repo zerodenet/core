@@ -6,6 +6,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     time::{timeout, Instant},
 };
+use zero_api::CommandService;
 use zero_engine::EngineHandle;
 use zero_proxy::{Proxy, ProxyHandle, WgCleanupFence};
 
@@ -20,7 +21,7 @@ async fn actual_wg_cleanup_timeout_preserves_same_host_ipc_and_independent_tcp_u
     let target_port = target.local_addr().unwrap().port();
     // Port zero binds the actual native sockets once, with no reservation/rebind gap.
     let config = WgCleanupFence::config(0, 0, target_port);
-    let proxy = Proxy::new(config).unwrap();
+    let proxy = Proxy::new(config.clone()).unwrap();
     let handle = ProxyHandle::new(EngineHandle::new(proxy.engine().clone()), proxy.clone());
     let budget = proxy.application_control_budget();
     let echo = tokio::spawn(async move {
@@ -37,12 +38,24 @@ async fn actual_wg_cleanup_timeout_preserves_same_host_ipc_and_independent_tcp_u
         .await
         .unwrap();
     let direct_port = WgCleanupFence::direct_address(&proxy).port();
-    let mut ipc = Ipc::new(handle, budget.clone());
+    let mut ipc = Ipc::new(handle.clone(), budget.clone());
     let original = ipc.endpoint().await;
     assert_eq!(original["state"], "running");
     echo_round_trip(direct_port).await;
     let fence = WgCleanupFence::arm(&proxy);
-    proxy.egress_interface_control().invalidate_network();
+    let restart_task = tokio::spawn({
+        let handle = handle.clone();
+        async move {
+            handle
+                .execute_acknowledged(zero_api::CommandRequest::EndpointRestart(
+                    zero_api::EndpointOperationCommand {
+                        endpoint_id: "endpoint:ipc-test".into(),
+                        expected_core_instance_id: None,
+                    },
+                ))
+                .await
+        }
+    });
     timeout(
         Duration::from_secs(10),
         fence.wait_original_return_pending(),
@@ -52,6 +65,14 @@ async fn actual_wg_cleanup_timeout_preserves_same_host_ipc_and_independent_tcp_u
     let fault = timeout(Duration::from_secs(20), fence.wait_isolated(&proxy))
         .await
         .unwrap();
+    assert!(
+        timeout(Duration::from_secs(15), restart_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err(),
+        "stalled WG cleanup must fail the conflicting endpoint restart"
+    );
     // This request crosses the real Unix socket / Windows pipe reader/writer, not an
     // in-process control call. The original command admission must remain open.
     assert_eq!(
@@ -71,6 +92,7 @@ async fn actual_wg_cleanup_timeout_preserves_same_host_ipc_and_independent_tcp_u
     second.close().await;
     fence.assert_replacement_fenced(&proxy);
     fence.finish().await;
+    proxy.egress_interface_control().invalidate_network();
     timeout(Duration::from_secs(20), fence.wait_replaced(&proxy))
         .await
         .expect("new actual WG graph must build after original ACK");

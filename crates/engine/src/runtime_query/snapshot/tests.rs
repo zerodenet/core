@@ -100,8 +100,7 @@ fn two_actual_prepaid_initial_snapshots_keep_distinct_event_ids_and_zero_publica
     // The Engine legitimately published engine.started already. This genuine
     // independent empty history supplies its own atomic revision and original
     // zero-watermark SnapshotBasis, never a hand-built ID or sequence.
-    let revision = Arc::new(std::sync::atomic::AtomicU64::new(engine.config_revision()));
-    let log = crate::observability::EngineEventLog::shared(8, revision);
+    let log = crate::observability::EngineEventLog::shared(8);
     assert_eq!(log.latest_sequence(), 0);
     let book = ControlBudget::new(ControlBudgetLimits::from_runtime(&Default::default()));
     // Both retained identity strings are paid before their original allocation.

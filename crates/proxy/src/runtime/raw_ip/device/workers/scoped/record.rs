@@ -3,10 +3,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Notify;
 
 pub(super) struct Record {
+    role: &'static str,
     state: Mutex<Registration>,
     changed: Notify,
     observed: AtomicBool,
     reported: AtomicBool,
+}
+pub(super) enum RecordState {
+    Pending,
+    Unjoined(TaskId),
+    AwaitingHostAck(TaskId),
+    Released,
+    Rejected,
 }
 enum Registration {
     Pending,
@@ -14,13 +22,28 @@ enum Registration {
     Rejected,
 }
 impl Record {
-    pub(super) fn new() -> Arc<Self> {
+    pub(super) fn new(role: &'static str) -> Arc<Self> {
         Arc::new(Self {
+            role,
             state: Mutex::new(Registration::Pending),
             changed: Notify::new(),
             observed: AtomicBool::new(false),
             reported: AtomicBool::new(false),
         })
+    }
+    pub(super) fn role(&self) -> &'static str {
+        self.role
+    }
+    pub(super) fn snapshot_state(&self) -> RecordState {
+        match &*self.state.lock().unwrap_or_else(|error| error.into_inner()) {
+            Registration::Pending => RecordState::Pending,
+            Registration::Rejected => RecordState::Rejected,
+            Registration::Registered(id, witness) => match witness.try_joined() {
+                None => RecordState::Unjoined(*id),
+                Some(joined) if joined.registration_released() => RecordState::Released,
+                Some(_) => RecordState::AwaitingHostAck(*id),
+            },
+        }
     }
     pub(super) fn observe_once(&self) -> bool {
         !self.observed.swap(true, Ordering::AcqRel)

@@ -94,7 +94,24 @@ async fn ordinary_packet_roles_return_original_source_and_retire_old_graph_witho
         let original_joins = previous[0].task.test_original_witnesses();
         assert!(original_joins.iter().all(|join| !join.is_joined()));
         if network {
+            let mut reconciled = proxy.reconciled_device_generations();
             proxy.egress_interface_control().invalidate_network();
+            let target_gen = proxy.egress_interface_control().generation();
+            tokio::time::timeout_at(end(), reconciled.wait_for(|done| *done >= target_gen))
+                .await
+                .unwrap()
+                .unwrap();
+            let current = proxy
+                .protocols
+                .test_outbound_devices(proxy.engine().config().as_ref());
+            assert_eq!(current.len(), 1);
+            assert!(current[0].is_usable());
+            assert_eq!(
+                current[0].incarnation, previous[0].incarnation,
+                "in-place linked network rebind must preserve virtual stacks"
+            );
+            assert!(!previous[0].is_closed());
+            assert!(original_joins.iter().all(|join| !join.is_joined()));
         } else {
             let mut changed = config.clone();
             changed.runtime.network.udp_receive_queue.capacity =
@@ -115,30 +132,30 @@ async fn ordinary_packet_roles_return_original_source_and_retire_old_graph_witho
                     original_joins.iter().map(|witness| witness.try_joined()).collect::<Vec<_>>(),
                 );
             }
-        }
-        tokio::time::timeout_at(end(), async {
-            loop {
-                let current = proxy
-                    .protocols
-                    .test_outbound_devices(proxy.engine().config().as_ref());
-                if current.len() == 1
-                    && current[0].is_usable()
-                    && current[0].incarnation != previous[0].incarnation
-                {
-                    break;
+            tokio::time::timeout_at(end(), async {
+                loop {
+                    let current = proxy
+                        .protocols
+                        .test_outbound_devices(proxy.engine().config().as_ref());
+                    if current.len() == 1
+                        && current[0].is_usable()
+                        && current[0].incarnation != previous[0].incarnation
+                    {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
                 }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        assert!(previous[0].is_closed());
+            })
+            .await
+            .unwrap();
+            assert!(previous[0].is_closed());
+            assert!(original_joins.iter().all(|join| join.is_joined()));
+        }
         assert_eq!(
             packet_memory.native().occupied.frames,
             4,
             "new virtual graph cannot mint another shared native reader"
         );
-        assert!(original_joins.iter().all(|join| join.is_joined()));
         assert!(
             !main.is_joined(),
             "taskless Packet views do not join the retained Source main"

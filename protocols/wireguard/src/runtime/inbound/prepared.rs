@@ -69,6 +69,7 @@ impl InboundDevice {
                         result: Ok(PreparedReceive::Complete(InboundDispatch {
                             peer_index: Some(peer),
                             authenticated: true,
+                            authenticated_data: true,
                             source_rejected_packets: 0,
                             actions: Vec::new(),
                         })),

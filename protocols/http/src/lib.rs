@@ -11,7 +11,9 @@ pub mod component;
 mod body;
 mod inbound;
 mod metadata;
+pub mod outbound;
 mod parse;
+pub mod validation;
 mod wire;
 
 pub use body::{
@@ -22,3 +24,7 @@ pub use inbound::{
     HttpForwardResponse, HttpInboundCommand, HttpInboundMode, HttpInboundRequest,
 };
 pub use metadata::HttpConnectProtocol;
+pub use outbound::{
+    build_connect_request, encode_base64, format_connect_authority, parse_connect_response,
+    ConnectProgress, HttpBasicAuth, HttpConnectError, HttpConnectOutbound, HttpOwnedBasicAuth,
+};

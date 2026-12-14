@@ -25,7 +25,7 @@ pub fn adopt(fd: i32, expected_interface: &str) -> io::Result<impl crate::OwnedT
     }
     #[cfg(target_os = "android")]
     {
-        crate::AndroidTun::adopt(duplicate(fd)?, expected_interface)
+        crate::AndroidTun::adopt_owned_fd(duplicate(fd)?, expected_interface)
     }
     #[cfg(target_os = "macos")]
     {

@@ -78,6 +78,10 @@ impl ControlledTcpListenerOwner {
         if let ResourceDeclaration::TcpListener {
             accepted: Some(limits),
             ..
+        }
+        | ResourceDeclaration::TransparentTcpListener {
+            accepted: Some(limits),
+            ..
         } = declaration
         {
             authority.max_resources = limits.max_resources_per_socket;
@@ -119,6 +123,10 @@ impl ControlledTcpListenerOwner {
         if let ResourceDeclaration::TcpListener {
             accepted: Some(limits),
             ..
+        }
+        | ResourceDeclaration::TransparentTcpListener {
+            accepted: Some(limits),
+            ..
         } = declaration
         {
             authority.max_resources = limits.max_resources_per_socket;
@@ -150,6 +158,10 @@ impl ControlledTcpListenerOwner {
             .expect("cold unique accepted pool");
         let mut authority = graph::Authority::from_weak(registrar, per_entry_tasks);
         if let ResourceDeclaration::TcpListener {
+            accepted: Some(limits),
+            ..
+        }
+        | ResourceDeclaration::TransparentTcpListener {
             accepted: Some(limits),
             ..
         } = declaration

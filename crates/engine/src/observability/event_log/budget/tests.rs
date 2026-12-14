@@ -1,5 +1,12 @@
 use super::*;
 
+#[test]
+fn aggregate_stats_count_toward_payload_budget() {
+    let mut event = event();
+    event.event_type = event_type::STATS_SAMPLED.into();
+    assert!(stats_size(&event) > 0);
+}
+
 fn event() -> RawApiEvent {
     ApiEvent::new(
         "memory-fixture",

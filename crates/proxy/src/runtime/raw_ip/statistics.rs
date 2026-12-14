@@ -1,14 +1,69 @@
 //! Device-boundary accounting, independent of protocol framing and key material.
-use zero_api::{TrafficMetric, TrafficPlane};
-use zero_engine::TrafficMeter;
+use zero_api::{TrafficMetric, TrafficPlane, TrafficScope};
+use zero_engine::{Engine, PreparedEndpointTraffic, TrafficMeter};
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RawIpTraffic {
     endpoint: Option<TrafficMeter>,
     peer: Option<TrafficMeter>,
     global: Option<TrafficMeter>,
+    transition: Option<(String, zero_engine::EndpointTransitionReporter)>,
 }
+
+/// Prepared endpoint and per-peer `RawIpTraffic` meters staged against a
+/// candidate configuration before commit.
+pub(crate) struct PreparedEndpointMeters {
+    pub(crate) prepared: Option<PreparedEndpointTraffic>,
+    pub(crate) aggregate: RawIpTraffic,
+    pub(crate) peers: Vec<RawIpTraffic>,
+}
+
 impl RawIpTraffic {
+    /// Resolves the canonical endpoint binding for `outbound_tag` against
+    /// `config` and stages endpoint/peer/global traffic meters in one shared
+    /// place for every L3 endpoint protocol.
+    #[cfg(feature = "peer-raw-ip-runtime")]
+    pub(crate) fn prepare_for_outbound(
+        engine: &Engine,
+        config: &zero_config::RuntimeConfig,
+        outbound_tag: &str,
+        peer_ids: &[String],
+        peer_count: usize,
+    ) -> PreparedEndpointMeters {
+        let binding = config.endpoint_bindings().into_iter().find(|binding| {
+            binding.canonical && binding.outbound_tags.iter().any(|tag| tag == outbound_tag)
+        });
+        let transition = binding
+            .as_ref()
+            .map(|b| (b.endpoint_id.clone(), engine.endpoint_transition_reporter()));
+        let prepared = binding.as_ref().and_then(|binding| {
+            engine.prepare_endpoint_traffic_for_config(config, binding, peer_ids)
+        });
+        let global = engine.traffic_meter(&TrafficScope::Global);
+        let aggregate = prepared
+            .as_ref()
+            .map(|prepared| Self::new(prepared.endpoint(), None))
+            .unwrap_or_default()
+            .with_global(global.clone())
+            .with_transition(transition.clone());
+        let peers = (0..peer_count)
+            .map(|peer| {
+                prepared
+                    .as_ref()
+                    .map(|prepared| {
+                        Self::new(prepared.endpoint(), prepared.peers().get(peer).cloned())
+                    })
+                    .unwrap_or_default()
+                    .with_global(global.clone())
+                    .with_transition(transition.clone())
+            })
+            .collect();
+        PreparedEndpointMeters {
+            prepared,
+            aggregate,
+            peers,
+        }
+    }
     pub(crate) fn new(endpoint: TrafficMeter, peer: Option<TrafficMeter>) -> Self {
         for meter in std::iter::once(&endpoint).chain(peer.as_ref()) {
             meter.observe_packet_routes();
@@ -30,6 +85,33 @@ impl RawIpTraffic {
             endpoint: Some(endpoint),
             peer,
             global: None,
+            transition: None,
+        }
+    }
+
+    pub(crate) fn with_transition(
+        mut self,
+        transition: Option<(String, zero_engine::EndpointTransitionReporter)>,
+    ) -> Self {
+        self.transition = transition;
+        self
+    }
+
+    pub(crate) fn transition_reporter(
+        &self,
+    ) -> Option<(String, zero_engine::EndpointTransitionReporter)> {
+        self.transition.clone()
+    }
+
+    pub(crate) fn report_transition(
+        &self,
+        state: zero_api::EndpointRuntimeState,
+        health: zero_api::EndpointHealthState,
+        reason: &str,
+        detail: serde_json::Value,
+    ) {
+        if let Some((endpoint_id, reporter)) = &self.transition {
+            reporter.report(endpoint_id, state, health, reason, detail);
         }
     }
     pub(crate) fn with_global(mut self, global: Option<TrafficMeter>) -> Self {
@@ -80,6 +162,34 @@ impl RawIpTraffic {
         }
         for meter in self.endpoint.iter().chain(self.peer.iter()) {
             meter.sent(plane, size);
+        }
+    }
+    #[cfg(feature = "peer-raw-ip-runtime")]
+    pub(crate) fn rx_stream(&self, plane: TrafficPlane, size: usize) {
+        if size == 0 {
+            return;
+        }
+        if plane == TrafficPlane::Inner {
+            if let Some(meter) = &self.global {
+                meter.record(plane, TrafficMetric::RxBytes, size as u64);
+            }
+        }
+        if let Some(meter) = &self.endpoint {
+            meter.record(plane, TrafficMetric::RxBytes, size as u64);
+        }
+    }
+    #[cfg(feature = "peer-raw-ip-runtime")]
+    pub(crate) fn tx_stream(&self, plane: TrafficPlane, size: usize) {
+        if size == 0 {
+            return;
+        }
+        if plane == TrafficPlane::Inner {
+            if let Some(meter) = &self.global {
+                meter.record(plane, TrafficMetric::TxBytes, size as u64);
+            }
+        }
+        for meter in self.endpoint.iter().chain(self.peer.iter()) {
+            meter.record(plane, TrafficMetric::TxBytes, size as u64);
         }
     }
     pub(crate) fn dropped_reason(

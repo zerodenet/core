@@ -38,10 +38,11 @@ impl EndpointTrafficGuard<'_> {
         let values = entry.capture();
         let value = |plane: usize, metric: TrafficMetric| {
             let index = metric as usize;
-            let available = entry.planes[plane].available.load(Ordering::Acquire)
-                & !entry.planes[plane].unobservable.load(Ordering::Acquire);
+            let p = entry.plane(plane);
+            let available =
+                p.available.load(Ordering::Acquire) & !p.unobservable.load(Ordering::Acquire);
             (available & (1 << index) != 0)
-                .then(|| values[plane][index].saturating_sub(period.baseline[plane][index]))
+                .then(|| values[plane][index].saturating_sub(period.baseline_plane(plane)[index]))
         };
         Some(EndpointTrafficRow {
             counters: EndpointCounters {

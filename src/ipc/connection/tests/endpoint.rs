@@ -63,7 +63,7 @@ async fn ipc_confirms_all_four_endpoint_operations_and_physical_listener_changes
 }
 
 #[tokio::test]
-async fn ipc_endpoint_commands_reject_stale_instance_and_intent_without_mutating_state() {
+async fn ipc_endpoint_commands_reject_stale_instance_without_mutating_state() {
     let fixture = Fixture::new().await;
     let mut ipc = Ipc::new(fixture.handle.clone(), fixture.budget.clone());
     let original = ipc.endpoint().await;
@@ -80,31 +80,19 @@ async fn ipc_endpoint_commands_reject_stale_instance_and_intent_without_mutating
         if method == "endpoints.set_directions" {
             params["directions"] = json!({"inbound":false,"outbound":true});
         }
-        for field in ["expected_core_instance_id", "expected_intent_revision"] {
-            let mut stale = params.clone();
-            stale[field] = if field == "expected_core_instance_id" {
-                json!("obsolete-core")
-            } else {
-                json!(u64::MAX)
-            };
-            let response = ipc.command(method, stale).await;
-            assert!(!response.ok);
-            let error = response.error.unwrap();
-            assert_eq!(error.code, "conflict");
-            assert_eq!(
-                error.field_path.as_deref(),
-                Some(format!("params.{field}").as_str())
-            );
-            let current = ipc.endpoint().await;
-            for key in [
-                "intent_revision",
-                "generation",
-                "enabled",
-                "allowed",
-                "state",
-            ] {
-                assert_eq!(current[key], original[key]);
-            }
+        let mut stale = params.clone();
+        stale["expected_core_instance_id"] = json!("obsolete-core");
+        let response = ipc.command(method, stale).await;
+        assert!(!response.ok);
+        let error = response.error.unwrap();
+        assert_eq!(error.code, "conflict");
+        assert_eq!(
+            error.field_path.as_deref(),
+            Some("params.expected_core_instance_id")
+        );
+        let current = ipc.endpoint().await;
+        for key in ["generation", "enabled", "allowed", "state"] {
+            assert_eq!(current[key], original[key]);
         }
     }
     ipc.close().await;
@@ -128,7 +116,6 @@ async fn ipc_endpoint_bind_failure_reports_rollback_and_restores_stopped_intent(
         .message
         .contains("restored previous"));
     let restored = ipc.endpoint().await;
-    assert_eq!(restored["intent_revision"], stopped["intent_revision"]);
     assert_eq!(restored["enabled"], false);
     assert_eq!(restored["state"], "stopped");
     assert!(!restored["last_error"].is_null());
@@ -158,7 +145,7 @@ async fn ipc_endpoint_transaction_survives_lost_acknowledgement_and_can_be_queri
     let stopped = applied(recovered.command("endpoints.set_state", state(false)).await);
     let queried = recovered.endpoint().await;
     assert_eq!(queried["state"], "stopped");
-    assert_eq!(queried["intent_revision"], stopped["intent_revision"]);
+    assert_eq!(queried["enabled"], stopped["enabled"]);
     // Consume the real server handler's join. A lost response may fail its
     // socket write, but must not abandon the original command/Apply receipts.
     if let Err(error) = tokio::time::timeout(Duration::from_secs(5), disconnected)
@@ -209,10 +196,9 @@ async fn ipc_endpoint_and_statistics_commands_reject_non_admin_before_execution(
         assert!(!response.ok);
         assert_eq!(response.error.unwrap().code, "permission_denied");
     }
-    assert_eq!(
-        query.endpoint().await["intent_revision"],
-        original["intent_revision"]
-    );
+    let current = query.endpoint().await;
+    assert_eq!(current["state"], original["state"]);
+    assert_eq!(current["generation"], original["generation"]);
     assert_eq!(query.traffic().await["stats_epoch"], traffic["stats_epoch"]);
     denied.close().await;
     query.close().await;
@@ -220,7 +206,7 @@ async fn ipc_endpoint_and_statistics_commands_reject_non_admin_before_execution(
 }
 
 #[tokio::test]
-async fn ipc_live_outbound_contraction_preserves_resource_and_checks_stale_intent() {
+async fn ipc_live_outbound_contraction_preserves_resource_and_rejects_removed_intent_field() {
     let fixture = Fixture::new().await;
     let mut ipc = Ipc::new(fixture.handle.clone(), fixture.budget.clone());
     let original = ipc.endpoint().await;
@@ -248,18 +234,14 @@ async fn ipc_live_outbound_contraction_preserves_resource_and_checks_stale_inten
         narrowed["effective"],
         json!({"inbound":true,"outbound":false})
     );
-    let stale = ipc
-        .command(
-            "endpoints.set_directions",
-            conditional(&original, directions),
-        )
+    let mut with_removed_field = conditional(&narrowed, directions);
+    with_removed_field["expected_intent_revision"] = json!(1);
+    let rejected = ipc
+        .command("endpoints.set_directions", with_removed_field)
         .await;
-    assert!(!stale.ok);
-    assert_eq!(stale.error.unwrap().code, "conflict");
-    assert_eq!(
-        ipc.endpoint().await["intent_revision"],
-        narrowed["intent_revision"]
-    );
+    assert!(!rejected.ok);
+    assert_eq!(rejected.error.unwrap().code, "invalid_argument");
+    assert_eq!(ipc.endpoint().await["effective"], narrowed["effective"]);
     let resumed = applied(
         ipc.command(
             "endpoints.set_directions",
@@ -285,7 +267,6 @@ async fn ipc_queries_and_confirms_a_packet_route_close_without_changing_endpoint
         .register_packet_route(zero_api::PacketRouteSnapshot {
             route_id: String::new(),
             core_instance_id: String::new(),
-            config_revision: 0,
             inbound_tag: "endpoint/ipc-test".into(),
             outbound_tag: "ipc-test".into(),
             endpoints: vec![],
@@ -320,10 +301,10 @@ async fn ipc_queries_and_confirms_a_packet_route_close_without_changing_endpoint
     assert!(ack.ok, "{:?}", ack.error);
     assert_eq!(ack.result.unwrap()["result"]["closed"], true);
     owner.await.unwrap();
-    assert_eq!(
-        ipc.endpoint().await["intent_revision"],
-        before["intent_revision"]
-    );
+    let after = ipc.endpoint().await;
+    assert_eq!(after["enabled"], before["enabled"]);
+    assert_eq!(after["effective"], before["effective"]);
+    assert_eq!(after["generation"], before["generation"]);
     assert_eq!(
         ipc.query(json!({"packet_routes":{}})).await["packet_routes"]["total"],
         0

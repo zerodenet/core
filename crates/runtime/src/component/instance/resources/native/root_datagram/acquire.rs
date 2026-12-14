@@ -101,7 +101,13 @@ impl HostResources {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             entry.attempted.store(true, Ordering::Release);
-            match owner.acquire(entry.peer, None, &policy, &selection) {
+            match owner.acquire_with_egress(
+                entry.peer,
+                None,
+                &policy,
+                &selection,
+                Some(&context.egress),
+            ) {
                 Ok(socket) => {
                     let control =
                         Arc::new(owner.take_control(&socket).expect("new original control"));

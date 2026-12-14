@@ -189,6 +189,17 @@ impl DirectConnector {
             self.resolve_addresses_with_policy(target, session.port, resolver, policy)
                 .await?
         };
+        self.finish_resolution(session, resolver, policy, candidates, fallback)
+    }
+
+    pub(super) fn finish_resolution(
+        &self,
+        session: &Session,
+        resolver: &DnsSystem,
+        policy: &zero_traits::DialPolicy,
+        candidates: Vec<SocketAddr>,
+        fallback: Option<DirectAddressFamilyFallback>,
+    ) -> Result<DirectTargetResolution, Error> {
         let candidates = policy::filter_candidates(candidates, policy)?;
         let recovered_candidate_refresh = recovered_ipv4_candidate_refresh(session, &candidates);
         #[cfg(any(test, feature = "udp-runtime"))]

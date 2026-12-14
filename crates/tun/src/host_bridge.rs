@@ -13,7 +13,7 @@ use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -70,6 +70,7 @@ struct BridgeShared {
     outbound_condvar: Condvar,
     outbound_notify: Notify,
     closed: AtomicBool,
+    reader: Mutex<Option<Waker>>,
     rx_packets: AtomicU64,
     rx_dropped: AtomicU64,
     tx_packets: AtomicU64,
@@ -88,6 +89,7 @@ impl BridgeShared {
             outbound_condvar: Condvar::new(),
             outbound_notify: Notify::new(),
             closed: AtomicBool::new(false),
+            reader: Mutex::new(None),
             rx_packets: AtomicU64::new(0),
             rx_dropped: AtomicU64::new(0),
             tx_packets: AtomicU64::new(0),
@@ -127,6 +129,14 @@ impl BridgeShared {
 
     fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        let reader = self
+            .reader
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(reader) = reader {
+            reader.wake();
+        }
         let mut queue = self
             .outbound
             .lock()
@@ -292,6 +302,11 @@ impl AsyncRead for HostPacketDevice {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        *self
+            .shared
+            .reader
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cx.waker().clone());
         if self.shared.closed.load(Ordering::Acquire) {
             return Poll::Ready(Ok(()));
         }
@@ -358,7 +373,18 @@ impl OwnedTunDevice for HostPacketDevice {
     fn close_owned(mut self) -> io::Result<TunCloseReceipt> {
         self.inbound_rx.close();
         self.shared.close();
-        Ok(TunCloseReceipt::from_host_bridge(self.name, self.identity))
+        Ok(TunCloseReceipt::from_host_bridge(
+            self.name.clone(),
+            self.identity.clone(),
+        ))
+    }
+}
+
+impl Drop for HostPacketDevice {
+    fn drop(&mut self) {
+        // Wake host drainers on failed startup or abandoned I/O views. This
+        // does not issue a receipt; only the original close owner can do so.
+        self.shared.close();
     }
 }
 

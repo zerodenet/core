@@ -102,7 +102,7 @@ fn same_revision_staging_and_rollback_use_the_actual_snapshot_identity() {
         .stage_runtime_config(config(json!({"type":"reject"})))
         .unwrap();
     let staged = engine.runtime_snapshot();
-    assert_eq!(original.config_revision(), staged.config_revision());
+    assert!(original.same_committed_baseline(&staged));
     assert_eq!(
         evaluate(&engine, &staged, &mut cache, "203.0.113.9", None)
             .trace
@@ -149,11 +149,10 @@ fn endpoint_override_replaces_cache_epoch_even_when_config_and_revision_are_shar
             "endpoint:endpoint-target",
             crate::EndpointChange::Enabled(false),
             false,
-            None,
         )
         .unwrap();
     assert!(Arc::ptr_eq(original.config(), disabled.config()));
-    assert_eq!(original.config_revision(), disabled.config_revision());
+    assert!(original.same_committed_baseline(&disabled));
     let after = evaluate(&engine, &disabled, &mut cache, "203.0.113.9", None);
     assert_eq!(after, first);
     assert_eq!(cache.evaluations, 2);

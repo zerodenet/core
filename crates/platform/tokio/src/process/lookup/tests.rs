@@ -169,6 +169,22 @@ async fn real_local_tcp_and_udp_metadata_use_original_worker_and_matching_native
         let receipt = scope.next_receipt().await.unwrap();
         assert_eq!(receipt.id(), worker.task_id().unwrap());
         worker.wait().await.result().unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            // Root retirement and the accepted graph can both collect the
+            // same joined /proc worker before registration is acknowledged.
+            let start = std::sync::Barrier::new(2);
+            let collect = || {
+                start.wait();
+                for _ in 0..4096 {
+                    original.collect_native_after_join().unwrap();
+                }
+            };
+            std::thread::scope(|scope| {
+                scope.spawn(collect);
+                collect();
+            });
+        }
         assert!(!original.retired());
         assert!(
             original.native.confirmed(),

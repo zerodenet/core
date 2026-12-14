@@ -52,7 +52,13 @@ impl WireguardAdapter {
                         .len(),
                     _ => unreachable!(),
                 };
-                Ok((outbound.tag.clone(), (*identity, generation, count)))
+                let outbound_generation = candidate
+                    .prepared_generation(&outbound.tag)
+                    .unwrap_or(generation);
+                Ok((
+                    outbound.tag.clone(),
+                    (*identity, outbound_generation, count),
+                ))
             })
             .collect::<Result<HashMap<_, _>, EngineError>>()?;
         // No candidate device/task/socket may start before these actual
@@ -60,6 +66,10 @@ impl WireguardAdapter {
         self.pool.retire_changed(&desired).await?;
         let mut staged = self.pool.begin_stage();
         for (outbound, identity, device_identity, plan) in selected {
+            let outbound_generation = cold
+                .as_ref()
+                .and_then(|candidate| candidate.prepared_generation(&outbound.tag))
+                .unwrap_or(generation);
             let outer_udp_proxy = match &outbound.protocol {
                 OutboundProtocolConfig::Wireguard {
                     outer_udp_proxy, ..
@@ -78,7 +88,7 @@ impl WireguardAdapter {
                         outbound,
                         &mut staged,
                         device_identity,
-                        generation,
+                        outbound_generation,
                         outer_udp_proxy
                             .and_then(|tag| context.packet_paths.get(tag))
                             .cloned(),
@@ -124,7 +134,7 @@ impl WireguardAdapter {
                     let device = root.device(peer).map_err(std::io::Error::other)?;
                     let retained = self
                         .pool
-                        .reusable_cell(&outbound.tag, peer, device_identity, generation)
+                        .reusable_cell(&outbound.tag, peer, device_identity, outbound_generation)
                         .filter(|cell| {
                             cell.get()
                                 .is_some_and(|current| Arc::ptr_eq(current, &device))
@@ -143,7 +153,7 @@ impl WireguardAdapter {
                         outbound.tag.clone(),
                         peer,
                         device_identity,
-                        generation,
+                        outbound_generation,
                         cell,
                         fresh,
                     )?;

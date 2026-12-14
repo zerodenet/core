@@ -60,6 +60,23 @@ impl Socket {
             Self::Native(socket) => socket.peer_addr(),
         }
     }
+    pub(super) fn original_dst(&self) -> io::Result<SocketAddr> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(_) => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Unix endpoint has no SO_ORIGINAL_DST",
+            )),
+            Self::Tokio(socket) => socket.original_dst(),
+            #[cfg(target_os = "linux")]
+            Self::Native(socket) => socket.original_dst(),
+            #[cfg(all(any(unix, windows), not(target_os = "linux")))]
+            Self::Native(_) => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "SO_ORIGINAL_DST requires Linux",
+            )),
+        }
+    }
     pub(super) fn egress_interface(&self) -> Option<&crate::EgressInterface> {
         match self {
             #[cfg(unix)]
@@ -113,7 +130,50 @@ impl Socket {
             Self::Native(_) => Poll::Ready(Ok(())),
         }
     }
-    pub(super) fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn supports_splice(&self) -> bool {
+        match self {
+            Self::Unix(_) => false,
+            Self::Tokio(socket) => socket.inner.native().is_ok(),
+            Self::Native(_) => true,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn poll_splice_to_pipe(
+        &mut self,
+        cx: &mut Context<'_>,
+        pipe_wr: std::os::fd::RawFd,
+        len: usize,
+    ) -> Poll<io::Result<usize>> {
+        match self {
+            Self::Unix(_) => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Unix socket does not support TCP splice",
+            ))),
+            Self::Tokio(socket) => socket.poll_splice_to_pipe(cx, pipe_wr, len),
+            Self::Native(socket) => socket.poll_splice_to_pipe(cx, pipe_wr, len),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn poll_splice_from_pipe(
+        &mut self,
+        cx: &mut Context<'_>,
+        pipe_rd: std::os::fd::RawFd,
+        len: usize,
+    ) -> Poll<io::Result<usize>> {
+        match self {
+            Self::Unix(_) => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Unix socket does not support TCP splice",
+            ))),
+            Self::Tokio(socket) => socket.poll_splice_from_pipe(cx, pipe_rd, len),
+            Self::Native(socket) => socket.poll_splice_from_pipe(cx, pipe_rd, len),
+        }
+    }
+
+    pub(crate) fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self {
             #[cfg(unix)]
             Self::Unix(socket) => Poll::Ready(socket.shutdown()),

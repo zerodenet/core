@@ -7,7 +7,7 @@ use crate::{
 use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use zero_core::component::{ComponentInstanceId, TaskId};
-pub(super) struct Slot {
+pub(crate) struct Slot {
     pub(super) root_bound: bool,
     pub(super) preparation_usage: Arc<super::totals::preparation::PreparationUsage>,
     pub(super) removed: std::sync::atomic::AtomicBool,
@@ -78,7 +78,7 @@ impl Slot {
                 .is_some_and(CancellationToken::is_cancelled)
     }
 
-    pub(super) fn check_process_endpoint(&self) -> std::io::Result<()> {
+    pub(crate) fn check_process_endpoint(&self) -> std::io::Result<()> {
         #[cfg(any(unix, windows))]
         {
             let derived = { self.state().process_endpoint.clone() };

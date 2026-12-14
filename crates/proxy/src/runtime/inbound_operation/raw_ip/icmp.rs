@@ -94,7 +94,20 @@ impl IcmpEchoRelay {
             reject(&self.responses, &packet, mtu);
             return;
         };
-        let egress = self.route.icmp_egress(request.destination);
+        let egress_control = self.route.datagram_egress().clone();
+        let selection =
+            egress_control.select_for_peer(std::net::SocketAddr::new(request.destination, 0));
+        if let Err(source) = selection.ensure_connectable() {
+            tracing::debug!(
+                ?source,
+                destination = %request.destination,
+                "ICMP echo probe blocked by fail-closed egress"
+            );
+            reject(&self.responses, &packet, mtu);
+            return;
+        }
+        let egress = selection.interface().cloned();
+        let protector = selection.socket_protector();
         let prepared = match probe::prepaid::prepare(&mut packet, mtu, &self.responses) {
             Ok(prepared) => prepared,
             Err(source) => {
@@ -127,7 +140,7 @@ impl IcmpEchoRelay {
         let _=tasks.spawn_with_witness(move |caller|async move {
             let _permit=permit;
             let result=tokio::select! {
-                result=probe::owned(&packet,mtu,egress.as_ref(),native,Some(caller),Some(prepared),max_probes)=>result,
+                result=probe::owned(&packet,mtu,egress.as_ref(),Some(&egress_control),protector,native,Some(caller),Some(prepared),max_probes)=>result,
                 _=shutdown.changed()=>return,
             };
             match result {

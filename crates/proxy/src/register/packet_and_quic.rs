@@ -1,15 +1,21 @@
-//! Hysteria2, Mieru, and WireGuard protocol registrations.
-#[cfg(any(feature = "hysteria2", feature = "mieru", feature = "wireguard"))]
+//! Hysteria2, TUIC, MASQUE, Mieru, WireGuard, and Tailscale protocol registrations.
+#[allow(unused_imports)]
 use std::sync::Arc;
-#[cfg(any(feature = "hysteria2", feature = "mieru", feature = "wireguard"))]
+#[allow(unused_imports)]
 use zero_traits::ProtocolMetadata;
 
-use super::RegistrationBundle;
+use super::{BackgroundNetwork, RegistrationBundle};
 
-pub(super) fn register_hysteria2(bundle: &mut RegistrationBundle) {
+pub(super) fn register_hysteria2(
+    bundle: &mut RegistrationBundle,
+    node_network: Option<&Arc<BackgroundNetwork>>,
+) {
     let _ = bundle;
+    let _ = node_network;
     #[cfg(feature = "hysteria2")]
     {
+        use zero_traits::ProtocolMetadata;
+
         use crate::adapters::hysteria2::Hysteria2Adapter;
         let adapter = Arc::new(Hysteria2Adapter::default());
         let projected = adapter.clone();
@@ -58,7 +64,7 @@ pub(super) fn register_hysteria2(bundle: &mut RegistrationBundle) {
                 },
             )
             .expect("unique standard Hysteria2 inbound registration");
-        if let Some(network) = bundle.node_network.clone() {
+        if let Some(network) = node_network.cloned() {
             let factory = Arc::new(crate::adapters::hysteria2::outbound::Factory::new(network));
             let projected = adapter.clone();
             bundle
@@ -82,13 +88,181 @@ pub(super) fn register_hysteria2(bundle: &mut RegistrationBundle) {
     }
 }
 
-pub(super) fn register_mieru_and_wireguard(bundle: &mut RegistrationBundle) {
+pub(super) fn register_tuic(bundle: &mut RegistrationBundle) {
     let _ = bundle;
+    #[cfg(feature = "tuic")]
+    {
+        use crate::adapters::tuic::TuicAdapter;
+        let adapter = Arc::new(TuicAdapter::default());
+        let projected = adapter.clone();
+        bundle
+            .registry
+            .inbounds
+            .register_with_resources(
+                ::tuic::TuicProtocol.descriptor(),
+                ::tuic::component::Factory,
+                move |input, resources| {
+                    let defaults = zero_config::RuntimeOptionsConfig::default();
+                    let runtime = resources
+                        .candidate()
+                        .map(|candidate| &candidate.runtime)
+                        .unwrap_or(&defaults);
+                    let options = match resources.candidate() {
+                        Some(candidate) => projected.inbound_options_in_runtime(
+                            input,
+                            resources.source_dir(),
+                            &candidate.runtime,
+                        ),
+                        None => projected.inbound_options(input, resources.source_dir()),
+                    }?;
+                    let limits =
+                        crate::adapters::source_budgets::limits(runtime, options.source_limits());
+                    options
+                        .with_inbound_source_limits(limits)?
+                        .with_tls_file_limit(
+                            std::num::NonZeroUsize::new(
+                                runtime.effective_tls_material_max_file_bytes(),
+                            )
+                            .unwrap(),
+                        )?
+                        .with_inbound_work_limits(
+                            std::num::NonZeroUsize::new(
+                                runtime.effective_inbound_max_tasks_per_carrier(520),
+                            )
+                            .unwrap(),
+                            runtime.effective_inbound_max_resources_per_carrier(257),
+                            std::num::NonZeroUsize::new(
+                                runtime.effective_inbound_max_in_flight_requests(256),
+                            )
+                            .unwrap(),
+                        )
+                        .map_err(crate::component::RegistrationError::Planning)
+                },
+            )
+            .expect("unique standard TUIC inbound registration");
+        if let Some(network) = bundle
+            .node_network
+            .clone()
+            .or_else(|| bundle.background.clone())
+        {
+            let factory = Arc::new(crate::adapters::tuic::outbound::Factory::new(network));
+            let projected = adapter.clone();
+            bundle
+                .components
+                .register_with_resources(
+                    ::tuic::TuicProtocol.descriptor(),
+                    ::tuic::outbound::RoleFactory,
+                    move |input, resources| {
+                        let options =
+                            projected.outbound_options(input, resources, factory.clone())?;
+                        projected.declare_packet_path(input, &options, resources)?;
+                        Ok(options)
+                    },
+                )
+                .expect("unique standard TUIC outbound registration");
+            bundle.components.set_legacy_connect_stage(
+                "tuic",
+                crate::adapters::tuic::outbound::LEGACY_CONNECT_STAGE,
+            );
+        }
+        bundle.registry.register_standard_protocol(adapter);
+    }
+}
+
+pub(super) fn register_masque(bundle: &mut RegistrationBundle) {
+    let _ = bundle;
+    #[cfg(feature = "masque")]
+    {
+        use crate::adapters::masque::MasqueAdapter;
+        let adapter = Arc::new(MasqueAdapter::default());
+        let projected = adapter.clone();
+        bundle
+            .registry
+            .inbounds
+            .register_with_resources(
+                ::masque::MasqueProtocol.descriptor(),
+                ::masque::component::Factory,
+                move |input, resources| {
+                    let defaults = zero_config::RuntimeOptionsConfig::default();
+                    let runtime = resources
+                        .candidate()
+                        .map(|candidate| &candidate.runtime)
+                        .unwrap_or(&defaults);
+                    let options = match resources.candidate() {
+                        Some(candidate) => projected.inbound_options_in_runtime(
+                            input,
+                            resources.source_dir(),
+                            &candidate.runtime,
+                        ),
+                        None => projected.inbound_options(input, resources.source_dir()),
+                    }?;
+                    let limits =
+                        crate::adapters::source_budgets::limits(runtime, options.source_limits());
+                    options
+                        .with_inbound_source_limits(limits)?
+                        .with_tls_file_limit(
+                            std::num::NonZeroUsize::new(
+                                runtime.effective_tls_material_max_file_bytes(),
+                            )
+                            .unwrap(),
+                        )?
+                        .with_inbound_work_limits(
+                            std::num::NonZeroUsize::new(
+                                runtime.effective_inbound_max_tasks_per_carrier(520),
+                            )
+                            .unwrap(),
+                            runtime.effective_inbound_max_resources_per_carrier(257),
+                            std::num::NonZeroUsize::new(
+                                runtime.effective_inbound_max_in_flight_requests(256),
+                            )
+                            .unwrap(),
+                        )
+                        .map_err(crate::component::RegistrationError::Planning)
+                },
+            )
+            .expect("unique standard MASQUE inbound registration");
+        if let Some(network) = bundle
+            .node_network
+            .clone()
+            .or_else(|| bundle.background.clone())
+        {
+            let factory = Arc::new(crate::adapters::masque::outbound::Factory::new(network));
+            let projected = adapter.clone();
+            bundle
+                .components
+                .register_with_resources(
+                    ::masque::MasqueProtocol.descriptor(),
+                    ::masque::outbound::RoleFactory,
+                    move |input, resources| {
+                        let options =
+                            projected.outbound_options(input, resources, factory.clone())?;
+                        projected.declare_packet_path(input, &options, resources)?;
+                        Ok(options)
+                    },
+                )
+                .expect("unique standard MASQUE outbound registration");
+            bundle.components.set_legacy_connect_stage(
+                "masque",
+                crate::adapters::masque::outbound::LEGACY_CONNECT_STAGE,
+            );
+        }
+        bundle.registry.register_standard_protocol(adapter);
+    }
+}
+
+pub(super) fn register_mieru_and_wireguard(
+    bundle: &mut RegistrationBundle,
+    node_network: Option<&Arc<BackgroundNetwork>>,
+) {
+    let _ = bundle;
+    let _ = node_network;
     #[cfg(feature = "mieru")]
     {
+        use zero_traits::ProtocolMetadata;
+
         use crate::adapters::mieru::MieruAdapter;
         let mut adapter = MieruAdapter::default();
-        adapter.native_host = bundle.node_network.is_some();
+        adapter.native_host = node_network.is_some();
         let adapter = Arc::new(adapter);
         bundle
             .registry
@@ -122,7 +296,7 @@ pub(super) fn register_mieru_and_wireguard(bundle: &mut RegistrationBundle) {
                 },
             )
             .expect("unique standard Mieru inbound registration");
-        if let Some(network) = bundle.node_network.clone() {
+        if let Some(network) = node_network.cloned() {
             let factory = Arc::new(crate::adapters::mieru::component::Factory::new(network));
             let component_adapter = adapter.clone();
             bundle
@@ -145,6 +319,8 @@ pub(super) fn register_mieru_and_wireguard(bundle: &mut RegistrationBundle) {
     }
     #[cfg(feature = "wireguard")]
     {
+        use zero_traits::ProtocolMetadata;
+
         use crate::adapters::wireguard::WireguardAdapter;
         let adapter = Arc::new(WireguardAdapter::default());
         bundle.registry.register_endpoint_observer(adapter.clone());
@@ -204,6 +380,32 @@ pub(super) fn register_mieru_and_wireguard(bundle: &mut RegistrationBundle) {
                     },
                 )
             });
+        bundle.registry.register_standard_protocol(adapter);
+    }
+}
+
+pub(super) fn register_tailscale(bundle: &mut RegistrationBundle) {
+    let _ = bundle;
+    #[cfg(feature = "tailscale")]
+    {
+        use zero_traits::ProtocolMetadata;
+
+        use crate::adapters::tailscale::TailscaleAdapter;
+        let adapter = Arc::new(TailscaleAdapter::default());
+        bundle.registry.register_endpoint_observer(adapter.clone());
+        bundle
+            .registry
+            .register_endpoint_controller(adapter.clone());
+        bundle.devices.tailscale = Some(adapter.clone());
+        let outbound_adapter = adapter.clone();
+        bundle
+            .components
+            .register_with_resources(
+                adapter.descriptor(),
+                crate::adapters::tailscale::component::Factory,
+                move |input, resources| outbound_adapter.outbound_options(input, resources),
+            )
+            .expect("unique canonical Tailscale outbound registration");
         bundle.registry.register_standard_protocol(adapter);
     }
 }

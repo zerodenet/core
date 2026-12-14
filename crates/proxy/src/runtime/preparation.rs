@@ -44,6 +44,16 @@ impl ProxyPreparation {
     pub fn egress_interface_control(&self) -> zero_platform_tokio::EgressInterfaceControl {
         self.egress_interface.clone()
     }
+    /// Install, replace, or clear the platform outbound socket protector hook
+    /// before building `Proxy` or performing bootstrap network fetches.
+    pub fn set_socket_protector(
+        &self,
+        protector: Option<Arc<dyn zero_platform_tokio::SocketProtector>>,
+    ) -> Result<(), EngineError> {
+        self.egress_interface
+            .set_socket_protector(protector)
+            .map_err(EngineError::Io)
+    }
     /// Apply the loaded document before the first bootstrap native acquisition.
     /// A changed limit still refuses any retained original from an older attempt.
     pub fn configure_original_limit(

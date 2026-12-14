@@ -185,12 +185,13 @@ fn apply_under_outbox_pressure(change_dispatcher: bool) {
         String::from_utf8_lossy(&inspected.stderr)
     );
     let after_inspection = runtime(&socket);
-    for field in ["core_instance_id", "config_revision", "started_at_unix_ms"] {
+    for field in ["core_instance_id", "started_at_unix_ms"] {
         assert_eq!(
             after_inspection[field], before[field],
             "preflight changed {field}"
         );
     }
+    assert!(after_inspection.get("config_revision").is_none());
     assert!(kernel.0.try_wait().unwrap().is_none());
     probe(&mut established, "existing flow after read-only preflight");
     if change_dispatcher {
@@ -218,10 +219,7 @@ fn apply_under_outbox_pressure(change_dispatcher: bool) {
     assert_eq!(response["result"]["result"]["reconciled"], true);
     let after = runtime(&socket);
     assert_eq!(after["core_instance_id"], before["core_instance_id"]);
-    assert_eq!(
-        after["config_revision"].as_u64(),
-        before["config_revision"].as_u64().map(|v| v + 1)
-    );
+    assert!(after.get("config_revision").is_none());
     assert!(kernel.0.try_wait().unwrap().is_none());
     probe(&mut established, "existing flow after acknowledgement");
     stop.store(true, std::sync::atomic::Ordering::Release);

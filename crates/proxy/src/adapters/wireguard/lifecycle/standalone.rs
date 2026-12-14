@@ -32,6 +32,7 @@ pub(in crate::adapters::wireguard) struct StandaloneStackOptions {
         OnceLock<zero_platform_tokio::controlled_carrier::LogicalPacketProviderRegistration>,
     pub(super) spec: ComponentSpec,
     pub(super) binding: UpstreamBinding,
+    active_network_generation: std::sync::atomic::AtomicU64,
     pub(super) resource: OnceLock<ComponentId>,
     pub(super) carrier: OnceLock<super::recipe::carrier::WeakCarrier>,
     pub(super) peers: Vec<Peer>,
@@ -40,6 +41,7 @@ pub(in crate::adapters::wireguard) struct StandaloneStackOptions {
 pub(super) struct Peer {
     owner: Arc<EndpointStackOwner>,
     original: OnceLock<Arc<crate::runtime::raw_ip::HostedRawIpWireCarrier>>,
+    rebind: OnceLock<tokio::sync::mpsc::Sender<crate::runtime::raw_ip::WireRebindRequest>>,
     pause: OnceLock<Arc<ReadPause>>,
     memory: Arc<OnceLock<zero_tun::packet_memory::PacketMemoryView>>,
     logical: OnceLock<logical::Original>,
@@ -131,8 +133,12 @@ impl StandaloneStackOptions {
             hash.update(encoded);
         }
         hash.update(device_identity);
-        hash.update(network_generation.0.to_le_bytes());
+        // Plain direct standalone WireGuard rebinds its outer UDP socket
+        // in-place on physical network changes without tearing down its
+        // virtual stacks. Outer-proxied WG still tracks network generation
+        // in its component identity so its proxy carrier graph rebuilds.
         if let Some(outer) = &outer {
+            hash.update(network_generation.0.to_le_bytes());
             outer.hash(&mut hash);
         }
         hash.update((count as u64).to_le_bytes());
@@ -163,12 +169,14 @@ impl StandaloneStackOptions {
                 dial: outbound.dial.to_policy(),
                 network_generation,
             },
+            active_network_generation: std::sync::atomic::AtomicU64::new(network_generation.0),
             resource: OnceLock::new(),
             carrier: OnceLock::new(),
             peers: (0..count)
                 .map(|_| Peer {
                     owner: EndpointStackOwner::suspended(),
                     original: OnceLock::new(),
+                    rebind: OnceLock::new(),
                     pause: OnceLock::new(),
                     memory: Arc::default(),
                     logical: OnceLock::new(),
@@ -206,6 +214,73 @@ impl StandaloneStackOptions {
                 .as_ref()
                 .is_none_or(|actual| actual.as_ref() == dependencies)
             && preparation.can_reuse_shared_resource(NAMESPACE, &self.spec, scope.as_ref())
+    }
+    pub(in crate::adapters::wireguard) fn active_network_generation(&self) -> u64 {
+        self.active_network_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+    pub(in crate::adapters::wireguard) async fn rebind_network(
+        &self,
+        upstream: &crate::protocol_registry::UpstreamConnectServices,
+        target_generation: u64,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), EngineError> {
+        if self.outer.is_some() {
+            return Ok(());
+        }
+        if self.active_network_generation() == target_generation {
+            return Ok(());
+        }
+        {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.stopped {
+                return Err(invalid("standalone original graph is retired"));
+            }
+        }
+        let mut endpoints = Vec::with_capacity(self.peers.len());
+        for index in 0..self.peers.len() {
+            let (host, port) = self
+                .plan
+                .peer_endpoint(index)
+                .ok_or_else(|| invalid("standalone peer has no actual endpoint"))?;
+            let address = match host.parse::<IpAddr>() {
+                Ok(IpAddr::V4(ip)) => Address::Ipv4(ip.octets()),
+                Ok(IpAddr::V6(ip)) => Address::Ipv6(ip.octets()),
+                Err(_) => Address::Domain(host.to_owned()),
+            };
+            let resolved = tokio::time::timeout_at(
+                deadline,
+                upstream.resolve_node_address(&address, port, "WireGuard peer endpoint"),
+            )
+            .await
+            .map_err(std::io::Error::other)??;
+            endpoints.push(resolved);
+        }
+        for (peer, endpoint) in self.peers.iter().zip(endpoints) {
+            let tx = peer
+                .rebind
+                .get()
+                .ok_or_else(|| invalid("standalone peer rebind control unavailable"))?;
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            tokio::time::timeout_at(
+                deadline,
+                tx.send(crate::runtime::raw_ip::WireRebindRequest {
+                    endpoint,
+                    network_generation: NetworkGeneration(target_generation),
+                    reply: reply_tx,
+                }),
+            )
+            .await
+            .map_err(std::io::Error::other)?
+            .map_err(|_| invalid("standalone peer driver closed before network rebind"))?;
+            tokio::time::timeout_at(deadline, reply_rx)
+                .await
+                .map_err(std::io::Error::other)?
+                .map_err(|_| invalid("standalone peer driver dropped rebind acknowledgement"))??;
+        }
+        self.active_network_generation
+            .store(target_generation, std::sync::atomic::Ordering::Release);
+        Ok(())
     }
     pub(super) fn device(&self, peer: usize) -> Result<Arc<SharedRawIpDevice>, ChannelError> {
         self.peers

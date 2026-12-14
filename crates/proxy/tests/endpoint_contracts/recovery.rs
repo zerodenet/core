@@ -111,7 +111,6 @@ async fn explicitly_linked_legacy_roles_share_runtime_control_but_require_canoni
             endpoint_id: id.into(),
             enabled,
             persistence,
-            expected_intent_revision: None,
             expected_core_instance_id: None,
         })
     };

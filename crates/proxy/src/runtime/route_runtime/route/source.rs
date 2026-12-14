@@ -75,6 +75,7 @@ impl InboundRouteRuntime {
                 effective_source: self.source_addr(),
                 local_endpoint: self.tcp_runtime.local_addr(),
                 sni: None,
+                verified_client_identity: None,
             }
         })
     }

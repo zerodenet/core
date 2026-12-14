@@ -112,15 +112,6 @@ impl Proxy {
         }
         self.stop_tun_locked(true, true).await
     }
-    /// Root policy must already be installed for this exact frozen candidate.
-    /// Reuse the existing ordinary Source assembly; no second Host or Scope.
-    pub(crate) async fn resume_tun_after_packet_budget(
-        &self,
-        config: Arc<zero_config::RuntimeConfig>,
-    ) -> Result<(), EngineError> {
-        let _operation = self.tun_operation_lock.lock().await;
-        self.resume_tun_budget_locked(config).await
-    }
     /// Commit confirmation only discards matching recovery metadata. It never
     /// supplies a native close or a Scope/user receipt for either incarnation.
     pub(crate) fn confirm_tun_packet_budget(

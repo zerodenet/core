@@ -20,7 +20,11 @@ pub struct DnsConfig {
     pub dispatch: Vec<DnsDispatchRuleConfig>,
 
     /// Static host-to-IP overrides resolved locally before cache, Fake-IP, or upstreams.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "super::hosts::deserialize_hosts_map"
+    )]
     pub hosts: BTreeMap<String, Vec<IpAddr>>,
 
     /// Optional TTL-based DNS cache.

@@ -27,7 +27,11 @@ impl EgressInterfaceControl {
         let interfaces = inventory_for(policy)?;
         let mut selection = self.select_for_peer(peer);
         selection.dial_policy = Some(policy.clone());
-        if selection.binding_reason == EgressBindingReason::TunEgressUnavailable {
+        if matches!(
+            selection.binding_reason,
+            EgressBindingReason::TunEgressUnavailable
+                | EgressBindingReason::SocketProtectorRequired
+        ) {
             return Ok(selection);
         }
         if policy.interface.is_none() && policy.source_ip.is_none() {

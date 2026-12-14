@@ -10,6 +10,7 @@ use zero_engine::{ResolvedOutbound, TargetId};
 use crate::protocol_registry::TcpRuntimeServices;
 
 mod execution;
+mod http;
 mod model;
 
 pub(crate) use model::{OutboundProbeError, OutboundProbeRequest};
@@ -18,10 +19,27 @@ pub(crate) const MAX_CONCURRENT_OUTBOUND_PROBES: usize = zero_runtime::MAX_PROBE
 const OUTBOUND_PROBE_TRANSPORT_TIMEOUT_MS: u64 = 5_000;
 const OUTBOUND_PROBE_MAX_TIMEOUT_MS: u64 = 60_000;
 
-type SharedProbeFuture = Shared<BoxFuture<'static, Result<u64, OutboundProbeError>>>;
+type SharedProbeFuture = Shared<BoxFuture<'static, Result<ProbeMeasurement, OutboundProbeError>>>;
 
 mod shared;
 use shared::{ProbeOriginal, SharedProbeEntry, SharedProbeWaiter};
+
+/// Sanitized timing facts for one accepted probe. No peer address, hostname,
+/// credential or raw error text is retained here.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ProbeMeasurement {
+    pub(crate) admission_wait_ms: u64,
+    pub(crate) transport_setup_ms: u64,
+    pub(crate) cold_latency_ms: u64,
+    pub(crate) unified_latency_ms: Option<u64>,
+}
+
+impl ProbeMeasurement {
+    /// Reported latency: the same-tunnel sample when one was measured.
+    pub(crate) fn latency_ms(self) -> u64 {
+        self.unified_latency_ms.unwrap_or(self.cold_latency_ms)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct OutboundProbeDeadline {
@@ -84,7 +102,7 @@ impl OutboundProbeRuntime {
         &self,
         target_tag: &str,
         request: &OutboundProbeRequest,
-    ) -> Result<u64, OutboundProbeError> {
+    ) -> Result<ProbeMeasurement, OutboundProbeError> {
         let target_id = self
             .services
             .snapshot()
@@ -111,7 +129,7 @@ impl OutboundProbeRuntime {
         target_tag: &str,
         request: &OutboundProbeRequest,
         stop: &zero_platform_tokio::contract::CancellationToken,
-    ) -> Result<u64, OutboundProbeError> {
+    ) -> Result<ProbeMeasurement, OutboundProbeError> {
         let target_id = self
             .services
             .snapshot()
@@ -147,6 +165,7 @@ impl OutboundProbeRuntime {
             deadline_cap,
         )
         .await
+        .map(ProbeMeasurement::latency_ms)
     }
 
     async fn probe_target_with_intent(
@@ -156,7 +175,7 @@ impl OutboundProbeRuntime {
         intent: crate::runtime::tcp_dispatch::TcpDispatchIntent,
         stop: Option<&zero_platform_tokio::contract::CancellationToken>,
         deadline_cap: Option<tokio::time::Instant>,
-    ) -> Result<u64, OutboundProbeError> {
+    ) -> Result<ProbeMeasurement, OutboundProbeError> {
         let target_tag = self.target_tag(target_id).ok_or_else(|| {
             OutboundProbeError::new(
                 "target_resolution_failed",
@@ -187,6 +206,7 @@ impl OutboundProbeRuntime {
         let (future, original) = if let Some(existing) = existing {
             existing
         } else {
+            let queued_at = std::time::Instant::now();
             let reserve = async {
                 let admission = zero_runtime::reserve_probe();
                 let result = if let Some(deadline) = deadline_cap {
@@ -210,6 +230,7 @@ impl OutboundProbeRuntime {
                 },
                 None => reserve.await,
             }?;
+            let admission_wait_ms = queued_at.elapsed().as_millis() as u64;
             let mut probes = self
                 .shared_probes
                 .lock()
@@ -236,6 +257,10 @@ impl OutboundProbeRuntime {
                             deadline_cap,
                         )
                         .await
+                        .map(|mut sample| {
+                            sample.admission_wait_ms = admission_wait_ms;
+                            sample
+                        })
                 }
                 .boxed()
                 .shared();

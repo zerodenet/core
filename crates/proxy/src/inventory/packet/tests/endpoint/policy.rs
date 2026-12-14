@@ -14,8 +14,8 @@ async fn live_global_selector_urltest_and_fallback_order_select_actual_providers
     tokio::time::timeout(Duration::from_secs(20), async {
         let live = Fixture::start(true).await;
         let engine = live.proxy.engine();
-        let revision = engine.config_revision();
-        let original_config = engine.runtime_snapshot().resource_config().clone();
+        let before = engine.runtime_snapshot();
+        let original_config = before.resource_config().clone();
         let original_plan = live.plan();
         let original_role = original_plan.configured("wg").unwrap().role_id();
         engine.set_mode(zero_config::ModeConfig::Direct);
@@ -80,7 +80,7 @@ async fn live_global_selector_urltest_and_fallback_order_select_actual_providers
         assert_ne!(orders[0], orders[1]);
         assert_eq!(orders[0], orders[2]);
         assert_eq!(orders[1], orders[3]);
-        assert_eq!(engine.config_revision(), revision + 7);
+        assert!(!engine.runtime_snapshot().same_committed_baseline(&before));
         let live_plan = live.plan();
         assert!(Arc::ptr_eq(&original_plan, &live_plan));
         assert_eq!(live_plan.configured("wg").unwrap().role_id(), original_role);
@@ -118,12 +118,10 @@ async fn warmed_native_selection_rechecks_endpoint_intents_without_rebuilding_th
         let live = Fixture::start(true).await;
         let engine = live.proxy.engine();
         let original = engine.runtime_snapshot();
-        let revision = engine.config_revision();
         let actual = live.plan().configured("wg").unwrap().role_id();
         let query = zero_api::EndpointGetQuery {
             endpoint_id: "endpoint:wg".into(),
         };
-        let intent_revision = engine.endpoint_snapshot(&query).unwrap().intent_revision;
         for change in [
             zero_engine::EndpointChange::Enabled(false),
             zero_engine::EndpointChange::Directions(zero_api::EndpointDirections {
@@ -133,13 +131,7 @@ async fn warmed_native_selection_rechecks_endpoint_intents_without_rebuilding_th
         ] {
             live.assert_packet(IPPROTO_UDP, RouteMode::Packet, false);
             let changed = engine
-                .prepare_endpoint_change(
-                    &original,
-                    &query.endpoint_id,
-                    change,
-                    false,
-                    Some(intent_revision),
-                )
+                .prepare_endpoint_change(&original, &query.endpoint_id, change, false)
                 .unwrap();
             assert!(Arc::ptr_eq(original.config(), changed.config()));
             engine.restore_staged_snapshot(changed, false).unwrap();
@@ -149,7 +141,7 @@ async fn warmed_native_selection_rechecks_endpoint_intents_without_rebuilding_th
                 .unwrap();
             live.assert_packet(IPPROTO_UDP, RouteMode::Packet, false);
             assert_eq!(live.plan().configured("wg").unwrap().role_id(), actual);
-            assert_eq!(engine.config_revision(), revision);
+            assert!(engine.runtime_snapshot().same_committed_baseline(&original));
         }
         live.running.shutdown().await.unwrap();
     })

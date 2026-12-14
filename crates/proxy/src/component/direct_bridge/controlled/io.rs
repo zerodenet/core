@@ -16,6 +16,13 @@ impl DirectIo {
     pub(super) fn new(io: CarrierIo, user: CarrierUserView) -> Self {
         Self { io, _user: user }
     }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn zero_copy_tcp_handle(
+        &self,
+    ) -> Option<zero_platform_tokio::splice::SpliceTcpHandle> {
+        self.io.zero_copy_tcp_handle()
+    }
 }
 impl AsyncRead for DirectIo {
     fn poll_read(

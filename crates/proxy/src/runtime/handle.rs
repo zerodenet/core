@@ -17,6 +17,6 @@ pub use model::ProxyHandle;
 
 mod control_query;
 pub use control_query::{
-    ProxyCapabilitiesQuery, ProxyControlQuery, ProxyEndpointQuery, ProxyEndpointQueryError,
-    ProxyEndpointQueryGuard, ProxyHealthQuery,
+    ProxyCapabilitiesQuery, ProxyControlQuery, ProxyDiagnosticsQuery, ProxyEndpointQuery,
+    ProxyEndpointQueryError, ProxyEndpointQueryGuard, ProxyHealthQuery,
 };

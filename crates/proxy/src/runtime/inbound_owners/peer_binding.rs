@@ -145,6 +145,29 @@ impl HostPeerBinding {
     pub(super) fn peer_scope(&self) -> Option<zero_platform_tokio::AcceptedPeerScope> {
         self.peer_scope.lock().unwrap().clone()
     }
+    #[allow(dead_code)]
+    pub(crate) fn for_tracked_task(
+        parent: ComponentInstanceId,
+        cancel: CancellationToken,
+        registrar: zero_platform_tokio::contract::scope::WeakTaskRegistrar,
+        lookup_root: std::sync::Weak<
+            zero_platform_tokio::controlled_carrier::CarrierOriginalTotals,
+        >,
+    ) -> Self {
+        Self::new(parent, cancel, registrar, lookup_root)
+    }
+    #[allow(dead_code)]
+    pub(crate) fn bind_tracked_task(
+        &self,
+        task: TaskId,
+        witness: zero_platform_tokio::contract::scope::TaskJoinWitness,
+    ) {
+        self.bind(task, witness);
+    }
+    #[allow(dead_code)]
+    pub(crate) fn mark_tracked_joined(&self, task: TaskId, class: TaskClass) {
+        self.joined(task, class, None);
+    }
     pub(super) fn new(
         parent: ComponentInstanceId,
         cancel: CancellationToken,

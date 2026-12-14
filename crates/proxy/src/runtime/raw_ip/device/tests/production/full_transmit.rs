@@ -9,14 +9,14 @@ use std::sync::{
 async fn ordinary_wireguard_tcp_ack_releases_full_actual_transmit_cache_without_extra_quota() {
     let memory = Arc::new(OnceLock::<Weak<zero_tun::packet_memory::PacketReturnTotals>>::new());
     let actual_payload = Arc::new(AtomicUsize::new(0));
-    let full_at_ack = Arc::new(AtomicUsize::new(0));
+    let full_at_data_ack = Arc::new(AtomicUsize::new(0));
     // Bounded read-only observations of actual peer-generated ACKs, including
     // SYN-ACK: the same admission cycle may prevent connect itself completing.
     let ack_snapshots = Arc::new(Mutex::new(Vec::new()));
     let observe = {
         let memory = memory.clone();
         let actual_payload = actual_payload.clone();
-        let full_at_ack = full_at_ack.clone();
+        let full_at_data_ack = full_at_data_ack.clone();
         let ack_snapshots = ack_snapshots.clone();
         Arc::new(move |from_kernel: bool, bytes: &[u8]| {
             let Some(tcp) = zero_stack::packet::parse_tcp(bytes) else {
@@ -37,8 +37,11 @@ async fn ordinary_wireguard_tcp_ack_releases_full_actual_transmit_cache_without_
                         snapshots.push((tcp.syn, tcp.ack, tcp.payload.len(), snapshot));
                     }
                 }
-                if snapshot.occupied.frames == snapshot.limit.frames {
-                    full_at_ack.fetch_add(1, Ordering::AcqRel);
+                if !tcp.syn
+                    && actual_payload.load(Ordering::Acquire) != 0
+                    && snapshot.occupied.frames == snapshot.limit.frames
+                {
+                    full_at_data_ack.fetch_add(1, Ordering::AcqRel);
                 }
             }
         }) as Arc<peer::InnerObserver>
@@ -77,17 +80,18 @@ async fn ordinary_wireguard_tcp_ack_releases_full_actual_transmit_cache_without_
     let port = socks.original_listener_address.get().unwrap().port();
     let diagnostics = || {
         format!(
-        "actual peer ACK observations (syn, ack, payload, shared TX): {:?}; payload_from_kernel={}; full_at_ack={}; native={:?}; return={:?}; TX={:?}; Source terminal={:?}",
+        "actual peer ACK observations (syn, ack, payload, shared TX): {:?}; payload_from_kernel={}; full_at_data_ack={}; native={:?}; return={:?}; TX={:?}; Source terminal={:?}",
         ack_snapshots.lock().unwrap(), actual_payload.load(Ordering::Acquire),
-        full_at_ack.load(Ordering::Acquire), root.native(), root.returns(), root.transmit(),
+        full_at_data_ack.load(Ordering::Acquire), root.native(), root.returns(), root.transmit(),
         source.terminal_for_test(),
     )
     };
     let mut clients = Vec::new();
-    for payload in [
-        b"first-real-cached-packet".as_slice(),
-        b"same-root-reused-after-ack".as_slice(),
-    ] {
+    // An IPv4 TCP packet larger than the minimum PMTU has to prepay a
+    // fragmented layout. These payloads fit the single three-frame envelope
+    // even when timestamp options are present.
+    let payloads = [b"first-packet".as_slice(), b"second-packet".as_slice()];
+    for payload in payloads {
         let mut client = match tokio::time::timeout_at(
             end(),
             std::panic::AssertUnwindSafe(connect(port, false)).catch_unwind(),
@@ -100,6 +104,7 @@ async fn ordinary_wireguard_tcp_ack_releases_full_actual_transmit_cache_without_
                 diagnostics()
             ),
         };
+        let prior_full_acks = full_at_data_ack.load(Ordering::Acquire);
         client.write_all(payload).await.unwrap();
         let mut echoed = vec![0; payload.len()];
         tokio::time::timeout_at(end(), client.read_exact(&mut echoed))
@@ -114,6 +119,11 @@ async fn ordinary_wireguard_tcp_ack_releases_full_actual_transmit_cache_without_
                 panic!("actual data ACK/echo failed: {source:?}; {}", diagnostics())
             });
         assert_eq!(echoed, payload);
+        assert!(
+            full_at_data_ack.load(Ordering::Acquire) > prior_full_acks,
+            "the peer ACKed actual data while the retransmission cache occupied the full total: {}",
+            diagnostics()
+        );
         tokio::time::timeout_at(end(), async {
             while root.transmit().occupied.frames != 1 {
                 tokio::task::yield_now().await;
@@ -131,9 +141,10 @@ async fn ordinary_wireguard_tcp_ack_releases_full_actual_transmit_cache_without_
         2,
         "two real business TCP callers use the same actual SOCKS original"
     );
-    assert!(actual_payload.load(Ordering::Acquire) >= 48);
-    assert!(full_at_ack.load(Ordering::Acquire) > 0,
-        "the real encrypted peer generated its ACK while that same retransmission cache exhausted the configured total");
+    assert!(
+        actual_payload.load(Ordering::Acquire)
+            >= payloads.iter().map(|bytes| bytes.len()).sum::<usize>()
+    );
     tokio::time::timeout_at(end(), running.shutdown())
         .await
         .unwrap()

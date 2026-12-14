@@ -7,6 +7,15 @@ impl PacketMetadataCounter {
         layout: PacketMetadataLayout,
         candidate: Option<&policy::State>,
     ) -> Result<(), PacketMemoryError> {
+        self.admit_for_inner(layout, candidate, false)
+    }
+
+    pub(super) fn admit_for_inner(
+        &self,
+        layout: PacketMetadataLayout,
+        candidate: Option<&policy::State>,
+        preserve_rx_headroom: bool,
+    ) -> Result<(), PacketMemoryError> {
         let _gate = self.lock();
         let candidate = candidate
             .map(policy::State::reservation)
@@ -46,6 +55,11 @@ impl PacketMetadataCounter {
                 return Err(PacketMemoryError::Stopped);
             }
             current.limit
+        };
+        let limit = if preserve_rx_headroom && limit.allocations >= 64 && limit.bytes >= 8192 {
+            PacketMetadataLayout::new(limit.allocations - 4, limit.bytes - 2048)
+        } else {
+            limit
         };
         if layout.allocations > limit.allocations || layout.bytes > limit.bytes {
             return Err(PacketMemoryError::Capacity);

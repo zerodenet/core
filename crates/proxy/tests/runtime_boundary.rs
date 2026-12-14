@@ -318,7 +318,7 @@ fn transport_does_not_own_proxy_execution_contracts() {
     }
     let adapter = read(&proxy_src().join("adapters/hysteria2.rs"));
     assert!(!adapter.contains("impl InboundListenerCapability"));
-    let registry = read(&proxy_src().join("register.rs"));
+    let registry = read_module(&proxy_src().join("register.rs"));
     assert!(registry.contains("::hysteria2::component::Factory"));
 }
 
@@ -523,7 +523,9 @@ fn concrete_protocol_feature_gates_exist_only_in_adapters_and_registration() {
         }
         let relative = path.strip_prefix(&proxy).expect("proxy-relative path");
         assert!(
-            relative == Path::new("register.rs") || relative.starts_with("adapters"),
+            relative == Path::new("register.rs")
+                || relative.starts_with("register")
+                || relative.starts_with("adapters"),
             "{} must gate generic code by capabilities instead of concrete protocols",
             path.display()
         );
@@ -545,7 +547,7 @@ fn runtime_protocol_crates_adapters_manifests_and_registration_share_one_feature
     let full_feature = &full_feature[..full_feature
         .find(']')
         .expect("root manifest full feature must close")];
-    let register = read(&proxy_src().join("register.rs"));
+    let register = read_module(&proxy_src().join("register.rs"));
     // Each compiled protocol has one assembly entry; no second handler table
     // or executable-provider inventory may enumerate it again.
     for feature in adapter_features {
@@ -560,7 +562,7 @@ fn runtime_protocol_crates_adapters_manifests_and_registration_share_one_feature
         assert_eq!(
             register.matches(&gate).count(),
             1,
-            "register.rs must register `{feature}` exactly once"
+            "registration module must register `{feature}` exactly once"
         );
         assert!(
             manifest
@@ -576,27 +578,20 @@ fn runtime_protocol_crates_adapters_manifests_and_registration_share_one_feature
             root_forward.contains(&format!("zero-proxy/{feature}")),
             "root feature `{feature}` must forward to zero-proxy"
         );
-        if feature == "wireguard" {
-            assert!(
-                !full_feature.contains("\"wireguard\""),
-                "experimental WireGuard must remain opt-in until its audit closes"
-            );
-        } else {
-            assert!(
-                full_feature.contains(&format!("\"{feature}\"")),
-                "root `full` feature must include protocol `{feature}`"
-            );
-        }
+        assert!(
+            full_feature.contains(&format!("\"{feature}\"")),
+            "root `full` feature must include protocol `{feature}`"
+        );
         assert!(
             register.contains(&format!("feature = \"{feature}\"")),
-            "register.rs must own the compiled entry for `{feature}`"
+            "registration module must own the compiled entry for `{feature}`"
         );
     }
 }
 
 #[test]
 fn registration_uses_protocol_features_only_for_individual_entries() {
-    let register = read(&proxy_src().join("register.rs"));
+    let register = read_module(&proxy_src().join("register.rs"));
     let protocol_feature_tokens = adapter_feature_tokens();
     let mut remaining = register.as_str();
     while let Some(start) = remaining.find("#[cfg(any(") {
@@ -619,6 +614,7 @@ fn production_protocol_registry_is_assembled_only_in_register() {
     for path in rust_sources(&proxy) {
         let relative = path.strip_prefix(&proxy).expect("proxy-relative path");
         if relative == Path::new("register.rs")
+            || relative.starts_with("register")
             || relative == Path::new("protocol_registry/registry/build.rs")
             || relative
                 .components()
@@ -943,7 +939,7 @@ fn protocol_crates_do_not_depend_on_proxy_or_config_union_crates() {
 
 #[test]
 fn protocol_registration_is_the_only_compiled_adapter_collection() {
-    let register = read(&proxy_src().join("register.rs"));
+    let register = read_module(&proxy_src().join("register.rs"));
     let inventory = rust_sources(&proxy_src().join("inventory"))
         .into_iter()
         .map(|path| read(&path))
@@ -4352,7 +4348,7 @@ fn migrated_protocols_have_no_parallel_private_tcp_udp_executors() {
             assert!(!source.contains(forbidden), "{relative}: {forbidden}");
         }
     }
-    let registry = read(&proxy_src().join("register.rs"));
+    let registry = read_module(&proxy_src().join("register.rs"));
     for protocol in ["Vless", "Vmess", "Trojan", "Mieru"] {
         assert!(!registry.contains(&format!("{protocol}Adapter::claim_outbound_leaf_impl")));
     }
@@ -4563,11 +4559,12 @@ fn outbound_probe_owns_generic_tcp_dispatch_outside_urltest_policy() {
     assert!(!dispatch_intent.contains("checks_outbound_health"));
     assert!(!dispatch_candidate.contains("check_outbound_health"));
     assert!(dispatch_candidate.contains("records_outbound_health"));
-    assert!(urltest_refresh.contains("apply_urltest_probe_result("));
+    assert!(urltest_refresh.contains("apply_urltest_probe_result_with_notifications("));
     assert!(!urltest_refresh.contains("urltest.select("));
     let engine_policy = read_module(&workspace_root().join("crates/engine/src/runtime/policy.rs"));
     assert!(engine_policy.contains("pub fn apply_urltest_probe_result("));
-    assert!(engine_policy.contains("fn reconcile_urltest_group_health("));
+    assert!(engine_policy.contains("pub fn apply_urltest_probe_result_with_notifications("));
+    assert!(engine_policy.contains("fn reconcile_urltest_group_health_with_notifications("));
     assert!(!outbound_probe.contains("crate::groups"));
     assert!(!outbound_probe.to_ascii_lowercase().contains("urltest"));
     assert!(!urltest.contains("use crate::runtime::Proxy"));
@@ -4784,16 +4781,53 @@ fn packet_device_domain_has_no_claim_or_dynamic_lifecycle_registry() {
 fn packet_device_replacement_keeps_original_cleanup_outcomes_and_never_uses_grace_as_evidence() {
     let raw = read_module(&proxy_src().join("runtime/raw_ip/pool.rs"));
     assert!(raw.contains("VecDeque<Arc<SharedRawIpDevice>>"));
-    assert!(raw.contains("original.wait_closed().await?"));
     assert!(!raw.contains("RETIRE_GRACE"));
     assert!(!raw.contains("compatibility_retiring:"));
     assert!(!raw.contains("entry.compatibility"));
+    let retirement = read(&proxy_src().join("runtime/raw_ip/pool/retirement.rs"));
+    let drain = retirement
+        .split_once("async fn drain_retired(")
+        .unwrap()
+        .1
+        .split_once("pub(crate) fn request_shutdown(")
+        .unwrap()
+        .0;
+    let (await_originals, collect_outcomes) = drain
+        .split_once("while let Some((original, result)) = closing.next().await")
+        .unwrap();
+    assert!(await_originals.contains("let result = original.wait_closed().await;"));
+    assert!(await_originals.contains("(original, result)"));
     assert!(
-        raw.find("original.wait_closed().await?").unwrap()
-            < raw.find("state.retiring.pop_front()").unwrap()
+        !await_originals.contains(".retiring.pop") && !await_originals.contains(".retiring.clear")
+    );
+    let (acknowledged, failed) = collect_outcomes.split_once("Err(error) =>").unwrap();
+    assert!(
+        acknowledged.find("Ok(()) =>").unwrap()
+            < acknowledged
+                .find(".retain(|pending| !Arc::ptr_eq(pending, &original))")
+                .unwrap(),
+        "only a successful receipt removes that exact original"
+    );
+    assert!(
+        !failed.contains(".retiring"),
+        "failure must retain the original for retry"
+    );
+    assert!(
+        failed.find("first_failure.get_or_insert(error)").unwrap()
+            < failed.find("return Err(error)").unwrap(),
+        "the drain must propagate an original cleanup error"
     );
     let raw_device = read_module(&proxy_src().join("runtime/raw_ip/device.rs"));
     assert!(!raw_device.contains("fn wait_stopped"));
+    let completion = read(&proxy_src().join("runtime/raw_ip/device/completion.rs"));
+    let wait_closed = completion.split_once("async fn wait_closed(").unwrap().1;
+    assert!(
+        wait_closed
+            .find("self.wait_workers_stopped().await")
+            .unwrap()
+            < wait_closed.find("carrier.close_native().await").unwrap()
+    );
+    assert!(wait_closed.contains("workers.and(native)"));
     let reconcile = read(&proxy_src().join("runtime/orchestration/reconcile.rs"));
     let cancelled = reconcile
         .split(".stage_device_publication(")
@@ -4872,7 +4906,7 @@ fn inbound_listener_domain_has_no_retired_execution_spi_or_legacy_fallback() {
 fn hysteria2_outbound_uses_one_actual_standard_pool_for_all_existing_callers() {
     let adapter = read(&proxy_src().join("adapters/hysteria2.rs"));
     let projection = read(&proxy_src().join("adapters/hysteria2/outbound.rs"));
-    let registry = read(&proxy_src().join("register.rs"));
+    let registry = read_module(&proxy_src().join("register.rs"));
     assert!(adapter.contains("Arc<::hysteria2::transport::owned::Pool>"));
     for retired in [
         "claim_outbound_leaf_impl",

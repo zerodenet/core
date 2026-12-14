@@ -76,7 +76,6 @@ async fn actual_plugin_start_deadline_rejects_ready_ack_only_after_original_clea
     assert!(proxy.inbound_owners.owner("ready-ss").is_none());
     assert!(Arc::ptr_eq(&proxy.engine.runtime_snapshot(), &previous));
     assert!(Arc::ptr_eq(&state.applied_snapshot, &previous));
-    assert_eq!(proxy.engine.config_revision(), previous.config_revision());
     let status = std::process::Command::new("kill")
         .args(["-0", &pid.to_string()])
         .stderr(std::process::Stdio::null())

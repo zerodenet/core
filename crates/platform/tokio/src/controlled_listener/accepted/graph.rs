@@ -72,8 +72,10 @@ pub(super) struct Users {
     local: OnceLock<std::net::SocketAddr>,
     carrier_origin: OnceLock<crate::controlled_carrier::CarrierOrigin>,
     pending_acks: Mutex<Vec<TaskJoinWitness>>,
+    settled_failure_witnesses: Mutex<Vec<TaskJoinWitness>>,
     task_failures: OnceLock<AcceptedTaskFailures>,
     primary_failure: Mutex<Option<AcceptedTaskFailureReservation>>,
+    pub(super) first_lookup: Mutex<Option<AcceptedTaskFailureReservation>>,
     lookup_totals: OnceLock<(
         zero_core::component::ComponentInstanceId,
         Weak<crate::controlled_carrier::CarrierOriginalTotals>,
@@ -151,8 +153,10 @@ impl Users {
             local: OnceLock::new(),
             carrier_origin: OnceLock::new(),
             pending_acks: Mutex::default(),
+            settled_failure_witnesses: Mutex::default(),
             task_failures: task_failures.map_or_else(OnceLock::new, OnceLock::from),
             primary_failure: Mutex::new(primary_failure),
+            first_lookup: Mutex::default(),
             lookup_totals: OnceLock::new(),
         }
     }

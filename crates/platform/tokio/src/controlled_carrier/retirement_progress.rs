@@ -46,13 +46,21 @@ impl CarrierOwnerRegistration {
         // Register before inspecting cancellation. A failed direct Service
         // call can request retirement without an external pending observer or
         // another Host event. Clone/Drop of arbitrary wakers stays lock-free.
-        let replacement = cx.waker().clone();
-        let previous = owner
+        let registered = owner
             .retirement_waker
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .replace(replacement);
-        drop(previous);
+            .as_ref()
+            .is_some_and(|current| current.will_wake(cx.waker()));
+        if !registered {
+            let replacement = cx.waker().clone();
+            let previous = owner
+                .retirement_waker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .replace(replacement);
+            drop(previous);
+        }
         let slots = owner.state().slots.clone();
         let mut progressed = false;
         let mut first_fault = None;
@@ -155,7 +163,7 @@ impl CarrierOwnerRegistration {
             drop(retired_work);
             drop(retired_credit);
             if let Some(report) = complete {
-                owner.state().confirmed.append(report);
+                owner.state().record_confirmed(report);
                 progressed = true;
             }
         }

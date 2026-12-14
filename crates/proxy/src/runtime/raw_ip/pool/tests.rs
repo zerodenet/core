@@ -4,6 +4,8 @@ use tokio::sync::OnceCell;
 
 use super::{RawIpDevicePool, MAX_RAW_IP_DEVICES};
 
+mod retirement;
+
 #[test]
 fn shutdown_reports_stopped_instead_of_not_started() {
     let pool = RawIpDevicePool::default();

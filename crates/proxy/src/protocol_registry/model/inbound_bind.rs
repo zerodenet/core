@@ -54,12 +54,22 @@ impl PreparedInboundBind {
                 destination,
                 accepted: Some(limits),
                 ..
+            }
+            | ResourceDeclaration::TransparentDatagramListener {
+                destination,
+                accepted: Some(limits),
+                ..
             }, auxiliary @ ..]
                 if limits.task_slots().is_some() && valid_associations(auxiliary) =>
             {
                 destination
             }
             [ResourceDeclaration::TcpListener {
+                destination,
+                accepted: Some(limits),
+                ..
+            }
+            | ResourceDeclaration::TransparentTcpListener {
                 destination,
                 accepted: Some(limits),
                 ..
@@ -71,6 +81,11 @@ impl PreparedInboundBind {
                     auxiliary if valid_associations(auxiliary) => {}
                     _ if spec.task_limit.is_some() && valid_handoff(&spec.resources) => {}
                     [ResourceDeclaration::DatagramListener {
+                        destination: datagram,
+                        accepted: Some(peers),
+                        ..
+                    }
+                    | ResourceDeclaration::TransparentDatagramListener {
                         destination: datagram,
                         accepted: Some(peers),
                         ..
@@ -163,6 +178,12 @@ impl PreparedInboundBind {
                             ..
                         },
                         ..
+                    } | ResourceDeclaration::TransparentTcpListener {
+                        destination: zero_core::request::Destination {
+                            address: zero_core::Address::Domain(_),
+                            ..
+                        },
+                        ..
                     }
                 )
             })
@@ -171,7 +192,10 @@ impl PreparedInboundBind {
             self.address.is_none()
                 && !matches!(
                     self.resources.first(),
-                    Some(ResourceDeclaration::TcpListener { .. })
+                    Some(
+                        ResourceDeclaration::TcpListener { .. }
+                            | ResourceDeclaration::TransparentTcpListener { .. }
+                    )
                 ),
         )
     }
@@ -180,6 +204,10 @@ impl PreparedInboundBind {
             .iter()
             .try_fold(0usize, |sum, resource| match resource {
                 ResourceDeclaration::TcpListener {
+                    accepted: Some(limits),
+                    ..
+                }
+                | ResourceDeclaration::TransparentTcpListener {
                     accepted: Some(limits),
                     ..
                 } => sum.checked_add(limits.task_slots()?.get().checked_mul(2)?),
@@ -194,6 +222,10 @@ impl PreparedInboundBind {
             .iter()
             .map(|resource| match resource {
                 ResourceDeclaration::DatagramListener {
+                    accepted: Some(limits),
+                    ..
+                }
+                | ResourceDeclaration::TransparentDatagramListener {
                     accepted: Some(limits),
                     ..
                 } => limits

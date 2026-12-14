@@ -2,8 +2,10 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, RwLock};
 
+#[cfg(windows)]
 use tokio::net::TcpSocket;
 mod dial;
+mod dns;
 #[cfg(any(unix, windows))]
 mod process_endpoint;
 #[cfg(any(unix, windows))]
@@ -44,6 +46,8 @@ pub enum EgressBindingReason {
     ExplicitDialPolicy,
     Loopback,
     NoConfiguredInterface,
+    SocketProtector,
+    SocketProtectorRequired,
     TunEgressUnavailable,
     SystemRoute,
     TunRoute,
@@ -57,6 +61,8 @@ impl EgressBindingReason {
             Self::ExplicitDialPolicy => "explicit_dial_policy",
             Self::Loopback => "loopback",
             Self::NoConfiguredInterface => "no_configured_interface",
+            Self::SocketProtector => "socket_protector",
+            Self::SocketProtectorRequired => "socket_protector_required",
             Self::TunEgressUnavailable => "tun_egress_unavailable",
             Self::SystemRoute => "system_route",
             Self::TunRoute => "tun_route",
@@ -73,6 +79,7 @@ impl EgressBindingReason {
 pub struct EgressSelection {
     pub(crate) dial_policy: Option<zero_traits::DialPolicy>,
     pub(crate) dial_source_address: Option<SocketAddr>,
+    pub(crate) socket_protector: Option<crate::socket_protector::SocketProtectorHandle>,
     interface: Option<EgressInterface>,
     configured_interface: Option<EgressInterface>,
     generation: u64,
@@ -127,12 +134,71 @@ impl EgressSelection {
         self.binding_reason
     }
 
+    pub fn socket_protector(&self) -> Option<Arc<dyn crate::SocketProtector>> {
+        self.socket_protector
+            .clone()
+            .map(crate::socket_protector::SocketProtectorHandle::into_arc)
+    }
+
+    pub(crate) fn socket_protector_handle(
+        &self,
+    ) -> Option<crate::socket_protector::SocketProtectorHandle> {
+        self.socket_protector.clone()
+    }
+
+    pub(crate) fn socket_protector_ref(&self) -> Option<&dyn crate::SocketProtector> {
+        self.socket_protector
+            .as_ref()
+            .map(crate::socket_protector::SocketProtectorHandle::as_dyn)
+    }
+
+    /// Capture the bound-FD protection credential used when opening a socket
+    /// from this selection so subsequent sends can re-verify against the active
+    /// `SocketProtector` under [`EgressInterfaceControl::guard_bound_fd_send_with_protection`].
+    pub fn bound_fd_protection(&self) -> BoundFdProtection {
+        let bound_protector = self
+            .socket_protector_handle()
+            .filter(|_| crate::socket_protector::SOCKET_PROTECTOR_EFFECTIVE);
+        let protected_at_bind =
+            crate::socket_protector::SOCKET_PROTECTOR_EFFECTIVE && self.socket_protector.is_some();
+        BoundFdProtection {
+            bound_protector,
+            protected_at_bind,
+        }
+    }
+
     pub fn ensure_connectable(&self) -> io::Result<()> {
-        if self.binding_reason == EgressBindingReason::TunEgressUnavailable {
-            return Err(io::Error::new(
+        match self.binding_reason {
+            EgressBindingReason::TunEgressUnavailable => Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "TUN capture route is active but no physical egress interface is available",
-            ));
+            )),
+            EgressBindingReason::SocketProtectorRequired => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Android outbound sockets require an installed SocketProtector before connecting",
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn verify_bound_fd_protection(
+        &self,
+        peer: SocketAddr,
+        bound_protector: Option<&crate::socket_protector::SocketProtectorHandle>,
+    ) -> io::Result<()> {
+        self.ensure_connectable()?;
+        if peer.ip().is_loopback() {
+            return Ok(());
+        }
+        if crate::socket_protector::SOCKET_PROTECTOR_EFFECTIVE {
+            if let Some(required) = self.socket_protector.as_ref() {
+                if bound_protector != Some(required) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "UDP listener FD was not protected by the active SocketProtector; refusing send to non-loopback peer",
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -186,7 +252,80 @@ impl EgressInterface {
 /// Shared selector read by every TCP and UDP socket factory. Updating the
 /// selector does not mutate existing sockets; it only affects new flows.
 #[derive(Debug, Clone, Default)]
-pub struct EgressInterfaceControl(Arc<RwLock<EgressInterfaces>>);
+pub struct EgressInterfaceControl(Arc<RwLock<EgressInterfaces>>, Arc<EgressTransitionGates>);
+
+#[derive(Debug, Default)]
+struct EgressTransitionGates {
+    /// Short-lived synchronous gate serializing non-blocking bound-FD send
+    /// syscalls (read lock) against `set_socket_protector` and topology /
+    /// generation transitions (write lock). NEVER held across `.await` or
+    /// blocking operations.
+    send: RwLock<()>,
+    /// Admission gate for blocking OS DNS (`getaddrinfo` / `to_socket_addrs`).
+    /// Blocking lookups hold a read lock; `set_socket_protector(Some(_))`
+    /// publishes the new protector first and then acquires a write lock to
+    /// drain in-flight OS lookups before returning.
+    os_dns: RwLock<()>,
+}
+
+/// Bound-FD protection credential captured at socket bind time from an
+/// [`EgressSelection`]. Used with
+/// [`EgressInterfaceControl::guard_bound_fd_send_with_protection`] to verify
+/// every subsequent non-blocking send against protector rotations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoundFdProtection {
+    bound_protector: Option<crate::socket_protector::SocketProtectorHandle>,
+    protected_at_bind: bool,
+}
+
+impl BoundFdProtection {
+    /// Unprotected sentinel for sockets created without an `EgressSelection`.
+    pub fn unprotected() -> Self {
+        Self {
+            bound_protector: None,
+            protected_at_bind: false,
+        }
+    }
+
+    /// Fail closed on Android if an unmanaged socket without an
+    /// `EgressInterfaceControl` attempts to send to a non-loopback peer
+    /// without bind-time protection.
+    pub fn verify_unmanaged_send(&self, peer: SocketAddr) -> io::Result<()> {
+        self.verify_unmanaged_send_with_policy(peer, cfg!(target_os = "android"))
+    }
+
+    pub fn verify_unmanaged_send_with_policy(
+        &self,
+        peer: SocketAddr,
+        require_protector_for_non_loopback: bool,
+    ) -> io::Result<()> {
+        if require_protector_for_non_loopback
+            && !peer.ip().is_loopback()
+            && !self.protected_at_bind
+            && self.bound_protector.is_none()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Android UDP socket FD requires SocketProtector for non-loopback send",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Synchronous guard held strictly across a single non-blocking bound-FD send
+/// syscall after verifying the FD's bound `SocketProtector` matches the active
+/// protector. Must never be held across `.await`.
+pub struct BoundFdSendGuard<'a> {
+    _guard: std::sync::RwLockReadGuard<'a, ()>,
+}
+
+/// Guard held by a blocking OS DNS (`getaddrinfo` / `to_socket_addrs`) thread
+/// so `set_socket_protector(Some(_))` drains in-flight OS lookups before
+/// returning.
+pub struct OsDnsGuard<'a> {
+    _guard: std::sync::RwLockReadGuard<'a, ()>,
+}
 
 /// Complete address-family state captured for transactional route changes.
 /// Keeping the unavailable reason alongside the interface prevents a failed
@@ -210,11 +349,14 @@ impl EgressFamilySnapshot {
 
 #[derive(Debug, Default)]
 struct EgressInterfaces {
+    system_dns_override: Option<Vec<IpAddr>>,
     ipv4: Option<EgressInterface>,
     ipv6: Option<EgressInterface>,
     ipv4_unavailable_reason: Option<String>,
     ipv6_unavailable_reason: Option<String>,
     tunnel_addresses: Vec<IpAddr>,
+    socket_protector: Option<crate::socket_protector::SocketProtectorHandle>,
+    protector_pins: usize,
     generation: u64,
     generation_updates: Option<tokio::sync::watch::Sender<u64>>,
     ipv6_to_ipv4_fallbacks: u64,
@@ -223,9 +365,35 @@ struct EgressInterfaces {
 #[derive(Debug, Clone)]
 struct EgressSelectionSnapshot {
     configured_interface: Option<EgressInterface>,
+    socket_protector: Option<crate::socket_protector::SocketProtectorHandle>,
     generation: u64,
     tun_active: bool,
     unavailable_reason: Option<String>,
+}
+
+impl EgressSelectionSnapshot {
+    pub(super) fn has_effective_protector(&self) -> bool {
+        crate::socket_protector::SOCKET_PROTECTOR_EFFECTIVE && self.socket_protector.is_some()
+    }
+}
+
+/// RAII guard pinning an installed effective `SocketProtector` while an
+/// externally managed TUN session is active. Dropping this guard automatically
+/// releases the pin on stop, start failure, or async cancellation.
+#[derive(Debug)]
+pub struct SocketProtectorPin {
+    control: EgressInterfaceControl,
+}
+
+impl Drop for SocketProtectorPin {
+    fn drop(&mut self) {
+        let mut interfaces = self
+            .control
+            .0
+            .write()
+            .expect("egress interface lock poisoned");
+        interfaces.protector_pins = interfaces.protector_pins.saturating_sub(1);
+    }
 }
 
 impl EgressSelection {
@@ -240,6 +408,7 @@ impl EgressSelection {
         Self {
             dial_policy: None,
             dial_source_address: None,
+            socket_protector: snapshot.socket_protector.clone(),
             interface,
             configured_interface: snapshot.configured_interface.clone(),
             generation: snapshot.generation,
@@ -275,22 +444,238 @@ impl EgressInterfaceControl {
             .subscribe()
     }
 
+    /// Serialize topology/generation mutations against non-blocking bound-FD
+    /// sends under the strict lock order `self.1.send` -> `self.0`.
+    fn write_topology<R>(&self, update: impl FnOnce(&mut EgressInterfaces) -> R) -> R {
+        let _send_write = self
+            .1
+            .send
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut interfaces = self.0.write().expect("egress interface lock poisoned");
+        update(&mut interfaces)
+    }
+
     /// Invalidate network-dependent caches after route repair or an explicit
     /// recovery request, even when the interface identity is unchanged.
     pub fn invalidate_network(&self) {
+        self.write_topology(bump_generation);
+    }
+
+    /// Install, replace, or clear the platform outbound socket protector hook
+    /// (for example Android `VpnService.protect(fd)`).
+    ///
+    /// Advances the network generation whenever the protector changes so pooled
+    /// outbound connections and DNS clients rebuild sockets under the new hook.
+    /// Clearing to `None` is refused while an external TUN session pins the
+    /// active protector.
+    pub fn set_socket_protector(
+        &self,
+        protector: Option<Arc<dyn crate::SocketProtector>>,
+    ) -> io::Result<()> {
+        let handle = protector.map(crate::socket_protector::SocketProtectorHandle::new);
+        let installed = handle.is_some();
+        self.write_topology(|interfaces| {
+            if handle.is_none() && interfaces.protector_pins > 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "cannot clear SocketProtector while an external TUN session is active",
+                ));
+            }
+            if interfaces.socket_protector != handle {
+                interfaces.socket_protector = handle;
+                bump_generation(interfaces);
+            }
+            Ok(())
+        })?;
+        // Strictly after releasing `interfaces` and `send`, drain any in-flight
+        // blocking OS DNS lookups so none can overlap with protected mode.
+        if crate::socket_protector::SOCKET_PROTECTOR_EFFECTIVE && installed {
+            let _os_dns_drain = self
+                .1
+                .os_dns
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        Ok(())
+    }
+
+    /// Acquire a short synchronous read lock over the protector-transition gate
+    /// and verify that `bound_protector` still matches the active
+    /// `SocketProtector` for `peer`. Callers MUST run only a single non-blocking
+    /// send syscall while holding this guard and NEVER hold it across `.await`.
+    pub(crate) fn guard_bound_fd_send(
+        &self,
+        peer: SocketAddr,
+        bound_protector: Option<&crate::socket_protector::SocketProtectorHandle>,
+    ) -> io::Result<BoundFdSendGuard<'_>> {
+        self.guard_bound_fd_send_with_selection(peer, bound_protector)
+            .map(|(_, guard)| guard)
+    }
+
+    /// Same single-syscall read guard as [`Self::guard_bound_fd_send`],
+    /// returning the verified [`EgressSelection`] captured under the guard.
+    pub(crate) fn guard_bound_fd_send_with_selection(
+        &self,
+        peer: SocketAddr,
+        bound_protector: Option<&crate::socket_protector::SocketProtectorHandle>,
+    ) -> io::Result<(EgressSelection, BoundFdSendGuard<'_>)> {
+        let guard = self
+            .1
+            .send
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let selection = self.select_for_packet_send(peer);
+        selection.verify_bound_fd_protection(peer, bound_protector)?;
+        Ok((selection, BoundFdSendGuard { _guard: guard }))
+    }
+
+    /// Acquire a short synchronous read lock over the protector-transition gate
+    /// and verify that `protection` captured at bind time still matches the
+    /// active `SocketProtector` for `peer`. Callers MUST run only a single
+    /// non-blocking send syscall while holding this guard and NEVER hold it
+    /// across `.await`.
+    pub fn guard_bound_fd_send_with_protection(
+        &self,
+        peer: SocketAddr,
+        protection: &BoundFdProtection,
+    ) -> io::Result<BoundFdSendGuard<'_>> {
+        self.guard_bound_fd_send(peer, protection.bound_protector.as_ref())
+    }
+
+    /// Require an effective platform `SocketProtector` and pin it against being
+    /// cleared to `None` until the returned RAII guard is dropped.
+    pub fn pin_socket_protector(&self) -> io::Result<SocketProtectorPin> {
+        if !crate::socket_protector::SOCKET_PROTECTOR_EFFECTIVE {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "SocketProtector is not effective on this platform",
+            ));
+        }
         let mut interfaces = self.0.write().expect("egress interface lock poisoned");
-        bump_generation(&mut interfaces);
+        if interfaces.socket_protector.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "external TUN requires an installed SocketProtector before start",
+            ));
+        }
+        interfaces.protector_pins = interfaces
+            .protector_pins
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("socket protector pin count overflow"))?;
+        Ok(SocketProtectorPin {
+            control: self.clone(),
+        })
+    }
+
+    /// Whether an effective platform socket protector is currently installed
+    /// (always `false` on non-Unix platforms where `protect_fd` is a no-op).
+    pub fn has_effective_socket_protector(&self) -> bool {
+        crate::socket_protector::SOCKET_PROTECTOR_EFFECTIVE
+            && self
+                .0
+                .read()
+                .expect("egress interface lock poisoned")
+                .socket_protector
+                .is_some()
+    }
+
+    /// Read the currently installed outbound socket protector, if any.
+    pub fn socket_protector(&self) -> Option<Arc<dyn crate::SocketProtector>> {
+        self.socket_protector_handle()
+            .map(crate::socket_protector::SocketProtectorHandle::into_arc)
+    }
+
+    pub(crate) fn socket_protector_handle(
+        &self,
+    ) -> Option<crate::socket_protector::SocketProtectorHandle> {
+        self.0
+            .read()
+            .expect("egress interface lock poisoned")
+            .socket_protector
+            .clone()
+    }
+
+    /// Whether unprotected OS DNS (`getaddrinfo` / `to_socket_addrs`) must be
+    /// refused. On Android OS DNS bypasses `VpnService.protect`, so it is
+    /// always disabled; on other Unix hosts it is disabled whenever an
+    /// effective `SocketProtector` is installed.
+    pub fn os_dns_disabled(&self) -> bool {
+        cfg!(target_os = "android") || self.has_effective_socket_protector()
+    }
+
+    /// Fail closed if unprotected OS DNS resolution is disallowed.
+    pub fn ensure_os_dns_allowed(&self) -> io::Result<()> {
+        if self.os_dns_disabled() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "system DNS resolver is disabled on Android or while SocketProtector is active; configure an explicit protected upstream DNS server",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Acquire an OS DNS admission guard for a blocking `getaddrinfo` /
+    /// `to_socket_addrs` call. Fails closed on Android or while an effective
+    /// `SocketProtector` is installed. While held, `set_socket_protector(Some(_))`
+    /// waits for this lookup to drain before returning.
+    pub fn try_acquire_os_dns_guard(&self) -> io::Result<OsDnsGuard<'_>> {
+        // Fast-path fail closed before waiting behind a draining
+        // `set_socket_protector(Some(_))` writer on `os_dns`.
+        self.ensure_os_dns_allowed()?;
+        let guard = self
+            .1
+            .os_dns
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.ensure_os_dns_allowed()?;
+        Ok(OsDnsGuard { _guard: guard })
+    }
+
+    /// Acquire an OS DNS admission guard while also verifying that the network
+    /// topology generation has not advanced since `expected_generation`.
+    pub fn try_acquire_os_dns_guard_for_generation(
+        &self,
+        expected_generation: u64,
+    ) -> io::Result<OsDnsGuard<'_>> {
+        // Fast-path fail closed before waiting behind a draining
+        // `set_socket_protector(Some(_))` writer on `os_dns`.
+        self.ensure_os_dns_allowed()?;
+        let guard = self
+            .1
+            .os_dns
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let interfaces = self.0.read().expect("egress interface lock poisoned");
+        if cfg!(target_os = "android")
+            || (crate::socket_protector::SOCKET_PROTECTOR_EFFECTIVE
+                && interfaces.socket_protector.is_some())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "system DNS resolver is disabled on Android or while SocketProtector is active; configure an explicit protected upstream DNS server",
+            ));
+        }
+        if interfaces.generation != expected_generation {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "system DNS lookup rejected after network generation or protector change",
+            ));
+        }
+        drop(interfaces);
+        Ok(OsDnsGuard { _guard: guard })
     }
 
     /// Advance the topology generation at most once for `expected_generation`
     /// when a bound socket observes same-generation source/interface drift.
     pub fn invalidate_generation(&self, expected_generation: u64) -> bool {
-        let mut interfaces = self.0.write().expect("egress interface lock poisoned");
-        if interfaces.generation != expected_generation {
-            return false;
-        }
-        bump_generation(&mut interfaces);
-        true
+        self.write_topology(|interfaces| {
+            if interfaces.generation != expected_generation {
+                return false;
+            }
+            bump_generation(interfaces);
+            true
+        })
     }
 
     pub fn current(&self) -> Option<EgressInterface> {
@@ -339,23 +724,24 @@ impl EgressInterfaceControl {
     }
 
     pub fn restore_for(&self, ipv6: bool, snapshot: EgressFamilySnapshot) {
-        let mut interfaces = self.0.write().expect("egress interface lock poisoned");
-        let topology_changed = if ipv6 {
-            let changed = interfaces.ipv6 != snapshot.interface
-                || interfaces.ipv6_unavailable_reason != snapshot.unavailable_reason;
-            interfaces.ipv6 = snapshot.interface;
-            interfaces.ipv6_unavailable_reason = snapshot.unavailable_reason;
-            changed
-        } else {
-            let changed = interfaces.ipv4 != snapshot.interface
-                || interfaces.ipv4_unavailable_reason != snapshot.unavailable_reason;
-            interfaces.ipv4 = snapshot.interface;
-            interfaces.ipv4_unavailable_reason = snapshot.unavailable_reason;
-            changed
-        };
-        if topology_changed {
-            bump_generation(&mut interfaces);
-        }
+        self.write_topology(|interfaces| {
+            let topology_changed = if ipv6 {
+                let changed = interfaces.ipv6 != snapshot.interface
+                    || interfaces.ipv6_unavailable_reason != snapshot.unavailable_reason;
+                interfaces.ipv6 = snapshot.interface;
+                interfaces.ipv6_unavailable_reason = snapshot.unavailable_reason;
+                changed
+            } else {
+                let changed = interfaces.ipv4 != snapshot.interface
+                    || interfaces.ipv4_unavailable_reason != snapshot.unavailable_reason;
+                interfaces.ipv4 = snapshot.interface;
+                interfaces.ipv4_unavailable_reason = snapshot.unavailable_reason;
+                changed
+            };
+            if topology_changed {
+                bump_generation(interfaces);
+            }
+        });
     }
 
     /// Whether the owning platform has published an authoritative state for
@@ -400,6 +786,19 @@ impl EgressInterfaceControl {
             return selection;
         }
         let physical = snapshot.configured_interface.clone();
+        // When an effective SocketProtector is installed (e.g. Android VPN),
+        // skip the unprotected raw UDP route probe so we never violate the
+        // protect-before-connect contract or misread VPN-captured routes.
+        if snapshot.has_effective_protector() {
+            return EgressSelection::from_snapshot(
+                &snapshot,
+                physical,
+                None,
+                EgressRouteLookupStatus::Skipped,
+                None,
+                EgressBindingReason::SocketProtector,
+            );
+        }
         let no_physical_interface = physical.is_none();
         if no_physical_interface && tunnel_addresses.is_empty() {
             let (route_source, route_lookup_status, route_lookup_error) =
@@ -459,87 +858,92 @@ impl EgressInterfaceControl {
         let mut addresses: Vec<_> = addresses.into_iter().collect();
         addresses.sort_unstable();
         addresses.dedup();
-        let mut interfaces = self.0.write().expect("egress interface lock poisoned");
-        if interfaces.tunnel_addresses != addresses {
-            interfaces.tunnel_addresses = addresses;
-            bump_generation(&mut interfaces);
-        }
+        self.write_topology(|interfaces| {
+            if interfaces.tunnel_addresses != addresses {
+                interfaces.tunnel_addresses = addresses;
+                bump_generation(interfaces);
+            }
+        });
     }
 
     pub fn replace(&self, interface: Option<EgressInterface>) -> Option<EgressInterface> {
-        let mut interfaces = self.0.write().expect("egress interface lock poisoned");
-        let previous = interfaces.ipv4.clone().or_else(|| interfaces.ipv6.clone());
-        let topology_changed = interfaces.ipv4 != interface
-            || interfaces.ipv6 != interface
-            || interfaces.ipv4_unavailable_reason.is_some()
-            || interfaces.ipv6_unavailable_reason.is_some();
-        interfaces.ipv4 = interface.clone();
-        interfaces.ipv6 = interface;
-        interfaces.ipv4_unavailable_reason = None;
-        interfaces.ipv6_unavailable_reason = None;
-        if topology_changed {
-            bump_generation(&mut interfaces);
-        }
-        previous
+        self.write_topology(|interfaces| {
+            let previous = interfaces.ipv4.clone().or_else(|| interfaces.ipv6.clone());
+            let topology_changed = interfaces.ipv4 != interface
+                || interfaces.ipv6 != interface
+                || interfaces.ipv4_unavailable_reason.is_some()
+                || interfaces.ipv6_unavailable_reason.is_some();
+            interfaces.ipv4 = interface.clone();
+            interfaces.ipv6 = interface;
+            interfaces.ipv4_unavailable_reason = None;
+            interfaces.ipv6_unavailable_reason = None;
+            if topology_changed {
+                bump_generation(interfaces);
+            }
+            previous
+        })
     }
 
     pub fn replace_for(&self, ipv6: bool, interface: Option<EgressInterface>) {
-        let mut interfaces = self.0.write().expect("egress interface lock poisoned");
-        let topology_changed = if ipv6 {
-            let changed =
-                interfaces.ipv6 != interface || interfaces.ipv6_unavailable_reason.is_some();
-            interfaces.ipv6 = interface;
-            interfaces.ipv6_unavailable_reason = None;
-            changed
-        } else {
-            let changed =
-                interfaces.ipv4 != interface || interfaces.ipv4_unavailable_reason.is_some();
-            interfaces.ipv4 = interface;
-            interfaces.ipv4_unavailable_reason = None;
-            changed
-        };
-        if topology_changed {
-            bump_generation(&mut interfaces);
-        }
+        self.write_topology(|interfaces| {
+            let topology_changed = if ipv6 {
+                let changed =
+                    interfaces.ipv6 != interface || interfaces.ipv6_unavailable_reason.is_some();
+                interfaces.ipv6 = interface;
+                interfaces.ipv6_unavailable_reason = None;
+                changed
+            } else {
+                let changed =
+                    interfaces.ipv4 != interface || interfaces.ipv4_unavailable_reason.is_some();
+                interfaces.ipv4 = interface;
+                interfaces.ipv4_unavailable_reason = None;
+                changed
+            };
+            if topology_changed {
+                bump_generation(interfaces);
+            }
+        });
     }
 
     pub fn mark_unavailable_for(&self, ipv6: bool, reason: impl Into<String>) {
         let reason = reason.into();
-        let mut interfaces = self.0.write().expect("egress interface lock poisoned");
-        let topology_changed = if ipv6 {
-            let changed = interfaces.ipv6.is_some()
-                || interfaces.ipv6_unavailable_reason.as_deref() != Some(reason.as_str());
-            interfaces.ipv6 = None;
-            interfaces.ipv6_unavailable_reason = Some(reason);
-            changed
-        } else {
-            let changed = interfaces.ipv4.is_some()
-                || interfaces.ipv4_unavailable_reason.as_deref() != Some(reason.as_str());
-            interfaces.ipv4 = None;
-            interfaces.ipv4_unavailable_reason = Some(reason);
-            changed
-        };
-        if topology_changed {
-            bump_generation(&mut interfaces);
-        }
+        self.write_topology(|interfaces| {
+            let topology_changed = if ipv6 {
+                let changed = interfaces.ipv6.is_some()
+                    || interfaces.ipv6_unavailable_reason.as_deref() != Some(reason.as_str());
+                interfaces.ipv6 = None;
+                interfaces.ipv6_unavailable_reason = Some(reason);
+                changed
+            } else {
+                let changed = interfaces.ipv4.is_some()
+                    || interfaces.ipv4_unavailable_reason.as_deref() != Some(reason.as_str());
+                interfaces.ipv4 = None;
+                interfaces.ipv4_unavailable_reason = Some(reason);
+                changed
+            };
+            if topology_changed {
+                bump_generation(interfaces);
+            }
+        });
     }
 
     pub fn clear(&self) {
-        let mut interfaces = self.0.write().expect("egress interface lock poisoned");
-        let topology_changed = interfaces.ipv4.is_some()
-            || interfaces.ipv6.is_some()
-            || interfaces.ipv4_unavailable_reason.is_some()
-            || interfaces.ipv6_unavailable_reason.is_some()
-            || !interfaces.tunnel_addresses.is_empty();
-        interfaces.ipv4 = None;
-        interfaces.ipv6 = None;
-        interfaces.ipv4_unavailable_reason = None;
-        interfaces.ipv6_unavailable_reason = None;
-        interfaces.tunnel_addresses.clear();
-        interfaces.ipv6_to_ipv4_fallbacks = 0;
-        if topology_changed {
-            bump_generation(&mut interfaces);
-        }
+        self.write_topology(|interfaces| {
+            let topology_changed = interfaces.ipv4.is_some()
+                || interfaces.ipv6.is_some()
+                || interfaces.ipv4_unavailable_reason.is_some()
+                || interfaces.ipv6_unavailable_reason.is_some()
+                || !interfaces.tunnel_addresses.is_empty();
+            interfaces.ipv4 = None;
+            interfaces.ipv6 = None;
+            interfaces.ipv4_unavailable_reason = None;
+            interfaces.ipv6_unavailable_reason = None;
+            interfaces.tunnel_addresses.clear();
+            interfaces.ipv6_to_ipv4_fallbacks = 0;
+            if topology_changed {
+                bump_generation(interfaces);
+            }
+        });
     }
 
     /// Trigger an explicit physical network-change generation bump.
@@ -553,17 +957,18 @@ impl EgressInterfaceControl {
         ipv4: Option<EgressInterface>,
         ipv6: Option<EgressInterface>,
     ) -> u64 {
-        let mut interfaces = self.0.write().expect("egress interface lock poisoned");
-        if ipv4.is_some() {
-            interfaces.ipv4 = ipv4;
-            interfaces.ipv4_unavailable_reason = None;
-        }
-        if ipv6.is_some() {
-            interfaces.ipv6 = ipv6;
-            interfaces.ipv6_unavailable_reason = None;
-        }
-        bump_generation(&mut interfaces);
-        interfaces.generation
+        self.write_topology(|interfaces| {
+            if ipv4.is_some() {
+                interfaces.ipv4 = ipv4;
+                interfaces.ipv4_unavailable_reason = None;
+            }
+            if ipv6.is_some() {
+                interfaces.ipv6 = ipv6;
+                interfaces.ipv6_unavailable_reason = None;
+            }
+            bump_generation(interfaces);
+            interfaces.generation
+        })
     }
 }
 
@@ -579,11 +984,10 @@ fn bump_generation(interfaces: &mut EgressInterfaces) {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn bind_tcp_to_interface(
-    socket: &TcpSocket,
+    socket: &impl std::os::fd::AsRawFd,
     _peer: SocketAddr,
     interface: &EgressInterface,
 ) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
     bind_fd_to_interface(socket.as_raw_fd(), interface)
 }
 
@@ -644,11 +1048,10 @@ fn set_socket_mark(fd: std::os::fd::RawFd, mark: u32) -> io::Result<()> {
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub(crate) fn bind_tcp_to_interface(
-    socket: &TcpSocket,
+    socket: &impl std::os::fd::AsRawFd,
     peer: SocketAddr,
     interface: &EgressInterface,
 ) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
     bind_fd_to_index(socket.as_raw_fd(), peer.is_ipv6(), interface.index())
 }
 
@@ -859,15 +1262,30 @@ fn wildcard_address(peer: SocketAddr) -> SocketAddr {
     }
 }
 
-#[cfg(not(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "macos",
-    target_os = "ios",
-    windows
-)))]
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        windows
+    ))
+))]
 pub(crate) fn bind_tcp_to_interface(
-    _socket: &TcpSocket,
+    _socket: &impl std::os::fd::AsRawFd,
+    _peer: SocketAddr,
+    _interface: &EgressInterface,
+) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "egress interface binding is unsupported on this platform",
+    ))
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn bind_tcp_to_interface(
+    _socket: &tokio::net::TcpSocket,
     _peer: SocketAddr,
     _interface: &EgressInterface,
 ) -> io::Result<()> {

@@ -25,14 +25,25 @@ pub async fn connect(
     let addresses = sockets.resolve_server_addresses(server, port).await?;
     let mut last = None;
     for peer in addresses {
-        match sockets.open_socket(peer).await.and_then(|socket| {
-            crate::finalmask::Socket::wrap_with_egress(
+        // Capture one atomic egress/protector snapshot for both underlying UDP
+        // socket creation and FinalMask wrapping.
+        let selection = sockets.select_egress(peer);
+        let wrapped = async {
+            if !sockets.is_relay() {
+                selection.ensure_connectable()?;
+            }
+            let socket = sockets.open_socket_with_selection(peer, &selection).await?;
+            let protector = selection.socket_protector();
+            crate::finalmask::Socket::wrap_with_egress_and_protector(
                 socket,
                 sockets.final_mask().udp(),
                 false,
-                sockets.egress_for(peer).as_ref(),
+                selection.interface(),
+                protector.as_deref(),
             )
-        }) {
+        }
+        .await;
+        match wrapped {
             Ok(socket) => {
                 let socket = crate::finalmask::packet_socket::from_socket(socket);
                 let (stream, driver) = connection(

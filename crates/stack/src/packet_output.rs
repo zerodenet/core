@@ -78,6 +78,15 @@ impl From<mpsc::Sender<PacketBuffer>> for PacketSender {
     }
 }
 impl PacketSender {
+    pub(crate) fn telemetry(
+        &self,
+    ) -> Option<&Arc<zero_traits::tun_telemetry::TunPipelineTelemetry>> {
+        #[cfg(feature = "packet-memory")]
+        return self.memory.as_ref().and_then(memory::Binding::telemetry);
+        #[cfg(not(feature = "packet-memory"))]
+        None
+    }
+
     pub(crate) fn memory_changed(
         &self,
     ) -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>> {

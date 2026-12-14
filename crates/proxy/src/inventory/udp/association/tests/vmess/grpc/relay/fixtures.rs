@@ -12,6 +12,16 @@ pub(super) enum Kind {
     Vmess,
     Reject,
 }
+// SOCKS5 normalizes IP literals on input. VMess preserves its named wire address.
+fn assert_relay_target(kind: Kind, address: &Address) {
+    match (kind, address) {
+        (Kind::Socks, Address::Ipv4([127, 0, 0, 1])) => {}
+        (Kind::Vmess, Address::Domain(name)) if name == "127.0.0.1" => {}
+        (Kind::Socks, Address::Domain(name)) if name == "final.relay.test" => {}
+        (_, other) => panic!("unexpected decoded relay destination: {other:?}"),
+    }
+}
+
 pub(super) struct Prefix {
     pub address: std::net::SocketAddr,
     pub count: Arc<AtomicUsize>,
@@ -63,8 +73,8 @@ impl Prefix {
                                     tx.send(facts.destination.clone()).unwrap();(facts.destination,zero_platform_tokio::TcpRelayStream::new(stream))
                                 }
                             };
-                            assert!(matches!(target.address,Address::Domain(_)),"keep the existing named-target relay wire form");
-                            let mut upstream=tokio::net::TcpStream::connect(("127.0.0.1",target.port)).await.unwrap();
+                            assert_relay_target(kind, &target.address);
+                            let mut upstream=tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST,target.port)).await.unwrap();
                             let _=tokio::io::copy_bidirectional(&mut socket,&mut upstream).await;
                         };
                         tokio::select!{biased;_=cancel.cancelled()=>{},_=work=>{}}

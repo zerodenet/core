@@ -18,8 +18,8 @@ pub use traffic_query::{EngineTrafficQuery, EngineTrafficQueryGuard, TrafficQuer
 mod session;
 
 pub use api::{
-    control_build_features, register_build_features, EngineHandle, EventSubscriber, RetainedEvent,
-    CONTROL_CAPABILITY_FEATURES,
+    config_error_to_api, control_build_features, register_build_features, EngineHandle,
+    EventSubscriber, RetainedEvent, CONTROL_CAPABILITY_FEATURES,
 };
 pub use config_query::{EngineConfigQuery, MissingPolicy};
 pub use error::EngineError;
@@ -31,7 +31,7 @@ pub use health::{
     PassiveRelayHealthKey, PassiveRelayOutcome, PassiveRelaySelection, ProbeTrigger,
     ProbeTriggerAck, ProbeTriggerRegistry,
 };
-pub use observability::SessionOutcome;
+pub use observability::{EndpointTransitionReporter, SessionOutcome};
 pub use plan::{
     EnginePlan, FallbackGroupPlan, LoadBalanceGroupPlan, OutboundIdentity, OutboundStaticBinding,
     OutboundTarget, ResolvedLeafOutbound, ResolvedOutbound, SelectorGroupPlan, TargetId,
@@ -44,7 +44,7 @@ pub use principal::{
 };
 pub use runtime::{
     ConfigurationPublication, EndpointAdmission, EndpointChange, Engine, EngineRuntimeSnapshot,
-    OutboundHealthObservation, SessionIdentity,
+    OutboundHealthObservation, PrincipalRevokeReport, SessionIdentity, UrlTestNotifications,
 };
 pub use runtime::{IpRouteCache, RouteDecision, RouteEvaluation, RouteTrace};
 pub use runtime::{PacketRouteControl, PacketRouteLease};
@@ -59,7 +59,7 @@ pub use session::{
 pub use zero_api::{
     AddressSnapshot, AuthSnapshot, CompletedFlowSnapshot, ConfigSnapshot, FlowSnapshot,
     ListenerSnapshot, ModeSnapshot, OutboundTargetSnapshot, PolicyMemberSnapshot, PolicySnapshot,
-    RuntimeSnapshot, StatsSnapshot, StatusSnapshot,
+    PrincipalSnapshot, PrincipalsSnapshot, RuntimeSnapshot, StatsSnapshot, StatusSnapshot,
 };
 pub use zero_router::{RouteContext, RouteMode};
 // Re-export stats sub-types from zero-api.

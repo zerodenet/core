@@ -2,7 +2,7 @@ use super::super::ProxyHandle;
 use super::diagnostics::{
     execute_diagnostics_dns_cache, execute_diagnostics_dns_lookup,
     execute_diagnostics_fakeip_lookup, execute_diagnostics_probe_outbound,
-    execute_diagnostics_probe_target, execute_diagnostics_trace_route,
+    execute_diagnostics_probe_target, execute_diagnostics_trace_route, execute_endpoint_diagnose,
 };
 use super::fake_ip::execute_fake_ip_clear;
 use super::tun::{execute_tun_recover, execute_tun_start, execute_tun_stop};
@@ -52,6 +52,7 @@ impl zero_api::CommandService for ProxyHandle {
             zero_api::CommandRequest::DiagnosticsTraceRoute(cmd) => {
                 execute_diagnostics_trace_route(self, cmd)
             }
+            zero_api::CommandRequest::EndpointDiagnose(cmd) => execute_endpoint_diagnose(self, cmd),
             _ => self.inner.execute(command),
         }
     }
@@ -99,16 +100,15 @@ impl zero_api::CommandService for ProxyHandle {
                 let persist = matches!(&command, zero_api::CommandRequest::ConfigApply(_));
                 let raw =
                     super::input::serialize(&request.config, &self.proxy.host.control_budget())?;
-                let config = zero_config::RuntimeConfig::parse_with_source_dir(
-                    raw.as_ref(),
-                    self.proxy.engine.config().source_dir.clone(),
-                )
-                .map_err(|error| {
-                    zero_api::ApiError::new(
-                        zero_api::ApiErrorCode::InvalidArgument,
-                        error.to_string(),
-                    )
-                })?;
+                let source_dir = self.proxy.engine.config().source_dir.clone().or_else(|| {
+                    self.proxy
+                        .engine
+                        .config_path()
+                        .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
+                });
+                let config =
+                    zero_config::RuntimeConfig::parse_with_source_dir(raw.as_ref(), source_dir)
+                        .map_err(zero_engine::config_error_to_api)?;
                 // The actual parsed candidate owns its fields. This temporary
                 // canonical document is no longer borrowed by any parser.
                 drop(raw);
@@ -126,9 +126,7 @@ impl zero_api::CommandService for ProxyHandle {
                         persist,
                     )
                     .await
-                    .map_err(|error| {
-                        zero_api::ApiError::new(zero_api::ApiErrorCode::Internal, error)
-                    })?;
+                    .map_err(classify_config_apply_error)?;
                 return Ok(zero_api::CommandResponse {
                     accepted: true,
                     result: Some(serde_json::json!({
@@ -136,7 +134,6 @@ impl zero_api::CommandService for ProxyHandle {
                         "persistence": if persist { "source_file" } else { "runtime_only" },
                         "reconciled": true,
                         "core_instance_id": self.proxy.engine.core_instance_id(),
-                        "config_revision": self.proxy.engine.config_revision(),
                         "application_components": reconciled.components,
                     })),
                 });
@@ -147,4 +144,44 @@ impl zero_api::CommandService for ProxyHandle {
             super::embedded::execute(self.clone(), command, current).await
         })
     }
+}
+
+fn classify_config_apply_error(message: String) -> zero_api::ApiError {
+    let lower = message.to_ascii_lowercase();
+    let field_path = if lower.contains("geoip") {
+        Some("route.geoip_database".to_owned())
+    } else if lower.contains("rule set") || lower.contains("rule_set") {
+        Some("rule_sets".to_owned())
+    } else if lower.contains("dns") || lower.contains("fake-ip") || lower.contains("fake_ip") {
+        Some("runtime.dns".to_owned())
+    } else if lower.contains("endpoint") {
+        Some("endpoints".to_owned())
+    } else if lower.contains("route") {
+        Some("route".to_owned())
+    } else if lower.contains("runtime.") || lower.contains("quota") {
+        Some("runtime".to_owned())
+    } else {
+        None
+    };
+    let code = if lower.contains("is not compiled") || lower.contains("feature is not enabled") {
+        zero_api::ApiErrorCode::FeatureDisabled
+    } else if lower.contains("failed to read rule set")
+        || lower.contains("invalid rule set")
+        || lower.contains("invalid geoip")
+        || lower.contains("failed to read geoip")
+        || lower.contains("invalid dns")
+        || lower.contains("invalid runtime")
+        || lower.contains("invalid outbound")
+        || lower.contains("invalid inbound")
+        || lower.contains("cannot change during live reload")
+        || lower.contains("cannot satisfy")
+        || lower.contains("duplicate listen endpoint")
+    {
+        zero_api::ApiErrorCode::InvalidArgument
+    } else {
+        zero_api::ApiErrorCode::Internal
+    };
+    let mut error = zero_api::ApiError::new(code, message);
+    error.field_path = field_path;
+    error
 }

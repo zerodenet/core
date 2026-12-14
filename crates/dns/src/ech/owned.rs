@@ -131,6 +131,8 @@ impl Execution {
         parsed(&query, &response)
     }
     async fn exchange(self, query: &[u8]) -> io::Result<crate::DnsWireResponse> {
+        #[cfg(not(any(feature = "udp", feature = "doh")))]
+        let _ = query;
         self.check()?;
         OwnedDnsQueryTasks::bind_ech_endpoint(&self.endpoint)?;
         let caller = OwnedDnsQueryTasks::current_witness()?;

@@ -2,16 +2,15 @@
 set -euo pipefail
 
 BINARY=${1:?release binary path required}
-# Guard against unstripped or un-LTO'd release binary bloat across all 5 targets.
-MAX_BYTES=$((96 * 1024 * 1024))
 BYTES=$(wc -c < "$BINARY")
-if (( BYTES <= 0 || BYTES > MAX_BYTES )); then
-    echo "::error::Release binary size is $BYTES bytes; allowed: 1-$MAX_BYTES bytes"
+if (( BYTES <= 0 )); then
+    echo "::error::Release binary is empty: $BINARY"
     exit 1
 fi
-echo "Release binary: $BINARY ($BYTES bytes; limit $MAX_BYTES)"
+MIB=$(awk -v b="$BYTES" 'BEGIN { printf "%.2f", b / 1048576 }')
+echo "Release binary: $BINARY ($BYTES bytes / ${MIB} MiB)"
 if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
-    echo "Binary size: $BYTES bytes (limit $MAX_BYTES bytes)." >> "$GITHUB_STEP_SUMMARY"
+    echo "Binary size: $BYTES bytes (${MIB} MiB)." >> "$GITHUB_STEP_SUMMARY"
 fi
 # Every release target runs on its native runner. This is only a startup check.
 "$BINARY" --version

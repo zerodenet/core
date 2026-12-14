@@ -51,6 +51,7 @@ struct Shared {
     state: Mutex<State>,
     finalizer: OnceLock<std::sync::Weak<dyn crate::native::NativeDnsProvider>>,
     wire_memory: OnceLock<crate::DnsWireMemory>,
+    egress: OnceLock<zero_platform_tokio::EgressInterfaceControl>,
 }
 #[derive(Debug, Default)]
 struct State {
@@ -214,7 +215,11 @@ impl OwnedDnsQueryTasks {
             state: Mutex::new(State::default()),
             finalizer: OnceLock::new(),
             wire_memory: OnceLock::new(),
+            egress: OnceLock::new(),
         }))
+    }
+    pub fn bind_egress(&self, egress: zero_platform_tokio::EgressInterfaceControl) {
+        let _ = self.0.egress.set(egress);
     }
     pub fn bind_wire_memory(&self, memory: crate::DnsWireMemory) -> io::Result<()> {
         if !memory.matches_scope(&self.0.registrar.scope_identity()) {

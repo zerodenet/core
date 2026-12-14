@@ -1,7 +1,7 @@
 //! Fixed atomic slots shared by runtime meter handles and observation views.
 use std::sync::{
     atomic::{AtomicU16, AtomicU64, Ordering},
-    Arc, Mutex,
+    Arc, LazyLock, Mutex, OnceLock,
 };
 use zero_api::{TrafficCounters, TrafficMetric, TrafficPlane, TrafficPlaneSnapshot};
 
@@ -33,6 +33,11 @@ impl Default for Plane {
     }
 }
 impl Plane {
+    pub(super) fn empty_shared() -> &'static Self {
+        static EMPTY: LazyLock<Plane> = LazyLock::new(Plane::default);
+        &EMPTY
+    }
+
     pub fn flow_global(up: Arc<AtomicU64>, down: Arc<AtomicU64>) -> Self {
         let plane = Self {
             mirrored_business: Some((up, down)),
@@ -168,12 +173,25 @@ impl Plane {
 pub(super) struct Period {
     pub epoch: String,
     pub started: u64,
-    pub baseline: Values,
+    baseline: Option<Box<Values>>,
+}
+impl Period {
+    pub(super) fn baseline_plane(&self, idx: usize) -> [u64; WIDTH] {
+        self.baseline.as_deref().map_or([0; WIDTH], |b| b[idx])
+    }
+
+    pub(super) fn set_baseline(&mut self, values: Values) {
+        if let Some(existing) = self.baseline.as_deref_mut() {
+            *existing = values;
+        } else {
+            self.baseline = Some(Box::new(values));
+        }
+    }
 }
 #[derive(Debug)]
 pub(super) struct CounterSet {
     pub clock: std::time::Instant,
-    pub planes: [Plane; PLANES],
+    planes: [OnceLock<Box<Plane>>; PLANES],
     pub period: Mutex<Period>,
     pub generation: Mutex<Option<u64>>,
     pub active_routes: AtomicU64,
@@ -186,9 +204,9 @@ pub(super) struct CounterSet {
 }
 impl CounterSet {
     pub fn new(global: Option<(Arc<AtomicU64>, Arc<AtomicU64>)>) -> Self {
-        let mut planes = std::array::from_fn(|_| Plane::default());
+        let planes: [OnceLock<Box<Plane>>; PLANES] = std::array::from_fn(|_| OnceLock::new());
         if let Some((up, down)) = global {
-            planes[0] = Plane::flow_global(up, down);
+            let _ = planes[0].set(Box::new(Plane::flow_global(up, down)));
         }
         Self {
             clock: std::time::Instant::now(),
@@ -196,7 +214,7 @@ impl CounterSet {
             period: Mutex::new(Period {
                 epoch: epoch(),
                 started: now(),
-                baseline: [[0; WIDTH]; PLANES],
+                baseline: None,
             }),
             generation: Mutex::new(None),
             active_routes: AtomicU64::new(0),
@@ -208,8 +226,24 @@ impl CounterSet {
             source_sampled_monotonic: AtomicU64::new(0),
         }
     }
+    pub(super) fn plane(&self, idx: usize) -> &Plane {
+        match self.planes[idx].get() {
+            Some(plane) => plane.as_ref(),
+            None => Plane::empty_shared(),
+        }
+    }
+    pub(super) fn plane_if_initialized(&self, idx: usize) -> Option<&Plane> {
+        self.planes[idx].get().map(Box::as_ref)
+    }
+    pub(super) fn plane_or_init(&self, idx: usize) -> &Plane {
+        self.planes[idx].get_or_init(|| Box::new(Plane::default()))
+    }
     pub fn capture(&self) -> Values {
-        std::array::from_fn(|i| self.planes[i].capture())
+        std::array::from_fn(|i| {
+            self.planes[i]
+                .get()
+                .map_or([0; WIDTH], |plane| plane.capture())
+        })
     }
 }
 pub(super) fn now() -> u64 {

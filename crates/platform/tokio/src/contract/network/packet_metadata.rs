@@ -84,6 +84,7 @@ impl UpstreamTransport {
             .checked_add(PacketMetadataAttachment::layout()?)
     }
     #[cfg(feature = "native-packet-origin")]
+    #[allow(clippy::result_large_err)]
     pub(crate) fn from_prepaid_packet_driver_opener<T: UpstreamOpener + 'static>(
         binding: UpstreamBinding,
         opener: T,
@@ -95,6 +96,7 @@ impl UpstreamTransport {
     }
     /// Same original raw allocations and closed attachment survive every
     /// strong/weak observer; foreign standalone `new` keeps its old ownership.
+    #[allow(clippy::result_large_err)]
     pub fn from_prepaid_opener<T: UpstreamOpener + 'static>(
         binding: UpstreamBinding,
         opener: T,

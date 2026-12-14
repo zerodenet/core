@@ -2,7 +2,10 @@
 
 use std::{collections::BTreeMap, sync::Mutex};
 
-use zero_api::{EndpointRuntimeState, EndpointSnapshot, ErrorDetail};
+use zero_api::{
+    EndpointDirections, EndpointHealthState, EndpointRecoveryPhase, EndpointRuntimeState,
+    EndpointSnapshot, ErrorDetail,
+};
 
 #[derive(Debug, Clone)]
 pub(crate) struct Fact {
@@ -10,8 +13,8 @@ pub(crate) struct Fact {
     pub state: EndpointRuntimeState,
     pub generation: u64,
     pub started_at_unix_ms: Option<u64>,
-    pub intent_revision: u64,
     pub enabled: bool,
+    pub allowed: EndpointDirections,
     pub last_error: Option<ErrorDetail>,
     incarnations: Vec<u64>,
     pub recovery: Option<zero_api::EndpointRecovery>,
@@ -35,14 +38,15 @@ impl EndpointFacts {
             .remove(id);
     }
 
-    pub fn confirms(&self, id: &str, revision: u64) -> bool {
+    pub fn confirms(&self, id: &str, enabled: bool, allowed: EndpointDirections) -> bool {
         self.0
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .entries
             .get(id)
             .is_some_and(|fact| {
-                fact.intent_revision == revision
+                fact.enabled == enabled
+                    && fact.allowed == allowed
                     && matches!(
                         fact.state,
                         EndpointRuntimeState::Running | EndpointRuntimeState::Stopped
@@ -57,6 +61,17 @@ impl EndpointFacts {
             endpoint.started_at_unix_ms = fact.started_at_unix_ms;
             endpoint.last_error = fact.last_error.clone();
             endpoint.recovery = fact.recovery.clone();
+            if endpoint.enabled
+                && endpoint.state != EndpointRuntimeState::Failed
+                && endpoint.recovery.as_ref().is_some_and(|recovery| {
+                    matches!(
+                        recovery.phase,
+                        EndpointRecoveryPhase::Preparing | EndpointRecoveryPhase::Retrying
+                    )
+                })
+            {
+                endpoint.health = EndpointHealthState::Degraded;
+            }
         }
     }
 
@@ -107,8 +122,8 @@ impl EndpointFacts {
             state: endpoint.state,
             generation,
             started_at_unix_ms,
-            intent_revision: endpoint.intent_revision,
             enabled: endpoint.enabled,
+            allowed: endpoint.allowed,
             last_error: None,
             incarnations: incarnations.unwrap_or_else(|| {
                 previous
@@ -128,8 +143,8 @@ impl EndpointFacts {
         let changed = previous.as_ref().is_none_or(|old| {
             old.state != fact.state
                 || old.generation != fact.generation
-                || old.intent_revision != fact.intent_revision
                 || old.enabled != fact.enabled
+                || old.allowed != fact.allowed
                 || old.last_error != fact.last_error
         });
         state.entries.insert(fact.endpoint_id.clone(), fact.clone());

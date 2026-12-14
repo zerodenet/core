@@ -16,14 +16,17 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use zero_traits::PacketBuffer;
 use zeroize::Zeroizing;
 
-use crate::validation::ValidatedOutbound;
+use crate::validation::{Key, ValidatedOutbound};
 
 mod buffer;
+mod dynamic;
 mod inbound;
 mod profile;
 mod timer;
 use buffer::owned_packet;
 
+pub use crate::engine::PeerTimerPhase;
+pub use dynamic::{DynamicDevice, DynamicDispatch};
 pub use inbound::{InboundDevice, InboundDispatch, PeerSourceObservation, PreparedInbound};
 pub use profile::{PreparedOutbound, PreparedPeer};
 
@@ -76,6 +79,9 @@ pub struct ReceivedDatagram {
     pub actions: Vec<TunnelAction>,
     /// The initial wire datagram was accepted by the peer handshake or data session.
     pub authenticated: bool,
+    /// The wire datagram was an authenticated transport Data packet (32 B keepalive
+    /// or inner IP payload), distinct from handshake initiation/response messages.
+    pub authenticated_data: bool,
 }
 
 /// A cookie for an opaque carrier proves possession of only our sentinel
@@ -104,6 +110,55 @@ impl UnknownSourceHandshakeLimiter {
     }
 }
 
+/// Shared local WireGuard device identity, receiver-index allocator, and
+/// handshake rate limiter shared across peers on the same local key.
+pub struct DeviceIdentity {
+    static_private: StaticSecret,
+    static_public: PublicKey,
+    index_table: IndexTable,
+    rate_limiter: Arc<RateLimiter>,
+}
+
+impl DeviceIdentity {
+    pub fn new(private_key: &Key) -> Self {
+        let private_bytes = Zeroizing::new(*private_key.as_bytes());
+        let static_private = StaticSecret::from(*private_bytes);
+        let static_public = PublicKey::from(&static_private);
+        let index_table = IndexTable::from_os_rng();
+        let rate_limiter = Arc::new(RateLimiter::new(&static_public, 100));
+        Self {
+            static_private,
+            static_public,
+            index_table,
+            rate_limiter,
+        }
+    }
+
+    pub fn public_key(&self) -> [u8; 32] {
+        *self.static_public.as_bytes()
+    }
+
+    pub(crate) fn static_private(&self) -> &StaticSecret {
+        &self.static_private
+    }
+
+    pub(crate) fn static_public(&self) -> &PublicKey {
+        &self.static_public
+    }
+
+    pub(crate) fn rate_limiter(&self) -> &Arc<RateLimiter> {
+        &self.rate_limiter
+    }
+}
+
+/// Runtime parameters for constructing or updating a single WireGuard peer.
+#[derive(Debug, Clone, Copy)]
+pub struct PeerConfig<'a> {
+    pub public_key: &'a Key,
+    pub pre_shared_key: Option<&'a Key>,
+    pub keepalive_secs: u16,
+}
+
 /// One authenticated WireGuard peer. The caller owns UDP I/O and periodic ticks.
 /// No Tokio socket, task, endpoint, or private configuration string is retained.
 pub struct PeerTunnel {
@@ -116,6 +171,31 @@ pub struct PeerTunnel {
 }
 
 impl PeerTunnel {
+    pub fn new(
+        identity: &DeviceIdentity,
+        mtu: u16,
+        peer: PeerConfig<'_>,
+    ) -> Result<Self, TunnelError> {
+        let private_key = Key::from_bytes(identity.static_private.to_bytes());
+        Self::from_keys(
+            &private_key,
+            mtu,
+            peer.public_key,
+            peer.pre_shared_key,
+            peer.keepalive_secs,
+            None,
+            Some((
+                identity.index_table.clone(),
+                Arc::clone(&identity.rate_limiter),
+            )),
+        )
+    }
+
+    pub fn set_persistent_keepalive(&mut self, keepalive_secs: u16) {
+        let keepalive = (keepalive_secs != 0).then_some(keepalive_secs);
+        self.engine.set_persistent_keepalive(keepalive);
+    }
+
     fn set_mtu(&mut self, mtu: u16) {
         self.mtu = usize::from(mtu);
     }
@@ -233,6 +313,15 @@ impl PeerTunnel {
             .unwrap_or_else(|| Ok(Vec::new()))
     }
 
+    /// Force an immediate handshake initiation (bypassing the 5s rate limit),
+    /// used right after an outer UDP socket rebind on physical network roam.
+    pub fn reinitiate_handshake(&mut self) -> Result<Vec<TunnelAction>, TunnelError> {
+        self.engine
+            .format_handshake_initiation(true)
+            .map(|packet| self.collect_result(TunnResult::WriteToNetwork(packet.into())))
+            .unwrap_or_else(|| Ok(Vec::new()))
+    }
+
     /// Encrypt one complete inner IP packet. Transport packets are padded to a
     /// 16-byte plaintext boundary before the protocol engine encrypts them.
     pub fn send_ip_packet(&mut self, packet: &[u8]) -> Result<Vec<TunnelAction>, TunnelError> {
@@ -303,6 +392,7 @@ impl PeerTunnel {
             Err(TunnResult::WriteToNetwork(cookie)) => Ok(ReceivedDatagram {
                 actions: self.collect_result(TunnResult::WriteToNetwork(cookie))?,
                 authenticated: false,
+                authenticated_data: false,
             }),
             Err(_) => Err(TunnelError::InvalidWirePacket),
         }
@@ -311,12 +401,14 @@ impl PeerTunnel {
     fn handle_verified_packet(&mut self, packet: WgKind) -> Result<ReceivedDatagram, TunnelError> {
         let is_response = matches!(&packet, WgKind::HandshakeResp(_));
         let is_cookie = matches!(&packet, WgKind::CookieReply(_));
+        let is_data = matches!(&packet, WgKind::Data(_));
         let result = self.engine.handle_incoming_packet(packet);
         let authenticated = match &result {
             TunnResult::WriteToNetwork(WgKind::HandshakeResp(_) | WgKind::Data(_)) => !is_cookie,
             TunnResult::WriteToTunnel(_) => true,
             _ => false,
         };
+        let authenticated_data = is_data && matches!(&result, TunnResult::WriteToTunnel(_));
         let mut actions = self.collect_result(result)?;
         if is_response {
             let queued = self.engine.drain_queued_packets();
@@ -330,11 +422,25 @@ impl PeerTunnel {
         Ok(ReceivedDatagram {
             actions,
             authenticated,
+            authenticated_data,
         })
     }
 
     pub fn time_since_last_handshake(&self) -> Option<Duration> {
         self.engine.time_since_last_handshake()
+    }
+
+    pub fn time_since_last_authenticated_keepalive(&self) -> Option<Duration> {
+        self.engine.time_since_last_authenticated_keepalive()
+    }
+
+    pub fn timer_phase(&self) -> (PeerTimerPhase, &'static str) {
+        self.engine.timer_phase()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn advance_clock_for_test(&mut self, delta: Duration) {
+        self.engine.advance_clock_for_test(delta);
     }
 
     fn collect_result(&mut self, result: TunnResult) -> Result<Vec<TunnelAction>, TunnelError> {

@@ -51,9 +51,37 @@ impl TokioListener {
     }
 
     pub async fn bind(addr: &str) -> io::Result<Self> {
-        TcpListener::bind(addr).await.map(|listener| Self {
-            inner: Inner::Native(listener),
-        })
+        #[cfg(target_os = "android")]
+        {
+            Self::bind_literal_or_localhost_guarded(addr).await
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            TcpListener::bind(addr).await.map(|listener| Self {
+                inner: Inner::Native(listener),
+            })
+        }
+    }
+
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    pub(crate) async fn bind_literal_or_localhost_guarded(addr: &str) -> io::Result<Self> {
+        let candidates = crate::resolve_bind_addr_literal_or_localhost(
+            addr,
+            "Android TokioListener::bind forbids unprotected OS DNS; pass an IP literal, localhost, or use bind_addr",
+        )?;
+        let mut last_error = None;
+        for candidate in candidates {
+            match Self::bind_addr(candidate).await {
+                Ok(listener) => return Ok(listener),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "TCP bind address resolved to no socket addresses",
+            )
+        }))
     }
 
     /// Consume the same unique accept view after its control has been installed

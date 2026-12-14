@@ -24,8 +24,16 @@ pub(super) fn spawn(
         [zero_platform_tokio::contract::component::ResourceDeclaration::TcpListener {
             accepted: Some(limits),
             ..
+        }
+        | zero_platform_tokio::contract::component::ResourceDeclaration::TransparentTcpListener {
+            accepted: Some(limits),
+            ..
         }, ..] => limits.max_sockets,
         [zero_platform_tokio::contract::component::ResourceDeclaration::DatagramListener {
+            accepted: Some(limits),
+            ..
+        }
+        | zero_platform_tokio::contract::component::ResourceDeclaration::TransparentDatagramListener {
             accepted: Some(limits),
             ..
         }, ..] => limits.max_peers,

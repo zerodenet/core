@@ -38,7 +38,7 @@ async function requireCI({github, context, core}, candidate, {
   now = () => Date.now(), timeout = 70 * 60 * 1000,
 } = {}) {
   const {branch, sha} = candidate;
-  if (!['main', 'develop'].includes(branch) || !/^[0-9a-f]{40}$/.test(sha)) {
+  if (branch !== 'main' || !/^[0-9a-f]{40}$/.test(sha)) {
     throw new Error('Invalid candidate identity');
   }
   const list = () => github.paginate(github.rest.actions.listWorkflowRuns, {

@@ -117,9 +117,8 @@ async fn relays_tcp_through_urltest_group_after_probe_selects_direct() {
         manual_event.payload["core_instance_id"],
         outer_handle.engine().core_instance_id()
     );
-    assert_eq!(manual_event.payload["config_revision"], 1);
+    assert!(manual_event.payload.get("config_revision").is_none());
     assert_eq!(manual_event.payload["terminal_status"], "partial_failure");
-    assert_eq!(manual_event.config_revision, Some(1));
     assert_eq!(
         manual_event.payload["selection"]["reason"],
         "within_tolerance"

@@ -73,6 +73,12 @@ where
     accept_inbound_stream_stack(tls, stack, invalid_message).await
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InboundTlsMetadata {
+    pub sni: Option<String>,
+    pub verified_client_identity: Option<String>,
+}
+
 /// Standard accepted sources register the original gRPC carrier in their existing Scope.
 pub async fn accept_tls_inbound_stream_stack_scoped<TWs, TGrpc, TH2>(
     socket: TokioSocket,
@@ -86,8 +92,37 @@ where
     TGrpc: GrpcTransportProfile + ?Sized,
     TH2: H2TransportProfile + ?Sized,
 {
+    let (stream, _) = accept_tls_inbound_stream_stack_scoped_with_metadata(
+        socket,
+        tls_acceptor,
+        stack,
+        invalid_message,
+        caller,
+    )
+    .await?;
+    Ok(stream)
+}
+
+/// Standard accepted TLS stack returning verified handshake metadata alongside the stream.
+pub async fn accept_tls_inbound_stream_stack_scoped_with_metadata<TWs, TGrpc, TH2>(
+    socket: TokioSocket,
+    tls_acceptor: &crate::tls::TlsAcceptor,
+    stack: InboundStreamStack<'_, TWs, TGrpc, TH2>,
+    invalid_message: &'static str,
+    caller: &zero_platform_tokio::AcceptedCaller,
+) -> Result<(TcpRelayStream, InboundTlsMetadata), RuntimeError>
+where
+    TWs: WebSocketTransportProfile + ?Sized,
+    TGrpc: GrpcTransportProfile + ?Sized,
+    TH2: H2TransportProfile + ?Sized,
+{
     let stream = accept_tls_inbound_stream(socket, tls_acceptor).await?;
-    accept_inbound_stream_stack_scoped(stream, stack, invalid_message, caller).await
+    let metadata = InboundTlsMetadata {
+        sni: stream.negotiated_server_name().map(str::to_owned),
+        verified_client_identity: stream.verified_client_identity(),
+    };
+    let relay = accept_inbound_stream_stack_scoped(stream, stack, invalid_message, caller).await?;
+    Ok((relay, metadata))
 }
 /// Plain and TLS Sources share the same accepted caller for h2c/gRPC tasks.
 pub async fn accept_inbound_stream_stack_scoped<S, TWs, TGrpc, TH2>(

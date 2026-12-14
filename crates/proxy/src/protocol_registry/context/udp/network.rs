@@ -13,6 +13,10 @@ impl UdpNetworkServices {
         self.upstream.egress_interface.generation()
     }
 
+    pub(crate) fn egress_control(&self) -> &zero_platform_tokio::EgressInterfaceControl {
+        &self.upstream.egress_interface
+    }
+
     pub(crate) fn direct_policy_is_current(
         &self,
         policy: &crate::runtime::udp_socket::DirectUdpPolicy,
@@ -56,11 +60,12 @@ impl UdpNetworkServices {
         policy: &zero_traits::DialPolicy,
         selection: &zero_platform_tokio::EgressSelection,
     ) -> Result<zero_platform_tokio::TokioDatagramSocket, zero_engine::EngineError> {
-        zero_platform_tokio::TokioDatagramSocket::bind_for_peer_with_policy_preserving_port(
+        zero_platform_tokio::TokioDatagramSocket::bind_for_peer_with_policy_preserving_port_with_egress(
             peer,
             preferred_port,
             policy,
             selection,
+            Some(&self.upstream.egress_interface),
         )
         .await
         .map_err(Into::into)

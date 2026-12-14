@@ -1,5 +1,9 @@
 //! Flat compatible runtime options; owner-limit defaults remain in their modules.
 use super::*;
+
+fn is_end_to_end(mode: &LatencyTestMode) -> bool {
+    *mode == LatencyTestMode::EndToEnd
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeOptionsConfig {
@@ -376,6 +380,10 @@ pub struct RuntimeOptionsConfig {
     /// Global URL used by end-to-end outbound latency probes.
     #[serde(default)]
     pub latency_test_url: Option<String>,
+    /// Timing semantics for outbound latency probes. Omitted keeps the default
+    /// `end_to_end` single-response measurement.
+    #[serde(default, skip_serializing_if = "is_end_to_end")]
+    pub latency_test_mode: LatencyTestMode,
     /// Optional crash-recovery snapshot for shared principal quota balances.
     /// Relative paths resolve beside the runtime config.
     #[serde(default)]

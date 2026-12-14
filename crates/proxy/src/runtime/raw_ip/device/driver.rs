@@ -30,9 +30,11 @@ pub(super) struct Device {
     pub(super) fragments: FragmentReassembler,
     pub(super) raw_packets: mpsc::Receiver<zero_stack::packet_output::ObservedPacket>,
     pub(super) forwarded_packets: mpsc::Receiver<ForwardedPackets>,
+    pub(super) rehandshake_rx: watch::Receiver<u64>,
     pub(super) closed: Arc<AtomicBool>,
     pub(super) health: Arc<Mutex<DeviceHealth>>,
     pub(super) stale_send_logged: bool,
+    pub(super) last_timer_phase: Option<&'static str>,
 }
 
 pub(super) async fn run_device(
@@ -64,7 +66,9 @@ async fn run_device_inner(
 ) -> Result<(), EngineError> {
     if let Some(input) = device.input.take() {
         return match input.receive().await? {
-            Some((reads, checkpoint)) => native::run(device, ready, reads, checkpoint).await,
+            Some((reads, checkpoint, rebind)) => {
+                native::run(device, ready, reads, checkpoint, rebind).await
+            }
             None => Ok(()),
         };
     }
@@ -156,6 +160,12 @@ async fn run_device_inner(
                 device.apply(actions).await?;
                 device.refresh_handshake_health();
             }
+            Ok(()) = device.rehandshake_rx.changed() => {
+                deadline = None;
+                let actions = device.tunnel.initiate_handshake().inspect_err(|_| device.traffic.error(TrafficPlane::Outer, true))?;
+                device.apply(actions).await?;
+                device.refresh_handshake_health();
+            }
             _ = cleanup.tick() => {
                 let now = Instant::now();
                 device.fragments.cleanup_expired(now);
@@ -171,13 +181,82 @@ async fn run_device_inner(
 }
 
 impl Device {
-    fn refresh_handshake_health(&self) {
-        if let Some(age) = self.tunnel.time_since_last_handshake() {
-            let now = Instant::now();
-            self.health
+    fn refresh_handshake_health(&mut self) {
+        let now = Instant::now();
+        let handshake_age = self.tunnel.time_since_last_handshake();
+        let keepalive_age = self.tunnel.time_since_last_authenticated_keepalive();
+        if handshake_age.is_some() || keepalive_age.is_some() {
+            let mut health = self
+                .health
                 .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .last_handshake = now.checked_sub(age);
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some(age) = handshake_age {
+                health.last_handshake = now.checked_sub(age);
+            }
+            if let Some(age) = keepalive_age {
+                if let Some(observed) = now.checked_sub(age) {
+                    if health
+                        .last_authenticated_packet
+                        .is_none_or(|prev| observed > prev)
+                    {
+                        health.last_authenticated_packet = Some(observed);
+                    }
+                }
+            }
+        }
+        if let Some((next_phase, reason)) = self.tunnel.timer_phase() {
+            let prev = self.last_timer_phase;
+            if prev != Some(next_phase) {
+                self.last_timer_phase = Some(next_phase);
+                if !(prev.is_none() && next_phase == "active") {
+                    let handshake_age_ms = handshake_age.map(|age| age.as_millis() as u64);
+                    if matches!(next_phase, "parked_expired" | "keepalive_probing") {
+                        tracing::warn!(
+                            endpoint = %self.endpoint,
+                            from_phase = prev.unwrap_or("initial"),
+                            to_phase = next_phase,
+                            reason,
+                            handshake_age_ms = ?handshake_age_ms,
+                            "raw-IP standalone peer timer state transitioned"
+                        );
+                        self.traffic.report_transition(
+                            zero_api::EndpointRuntimeState::Running,
+                            zero_api::EndpointHealthState::Degraded,
+                            "peer_degraded",
+                            serde_json::json!({
+                                "peer_endpoint": self.endpoint.to_string(),
+                                "from_phase": prev.unwrap_or("initial"),
+                                "to_phase": next_phase,
+                                "reason": reason,
+                                "handshake_age_ms": handshake_age_ms,
+                            }),
+                        );
+                    } else {
+                        tracing::info!(
+                            endpoint = %self.endpoint,
+                            from_phase = prev.unwrap_or("initial"),
+                            to_phase = next_phase,
+                            reason,
+                            handshake_age_ms = ?handshake_age_ms,
+                            "raw-IP standalone peer timer state transitioned"
+                        );
+                        if matches!(prev, Some("parked_expired" | "keepalive_probing")) {
+                            self.traffic.report_transition(
+                                zero_api::EndpointRuntimeState::Running,
+                                zero_api::EndpointHealthState::Healthy,
+                                "peer_recovered",
+                                serde_json::json!({
+                                    "peer_endpoint": self.endpoint.to_string(),
+                                    "from_phase": prev.unwrap_or("initial"),
+                                    "to_phase": next_phase,
+                                    "reason": reason,
+                                    "handshake_age_ms": handshake_age_ms,
+                                }),
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 

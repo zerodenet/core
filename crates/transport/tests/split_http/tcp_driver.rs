@@ -9,6 +9,64 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use zero_platform_tokio::controlled_carrier::CarrierOriginalTotals;
 
+#[path = "tcp_retirement.rs"]
+mod retirement;
+
+#[test]
+fn nested_runtime_io_preserves_the_typed_retired_carrier_rejection() {
+    use zero_platform_tokio::contract::DeliveryState;
+
+    for delivery in [DeliveryState::NotSubmitted, DeliveryState::Unknown] {
+        let mut rejected = ChannelError::new(Stage::Prepare, Reason::StalePlan, Impact::Component);
+        rejected.delivery = delivery;
+        let io = io::Error::other(crate::RuntimeError::Io(io::Error::other(rejected)));
+        assert_eq!(
+            unsent_on_retired_carrier(&io),
+            delivery == DeliveryState::NotSubmitted
+        );
+    }
+    assert!(!unsent_on_retired_carrier(&io::Error::other(
+        "Prepare: StalePlan (Component, NotSubmitted)"
+    )));
+}
+
+#[test]
+fn deep_relay_error_wrappers_preserve_typed_delivery_without_classifying_retirement() {
+    use zero_platform_tokio::contract::DeliveryState;
+
+    for delivery in [DeliveryState::NotSubmitted, DeliveryState::Unknown] {
+        let mut rejected = ChannelError::new(Stage::Prepare, Reason::StalePlan, Impact::Component);
+        rejected.delivery = delivery;
+        let mut nested = io::Error::other(rejected);
+        for _ in 0..4 {
+            let hop = ChannelError::new(Stage::Receive, Reason::Io, Impact::Component)
+                .with_source(crate::RuntimeError::Io(nested));
+            nested = io::Error::other(crate::RuntimeError::Io(io::Error::other(hop)));
+        }
+        assert_eq!(
+            unsent_on_retired_carrier(&nested),
+            delivery == DeliveryState::NotSubmitted
+        );
+    }
+}
+
+#[test]
+fn nested_rejection_does_not_override_conflicting_typed_failures() {
+    use zero_platform_tokio::contract::DeliveryState;
+
+    for (stage, reason, delivery) in [
+        (Stage::Prepare, Reason::StalePlan, DeliveryState::Unknown),
+        (Stage::Close, Reason::Io, DeliveryState::Unknown),
+        (Stage::Send, Reason::Io, DeliveryState::LocallyAccepted),
+    ] {
+        let mut donor = ChannelError::new(Stage::Prepare, Reason::StalePlan, Impact::Component);
+        donor.delivery = DeliveryState::NotSubmitted;
+        let mut outer = ChannelError::new(stage, reason, Impact::Component).with_source(donor);
+        outer.delivery = delivery;
+        assert!(!unsent_on_retired_carrier(&io::Error::other(outer)));
+    }
+}
+
 struct ObservedTcp {
     socket: TcpStream,
     pending: tokio::sync::watch::Sender<bool>,
@@ -123,6 +181,39 @@ async fn completed_h2_dispatcher_releases_wire_delegate_before_original_join() {
     })
     .await
     .unwrap();
+}
+
+#[test]
+fn only_a_quiescent_local_h2_return_accepts_an_unsent_flush_or_shutdown() {
+    use zero_platform_tokio::contract::DeliveryState;
+
+    let memory = Arc::new(zero_tun::packet_memory::PacketReturnTotals::default());
+    let originals = CarrierOriginalTotals::new(NonZeroUsize::MIN);
+    let runtime =
+        Runtime::prepare(originals.buffer_budget(), memory.driver_metadata_view(), 2).unwrap();
+    let mut stale = ChannelError::new(Stage::Prepare, Reason::StalePlan, Impact::Component);
+    stale.delivery = DeliveryState::NotSubmitted;
+    let stale = io::Error::other(stale);
+    assert!(!rejected_h2_return(&runtime, IoOperation::Flush, &stale));
+    let pending = runtime.hold_preparation().unwrap();
+    runtime.request_tcp_return();
+    assert!(!rejected_h2_return(&runtime, IoOperation::Flush, &stale));
+    drop(pending);
+    for op in [IoOperation::Flush, IoOperation::Shutdown] {
+        assert!(rejected_h2_return(&runtime, op, &stale));
+        assert!(!rejected_h2_return(
+            &runtime,
+            op,
+            &io::ErrorKind::ConnectionReset.into()
+        ));
+    }
+    for op in [
+        IoOperation::Read,
+        IoOperation::Write,
+        IoOperation::WriteVectored,
+    ] {
+        assert!(!rejected_h2_return(&runtime, op, &stale));
+    }
 }
 
 #[tokio::test]

@@ -153,6 +153,7 @@ impl InboundOwnerRegistry {
             installed: InboundInstallContext {
                 entry: owner.clone(),
                 protocols: protocols.clone(),
+                egress: self.egress.clone(),
                 #[cfg(feature = "datagram-route-runtime")]
                 native_datagram: None,
             },
@@ -221,6 +222,9 @@ impl SystemTunLease {
             self.installed.protocols.runtime_host().original_budgets(),
         )
         .map_err(std::io::Error::other)?;
+        if let Some(egress) = self.installed.egress.clone() {
+            resources.install_egress(egress);
+        }
         // The concrete provider stays outside the main body. Its native close
         // must follow this same Scope's consumed wire and main task exits.
         #[cfg(not(target_os = "macos"))]

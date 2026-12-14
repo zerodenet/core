@@ -319,6 +319,26 @@ impl ComponentCatalog {
         }
     }
 
+    pub fn loan_consumers_of(
+        &self,
+        donors: &[zero_core::component::ComponentInstanceId],
+    ) -> Vec<zero_core::component::ComponentInstanceId> {
+        self.admission
+            .loan_consumers_of(donors)
+            .into_iter()
+            .collect()
+    }
+
+    /// Release confirmed-retired background loans after the consumer paused
+    /// admission and retired every active task/pool borrowing from `donors`.
+    pub fn release_confirmed_loans(
+        &self,
+        consumers: &[zero_core::component::ComponentInstanceId],
+        donors: &[zero_core::component::ComponentInstanceId],
+    ) -> usize {
+        self.admission.release_confirmed_loans(consumers, donors)
+    }
+
     pub fn allocate_id(&self) -> Result<ComponentId, ChannelError> {
         let mut current = self.next_id.load(Ordering::Relaxed);
         loop {

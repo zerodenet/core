@@ -75,7 +75,7 @@ impl InboundHandshake for Connection {
                 Impact::Session,
             ));
         }
-        let prefixed = crate::transport::PrefixedSocket::from_byte(self.socket, first[0]);
+        let prefixed = zero_transport::PrefixedSocket::from_byte(self.socket, first[0]);
         if socks5::is_socks5_greeting_byte(first[0]) {
             socks5::component::inbound::Connection::from_stream(
                 Box::pin(prefixed),

@@ -93,14 +93,6 @@ impl UpstreamConnectServices {
         self.observer.clone()
     }
 
-    #[cfg(feature = "raw-ip-runtime")]
-    pub(crate) fn egress_for_ip(
-        &self,
-        destination: std::net::IpAddr,
-    ) -> Option<zero_platform_tokio::EgressInterface> {
-        self.egress_interface.current_for(destination.is_ipv6())
-    }
-
     pub(super) fn new(
         resolver: Arc<DnsSystem>,
         connector: DirectConnector,
@@ -134,12 +126,13 @@ impl UpstreamConnectServices {
         opener: &D,
     ) -> Result<D::Socket, zero_transport::RuntimeError> {
         self.connector
-            .connect_host_using(
+            .connect_host_using_with_delay(
                 server,
                 port,
                 self.resolver.as_ref(),
                 &self.egress_interface,
                 None,
+                self.happy_eyeballs_delay,
                 opener,
             )
             .await

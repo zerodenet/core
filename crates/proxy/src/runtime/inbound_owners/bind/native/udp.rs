@@ -45,6 +45,7 @@ pub(in crate::runtime::inbound_owners) struct NativeDatagramGrant {
         zero_platform_tokio::controlled_datagram::provider::NativeDatagramOrigin,
     >,
     scope: Option<zero_platform_tokio::contract::scope::TaskRegistrar>,
+    egress: Option<zero_platform_tokio::EgressInterfaceControl>,
 }
 impl NativeDatagramGrant {
     fn admission_stopped(&self) -> bool {
@@ -62,15 +63,20 @@ impl NativeDatagramGrant {
         attempts: NonZeroUsize,
         cancel: CancellationToken,
     ) -> Result<Self, ChannelError> {
-        let ResourceDeclaration::DatagramListener {
-            max_bind_attempts, ..
-        } = declaration
-        else {
-            return Err(ChannelError::new(
-                Stage::Prepare,
-                Reason::InvalidConfig,
-                Impact::Component,
-            ));
+        let max_bind_attempts = match declaration {
+            ResourceDeclaration::DatagramListener {
+                max_bind_attempts, ..
+            }
+            | ResourceDeclaration::TransparentDatagramListener {
+                max_bind_attempts, ..
+            } => max_bind_attempts,
+            _ => {
+                return Err(ChannelError::new(
+                    Stage::Prepare,
+                    Reason::InvalidConfig,
+                    Impact::Component,
+                ));
+            }
         };
         if attempts > *max_bind_attempts {
             return Err(ChannelError::new(
@@ -126,6 +132,7 @@ impl NativeDatagramGrant {
             bound: AtomicBool::new(false),
             original: std::sync::OnceLock::new(),
             scope: None,
+            egress: None,
         })
     }
     pub(super) fn with_original_budgets(
@@ -133,6 +140,13 @@ impl NativeDatagramGrant {
         originals: Arc<zero_runtime::HostOriginalBudgets>,
     ) -> Self {
         self.originals = Some(originals);
+        self
+    }
+    pub(super) fn with_egress(
+        mut self,
+        egress: Option<zero_platform_tokio::EgressInterfaceControl>,
+    ) -> Self {
+        self.egress = egress;
         self
     }
     pub(super) fn new_scoped(
@@ -244,7 +258,7 @@ impl NativeDatagramGrant {
         let mut last = None;
         let mut view = None;
         for address in addresses.iter().take(self.attempts.get()) {
-            match owner.bind_listener(*address) {
+            match owner.bind_listener_with_egress(*address, self.egress.as_ref()) {
                 Ok(bound) => {
                     view = Some(bound);
                     break;

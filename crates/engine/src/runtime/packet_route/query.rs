@@ -16,7 +16,6 @@ struct Row {
 pub(crate) struct PacketQueryRows<'a> {
     rows: Vec<Row>,
     core_instance_id: &'a str,
-    config_revision: u64,
     observed_at_unix_ms: u64,
     total: usize,
     next_offset: Option<usize>,
@@ -88,7 +87,6 @@ impl PacketQueryGuard<'_> {
         Ok(PacketQueryRows {
             rows,
             core_instance_id: self.engine.core_instance_id(),
-            config_revision: self.engine.config_revision(),
             observed_at_unix_ms: super::super::started_at_unix_ms(),
             total,
             next_offset: (end < total).then_some(end),
@@ -105,7 +103,6 @@ impl PacketQueryRows<'_> {
 struct Snapshot<'a> {
     route_id: &'a str,
     core_instance_id: &'a str,
-    config_revision: u64,
     inbound_tag: &'a str,
     outbound_tag: &'a str,
     endpoints: &'a [PacketRouteEndpointRef],
@@ -122,7 +119,6 @@ impl Serialize for Row {
         Snapshot {
             route_id: &r.route_id,
             core_instance_id: &r.core_instance_id,
-            config_revision: r.config_revision,
             inbound_tag: &r.inbound_tag,
             outbound_tag: &r.outbound_tag,
             endpoints: &r.endpoints,
@@ -160,9 +156,8 @@ impl Serialize for PacketQueryRows<'_> {
                 .serialize(s);
         }
         use serde::ser::SerializeStruct;
-        let mut out = s.serialize_struct("PacketRouteListSnapshot", 6)?;
+        let mut out = s.serialize_struct("PacketRouteListSnapshot", 5)?;
         out.serialize_field("core_instance_id", self.core_instance_id)?;
-        out.serialize_field("config_revision", &self.config_revision)?;
         out.serialize_field("observed_at_unix_ms", &self.observed_at_unix_ms)?;
         out.serialize_field("routes", &Rows(&self.rows))?;
         out.serialize_field("total", &self.total)?;

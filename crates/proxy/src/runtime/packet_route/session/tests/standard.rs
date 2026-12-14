@@ -68,7 +68,6 @@ async fn standard_route_retains_original_cookie_and_closes_inline_without_a_resp
         .begin_close_packet_route(&zero_api::PacketRouteCloseCommand {
             route_id: active.routes[0].route_id.clone(),
             expected_core_instance_id: engine.core_instance_id().into(),
-            expected_config_revision: None,
         })
         .unwrap();
     assert!(!pins.permits_standard_return(&response));

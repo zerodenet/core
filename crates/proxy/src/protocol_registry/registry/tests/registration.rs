@@ -3,10 +3,10 @@ use std::sync::Arc;
 use crate::adapters::direct::DirectAdapter;
 use crate::protocol_registry::ProtocolRegistry;
 
-#[cfg(feature = "http")]
+#[cfg(feature = "mixed")]
 #[test]
 fn inbound_only_registration_has_no_outbound_executor() {
-    let adapter = Arc::new(crate::adapters::http::HttpConnectAdapter);
+    let adapter = Arc::new(crate::adapters::mixed::MixedAdapter);
     let expected = Arc::as_ptr(&adapter) as *const ();
     let mut registry = ProtocolRegistry::default();
     use zero_traits::ProtocolMetadata;
@@ -14,12 +14,12 @@ fn inbound_only_registration_has_no_outbound_executor() {
         .inbounds
         .register(
             adapter.descriptor(),
-            http::component::InboundFactory,
-            crate::adapters::http::component_options,
+            crate::adapters::mixed::inbound::Factory,
+            crate::adapters::mixed::inbound::component_options,
         )
         .unwrap();
     registry.register_standard_protocol(adapter);
-    assert!(registry.inbounds.has_factory("http"));
+    assert!(registry.inbounds.has_factory("mixed"));
     assert_eq!(
         Arc::as_ptr(&registry.entries[0].support) as *const (),
         expected

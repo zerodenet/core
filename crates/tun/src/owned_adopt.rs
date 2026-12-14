@@ -13,7 +13,6 @@ type Backend = crate::AndroidTun;
 type Backend = crate::Utun;
 #[cfg(target_os = "ios")]
 type Backend = crate::IosUtun;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod create;
 mod io_view;
 #[cfg(target_os = "macos")]
@@ -112,6 +111,50 @@ impl AdoptedTunOwner {
         fd: i32,
         expected: &str,
     ) -> Result<AdoptedTunIo, TunAcquisitionError> {
+        #[cfg(target_os = "android")]
+        {
+            self.acquire_external_fd(fd, expected)
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
+        {
+            self.acquire_with(
+                fd,
+                expected,
+                Backend::validate_adopt,
+                |owner, fd, name, id| owner.register_backend(fd, name, id),
+            )
+        }
+    }
+
+    /// Adopt an externally configured raw-IP packet descriptor (for example
+    /// Android `VpnService.Builder.establish().detachFd()`) without running
+    /// `/dev/net/tun` open, `TUNGETIFF`, or interface/route commands.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub fn acquire_external_fd(
+        self: &Arc<Self>,
+        fd: i32,
+        expected: &str,
+    ) -> Result<AdoptedTunIo, TunAcquisitionError> {
+        self.acquire_with(
+            fd,
+            expected,
+            Backend::validate_external_fd,
+            |_owner, fd, name, id| Backend::register_external_retained(fd, name, id),
+        )
+    }
+
+    fn acquire_with(
+        self: &Arc<Self>,
+        fd: i32,
+        expected: &str,
+        validate: impl FnOnce(std::os::fd::RawFd, &str) -> io::Result<String>,
+        register: impl FnOnce(
+            &Self,
+            OwnedFd,
+            String,
+            OwnedTunIdentity,
+        ) -> Result<Backend, (OwnedFd, io::Error)>,
+    ) -> Result<AdoptedTunIo, TunAcquisitionError> {
         #[cfg(target_os = "macos")]
         let _notifications = self.macos_memory.get().map(|memory| memory.notifications());
         let mut state = self.lock();
@@ -149,7 +192,7 @@ impl AdoptedTunOwner {
         // The actual owner already holds the original before ioctl/fcntl or
         // the consuming async-registration boundary can fail.
         let checked = match &*state {
-            State::Raw { fd, .. } => Backend::validate_adopt(fd.as_raw_fd(), expected),
+            State::Raw { fd, .. } => validate(fd.as_raw_fd(), expected),
             _ => unreachable!("same synchronous original owner"),
         };
         let name = match checked {
@@ -176,7 +219,7 @@ impl AdoptedTunOwner {
         ) else {
             unreachable!("original installed before registration")
         };
-        match self.register_backend(fd, name.clone(), identity.clone()) {
+        match register(self, fd, name.clone(), identity.clone()) {
             Ok(device) => {
                 *state = State::Live {
                     device,
@@ -237,15 +280,20 @@ impl AdoptedTunOwner {
         }
         close_state(&mut state, "")
     }
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     fn register_backend(
         &self,
         fd: OwnedFd,
         name: String,
         identity: OwnedTunIdentity,
     ) -> Result<Backend, (OwnedFd, io::Error)> {
-        #[cfg(any(target_os = "linux", target_os = "android", target_os = "ios"))]
+        #[cfg(any(target_os = "linux", target_os = "ios"))]
         {
             Backend::register_adopted_retained(fd, name, identity)
+        }
+        #[cfg(target_os = "android")]
+        {
+            Backend::register_external_retained(fd, name, identity)
         }
         #[cfg(target_os = "macos")]
         {

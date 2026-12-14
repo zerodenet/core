@@ -10,13 +10,15 @@ fn current_capabilities_freeze_v1_contract_ranges_and_error_codes() {
         .contracts
         .expect("current core must publish a contract manifest");
 
+    assert_eq!(capabilities.api_id, "zero.api.v2");
+    assert_eq!(capabilities.schema_id, "zero.event.v2");
     assert_eq!(
         contracts.capabilities.current,
         CAPABILITIES_CONTRACT_VERSION
     );
     assert_eq!(contracts.capabilities.minimum_supported, 1);
     assert_eq!(contracts.control_api.current, CONTROL_API_VERSION);
-    assert_eq!(contracts.control_api.minimum_supported, 1);
+    assert_eq!(contracts.control_api.minimum_supported, CONTROL_API_VERSION);
     assert_eq!(contracts.config_schema.current, CONFIG_SCHEMA_VERSION);
     assert_eq!(contracts.config_schema.minimum_supported, 1);
     assert_eq!(contracts.error_codes.current, ERROR_CODE_CONTRACT_VERSION);

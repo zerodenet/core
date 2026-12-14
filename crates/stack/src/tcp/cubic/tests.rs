@@ -74,13 +74,25 @@ fn application_limited_time_does_not_grow_the_congestion_window() {
 
     let paused = start + rtt / 2;
     let resumed = paused + Duration::from_secs(60);
-    cubic.observe_flight(0, cwnd, u32::MAX, paused);
+    cubic.observe_flight(
+        &zero_traits::tun_telemetry::TunPipelineTelemetry::new(),
+        0,
+        cwnd,
+        u32::MAX,
+        paused,
+    );
     assert_eq!(
         cubic.on_ack(cwnd, threshold, MSS, MSS, Some(rtt), resumed),
         cwnd,
         "application-limited ACKs do not grow cwnd"
     );
-    cubic.observe_flight(cwnd, cwnd, u32::MAX, resumed);
+    cubic.observe_flight(
+        &zero_traits::tun_telemetry::TunPipelineTelemetry::new(),
+        cwnd,
+        cwnd,
+        u32::MAX,
+        resumed,
+    );
 
     assert_eq!(
         cubic.on_ack(cwnd, threshold, MSS, MSS, Some(rtt), resumed + rtt / 2),

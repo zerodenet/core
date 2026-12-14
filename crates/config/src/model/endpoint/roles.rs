@@ -31,13 +31,15 @@ impl RuntimeConfig {
                     role_tag: &endpoint.tag,
                     inbound: false,
                 }),
-                endpoint.listen.as_ref().map(|_| EndpointRoleBindingRef {
-                    endpoint_prefix: "endpoint:",
-                    endpoint_tag: &endpoint.tag,
-                    role_prefix: "endpoint/",
-                    role_tag: &endpoint.tag,
-                    inbound: true,
-                }),
+                endpoint
+                    .has_inbound_listener()
+                    .then_some(EndpointRoleBindingRef {
+                        endpoint_prefix: "endpoint:",
+                        endpoint_tag: &endpoint.tag,
+                        role_prefix: "endpoint/",
+                        role_tag: &endpoint.tag,
+                        inbound: true,
+                    }),
             ]
             .into_iter()
             .flatten()
@@ -52,15 +54,20 @@ impl RuntimeConfig {
                     .any(|endpoint| endpoint.tag == outbound.tag)
             })
             .flat_map(|outbound| {
-                let OutboundProtocolConfig::Wireguard { inbound_tag, .. } = &outbound.protocol
-                else {
-                    return [None, None].into_iter().flatten();
+                let (prefix, endpoint, inbound_tag) = match &outbound.protocol {
+                    OutboundProtocolConfig::Wireguard { inbound_tag, .. } => {
+                        let (prefix, endpoint) = inbound_tag
+                            .as_deref()
+                            .map_or(("legacy:outbound:", outbound.tag.as_str()), |tag| {
+                                ("legacy:inbound:", tag)
+                            });
+                        (prefix, endpoint, inbound_tag.as_deref())
+                    }
+                    OutboundProtocolConfig::Tailscale { .. } => {
+                        ("legacy:outbound:", outbound.tag.as_str(), None)
+                    }
+                    _ => return [None, None].into_iter().flatten(),
                 };
-                let (prefix, endpoint) = inbound_tag
-                    .as_deref()
-                    .map_or(("legacy:outbound:", outbound.tag.as_str()), |tag| {
-                        ("legacy:inbound:", tag)
-                    });
                 [
                     Some(EndpointRoleBindingRef {
                         endpoint_prefix: prefix,
@@ -69,7 +76,7 @@ impl RuntimeConfig {
                         role_tag: &outbound.tag,
                         inbound: false,
                     }),
-                    inbound_tag.as_deref().map(|tag| EndpointRoleBindingRef {
+                    inbound_tag.map(|tag| EndpointRoleBindingRef {
                         endpoint_prefix: prefix,
                         endpoint_tag: endpoint,
                         role_prefix: "",
@@ -80,11 +87,41 @@ impl RuntimeConfig {
                 .into_iter()
                 .flatten()
             });
-        let inbound=self.inbounds.iter().filter(move |inbound|{
-   matches!(inbound.protocol,InboundProtocolConfig::Wireguard{..})
-    &&!self.endpoints.iter().any(|endpoint|endpoint.listen.is_some()&&inbound.tag.strip_prefix("endpoint/")==Some(endpoint.tag.as_str()))
-    &&!self.outbounds.iter().filter(move |outbound|!self.endpoints.iter().any(|endpoint|endpoint.tag==outbound.tag)).any(|outbound|matches!(&outbound.protocol,OutboundProtocolConfig::Wireguard{inbound_tag:Some(tag),..} if tag==&inbound.tag))
-  }).map(|inbound|EndpointRoleBindingRef{endpoint_prefix:"legacy:inbound:",endpoint_tag:&inbound.tag,role_prefix:"",role_tag:&inbound.tag,inbound:true});
+        let inbound = self
+            .inbounds
+            .iter()
+            .filter(move |inbound| {
+                matches!(inbound.protocol, InboundProtocolConfig::Wireguard { .. })
+                    && !self.endpoints.iter().any(|endpoint| {
+                        endpoint.has_inbound_listener()
+                            && inbound.tag.strip_prefix("endpoint/") == Some(endpoint.tag.as_str())
+                    })
+                    && !self
+                        .outbounds
+                        .iter()
+                        .filter(move |outbound| {
+                            !self
+                                .endpoints
+                                .iter()
+                                .any(|endpoint| endpoint.tag == outbound.tag)
+                        })
+                        .any(|outbound| {
+                            matches!(
+                                &outbound.protocol,
+                                OutboundProtocolConfig::Wireguard {
+                                    inbound_tag: Some(tag),
+                                    ..
+                                } if tag == &inbound.tag
+                            )
+                        })
+            })
+            .map(|inbound| EndpointRoleBindingRef {
+                endpoint_prefix: "legacy:inbound:",
+                endpoint_tag: &inbound.tag,
+                role_prefix: "",
+                role_tag: &inbound.tag,
+                inbound: true,
+            });
         canonical.chain(outbound).chain(inbound)
     }
 }

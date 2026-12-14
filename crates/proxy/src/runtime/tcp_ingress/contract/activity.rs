@@ -19,6 +19,18 @@ impl<S> TcpActivityStream<S> {
     pub(crate) fn new(inner: S, activity: TcpRelayActivity) -> Self {
         Self { inner, activity }
     }
+
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code)]
+    pub(crate) fn inner_ref(&self) -> &S {
+        &self.inner
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code)]
+    pub(crate) fn activity(&self) -> &TcpRelayActivity {
+        &self.activity
+    }
 }
 
 impl<S> AsyncRead for TcpActivityStream<S>

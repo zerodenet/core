@@ -18,16 +18,18 @@ pub(in crate::component) struct DatagramGrant {
     remaining: usize,
     attempted: bool,
     max_pending_sends: NonZeroUsize,
+    transparent: bool,
     acquired: bool,
     confirmed: u64,
     reported: bool,
     acquisition_source: Option<Arc<io::Error>>,
 }
 impl DatagramGrant {
-    pub(in crate::component) fn new(
+    pub(in crate::component) fn new_with_transparent(
         component: ComponentId,
         attempts: NonZeroUsize,
         sends: NonZeroUsize,
+        transparent: bool,
     ) -> Result<Self, ChannelError> {
         if sends.get() > tokio::sync::Semaphore::MAX_PERMITS {
             return Err(error(
@@ -44,6 +46,7 @@ impl DatagramGrant {
             remaining: attempts.get(),
             attempted: false,
             max_pending_sends: sends,
+            transparent,
             acquired: false,
             confirmed: 0,
             reported: false,
@@ -76,6 +79,45 @@ impl DatagramGrant {
         component: ComponentId,
         address: SocketAddr,
     ) -> Result<GrantedDatagramListener, ChannelError> {
+        self.bind_with_protector(component, address, None)
+    }
+    pub(in crate::component) fn bind_with_protector(
+        &mut self,
+        component: ComponentId,
+        address: SocketAddr,
+        protector: Option<&dyn zero_platform_tokio::SocketProtector>,
+    ) -> Result<GrantedDatagramListener, ChannelError> {
+        self.bind_inner(component, address, |owner, address, max_pending_sends| {
+            owner.bind_listener_with_protector(address, max_pending_sends, protector)
+        })
+    }
+    pub(in crate::component) fn bind_with_egress(
+        &mut self,
+        component: ComponentId,
+        address: SocketAddr,
+        egress: Option<&zero_platform_tokio::EgressInterfaceControl>,
+    ) -> Result<GrantedDatagramListener, ChannelError> {
+        self.bind_inner(component, address, |owner, address, max_pending_sends| {
+            owner.bind_listener_with_egress(address, max_pending_sends, egress)
+        })
+    }
+    fn bind_inner(
+        &mut self,
+        component: ComponentId,
+        address: SocketAddr,
+        bind: impl FnOnce(
+            &mut ControlledDatagramOwner,
+            SocketAddr,
+            NonZeroUsize,
+        ) -> Result<
+            (
+                zero_platform_tokio::controlled_datagram::listener::ControlledDatagramListenerRx,
+                zero_platform_tokio::controlled_datagram::listener::ControlledDatagramListenerTx,
+                zero_platform_tokio::controlled_datagram::listener::ControlledDatagramListenerControl,
+            ),
+            zero_platform_tokio::controlled_datagram::DatagramAcquisitionError,
+        >,
+    ) -> Result<GrantedDatagramListener, ChannelError> {
         let report = self.snapshot();
         if let Some(unknown) = report.unconfirmed.first() {
             return Err(io_failure(
@@ -102,7 +144,13 @@ impl DatagramGrant {
         })?;
         self.attempted = true;
         self.remaining -= 1;
-        match self.owner.bind_listener(address, self.max_pending_sends) {
+        let bound = if self.transparent {
+            self.owner
+                .bind_transparent_listener(address, self.max_pending_sends)
+        } else {
+            bind(&mut self.owner, address, self.max_pending_sends)
+        };
+        match bound {
             Ok((rx, tx, control)) => {
                 // Owner was installed before create. Install the sole control
                 // before either view escapes, with no callback or await.

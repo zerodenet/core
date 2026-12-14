@@ -87,7 +87,7 @@ where
     let max_header_bytes = profile.options.server_max_header_bytes;
     let (stream, half_close) = tokio::select! { biased;
         _ = cancel.cancelled() => return Ok(()),
-        result = http1::peek_http1_half_close(stream) => match result {
+        result = http1::peek_http1_half_close(stream, &profile) => match result {
             Ok(parts) => parts,
             Err(error) => {
                 tracing::debug!(?error, "scoped XHTTP prefix read failed");

@@ -166,7 +166,11 @@ async fn ordinary_same_endpoint_ca_replacement_retires_pending_dns_before_new_na
         };
         let successor=pending(&proxy).await;let next_child=successor.original.as_ref().unwrap();let fresh=donor(&proxy,next_child);
         assert!(!old.same_original(&fresh));
-        assert!(!actual.task.scope_identity().same_scope(&successor.task.scope_identity()));
+        assert!(!actual.task.same_registration(&successor.task));
+        assert!(
+            actual.task.scope_identity().same_scope(&successor.task.scope_identity()),
+            "nonbudget donor replacement preserves the unchanged DNS provider Scope while retiring the old DoH task"
+        );
         answer.send(zero_dns::udp::build_dns_response(&bytes,&[IpAddress::V4([127,0,0,1])])).unwrap();next.await.unwrap().unwrap();
         running.shutdown().await.unwrap();native_closed(&fresh);returned(next_child);
         assert!(successor.task.try_joined().unwrap().registration_released());

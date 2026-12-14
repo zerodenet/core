@@ -34,6 +34,17 @@ impl Serialize for Body<'_> {
                 out.serialize_field("principals", principals)?;
                 out.end()
             }
+            Kind::Principals => {
+                let principals = v
+                    .principal_details
+                    .as_ref()
+                    .expect("same actual principals query rows");
+                let mut out = s.serialize_struct("PrincipalsSnapshot", 3)?;
+                out.serialize_field("core_instance_id", v.guard.engine.core_instance_id())?;
+                out.serialize_field("session_registry_revision", &principals.revision)?;
+                out.serialize_field("principals", principals)?;
+                out.end()
+            }
             Kind::DeviceLoad => v
                 .guard
                 .device_load
@@ -143,7 +154,6 @@ impl Serialize for Runtime<'_> {
         let config = v.guard.snapshot.config();
         let mut m = s.serialize_map(None)?;
         m.serialize_entry("core_instance_id", engine.core_instance_id())?;
-        m.serialize_entry("config_revision", &v.guard.snapshot.config_revision())?;
         m.serialize_entry("stats", &v.stats)?;
         m.serialize_entry(
             "udp_upstream_idle_timeout_seconds",

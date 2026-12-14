@@ -53,6 +53,12 @@ pub(super) async fn execute(
 }
 async fn settle(observation: ApplyObservation) -> Result<(), ChannelError> {
     let joined = observation.wait_joined().await;
+    let mut pending_failure = None;
+    for (_, source) in observation.pending_cleanups() {
+        if let Some(real_fault) = settle_pending_source(source.as_ref()).await {
+            pending_failure.get_or_insert(real_fault);
+        }
+    }
     if let Some(faults) = observation.completion_fault(joined.as_ref()) {
         // These sources are retained by this exact bounded row before any
         // corresponding canonical owner accepts the local fault delivery.
@@ -64,6 +70,12 @@ async fn settle(observation: ApplyObservation) -> Result<(), ChannelError> {
         return Err(
             ChannelError::new(Stage::Close, Reason::Internal, Impact::Component)
                 .with_source(faults),
+        );
+    }
+    if let Some(real_fault) = pending_failure {
+        return Err(
+            ChannelError::new(Stage::Close, Reason::Internal, Impact::Component)
+                .with_source(real_fault),
         );
     }
     Ok(())
@@ -95,6 +107,55 @@ fn original_cleanup(source: &(dyn Error + 'static)) -> Option<Cleanup> {
         current = current.source()?;
     }
 }
+async fn settle_pending_source(
+    source: &(dyn Error + Send + Sync + 'static),
+) -> Option<Arc<std::io::Error>> {
+    match original_cleanup(source) {
+        Some(Cleanup::Resolution(call)) => loop {
+            match call
+                .wait_closed(tokio::time::Instant::now() + std::time::Duration::from_secs(5))
+                .await
+            {
+                Ok(closed) if closed.matches(&call) => {
+                    for query in closed.queries() {
+                        if let Some(source) = query.failure() {
+                            return Some(Arc::new(std::io::Error::other(source.clone())));
+                        }
+                        if let Some(source) = query.cleanup_failure() {
+                            return Some(source.clone());
+                        }
+                    }
+                    tracing::info!(
+                        kind = "cleanup_pending_resolved",
+                        "pending DNS resolution cleanup confirmed complete"
+                    );
+                    return None;
+                }
+                Ok(_) => {
+                    return Some(Arc::new(std::io::Error::other(
+                        "DNS resolution returned another caller's retirement",
+                    )));
+                }
+                Err(error) if zero_dns::DnsResolutionUnsettled::is_pending_only_error(&error) => {
+                    tracing::debug!(
+                        kind = "cleanup_pending",
+                        error = %error,
+                        "pending DNS resolution cleanup still awaiting original task completion"
+                    );
+                }
+                Err(error) => return Some(Arc::new(error)),
+            }
+        },
+        Some(Cleanup::Probe(call)) => {
+            if let Err(error) = call.wait_settled().await {
+                return Some(Arc::new(std::io::Error::other(error)));
+            }
+            None
+        }
+        None => None,
+    }
+}
+
 async fn settle_source(source: &(dyn Error + Send + Sync + 'static)) {
     let original = original_cleanup(source);
     match original {

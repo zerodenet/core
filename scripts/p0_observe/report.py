@@ -12,7 +12,7 @@ def number(value):
 
 
 def traffic_delta(before, after, old_plane, new_plane):
-    fence = ("core_instance_id", "config_revision", "generation", "stats_epoch")
+    fence = ("core_instance_id", "generation", "stats_epoch")
     if any(before.get(k) != after.get(k) for k in fence):
         return None
     if old_plane.get("accounting_basis") != new_plane.get("accounting_basis"):
@@ -95,7 +95,7 @@ class Summary:
                 entry["baseline_changes"] += 1
         entry["samples"] += 1
         entry["latest"] = {key: scope.get(key) for key in (
-            "core_instance_id", "config_revision", "generation", "stats_epoch", "sampled_at_unix_ms",
+            "core_instance_id", "generation", "stats_epoch", "sampled_at_unix_ms",
         )}
         entry["latest"].update(accounting_basis=plane.get("accounting_basis"), counters=plane.get("counters"),
                                available_metrics=plane.get("available_metrics", []))

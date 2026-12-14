@@ -11,6 +11,14 @@ pub(in crate::adapters::wireguard::lifecycle) enum RetainedInvocation {
     Transitioning,
 }
 impl RetainedInvocation {
+    pub(in crate::adapters::wireguard::lifecycle) fn installed_generation(
+        &self,
+    ) -> Option<NetworkGeneration> {
+        match self {
+            Self::Installed { binding } => Some(binding.network_generation),
+            _ => None,
+        }
+    }
     /// Borrow the original recipe in place. Cancellation never drops its packet
     /// receiver or creates a fresh candidate with different ownership.
     pub(in crate::adapters::wireguard::lifecycle) fn resolve<'a>(

@@ -103,7 +103,7 @@ impl UserTcpStack {
         }
 
         // ── Existing connection ──
-        if let Some(conn) = conns.get_mut(&key) {
+        if let Some((conn, half_open)) = conns.get_for_feed(&key) {
             conn.last_active = Instant::now();
 
             match conn.state {
@@ -141,6 +141,7 @@ impl UserTcpStack {
                         opts.timestamps,
                     );
                     conn.state = TcpState::Established;
+                    *half_open -= 1;
                     tracing::trace!(?key, "user TCP handshake established");
 
                     let write = TcpWrite::new(
@@ -245,10 +246,7 @@ impl UserTcpStack {
             return;
         }
 
-        let half_open = conns
-            .values()
-            .filter(|connection| connection.state == TcpState::SynReceived)
-            .count();
+        let half_open = conns.half_open_count();
         if conns.len() >= MAX_TCP_CONNECTIONS || half_open >= MAX_TCP_HALF_OPEN_CONNECTIONS {
             warn!(
                 active_connections = conns.len(),
@@ -284,7 +282,10 @@ impl UserTcpStack {
             .filter(|mss| *mss > 0)
             .unwrap_or_else(|| default_peer_mss(tcp.src.ip));
         let effective_mss = peer_mss.min(self.mss);
-        let send_control = Arc::new(TcpSendControl::new(iss, tcp_window, effective_mss));
+        let send_control = Arc::new(
+            TcpSendControl::new(iss, tcp_window, effective_mss)
+                .with_telemetry(self.outbound.telemetry().cloned()),
+        );
         let rcv_nxt = Arc::new(AtomicU32::new(initial_rcv_nxt));
         let fin_sent = Arc::new(AtomicBool::new(false));
         let (receive_buffer, reply_ws) = if let Some(client_ws) = opts.window_scale {
@@ -337,7 +338,7 @@ impl UserTcpStack {
         };
 
         let connection_id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
-        conns.insert(
+        conns.insert_syn(
             key,
             Conn {
                 id: connection_id,

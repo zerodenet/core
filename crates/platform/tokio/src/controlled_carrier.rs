@@ -41,7 +41,7 @@ mod prepared;
 mod registration;
 mod resolution;
 mod service;
-mod slot;
+pub(crate) mod slot;
 mod users;
 pub use preparation::{
     CarrierPreparation, CarrierPreparationClosed, CarrierPreparationJob,
@@ -103,6 +103,7 @@ fn connect_error(
     source: Arc<crate::TcpConnectError>,
 ) -> ChannelError {
     let reason = match source.error().kind() {
+        std::io::ErrorKind::NotConnected if source.stage() == "select_egress" => Reason::StalePlan,
         std::io::ErrorKind::TimedOut => Reason::Timeout,
         std::io::ErrorKind::ConnectionAborted
             if source.stage() == "connect_socket" && source.error().raw_os_error().is_none() =>

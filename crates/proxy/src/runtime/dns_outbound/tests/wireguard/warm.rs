@@ -268,10 +268,21 @@ async fn exercise(linked: bool, budget: bool) {
     let fresh = pending(&proxy).await;
     let successor = fresh.original.as_ref().unwrap();
     native_pending(successor, &next_root);
-    assert!(!fresh
-        .task
-        .scope_identity()
-        .same_scope(&warm.task.scope_identity()));
+    assert!(!fresh.task.same_registration(&warm.task));
+    if budget {
+        assert!(!fresh
+            .task
+            .scope_identity()
+            .same_scope(&warm.task.scope_identity()));
+    } else {
+        assert!(
+            fresh
+                .task
+                .scope_identity()
+                .same_scope(&warm.task.scope_identity()),
+            "nonbudget donor replacement preserves the unchanged DNS provider Scope while retiring the old DoH task"
+        );
+    }
     answer
         .send(zero_dns::udp::build_dns_response(
             &bytes,

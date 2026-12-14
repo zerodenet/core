@@ -68,15 +68,17 @@ public final class ZeroCore {
         }
     }
 
-    public static func setSystemDns(serversJson: String?) throws {
-        let rc: Int32
-        if let serversJson {
-            rc = serversJson.withCString { zero_set_system_dns($0) }
-        } else {
-            rc = zero_set_system_dns(nil)
-        }
-        if rc != 0 {
-            throw ZeroCoreError.runtime(lastErrorMessage() ?? "zero_set_system_dns failed")
+    public func setSystemDns(serversJson: String?) throws {
+        try withHandle { handle in
+            let rc: Int32
+            if let serversJson {
+                rc = serversJson.withCString { zero_set_system_dns(handle, $0) }
+            } else {
+                rc = zero_set_system_dns(handle, nil)
+            }
+            if rc != 0 {
+                throw ZeroCoreError.runtime(Self.lastErrorMessage() ?? "zero_set_system_dns failed")
+            }
         }
     }
 
@@ -93,7 +95,6 @@ public final class ZeroCore {
         var callbacks = ZeroHostCallbacks(
             protect_fd: nil,
             packet_out: nil,
-            log: nil,
             user_data: nil
         )
         if onOutboundPacket != nil {

@@ -40,6 +40,7 @@ const SEND_FAILURE_TRANSPORT_CLOSED: u8 = 2;
 const SEND_FAILURE_UNREACHABLE: u8 = 3;
 
 pub(super) struct TcpSendControl {
+    telemetry: Option<std::sync::Arc<zero_traits::tun_telemetry::TunPipelineTelemetry>>,
     snd_una: AtomicU32,
     peer_window: AtomicU32,
     peer_window_scale: AtomicU8,
@@ -153,6 +154,20 @@ pub(super) enum RetransmissionResult {
 }
 
 impl TcpSendControl {
+    pub(super) fn with_telemetry(
+        mut self,
+        telemetry: Option<std::sync::Arc<zero_traits::tun_telemetry::TunPipelineTelemetry>>,
+    ) -> Self {
+        self.telemetry = telemetry;
+        self
+    }
+
+    fn telemetry(&self) -> &zero_traits::tun_telemetry::TunPipelineTelemetry {
+        static DISABLED: zero_traits::tun_telemetry::TunPipelineTelemetry =
+            zero_traits::tun_telemetry::TunPipelineTelemetry::new();
+        self.telemetry.as_deref().unwrap_or(&DISABLED)
+    }
+
     pub(super) fn new(snd_una: u32, peer_window: u16, segment_size: u16) -> Self {
         Self::with_timing(
             snd_una,
@@ -188,6 +203,7 @@ impl TcpSendControl {
             .saturating_mul(10)
             .min(segment_size.saturating_mul(2).max(14_600));
         Self {
+            telemetry: None,
             snd_una: AtomicU32::new(snd_una),
             peer_window: AtomicU32::new(u32::from(peer_window)),
             peer_window_scale: AtomicU8::new(0),
@@ -411,6 +427,7 @@ impl TcpSendControl {
             let current_ssthresh = self.slow_start_threshold.load(Ordering::Acquire);
             let srtt = retransmission.estimator.srtt();
             retransmission.cubic.observe_flight(
+                self.telemetry(),
                 snd_nxt.wrapping_sub(snd_una),
                 current_cwnd,
                 prev_window,
@@ -426,6 +443,7 @@ impl TcpSendControl {
             );
             self.congestion_window.store(next_cwnd, Ordering::Release);
             retransmission.cubic.observe_flight(
+                self.telemetry(),
                 snd_nxt.wrapping_sub(acknowledgement),
                 next_cwnd,
                 scaled_window,
@@ -433,6 +451,13 @@ impl TcpSendControl {
             );
             // Forward progress refreshes the next unacknowledged segment's deadline.
             let next_timeout = retransmission.estimator.timeout;
+            self.telemetry().record_tcp_ack(
+                next_timeout.as_millis() as u64,
+                scaled_window,
+                next_cwnd,
+                srtt,
+                snd_nxt.wrapping_sub(acknowledgement),
+            );
             if let Some(front) = retransmission.segments.front_mut() {
                 front.timeout = next_timeout;
                 front.retry_at = now + next_timeout;
@@ -501,10 +526,18 @@ impl TcpSendControl {
                 }
             }
             retransmission.cubic.observe_flight(
+                self.telemetry(),
                 outstanding,
                 self.congestion_window.load(Ordering::Acquire),
                 scaled_window,
                 now,
+            );
+            self.telemetry().record_tcp_ack(
+                retransmission.estimator.timeout.as_millis() as u64,
+                scaled_window,
+                self.congestion_window.load(Ordering::Acquire),
+                retransmission.estimator.srtt(),
+                outstanding,
             );
         }
         self.retransmission_notify.notify_one();
@@ -621,6 +654,7 @@ impl TcpSendControl {
         });
         let flight_size = sequence_end.wrapping_sub(self.snd_una.load(Ordering::Acquire));
         retransmission.cubic.observe_flight(
+            self.telemetry(),
             flight_size,
             self.congestion_window.load(Ordering::Acquire),
             self.peer_window.load(Ordering::Acquire),
@@ -762,6 +796,7 @@ impl TcpSendControl {
                     RetransmissionResult::Continue
                 }
                 Err(mpsc::error::TrySendError::Full(packet)) => {
+                    self.telemetry().record_tcp_output_backpressure();
                     returned_outputs.push(packet);
                     retransmission.persist_retry_at = now + OUTBOUND_QUEUE_RETRY_DELAY;
                     RetransmissionResult::Continue
@@ -803,20 +838,6 @@ impl TcpSendControl {
                     .store(SEND_FAILURE_TIMED_OUT, Ordering::Release);
                 return RetransmissionResult::Failed;
             }
-            if !is_fast_retransmit && segment.retransmissions == 0 {
-                let end = retransmission
-                    .segments
-                    .back()
-                    .expect("nonempty flight")
-                    .sequence_end;
-                let outstanding = end.wrapping_sub(self.snd_una.load(Ordering::Acquire));
-                let (threshold, next_cwnd) = retransmission
-                    .cubic
-                    .on_timeout(outstanding, self.segment_size);
-                self.slow_start_threshold
-                    .store(threshold, Ordering::Release);
-                self.congestion_window.store(next_cwnd, Ordering::Release);
-            }
         }
         let packet = match retransmission.segments[target_idx]
             .packet
@@ -852,6 +873,22 @@ impl TcpSendControl {
                         retransmission.fast_retransmit_pending = false;
                     }
                 } else {
+                    // Local queue/storage pressure is not evidence of network
+                    // loss. Reduce cwnd only after an RTO packet is submitted.
+                    if retransmission.segments[target_idx].retransmissions == 0 {
+                        let end = retransmission
+                            .segments
+                            .back()
+                            .expect("nonempty flight")
+                            .sequence_end;
+                        let outstanding = end.wrapping_sub(self.snd_una.load(Ordering::Acquire));
+                        let (threshold, next_cwnd) = retransmission
+                            .cubic
+                            .on_timeout(outstanding, self.segment_size);
+                        self.slow_start_threshold
+                            .store(threshold, Ordering::Release);
+                        self.congestion_window.store(next_cwnd, Ordering::Release);
+                    }
                     // RFC 2018 §5 / RFC 6675 §5.1: RTO clears SACK scoreboard in case
                     // the peer reneged on SACKed data.
                     retransmission.recovery_point = None;
@@ -868,9 +905,16 @@ impl TcpSendControl {
                     );
                     segment.retry_at = now + segment.timeout;
                 }
+                self.telemetry().record_tcp_retransmit(
+                    retransmission.segments[target_idx].timeout.as_millis() as u64,
+                    self.peer_window.load(Ordering::Relaxed),
+                    self.congestion_window.load(Ordering::Relaxed),
+                    !is_fast_retransmit,
+                );
                 RetransmissionResult::Continue
             }
             Err(mpsc::error::TrySendError::Full(packet)) => {
+                self.telemetry().record_tcp_output_backpressure();
                 returned_outputs.push(packet);
                 retransmission.segments[target_idx].retry_at = now + OUTBOUND_QUEUE_RETRY_DELAY;
                 RetransmissionResult::Continue

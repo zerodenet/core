@@ -18,7 +18,7 @@ from p0_observe.storage import Journal, LimitReached
 def scope():
     return {
         "scope": {"kind": "endpoint", "endpoint_id": "example"},
-        "core_instance_id": "instance-a", "config_revision": 1, "generation": 4,
+        "core_instance_id": "instance-a", "generation": 4,
         "stats_epoch": "epoch-a", "sampled_at_monotonic_ns": 1_000_000_000,
         "planes": [{"plane": "inner", "accounting_basis": "plaintext_ip_boundary",
                     "available_metrics": ["rx_bytes", "tx_bytes"],
@@ -72,7 +72,7 @@ class StatisticsTests(unittest.TestCase):
         first, last = scope(), scope()
         first["planes"][0]["counters"]["rx_bytes"] = 100
         last["sampled_at_monotonic_ns"] += 1_000_000_000
-        for key, value in (("stats_epoch", "b"), ("generation", 5), ("config_revision", 2),
+        for key, value in (("stats_epoch", "b"), ("generation", 5),
                            ("core_instance_id", "b")):
             with self.subTest(key=key):
                 changed = {**last, key: value}
@@ -97,7 +97,7 @@ class StatisticsTests(unittest.TestCase):
         self.assertEqual(summary.finish()["scope_observations_skipped_at_limit"], 10)
 
     def test_discovery_paging_and_stale_registry_restart_without_per_endpoint_queries(self):
-        health = {"core_instance_id": "a", "config_revision": 2}
+        health = {"core_instance_id": "a"}
         page = {**health, "registry_revision": 3, "next_offset": 64, "total": 65, "scopes": []}
         calls = []
 
@@ -125,7 +125,7 @@ class StatisticsTests(unittest.TestCase):
 
     def test_capability_absence_keeps_legacy_stats_without_guessing(self):
         def ask(path, pid, name, params, timeout):
-            return {"core_instance_id": "a", "config_revision": 1} if name == "health" else {}
+            return {"core_instance_id": "a"} if name == "health" else {}
         with patch("p0_observe.ipc.query", side_effect=ask) as calls:
             value = KernelSampler("socket", 7, 2).read()
         self.assertEqual(value["traffic_status"], "unsupported")
@@ -138,7 +138,7 @@ class StatisticsTests(unittest.TestCase):
             nonlocal health_count
             if name == "health":
                 health_count += 1
-                return {"core_instance_id": "a" if health_count == 1 else "b", "config_revision": 1}
+                return {"core_instance_id": "a" if health_count == 1 else "b"}
             return {}
         with patch("p0_observe.ipc.query", side_effect=ask):
             with self.assertRaisesRegex(QueryError, "core_instance_changed"):

@@ -6,7 +6,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let control_proto = format!("{proto_dir}/zero/api/v1/control.proto");
     tonic_build::configure()
         .build_server(true)
-        .build_client(false)
+        .build_client(true)
         .compile_protos(&[&control_proto], &[&proto_dir])?;
     Ok(())
 }

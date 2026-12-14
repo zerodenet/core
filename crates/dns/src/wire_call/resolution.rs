@@ -13,8 +13,8 @@ tokio::task_local! {static RESOLUTION:Arc<Resolution>;}
 pub struct DnsResolutionCall(Arc<Resolution>);
 struct Resolution {
     // Retain the same actual coordinator Arc, preventing identity/address ABA.
-    coordinator: QueryCoordinator<Vec<zero_traits::IpAddress>>,
-    node: Option<QueryCoordinator<Vec<zero_traits::IpAddress>>>,
+    coordinator: QueryCoordinator<crate::lookup_trace::ResolvedRecordSet>,
+    node: Option<QueryCoordinator<crate::lookup_trace::ResolvedRecordSet>>,
     selection: Mutex<Option<(String, QueryScope)>>,
     calls: [DnsQueryCall; 2],
     stop: CancellationToken,

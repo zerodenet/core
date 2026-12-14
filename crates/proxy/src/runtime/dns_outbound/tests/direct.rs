@@ -11,6 +11,16 @@ impl DnsOutboundConnector for NoLegacy {
     }
 }
 
+fn direct_dns_sockets() -> (tokio::net::TcpListener, tokio::net::UdpSocket) {
+    let (tcp, udp) = crate::socket_fixture::tcp_udp();
+    tcp.set_nonblocking(true).unwrap();
+    udp.set_nonblocking(true).unwrap();
+    (
+        tokio::net::TcpListener::from_std(tcp).unwrap(),
+        tokio::net::UdpSocket::from_std(udp).unwrap(),
+    )
+}
+
 #[tokio::test]
 async fn constrained_direct_dns_uses_its_declared_original_and_live_source_policy() {
     direct(false).await;
@@ -23,9 +33,8 @@ async fn constrained_direct_dns_family_rejection_cannot_retry_a_bare_carrier() {
 
 async fn direct(reject: bool) {
     tokio::time::timeout(Duration::from_secs(10), async {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (listener, socket) = direct_dns_sockets();
         let endpoint = listener.local_addr().unwrap();
-        let socket = tokio::net::UdpSocket::bind(endpoint).await.unwrap();
         let dial = if reject {
             serde_json::json!({"address_family":"only_ipv6"})
         } else {

@@ -78,8 +78,8 @@ impl InboundRouteRuntimeFactory {
         let plan = execution.components.as_deref().map_err(|error| {
             std::io::Error::other(crate::component::instance::retained(error.clone()))
         })?;
-        let input = services
-            .config()
+        let resource_config = execution.snapshot().resource_config();
+        let input = resource_config
             .inbounds
             .iter()
             .find(|input| input.tag == self.inbound_tag)
@@ -90,7 +90,7 @@ impl InboundRouteRuntimeFactory {
             .ok_or_else(|| std::io::Error::other("actual Packet Source host expired"))?
             .packet_carrier_source(input, plan, &original, &memory)?;
         services.protocols().bind_actual_packet_carrier_source(
-            services.config(),
+            resource_config,
             plan,
             &self.inbound_tag,
             source,
@@ -119,12 +119,10 @@ impl InboundRouteRuntimeFactory {
     }
     #[cfg(feature = "raw-ip-runtime")]
     pub(crate) fn inbound_packet_traffic(&self) -> Option<zero_engine::TrafficMeter> {
-        self.shared
-            .tcp_services()
+        let services = self.shared.tcp_services();
+        services
             .engine()
-            .traffic_meter(&zero_api::TrafficScope::Inbound {
-                tag: self.inbound_tag.clone(),
-            })
+            .prepare_inbound_traffic_for_config(services.config(), &self.inbound_tag)
     }
     #[cfg(feature = "raw-ip-runtime")]
     pub(crate) fn packet_statistics_pins(&self) -> crate::runtime::packet_route::PacketSessionPins {
@@ -146,16 +144,16 @@ impl InboundRouteRuntimeFactory {
         pins: &mut crate::runtime::packet_route::PacketSessionPins,
     ) {
         use crate::runtime::packet_route::PacketPlane;
-        let (inbound, outbound) = self
-            .shared
-            .tcp_services()
-            .engine()
-            .confirmed_endpoint_packet_revocations();
+        let engine = self.shared.tcp_services().engine();
+        let (inbound, outbound) = engine.confirmed_endpoint_packet_revocations();
+        let snapshot = engine.runtime_snapshot();
+        let config = snapshot.config();
         pins.retain_admitted(|plane| {
             !inbound.contains(&self.inbound_tag)
                 && match plane {
                     PacketPlane::Packet(tag) | PacketPlane::TranslatedPacket(tag) => {
                         !outbound.contains(tag)
+                            && config.outbounds.iter().any(|outbound| &outbound.tag == tag)
                     }
                     _ => true,
                 }
@@ -168,12 +166,12 @@ impl InboundRouteRuntimeFactory {
     ) -> Option<zero_engine::PreparedEndpointTraffic> {
         let services = self.shared.tcp_services();
         let engine = services.engine();
-        let binding = engine
-            .config()
+        let config = services.config();
+        let binding = config
             .endpoint_bindings()
             .into_iter()
             .find(|b| b.canonical && b.inbound_tags.contains(&self.inbound_tag))?;
-        engine.prepare_endpoint_traffic(&binding, peers)
+        engine.prepare_endpoint_traffic_for_config(config, &binding, peers)
     }
 
     #[cfg(feature = "raw-ip-runtime")]

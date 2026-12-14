@@ -135,7 +135,7 @@ impl<P: QuicPoolProtocol> QuicPoolGeneration<P> {
         drop(state);
         drop(removed);
         if !retains_charge {
-            self.entry_released.notify_waiters();
+            self.entry_changed.notify_waiters();
         }
         self.trace_budget();
         Ok(())

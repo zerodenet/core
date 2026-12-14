@@ -96,6 +96,26 @@ impl OwnedDnsQueryTasks {
         self.retain_query_failure(original, query)?;
         Ok(source)
     }
+    pub(crate) fn descendant_failure(&self, root: &TaskJoinWitness) -> Option<Arc<ChannelError>> {
+        self.reap();
+        let state = self.0.state.lock().expect("DNS query tasks poisoned");
+        state.faults.values().find_map(|original| {
+            let matches_root = original
+                .ancestors
+                .iter()
+                .any(|parent| parent.same_registration(root));
+            if !matches_root {
+                return None;
+            }
+            original
+                .registration
+                .get()
+                .and_then(Option::as_ref)
+                .and_then(|actual| actual.witness.try_joined())
+                .and_then(|joined| joined.result().err())
+        })
+    }
+
     pub(crate) fn retains_query_failure(
         &self,
         query: &TaskJoinWitness,

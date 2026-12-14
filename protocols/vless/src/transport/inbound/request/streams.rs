@@ -94,6 +94,7 @@ impl InboundHandshake for Stream {
         let (stream, metadata) = self.incoming;
         let mut facts = self.facts;
         facts.sni = metadata.sni;
+        facts.verified_client_identity = metadata.verified_client_identity;
         let stream =
             session::decrypt_standard_stream(self.request.transport.decryption.as_ref(), stream)
                 .await

@@ -27,7 +27,7 @@ use zero_platform_tokio::contract::{
     ChannelError, DeliveryState, Reason, Stage,
 };
 use zero_transport::{
-    outbound_stack::{
+    outbound_stack::owned::{
         connect_layered_transport_stack, connect_relay_transport_stack, StreamTransportStack,
     },
     profile::{OwnedH2Profile, OwnedHttpUpgradeProfile},

@@ -10,6 +10,7 @@ pub mod event_type {
     pub const FLOW_UPDATED: &str = "flow.updated";
     pub const FLOW_COMPLETED: &str = "flow.completed";
     pub const FLOW_SNAPSHOT: &str = "flow.snapshot";
+    pub const PRINCIPAL_REVOKED: &str = "principal.revoked";
 
     pub const POLICY_SELECTED: &str = "policy.selected";
     pub const POLICY_PROBE_COMPLETED: &str = "policy.probe.completed";
@@ -39,6 +40,7 @@ pub mod event_type {
         FLOW_UPDATED,
         FLOW_COMPLETED,
         FLOW_SNAPSHOT,
+        PRINCIPAL_REVOKED,
         POLICY_SELECTED,
         POLICY_PROBE_COMPLETED,
         POLICY_PASSIVE_RELAY_HEALTH_CHANGED,
@@ -62,6 +64,22 @@ pub mod event_type {
     pub fn is_known(value: &str) -> bool {
         ALL.contains(&value)
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrincipalRevokedPayload {
+    #[serde(default)]
+    pub principal_key: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub revoked_session_count: usize,
+    #[serde(default)]
+    pub revoked_session_ids: Vec<u64>,
+    #[serde(default)]
+    pub revoked_carrier_count: usize,
+    #[serde(default)]
+    pub block_reconnect: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,8 +108,6 @@ pub struct ApiEvent<P = serde_json::Value> {
     pub occurred_at_unix_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub core_instance_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub config_revision: Option<u64>,
     pub source_id: Option<String>,
     pub sequence: Option<u64>,
     pub principal_key: Option<String>,
@@ -112,7 +128,6 @@ impl<P> ApiEvent<P> {
             event_type: event_type.into(),
             occurred_at_unix_ms,
             core_instance_id: None,
-            config_revision: None,
             source_id: None,
             sequence: None,
             principal_key: None,

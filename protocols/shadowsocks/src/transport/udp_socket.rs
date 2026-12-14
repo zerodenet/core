@@ -79,8 +79,9 @@ pub async fn establish_shadowsocks_udp_socket_flow_with_resume(
     if let Some(root) = &resume.root {
         if let Some(managed) = root.current()? {
             return managed
-                .open(None)
+                .open(None, None)
                 .await
+                .map(|(flow, _)| flow)
                 .map_err(|source| RuntimeError::Io(std::io::Error::other(source)));
         }
     }

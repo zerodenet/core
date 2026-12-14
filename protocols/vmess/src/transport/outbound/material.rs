@@ -83,7 +83,7 @@ impl OwnedVmessOutboundTransportPlan {
                 .await?,
             ));
         }
-        zero_transport::outbound_stack::connect_layered_transport_stack(
+        zero_transport::outbound_stack::owned::connect_layered_transport_stack(
             io,
             StreamTransportStack {
                 tls: None::<&OwnedClientTlsProfile>,

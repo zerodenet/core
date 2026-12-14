@@ -54,11 +54,16 @@ impl ConfigApplyReconciler for ApplicationServices {
                 .validate(limits)
                 .map_err(|error| error.to_string())?;
         }
-        if current.api.control != candidate.api.control {
+        if passive_control_changed(&current.api.control, &candidate.api.control) {
             return Err(
                 "`api.control` cannot be changed by live config.apply; keep the active control endpoint and restart explicitly to replace its listener or credentials"
                     .to_owned(),
             );
+        }
+
+        #[cfg(not(feature = "connector"))]
+        if candidate.api.control.connect.is_some() {
+            return Err("`api.control.connect` requires Cargo feature `connector`".to_owned());
         }
 
         #[cfg(not(feature = "event-dispatcher"))]
@@ -116,6 +121,12 @@ impl ConfigApplyReconciler for ApplicationServices {
                         .attempt
                         .take()
                         .expect("same accepted application attempt");
+                    #[cfg(feature = "connector")]
+                    if let (Some(link), Some(prepared)) =
+                        (self.control_link(), previous.control_link_prepared.take())
+                    {
+                        link.apply_prepared(prepared);
+                    }
                     if let Some(candidate) = &mut previous.logging_budget {
                         candidate.commit_deferred();
                     }
@@ -141,10 +152,26 @@ impl ConfigApplyReconciler for ApplicationServices {
             control_budget: None,
             #[cfg(feature = "event-dispatcher")]
             reported_dispatcher_preparation: None,
+            #[cfg(feature = "connector")]
+            control_link_prepared: None,
         });
         let limits =
             zero_runtime::configuration::ControlBudgetLimits::from_runtime(&target.runtime);
         let attempt = state.attempt.as_mut().unwrap();
+        #[cfg(feature = "connector")]
+        if attempt.control_link_prepared.is_none()
+            && self.engine.config().api.control.connect != target.api.control.connect
+        {
+            if let Some(link) = self.control_link() {
+                attempt.control_link_prepared = Some(
+                    link.prepare_reconfigure(
+                        target.api.control.connect.as_ref(),
+                        target.source_dir(),
+                    )
+                    .map_err(|error| error.to_string())?,
+                );
+            }
+        }
         if attempt.logging_budget.is_none() {
             attempt.logging_budget = self
                 .prepare_logging(&target.runtime.log)
@@ -246,6 +273,15 @@ impl ConfigApplyReconciler for ApplicationServices {
             candidate.commit().map_err(|error| error.to_string())?;
         }
         let mut committed = state.attempt.take();
+        #[cfg(feature = "connector")]
+        if let (Some(link), Some(prepared)) = (
+            self.control_link(),
+            committed
+                .as_mut()
+                .and_then(|attempt| attempt.control_link_prepared.take()),
+        ) {
+            link.apply_prepared(prepared);
+        }
         if let Some(candidate) = committed
             .as_mut()
             .and_then(|attempt| attempt.logging_budget.as_mut())
@@ -262,4 +298,15 @@ impl ConfigApplyReconciler for ApplicationServices {
         drop(committed);
         Ok(())
     }
+}
+
+fn passive_control_changed(
+    current: &zero_config::ControlApiConfig,
+    candidate: &zero_config::ControlApiConfig,
+) -> bool {
+    current.enabled != candidate.enabled
+        || current.listen != candidate.listen
+        || current.api_key != candidate.api_key
+        || current.api_key_env != candidate.api_key_env
+        || current.grpc != candidate.grpc
 }

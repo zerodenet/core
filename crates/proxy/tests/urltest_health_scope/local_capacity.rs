@@ -142,7 +142,7 @@ fn member(engine: &zero_engine::Engine) -> zero_api::PolicyMemberSnapshot {
         .unwrap()
 }
 
-async fn next_completion(events: &impl EventStream) -> RawApiEvent {
+pub(super) async fn next_completion(events: &impl EventStream) -> RawApiEvent {
     timeout(Duration::from_secs(5), async {
         loop {
             if let Some(event) = events.try_recv() {
@@ -180,7 +180,7 @@ fn assert_native_capacity(error: &(dyn Error + 'static)) {
     panic!("native admission error lost its typed ChannelError: {error:?}");
 }
 
-async fn accept_http_probe(listener: &TcpListener) -> TcpStream {
+pub(super) async fn accept_http_probe(listener: &TcpListener) -> TcpStream {
     let (mut socket, _) = listener.accept().await.unwrap();
     let mut greeting = [0; 3];
     socket.read_exact(&mut greeting).await.unwrap();
@@ -210,7 +210,7 @@ async fn accept_http_probe(listener: &TcpListener) -> TcpStream {
     socket
 }
 
-async fn respond(socket: &mut TcpStream) {
+pub(super) async fn respond(socket: &mut TcpStream) {
     socket
         .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
         .await

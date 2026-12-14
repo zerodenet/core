@@ -51,12 +51,16 @@ impl OutboundHealthObservation {
         self.with_current(|_, health, _| health.record_success(&self.tag));
     }
     pub fn record_failure(&self) {
+        let mut notifications = super::UrlTestNotifications::default();
         self.with_current(|snapshot, health, events| {
             if health.record_failure(&self.tag) {
                 for &group in snapshot.plan().urltest_groups() {
-                    reconcile_group_health(snapshot, group, health, events);
+                    reconcile_group_health(snapshot, group, health, events, &mut notifications);
                 }
             }
         });
+        // with_current owns the outer snapshot read guard. No notification
+        // (including synchronous configuration reentry) may run inside it.
+        notifications.notify();
     }
 }

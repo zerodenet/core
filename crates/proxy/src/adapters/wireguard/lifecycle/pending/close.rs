@@ -47,23 +47,30 @@ impl PeerResources {
         }
         let mut stacks = Vec::with_capacity(self.peer_stacks.len());
         let mut failures = Vec::new();
-        for (peer_stack, stack) in self.peer_stacks.iter().enumerate() {
-            let stack_started = tokio::time::Instant::now();
-            tracing::debug!(
-                stage = "wireguard_peer_stack_stop",
-                outcome = "started",
-                peer_stack,
-                ?deadline,
-                "waiting for original virtual stack cleanup"
-            );
-            match stack.stop(deadline).await {
+        let outcomes = futures_util::future::join_all(self.peer_stacks.iter().enumerate().map(
+            |(peer_stack, stack)| async move {
+                let stack_started = tokio::time::Instant::now();
+                tracing::debug!(
+                    stage = "wireguard_peer_stack_stop",
+                    outcome = "started",
+                    peer_stack,
+                    ?deadline,
+                    "waiting for original virtual stack cleanup"
+                );
+                let result = stack.stop(deadline).await;
+                (peer_stack, stack_started.elapsed(), result)
+            },
+        ))
+        .await;
+        for (peer_stack, elapsed, outcome) in outcomes {
+            match outcome {
                 Ok(report) => {
                     tracing::debug!(
                         stage = "wireguard_peer_stack_stop",
                         outcome = "returned",
                         peer_stack,
                         complete = report.is_complete(),
-                        elapsed_ms = stack_started.elapsed().as_millis() as u64,
+                        elapsed_ms = elapsed.as_millis() as u64,
                         "original virtual stack cleanup returned"
                     );
                     stacks.push(report);
@@ -73,7 +80,7 @@ impl PeerResources {
                         stage = "wireguard_peer_stack_stop",
                         outcome = "failed",
                         peer_stack,
-                        elapsed_ms = stack_started.elapsed().as_millis() as u64,
+                        elapsed_ms = elapsed.as_millis() as u64,
                         error = %error,
                         "original virtual stack cleanup failed; original receipts remain pending"
                     );

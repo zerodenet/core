@@ -4,6 +4,7 @@
 //! Go GC can close a pooled connection with more requests already in flight.
 //! A failed acknowledgement must not discard the remaining received requests.
 //! Stream/download replies still fail immediately and cancel their owner.
+use super::Profile;
 use std::{
     io,
     pin::Pin,
@@ -56,15 +57,18 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
     }
 }
 
-/// Peek up to 4 leading bytes to distinguish HTTP/1 `GET ` download connections
-/// (which have no request body and must detect peer read EOF immediately while
-/// idle) from upload/POST or HTTP/2 connections (which keep HTTP/1 half-close).
-pub(super) async fn peek_http1_half_close<S>(mut stream: S) -> io::Result<(PrefixedStream<S>, bool)>
+/// Inspect only the first H1 request. A GET with packet metadata is an
+/// upload, so it must process received requests even if the peer half-closes.
+/// A download must still notice the read EOF while its response is streaming.
+pub(super) async fn peek_http1_half_close<S>(
+    mut stream: S,
+    profile: &Profile,
+) -> io::Result<(PrefixedStream<S>, bool)>
 where
     S: AsyncRead + Unpin,
 {
     let mut prefix = Vec::with_capacity(4);
-    let mut buf = [0u8; 4];
+    let mut buf = [0u8; 1024];
     while prefix.len() < 4 {
         let remaining = 4 - prefix.len();
         let n = stream.read(&mut buf[..remaining]).await?;
@@ -73,7 +77,31 @@ where
         }
         prefix.extend_from_slice(&buf[..n]);
     }
-    let half_close = !prefix.starts_with(b"GET ");
+    let half_close = if prefix.starts_with(b"GET ") {
+        let limit = (profile.options.server_max_header_bytes as usize).max(8192);
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while prefix.len() < limit {
+                let previous = prefix.len();
+                let remaining = (limit - previous).min(buf.len());
+                let n = stream.read(&mut buf[..remaining]).await?;
+                if n == 0 {
+                    break;
+                }
+                prefix.extend_from_slice(&buf[..n]);
+                let added = &prefix[previous.saturating_sub(3)..];
+                if added.windows(4).any(|window| window == b"\r\n\r\n")
+                    || added.windows(2).any(|window| window == b"\n\n")
+                {
+                    break;
+                }
+            }
+            Ok::<_, io::Error>(())
+        })
+        .await??;
+        is_packet_get(&prefix, profile)
+    } else {
+        true
+    };
     Ok((
         PrefixedStream {
             inner: stream,
@@ -82,6 +110,25 @@ where
         },
         half_close,
     ))
+}
+
+fn is_packet_get(prefix: &[u8], profile: &Profile) -> bool {
+    // Match Hyper's default HTTP/1 header count. Unparsed input is replayed
+    // verbatim so the HTTP parser still owns all rejection and framing rules.
+    let mut headers = [httparse::EMPTY_HEADER; 100];
+    let mut head = httparse::Request::new(&mut headers);
+    if !matches!(head.parse(prefix), Ok(httparse::Status::Complete(_))) {
+        return false;
+    }
+    let mut request = http::Request::builder().uri(head.path.unwrap_or_default());
+    for header in head.headers.iter() {
+        request = request.header(header.name, header.value);
+    }
+    request.body(()).ok().is_some_and(|request| {
+        profile
+            .meta(&request)
+            .is_ok_and(|(id, sequence)| !id.is_empty() && sequence.is_some())
+    })
 }
 
 #[derive(Clone, Default)]

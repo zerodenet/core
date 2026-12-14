@@ -62,14 +62,14 @@ class Server:
 def frame(peer, request):
     name = next(iter(request["request"]))
     if name == "health":
-        result = {"core_instance_id": "mock-core", "config_revision": 3,
+        result = {"core_instance_id": "mock-core",
                   "engine_build_id": "mock-build", "healthy": True}
     elif name == "capabilities":
         result = {"traffic_statistics": {"queries": ["traffic_stats"]}}
     elif name == "stats":
         result = {"bytes_up": 123, "active_sessions": 1}
     else:
-        result = {"core_instance_id": "mock-core", "config_revision": 3,
+        result = {"core_instance_id": "mock-core",
                   "registry_revision": 5, "scopes": [], "total": 0, "next_offset": None}
     peer.sendall(json.dumps({"id": request["id"], "ok": True, "result": {name: result}}).encode() + b"\n")
 

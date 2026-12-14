@@ -9,6 +9,8 @@ pub(crate) mod exit;
 mod lifecycle;
 #[cfg(feature = "raw-ip-runtime")]
 mod managed;
+#[cfg(feature = "raw-ip-runtime")]
+mod mobile;
 #[cfg(all(test, feature = "raw-ip-runtime"))]
 mod packet;
 #[cfg(feature = "raw-ip-runtime")]
@@ -37,7 +39,6 @@ use std::io;
 use std::net::IpAddr;
 #[cfg(feature = "raw-ip-runtime")]
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(feature = "raw-ip-runtime")]
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -95,7 +96,8 @@ struct TunStartSpec<'a> {
     options: TunRuntimeOptions,
     managed_config: Option<zero_config::TunConfig>,
     prepared_network: Option<PreparedTunNetwork>,
-    #[cfg(feature = "raw-ip-runtime")]
+    external_fd: Option<zero_platform_tokio::contract::component::ExternalPacketFd>,
+    protector_pin: Option<Arc<zero_platform_tokio::SocketProtectorPin>>,
     binding_override: Option<zero_platform_tokio::contract::component::PacketDeviceBinding>,
 }
 
@@ -160,118 +162,72 @@ impl Proxy {
             options,
             managed_config: None,
             prepared_network: None,
-            #[cfg(feature = "raw-ip-runtime")]
+            external_fd: None,
+            protector_pin: None,
             binding_override: None,
         })
         .await
     }
 
-    /// Start the TUN inbound over an in-process [`zero_tun::HostPacketDevice`]
-    /// (e.g. iOS `NEPacketTunnelFlow` or cross-platform mobile FFI bridge).
+    /// Start TUN ingress over an externally configured raw-IP packet descriptor
+    /// (for example Android `VpnService.Builder.establish().detachFd()`).
     ///
-    /// Automatic host routing and strict firewall guards are disabled because
-    /// the mobile VPN framework owns interface addresses and route tables.
-    #[cfg(feature = "raw-ip-runtime")]
-    pub async fn start_host_packet_tun(
+    /// Ownership of `fd` is transferred directly into a single-consumption RAII
+    /// handle: during startup Zero duplicates the descriptor into its own
+    /// `AdoptedTunOwner` custody (with `FD_CLOEXEC` and `O_NONBLOCK`) and drops
+    /// the original `OwnedFd` immediately upon duplication, cancellation, start
+    /// failure, or owner shutdown—guaranteeing zero FD leaks, zero double-closes,
+    /// and zero FD-number reuse races. Requires an effective `SocketProtector`
+    /// to be installed before start; system routing and interface configuration
+    /// are skipped (`options.auto_route` and `options.strict_route` must be `false`).
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub async fn start_tun_with_fd(
         &self,
-        device: zero_tun::HostPacketDevice,
+        fd: std::os::fd::OwnedFd,
         interface: TunInterfaceOptions<'_>,
         mtu: u16,
         tag: &str,
-        dual_stack: bool,
-        dns_hijack: bool,
+        options: TunRuntimeOptions,
     ) -> Result<(), EngineError> {
-        use zero_tun::TunDevice;
-        let iface_name: Arc<str> = Arc::from(
-            interface
-                .name
-                .filter(|name| !name.is_empty())
-                .unwrap_or_else(|| device.name()),
-        );
-        let bridge_id = zero_tun::register_host_packet_bridge(device);
-        let result = self
-            .start_tun_internal(TunStartSpec {
-                name: Some(&iface_name),
-                addr: interface.addr,
-                mask: interface.mask,
-                secondary_addr: interface.secondary_addr,
-                mtu,
-                tag,
-                options: TunRuntimeOptions {
-                    auto_route: false,
-                    include_cidrs: Vec::new(),
-                    exclude_cidrs: Vec::new(),
-                    dual_stack,
-                    strict_route: false,
-                    dns_hijack,
-                },
-                managed_config: None,
-                prepared_network: None,
-                binding_override: Some(
-                    zero_platform_tokio::contract::component::PacketDeviceBinding::HostBridge {
-                        bridge_id,
-                        interface: iface_name.clone(),
-                        mtu,
-                    },
-                ),
-            })
-            .await;
-        if result.is_err() {
-            zero_tun::drop_host_packet_bridge(bridge_id);
-        }
-        result
-    }
+        use std::os::fd::AsRawFd;
 
-    /// Start the TUN inbound by adopting a host-owned native TUN descriptor
-    /// (Android `VpnService.Builder.establish()` fd, iOS `utun` fd, or
-    /// pre-opened Linux/macOS TUN fd).
-    #[cfg(all(
-        feature = "raw-ip-runtime",
-        any(
-            target_os = "linux",
-            target_os = "android",
-            target_os = "macos",
-            target_os = "ios"
-        )
-    ))]
-    pub async fn start_adopted_tun(
-        &self,
-        fd: i32,
-        interface: TunInterfaceOptions<'_>,
-        mtu: u16,
-        tag: &str,
-        dual_stack: bool,
-        dns_hijack: bool,
-    ) -> Result<(), EngineError> {
-        let iface_name: Arc<str> = Arc::from(
-            interface
-                .name
-                .filter(|name| !name.is_empty())
-                .unwrap_or("tun0"),
+        if fd.as_raw_fd() < 3 {
+            return Err(EngineError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "external TUN file descriptor must be >= 3",
+            )));
+        }
+        if options.auto_route || options.strict_route {
+            return Err(EngineError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "external TUN descriptor manages routing externally; set auto_route and strict_route to false",
+            )));
+        }
+        let protector_pin = Arc::new(
+            self.egress_interface
+                .pin_socket_protector()
+                .map_err(EngineError::Io)?,
         );
+        let external_fd = zero_platform_tokio::contract::component::ExternalPacketFd::new(fd);
+        let TunInterfaceOptions {
+            name,
+            addr,
+            mask,
+            secondary_addr,
+        } = interface;
         self.start_tun_internal(TunStartSpec {
-            name: Some(&iface_name),
-            addr: interface.addr,
-            mask: interface.mask,
-            secondary_addr: interface.secondary_addr,
+            name: Some(name.unwrap_or("tun0")),
+            addr,
+            mask,
+            secondary_addr,
             mtu,
             tag,
-            options: TunRuntimeOptions {
-                auto_route: false,
-                include_cidrs: Vec::new(),
-                exclude_cidrs: Vec::new(),
-                dual_stack,
-                strict_route: false,
-                dns_hijack,
-            },
+            options,
             managed_config: None,
             prepared_network: None,
-            binding_override: Some(
-                zero_platform_tokio::contract::component::PacketDeviceBinding::Descriptor {
-                    fd,
-                    interface: iface_name.clone(),
-                },
-            ),
+            external_fd: Some(external_fd),
+            protector_pin: Some(protector_pin),
+            binding_override: None,
         })
         .await
     }
@@ -299,7 +255,8 @@ impl Proxy {
             options,
             managed_config,
             prepared_network,
-            #[cfg(feature = "raw-ip-runtime")]
+            external_fd,
+            protector_pin,
             binding_override,
         } = spec;
         let TunRuntimeOptions {
@@ -311,7 +268,15 @@ impl Proxy {
             dns_hijack,
         } = options;
         #[cfg(not(feature = "raw-ip-runtime"))]
-        let _ = (&name, &tag, strict_route, dns_hijack);
+        let _ = (
+            &name,
+            &tag,
+            strict_route,
+            dns_hijack,
+            external_fd,
+            protector_pin,
+            binding_override,
+        );
         if (!include_cidrs.is_empty() || !exclude_cidrs.is_empty()) && !auto_route {
             return Err(EngineError::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -396,7 +361,6 @@ impl Proxy {
                         target_os = "linux",
                         target_os = "android",
                         target_os = "macos",
-                        target_os = "ios",
                         target_os = "windows"
                     ))]
                     let _ = completion.wait_native(deadline).await;
@@ -420,9 +384,12 @@ impl Proxy {
                                 None
                             }
                         };
+                        let matched_control = retired.is_some();
                         drop(retired);
-                        clear_egress_after_route_cleanup(&self.egress_interface, true);
-                        clear_matching_tun_info(self, id);
+                        if matched_control {
+                            clear_egress_after_route_cleanup(&self.egress_interface, true);
+                            clear_matching_tun_info(self, id);
+                        }
                         self.tun_last_error.lock().unwrap().take();
                     } else {
                         let message = match self.tun_last_error.lock().unwrap().as_deref() {
@@ -551,6 +518,8 @@ impl Proxy {
                     },
                     managed_config,
                     dns_hijacked_queries: Arc::new(AtomicU64::new(0)),
+                    external_fd,
+                    protector_pin,
                     binding_override,
                 },
                 prepared

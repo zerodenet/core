@@ -50,11 +50,26 @@ impl MetadataOwner {
         &mut self,
         source: SocketAddr,
     ) -> Result<GrantedMetadataDatagram, DatagramAcquisitionError> {
+        self.bind_with_egress(source, None)
+    }
+    pub fn bind_with_egress(
+        &mut self,
+        source: SocketAddr,
+        egress: Option<&crate::EgressInterfaceControl>,
+    ) -> Result<GrantedMetadataDatagram, DatagramAcquisitionError> {
         self.prepare_acquisition()?;
-        let socket = self.main.bind_raw_listener(source).inspect_err(|source| {
-            self.capture_acquisition(source);
-        })?;
-        self.initialize(socket, None)
+        let protector = if source.ip().is_loopback() {
+            None
+        } else {
+            egress.and_then(crate::EgressInterfaceControl::socket_protector_handle)
+        };
+        let socket = self
+            .main
+            .bind_raw_listener_with_protector_handle(source, protector)
+            .inspect_err(|source| {
+                self.capture_acquisition(source);
+            })?;
+        self.initialize(socket, None, egress.cloned())
     }
     /// The same original/probe custody as listeners, with actual host egress.
     pub fn acquire(
@@ -63,14 +78,79 @@ impl MetadataOwner {
         policy: &zero_traits::DialPolicy,
         selection: &crate::EgressSelection,
     ) -> Result<GrantedMetadataDatagram, DatagramAcquisitionError> {
+        self.acquire_with_egress(peer, policy, selection, None)
+    }
+    /// Same original/probe custody as [`Self::acquire`], retaining `egress` so
+    /// every non-blocking metadata send syscall verifies bound-FD protection
+    /// under the protector-transition gate.
+    pub fn acquire_with_egress(
+        &mut self,
+        peer: SocketAddr,
+        policy: &zero_traits::DialPolicy,
+        selection: &crate::EgressSelection,
+        egress: Option<&crate::EgressInterfaceControl>,
+    ) -> Result<GrantedMetadataDatagram, DatagramAcquisitionError> {
         self.prepare_acquisition()?;
         let socket = self
             .main
-            .acquire_raw(peer, None, policy, selection)
+            .acquire_raw_with_egress(peer, None, policy, selection, egress)
             .inspect_err(|source| {
                 self.capture_acquisition(source);
             })?;
-        self.initialize(socket, Some(peer))
+        self.initialize(socket, Some(peer), egress.cloned())
+    }
+
+    pub async fn acquire_with_egress_async(
+        &mut self,
+        peer: SocketAddr,
+        policy: &zero_traits::DialPolicy,
+        selection: &crate::EgressSelection,
+        egress: Option<&crate::EgressInterfaceControl>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<GrantedMetadataDatagram, DatagramAcquisitionError> {
+        self.prepare_acquisition()?;
+        let socket = self
+            .main
+            .acquire_raw_with_egress_async(peer, None, policy, selection, egress, deadline)
+            .await
+            .inspect_err(|source| {
+                self.capture_acquisition(source);
+            })?;
+        self.initialize(socket, Some(peer), egress.cloned())
+    }
+
+    pub(in crate::controlled_datagram) fn prepare_async_with_egress(
+        &mut self,
+        peer: SocketAddr,
+        policy: &zero_traits::DialPolicy,
+        selection: &crate::EgressSelection,
+        egress: Option<&crate::EgressInterfaceControl>,
+    ) -> Result<super::super::acquire::PreparedRawDatagram, DatagramAcquisitionError> {
+        self.prepare_acquisition()?;
+        self.main
+            .prepare_raw_with_egress_async(peer, None, policy, selection, egress)
+            .inspect_err(|source| {
+                self.capture_acquisition(source);
+            })
+    }
+
+    pub(in crate::controlled_datagram) fn finish_async_with_egress(
+        &mut self,
+        socket: ControlledDatagramSocket,
+        peer: SocketAddr,
+        egress: Option<crate::EgressInterfaceControl>,
+    ) -> Result<GrantedMetadataDatagram, DatagramAcquisitionError> {
+        self.initialize(socket, Some(peer), egress)
+    }
+
+    pub(in crate::controlled_datagram) fn fail_async_with_egress(
+        &mut self,
+        prepared: super::super::acquire::PreparedRawDatagram,
+        source: Arc<std_io::Error>,
+    ) -> DatagramAcquisitionError {
+        let error = self.main.finish_failed_raw_async(prepared, source);
+        self.capture_acquisition(&error);
+        error
     }
     fn prepare_acquisition(&mut self) -> Result<(), DatagramAcquisitionError> {
         if self.pending_main.is_some() || self.pending_probes.is_some() {
@@ -96,6 +176,7 @@ impl MetadataOwner {
         &mut self,
         socket: ControlledDatagramSocket,
         outbound_peer: Option<SocketAddr>,
+        egress: Option<crate::EgressInterfaceControl>,
     ) -> Result<GrantedMetadataDatagram, DatagramAcquisitionError> {
         let setup = {
             let native = socket.entry.lock();
@@ -146,6 +227,7 @@ impl MetadataOwner {
         let registration = pollers.receiver().expect("fresh checked poller identity");
         let shared = Arc::new(Shared {
             socket,
+            egress,
             state,
             pollers,
             sends: tokio::sync::Semaphore::new(self.limits.concurrent_send_calls.get()),

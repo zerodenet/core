@@ -167,7 +167,11 @@ impl Serialize for Node<'_> {
         }
     }
 }
-pub(super) fn write(writer: &mut impl io::Write, wire: &Wire<'_>, pretty: bool) -> io::Result<()> {
+pub(super) fn write(
+    writer: &mut impl io::Write,
+    wire: &impl Serialize,
+    pretty: bool,
+) -> io::Result<()> {
     if pretty {
         serde_json::to_writer_pretty(writer, wire)
     } else {

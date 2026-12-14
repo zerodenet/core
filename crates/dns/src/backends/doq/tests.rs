@@ -160,8 +160,66 @@ async fn confirmed_empty_shutdown_rejects_late_actual_endpoint_setup() {
             resolver.client.clone(),
             &resolver.egress,
         )
+        .await
         .expect_err("closed owner must not bind or spawn after shutdown confirmation");
     assert_eq!(source.kind(), io::ErrorKind::NotConnected);
+    assert_eq!(owner.task_count(), 0);
+    assert!(owner.drained());
+    endpoint.close(0u32.into(), b"test finished");
+    endpoint.wait_idle().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shutdown_cancels_async_protection_before_installing_a_doq_endpoint() {
+    use std::{future::Future, os::fd::BorrowedFd, pin::Pin};
+    use zero_platform_tokio::{RawSocketDescriptor, SocketProtector};
+
+    #[derive(Default)]
+    struct SuspendedProtector {
+        entered: tokio::sync::Notify,
+    }
+    impl SocketProtector for SuspendedProtector {
+        fn protect_fd(&self, _: RawSocketDescriptor) -> io::Result<()> {
+            panic!("DoQ native socket must use asynchronous protection");
+        }
+
+        fn protect_fd_async<'a>(
+            &'a self,
+            _fd: BorrowedFd<'a>,
+            _: Option<Instant>,
+        ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+            Box::pin(async move {
+                self.entered.notify_one();
+                std::future::pending().await
+            })
+        }
+    }
+
+    let (endpoint, resolver) = fixture();
+    let protector = Arc::new(SuspendedProtector::default());
+    resolver
+        .egress
+        .set_socket_protector(Some(protector.clone()))
+        .unwrap();
+    let owner = owner::EndpointOwner::new();
+    let setup = tokio::spawn({
+        let owner = owner.clone();
+        let peer = endpoint.local_addr().unwrap();
+        async move { owner.setup(peer, resolver.client, &resolver.egress).await }
+    });
+    timeout(Duration::from_secs(3), protector.entered.notified())
+        .await
+        .unwrap();
+    assert!(!setup.is_finished());
+    owner
+        .shutdown(Instant::now() + Duration::from_secs(3))
+        .await
+        .unwrap();
+    assert_eq!(
+        setup.await.unwrap().unwrap_err().kind(),
+        io::ErrorKind::Interrupted
+    );
     assert_eq!(owner.task_count(), 0);
     assert!(owner.drained());
     endpoint.close(0u32.into(), b"test finished");

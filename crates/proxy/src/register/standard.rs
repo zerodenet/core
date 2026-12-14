@@ -1,15 +1,21 @@
 //! Standard built-in, SOCKS5, HTTP, and Mixed protocol registrations.
-#[cfg(any(feature = "socks5", feature = "http", feature = "mixed"))]
+#[allow(unused_imports)]
 use std::sync::Arc;
-#[cfg(any(feature = "socks5", feature = "http", feature = "mixed"))]
+#[allow(unused_imports)]
 use zero_traits::ProtocolMetadata;
 
-use super::RegistrationBundle;
+use super::{BackgroundNetwork, RegistrationBundle};
 
-pub(super) fn register_socks5_and_http(bundle: &mut RegistrationBundle) {
+pub(super) fn register_socks5_and_http(
+    bundle: &mut RegistrationBundle,
+    node_network: Option<&Arc<BackgroundNetwork>>,
+) {
     let _ = bundle;
+    let _ = node_network;
     #[cfg(feature = "socks5")]
     {
+        use zero_traits::ProtocolMetadata;
+
         use crate::adapters::socks5::Socks5Adapter;
         bundle
             .components
@@ -17,7 +23,7 @@ pub(super) fn register_socks5_and_http(bundle: &mut RegistrationBundle) {
                 ::socks5::Socks5Protocol.descriptor(),
                 ::socks5::component::Factory,
                 {
-                    let network = bundle.node_network.clone();
+                    let network = node_network.cloned();
                     let native = network.is_some();
                     move |input, resources| {
                         let mut options = crate::adapters::socks5::component_options(input)
@@ -79,7 +85,50 @@ pub(super) fn register_socks5_and_http(bundle: &mut RegistrationBundle) {
     }
     #[cfg(feature = "http")]
     {
+        use zero_traits::ProtocolMetadata;
+
         use crate::adapters::http::HttpConnectAdapter;
+        if let Some(network) = bundle
+            .node_network
+            .clone()
+            .or_else(|| bundle.background.clone())
+        {
+            bundle
+                .components
+                .register_with_resources(
+                    ::http::HttpConnectProtocol.descriptor(),
+                    crate::component::background::stateless::Factory(
+                        ::http::component::OutboundFactory,
+                    ),
+                    move |input, resources| {
+                        crate::adapters::http::outbound::stateless_options(
+                            input,
+                            resources,
+                            network.clone(),
+                        )
+                    },
+                )
+                .expect("unique HTTP outbound component registration");
+        } else {
+            bundle
+                .components
+                .register_with_resources(
+                    ::http::HttpConnectProtocol.descriptor(),
+                    ::http::component::OutboundFactory,
+                    |input, resources| {
+                        crate::adapters::http::outbound::component_options(
+                            input,
+                            resources.source_dir(),
+                        )
+                        .map_err(crate::component::RegistrationError::Options)
+                    },
+                )
+                .expect("unique HTTP outbound component registration");
+        }
+        bundle.components.set_legacy_connect_stage(
+            "http",
+            crate::adapters::http::outbound::LEGACY_CONNECT_STAGE,
+        );
         bundle
             .registry
             .inbounds
@@ -107,6 +156,8 @@ pub(super) fn register_mixed(bundle: &mut RegistrationBundle) {
     let _ = bundle;
     #[cfg(feature = "mixed")]
     {
+        use zero_traits::ProtocolMetadata;
+
         use crate::adapters::mixed::MixedAdapter;
         bundle
             .registry

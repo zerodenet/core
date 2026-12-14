@@ -1,4 +1,14 @@
 use super::*;
+
+pub(super) fn has_live_original(provider: &AcceptedCarrierProvider) -> bool {
+    // Settlement keeps historical rows. Observe a current original without
+    // claiming a reservation; the fixture still makes one real business call.
+    provider
+        .originals()
+        .iter()
+        .any(|row| row.closed().is_none() && provider.contains(row))
+}
+
 pub(super) async fn pair(
     carrier: serde_json::Value,
     tail: Option<serde_json::Value>,
@@ -101,7 +111,7 @@ pub(super) async fn pair_with_bridge_graph(
         .roles
         .contains(&zero_platform_tokio::contract::component::RoleKind::Packet));
     timeout(Duration::from_secs(5), async {
-        while provider.originals().is_empty() {
+        while !has_live_original(&provider) {
             tokio::task::yield_now().await;
         }
     })

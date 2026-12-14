@@ -2,7 +2,7 @@
 
 use super::{ExclusiveIo, GuardedCall};
 use crate::{
-    outbound_stack::{connect_relay_transport_stack, StreamTransportStack},
+    outbound_stack::owned::{connect_relay_transport_stack, StreamTransportStack},
     profile::{
         OwnedClientTlsProfile, OwnedGrpcProfile, OwnedH2Profile, OwnedHttpUpgradeProfile,
         OwnedWebSocketProfile,

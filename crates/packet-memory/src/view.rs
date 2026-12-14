@@ -3,6 +3,25 @@
 use super::*;
 use zero_traits::PacketBuffer;
 
+/// Live gauges without retaining a grant or exposing policy setters.
+pub struct PacketBudgetObserver(std::sync::Weak<PacketReturnTotals>);
+
+impl PacketBudgetObserver {
+    pub fn snapshot(&self) -> Option<zero_traits::tun_telemetry::TunPipelineSnapshot> {
+        let root = self.0.upgrade()?;
+        let mut snapshot = root.telemetry.snapshot();
+        let tx = root.transmit();
+        let metadata = root.driver_metadata();
+        snapshot.credit_tx_occupied_frames = tx.occupied.frames as u64;
+        snapshot.credit_tx_occupied_bytes = tx.occupied.bytes as u64;
+        snapshot.credit_tx_limit_frames = tx.limit.frames as u64;
+        snapshot.credit_tx_limit_bytes = tx.limit.bytes as u64;
+        snapshot.credit_meta_occupied_allocs = metadata.occupied.allocations() as u64;
+        snapshot.credit_meta_limit_allocs = metadata.limit.allocations() as u64;
+        Some(snapshot)
+    }
+}
+
 #[derive(Clone)]
 pub struct PacketMemoryView {
     pub(super) original: NativeReadGrant,
@@ -34,6 +53,14 @@ impl PacketReturnTotals {
     }
 }
 impl PacketMemoryView {
+    pub fn telemetry(&self) -> &Arc<zero_traits::tun_telemetry::TunPipelineTelemetry> {
+        self.original.0.root.telemetry()
+    }
+
+    pub fn budget_observer(&self) -> PacketBudgetObserver {
+        PacketBudgetObserver(Arc::downgrade(&self.original.0.root))
+    }
+
     /// A concrete Source operation may prepay its real ancillary receive
     /// workspace before native acquisition. This returns memory custody only;
     /// it cannot bind a socket, spawn work or replace the Host limits.
@@ -183,6 +210,7 @@ impl PacketMemoryView {
         self.original.0.root.driver_metadata()
     }
     pub async fn changed(&self) {
+        let _wait = self.telemetry().enter_credit_wait();
         let changed = self.original.0.root.notified();
         tokio::pin!(changed);
         changed.as_mut().enable();

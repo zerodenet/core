@@ -31,6 +31,7 @@ pub(super) struct NativeTcpGrant {
     source_stop: OnceLock<watch::Receiver<bool>>,
     bound: AtomicBool,
     accepted: Option<zero_platform_tokio::AcceptedTcpTaskReceiver>,
+    egress: Option<zero_platform_tokio::EgressInterfaceControl>,
 }
 mod resolution;
 impl NativeTcpGrant {
@@ -51,20 +52,31 @@ impl NativeTcpGrant {
         cancel: CancellationToken,
         registrar: &zero_platform_tokio::contract::scope::TaskRegistrar,
     ) -> Result<Self, ChannelError> {
-        let ResourceDeclaration::TcpListener {
-            destination,
-            max_bind_attempts: ceiling,
-            ..
-        } = declaration
-        else {
-            return Err(ChannelError::new(
-                Stage::Prepare,
-                Reason::InvalidConfig,
-                Impact::Component,
-            ));
+        let (destination, ceiling) = match declaration {
+            ResourceDeclaration::TcpListener {
+                destination,
+                max_bind_attempts: ceiling,
+                ..
+            }
+            | ResourceDeclaration::TransparentTcpListener {
+                destination,
+                max_bind_attempts: ceiling,
+                ..
+            } => (destination, ceiling),
+            _ => {
+                return Err(ChannelError::new(
+                    Stage::Prepare,
+                    Reason::InvalidConfig,
+                    Impact::Component,
+                ));
+            }
         };
         let mut native = match declaration {
             ResourceDeclaration::TcpListener {
+                accepted: Some(limits),
+                ..
+            }
+            | ResourceDeclaration::TransparentTcpListener {
                 accepted: Some(limits),
                 ..
             } if address.is_none() => {
@@ -78,6 +90,10 @@ impl NativeTcpGrant {
                 )?
             }
             ResourceDeclaration::TcpListener {
+                accepted: Some(limits),
+                ..
+            }
+            | ResourceDeclaration::TransparentTcpListener {
                 accepted: Some(limits),
                 ..
             } => ControlledTcpListenerOwner::new_with_accepted_graph(
@@ -110,7 +126,15 @@ impl NativeTcpGrant {
             cancel,
             bound: AtomicBool::new(false),
             source_stop: OnceLock::new(),
+            egress: None,
         })
+    }
+    pub(super) fn with_egress(
+        mut self,
+        egress: Option<zero_platform_tokio::EgressInterfaceControl>,
+    ) -> Self {
+        self.egress = egress;
+        self
     }
     pub(super) fn bind_original_budgets(
         &self,

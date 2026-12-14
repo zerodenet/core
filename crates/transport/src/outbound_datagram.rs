@@ -95,14 +95,36 @@ impl OutboundDatagramSocketFactory {
         self.egress.current_for_peer(peer)
     }
 
+    pub fn select_egress(&self, peer: SocketAddr) -> zero_platform_tokio::EgressSelection {
+        self.egress.select_for_peer(peer)
+    }
+
     pub fn egress_generation(&self) -> u64 {
         self.egress.generation()
     }
 
+    pub fn socket_protector(&self) -> Option<Arc<dyn zero_platform_tokio::SocketProtector>> {
+        self.egress.socket_protector()
+    }
+
     pub fn bind_std(&self, peer: SocketAddr) -> io::Result<std::net::UdpSocket> {
+        let selection = self.egress.select_for_peer(peer);
+        self.bind_std_with_selection(peer, &selection)
+    }
+
+    pub fn bind_std_with_selection(
+        &self,
+        peer: SocketAddr,
+        selection: &zero_platform_tokio::EgressSelection,
+    ) -> io::Result<std::net::UdpSocket> {
         self.require_direct()?;
-        let interface = self.egress.try_current_for_peer(peer)?;
-        zero_platform_tokio::bind_std_datagram_socket_for_peer(peer, interface.as_ref())
+        selection.ensure_connectable()?;
+        let protector = selection.socket_protector();
+        zero_platform_tokio::bind_std_datagram_socket_for_peer_with_protector(
+            peer,
+            selection.interface(),
+            protector.as_deref(),
+        )
     }
 
     /// Use the caller's already-installed finite original owner. This narrow
@@ -146,7 +168,8 @@ impl OutboundDatagramSocketFactory {
                 "owned UDP wire binding belongs to a stale physical egress generation",
             )));
         }
-        let mut socket = owner.acquire(peer, None, policy, &selection)?;
+        let mut socket =
+            owner.acquire_with_egress(peer, None, policy, &selection, Some(&self.egress))?;
         let failure = if self.egress.generation() != expected_generation {
             Some(io::Error::new(
                 io::ErrorKind::Interrupted,
@@ -171,8 +194,9 @@ impl OutboundDatagramSocketFactory {
 
     pub async fn bind_tokio(&self, peer: SocketAddr) -> io::Result<TokioDatagramSocket> {
         self.require_direct()?;
-        let interface = self.egress.try_current_for_peer(peer)?;
-        TokioDatagramSocket::bind_for_peer_on(peer, interface.as_ref())
+        let selection = self.egress.select_for_peer(peer);
+        selection.ensure_connectable()?;
+        TokioDatagramSocket::bind_for_peer_on_selection(peer, &selection, Some(&self.egress), None)
             .await
             .map(|socket| socket.with_observer(self.observer.clone()))
     }
@@ -183,10 +207,16 @@ impl OutboundDatagramSocketFactory {
         preferred_port: Option<u16>,
     ) -> io::Result<TokioDatagramSocket> {
         self.require_direct()?;
-        let interface = self.egress.try_current_for_peer(peer)?;
-        TokioDatagramSocket::bind_for_peer_on_with_port(peer, interface.as_ref(), preferred_port)
-            .await
-            .map(|socket| socket.with_observer(self.observer.clone()))
+        let selection = self.egress.select_for_peer(peer);
+        selection.ensure_connectable()?;
+        TokioDatagramSocket::bind_for_peer_on_selection(
+            peer,
+            &selection,
+            Some(&self.egress),
+            preferred_port,
+        )
+        .await
+        .map(|socket| socket.with_observer(self.observer.clone()))
     }
 }
 
@@ -213,8 +243,16 @@ impl OutboundDatagramSocketFactory {
         &self,
         peer: SocketAddr,
     ) -> io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
+        let selection = self.egress.select_for_peer(peer);
+        self.open_socket_with_selection(peer, &selection).await
+    }
+    pub async fn open_socket_with_selection(
+        &self,
+        peer: SocketAddr,
+        selection: &zero_platform_tokio::EgressSelection,
+    ) -> io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
         if let Some(hopping) = &self.hopping {
-            return hopping.open(self.clone(), peer);
+            return hopping.open_with_selection(self.clone(), peer, Some(selection));
         }
         if let Some(relay) = &self.relay {
             return crate::datagram_relay::socket_observed(
@@ -223,14 +261,36 @@ impl OutboundDatagramSocketFactory {
                 self.observer.clone(),
             );
         }
-        self.open_native_socket(peer)
+        self.open_native_socket_with_selection(peer, selection)
     }
     pub(crate) fn open_native_socket(
         &self,
         peer: SocketAddr,
     ) -> io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
-        quinn::Runtime::wrap_udp_socket(&quinn::TokioRuntime, self.bind_std(peer)?)
-            .map(|socket| crate::observed_datagram::wrap(socket, self.observer.clone()))
+        let selection = self.egress.select_for_peer(peer);
+        self.open_native_socket_with_selection(peer, &selection)
+    }
+    pub(crate) fn open_native_socket_with_selection(
+        &self,
+        peer: SocketAddr,
+        selection: &zero_platform_tokio::EgressSelection,
+    ) -> io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
+        let protection = selection.bound_fd_protection();
+        let std_socket = self.bind_std_with_selection(peer, selection)?;
+        let inner =
+            zero_platform_tokio::controlled_datagram::metadata::GuardedMetadataUdpSocket::from_std(
+                std_socket,
+                Some(self.egress.clone()),
+                protection,
+            )?;
+        let observer = self.observer.clone();
+        if let Some(observer) = &observer {
+            observer.datagram_boundary();
+        }
+        Ok(Arc::new(GuardedAsyncUdpSocket {
+            inner: Arc::new(inner),
+            observer,
+        }))
     }
     fn require_direct(&self) -> io::Result<()> {
         if self.is_relay() {
@@ -240,5 +300,185 @@ impl OutboundDatagramSocketFactory {
             ));
         }
         Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct GuardedAsyncUdpSocket {
+    inner: Arc<zero_platform_tokio::controlled_datagram::metadata::GuardedMetadataUdpSocket>,
+    observer: Option<Arc<dyn zero_traits::IoObserver>>,
+}
+
+#[derive(Debug)]
+struct GuardedUdpPoller(
+    zero_platform_tokio::controlled_datagram::metadata::GuardedMetadataWritePoller,
+);
+
+impl quinn::UdpPoller for GuardedUdpPoller {
+    fn poll_writable(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context,
+    ) -> std::task::Poll<io::Result<()>> {
+        self.get_mut().0.poll_writable(cx)
+    }
+}
+
+impl quinn::AsyncUdpSocket for GuardedAsyncUdpSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
+        Box::pin(GuardedUdpPoller(self.inner.create_write_poller()))
+    }
+
+    fn try_send(&self, transmit: &quinn::udp::Transmit) -> io::Result<()> {
+        use zero_platform_tokio::controlled_datagram::metadata::{
+            DatagramEcn, MetadataSendErrorOrigin, MetadataTransmit,
+        };
+        let message = MetadataTransmit {
+            destination: transmit.destination,
+            contents: transmit.contents,
+            source_ip: transmit.src_ip,
+            ecn: transmit.ecn.map(|ecn| match ecn {
+                quinn::udp::EcnCodepoint::Ect0 => DatagramEcn::Ect0,
+                quinn::udp::EcnCodepoint::Ect1 => DatagramEcn::Ect1,
+                quinn::udp::EcnCodepoint::Ce => DatagramEcn::Ce,
+            }),
+            segment_size: transmit.segment_size,
+        };
+        match self.inner.try_send_detailed(&message) {
+            Ok(outcome) => {
+                if let Some(observer) = &self.observer {
+                    let stride = transmit.segment_size.map(|size| size.max(1));
+                    let mut remaining = outcome.bytes;
+                    for _ in 0..outcome.datagrams {
+                        let bytes = stride.map_or(remaining, |stride| remaining.min(stride));
+                        observer.sent_datagram(bytes);
+                        remaining -= bytes;
+                    }
+                }
+                Ok(())
+            }
+            Err(failure)
+                if failure.origin == MetadataSendErrorOrigin::Native
+                    && failure.error.kind() != io::ErrorKind::WouldBlock
+                    && failure.error.raw_os_error().is_some() =>
+            {
+                if let Some(observer) = &self.observer {
+                    observer.error();
+                }
+                tracing::warn!(
+                    error = %failure.error,
+                    "guarded native Quinn UDP send dropped"
+                );
+                Ok(())
+            }
+            Err(failure) => {
+                if failure.error.kind() != io::ErrorKind::WouldBlock {
+                    if let Some(observer) = &self.observer {
+                        observer.error();
+                    }
+                }
+                Err(failure.error)
+            }
+        }
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut std::task::Context,
+        bufs: &mut [io::IoSliceMut<'_>],
+        meta: &mut [quinn::udp::RecvMeta],
+    ) -> std::task::Poll<io::Result<usize>> {
+        use std::task::Poll;
+        use zero_platform_tokio::controlled_datagram::metadata::{
+            DatagramEcn, MetadataReceive, BATCH_SIZE,
+        };
+        let count = bufs.len().min(meta.len()).min(BATCH_SIZE);
+        if count == 0 {
+            if let Some(observer) = &self.observer {
+                observer.error();
+            }
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Quinn metadata receive capacity is too small",
+            )));
+        }
+        let mut neutral = [MetadataReceive::default(); BATCH_SIZE];
+        for _ in 0..32 {
+            match self
+                .inner
+                .poll_recv(cx, &mut bufs[..count], &mut neutral[..count])
+            {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(error))
+                    if zero_platform_tokio::is_transient_datagram_io_error(&error) =>
+                {
+                    if let Some(observer) = &self.observer {
+                        observer.error();
+                    }
+                    tracing::debug!(
+                        error = %error,
+                        "guarded native Quinn UDP receive transient error dropped"
+                    );
+                }
+                Poll::Ready(Err(error)) => {
+                    if error.kind() != io::ErrorKind::WouldBlock {
+                        if let Some(observer) = &self.observer {
+                            observer.error();
+                        }
+                    }
+                    return Poll::Ready(Err(error));
+                }
+                Poll::Ready(Ok(received)) => {
+                    for (target, source) in meta.iter_mut().zip(neutral).take(received) {
+                        *target = quinn::udp::RecvMeta {
+                            addr: source.source,
+                            dst_ip: source.destination_ip,
+                            len: source.len,
+                            stride: source.stride,
+                            ecn: source.ecn.map(|ecn| match ecn {
+                                DatagramEcn::Ect0 => quinn::udp::EcnCodepoint::Ect0,
+                                DatagramEcn::Ect1 => quinn::udp::EcnCodepoint::Ect1,
+                                DatagramEcn::Ce => quinn::udp::EcnCodepoint::Ce,
+                            }),
+                        };
+                    }
+                    if let Some(observer) = &self.observer {
+                        for item in meta.iter().take(received) {
+                            let mut remaining = item.len;
+                            loop {
+                                let bytes = if item.stride == 0 {
+                                    remaining
+                                } else {
+                                    remaining.min(item.stride)
+                                };
+                                observer.received_datagram(bytes);
+                                remaining -= bytes;
+                                if remaining == 0 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    return Poll::Ready(Ok(received));
+                }
+            }
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        self.inner.capabilities().transmit_segments
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.inner.capabilities().receive_segments
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.inner.capabilities().may_fragment
     }
 }

@@ -64,6 +64,7 @@ impl NativeBindGrant {
         registrar: &zero_platform_tokio::contract::scope::TaskRegistrar,
         originals: Arc<zero_runtime::HostOriginalBudgets>,
         owner: Weak<InboundOwner>,
+        egress: Option<zero_platform_tokio::EgressInterfaceControl>,
     ) -> Result<Self, ChannelError> {
         let declaration = declarations.first().ok_or_else(|| {
             ChannelError::new(
@@ -91,6 +92,7 @@ impl NativeBindGrant {
                 cancel,
                 registrar.clone(),
                 owner,
+                egress,
             )
             .and_then(|grant| {
                 grant.bind_original_budgets(&originals)?;
@@ -117,13 +119,24 @@ impl NativeBindGrant {
                     registrar.downgrade(),
                     originals.clone(),
                 )?;
-                let tcp = tcp_group::prepare(identity, declarations, attempts, cancel, registrar)?;
+                if let Some(egress) = egress.clone() {
+                    resources.install_egress(egress);
+                }
+                let tcp = tcp_group::prepare(
+                    identity,
+                    declarations,
+                    attempts,
+                    cancel,
+                    registrar,
+                    egress,
+                )?;
                 for (_, grant) in &tcp {
                     grant.bind_original_budgets(&originals, registrar, &source)?;
                 }
                 Ok(Self::Metadata { resources, tcp })
             }
-            ResourceDeclaration::TcpListener { .. } => grant::NativeTcpGrant::new(
+            ResourceDeclaration::TcpListener { .. }
+            | ResourceDeclaration::TransparentTcpListener { .. } => grant::NativeTcpGrant::new(
                 identity,
                 declaration,
                 address,
@@ -132,27 +145,32 @@ impl NativeBindGrant {
                 registrar,
             )
             .and_then(|grant| {
+                let grant = grant.with_egress(egress);
                 grant.bind_original_budgets(&originals, registrar, &source)?;
                 Ok(Arc::new(grant))
             })
             .map(Self::Tcp),
             #[cfg(feature = "datagram-route-runtime")]
-            ResourceDeclaration::DatagramListener { .. } => udp::NativeDatagramGrant::new_scoped(
-                identity,
-                declaration,
-                address,
-                attempts,
-                cancel,
-                registrar.clone(),
-            )
-            .and_then(|grant| {
-                grant
-                    .with_source_stop(&source)
-                    .with_original_budgets(originals)
-                    .with_packet_reads(declarations)
-            })
-            .map(Arc::new)
-            .map(Self::Datagram),
+            ResourceDeclaration::DatagramListener { .. }
+            | ResourceDeclaration::TransparentDatagramListener { .. } => {
+                udp::NativeDatagramGrant::new_scoped(
+                    identity,
+                    declaration,
+                    address,
+                    attempts,
+                    cancel,
+                    registrar.clone(),
+                )
+                .and_then(|grant| {
+                    grant
+                        .with_source_stop(&source)
+                        .with_original_budgets(originals)
+                        .with_egress(egress)
+                        .with_packet_reads(declarations)
+                })
+                .map(Arc::new)
+                .map(Self::Datagram)
+            }
             _ => Err(ChannelError::new(
                 zero_platform_tokio::contract::Stage::Prepare,
                 zero_platform_tokio::contract::Reason::Unsupported,

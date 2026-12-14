@@ -82,10 +82,19 @@ impl ComponentCatalog {
             )
         };
         if let Some(pending) = &replacement {
-            Self::finish_replacement(pending, deadline, |terminal| {
+            if let Err(error) = Self::finish_replacement(pending, deadline, |terminal| {
                 self.receive_declared_terminal(terminal)
             })
-            .await?;
+            .await
+            {
+                // When the retiring originals have now confirmed closure and the
+                // original terminal fault was published to the Host receiver,
+                // finish discarding this candidate instead of leaving a released
+                // replacement stranded for another backoff cycle.
+                if !pending.released() {
+                    return Err(error);
+                }
+            }
         }
         for plan in &plans {
             plan.shutdown_except(deadline, keep.as_deref()).await?;

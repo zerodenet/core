@@ -37,7 +37,10 @@ fn used(input: &InboundConfig, runtime: &RuntimeOptionsConfig) -> Vec<usize> {
                 ]);
             }
         }
-        I::HttpConnect | I::Vmess { .. } | I::Trojan { .. } => {
+        I::HttpConnect
+        | I::HttpConnectAuthenticated { .. }
+        | I::Vmess { .. }
+        | I::Trojan { .. } => {
             used.extend([actual.accepted_sockets.get(), actual.bind_attempts.get()])
         }
         I::Socks5 { .. } | I::Mixed { .. } => used.extend([

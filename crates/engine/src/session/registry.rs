@@ -1,7 +1,9 @@
 //! Active session registry, accounting, cancellation, and snapshots.
 
 mod principal;
+mod principals;
 mod query;
+pub(crate) use principals::PrincipalDetailQueryRows;
 pub(crate) use query::{ActiveQueryRows, SessionQueryGuard};
 mod traffic;
 
@@ -313,6 +315,14 @@ impl SessionRegistry {
             .collect::<Vec<_>>();
         session_ids.sort_unstable();
         session_ids
+    }
+
+    pub fn contains(&self, session_id: u64) -> bool {
+        self.inner
+            .lock()
+            .expect("session registry lock poisoned")
+            .sessions
+            .contains_key(&session_id)
     }
 
     pub fn is_cancelled(&self, session_id: u64) -> bool {

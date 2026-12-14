@@ -12,7 +12,6 @@ fn route(engine: &Engine, tag: &str) -> PacketRouteLease {
         .register_packet_route(PacketRouteSnapshot {
             route_id: String::new(),
             core_instance_id: String::new(),
-            config_revision: 0,
             inbound_tag: "tun-雪".into(),
             outbound_tag: tag.into(),
             endpoints: vec![],

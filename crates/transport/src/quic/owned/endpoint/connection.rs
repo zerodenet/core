@@ -2,7 +2,30 @@ use super::{
     stream::{OwnedRecvStream, OwnedSendStream},
     users::{error, protocol, Permit},
 };
-use zero_platform_tokio::contract::{ChannelError, Reason, Stage};
+use zero_platform_tokio::contract::{CancellationToken, ChannelError, Reason, Stage};
+
+/// Owner-cancelled wrapper around `quinn::ZeroRttAccepted` that resolves when
+/// the underlying 1-RTT QUIC handshake finishes.
+pub struct OwnedZeroRttAccepted {
+    pub(super) accepted: quinn::ZeroRttAccepted,
+    pub(super) cancel: CancellationToken,
+}
+
+impl OwnedZeroRttAccepted {
+    /// Wait until the 1-RTT handshake completes or the owning endpoint cancels.
+    ///
+    /// On clients, returns `Ok(true)` if 0-RTT early data was accepted by the
+    /// peer and `Ok(false)` if it was rejected (or the handshake did not accept
+    /// early data). On servers, completion indicates the 1-RTT handshake has
+    /// finished.
+    pub async fn wait(self) -> Result<bool, ChannelError> {
+        tokio::select! { biased;
+            _ = self.cancel.cancelled() => Err(error(Stage::Handshake, Reason::Cancelled)),
+            accepted = self.accepted => Ok(accepted),
+        }
+    }
+}
+
 /// No raw Connection, Clone or control getter escapes this wrapper. Each
 /// actual handle/stream holds its own finite user reservation.
 pub struct OwnedConnection {
@@ -74,6 +97,9 @@ impl OwnedConnection {
     }
     pub fn handshake_metadata(&self) -> (Option<String>, Option<String>) {
         crate::quic::handshake_metadata(&self.connection)
+    }
+    pub fn verified_client_identity(&self) -> Option<String> {
+        crate::quic::verified_client_identity(&self.connection)
     }
     pub fn close_reason(&self) -> Option<quinn::ConnectionError> {
         self.connection.close_reason()

@@ -1,12 +1,32 @@
 use std::io;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+#[cfg(target_os = "linux")]
+use zero_platform_tokio::{
+    contract::{inbound::StreamActivity, stream::BoxStream},
+    splice::{splice_bidirectional_metered_throttled, SpliceError, SpliceSide, SpliceTcpHandle},
+};
 
 use super::failure::{attributed_error, TransportFailureOrigin};
 use super::SharedRateLimiter;
 
 mod endpoint;
 use endpoint::RelayEndpoint;
+
+#[cfg(target_os = "linux")]
+pub(crate) fn extract_box_stream_splice_handle(stream: &BoxStream) -> Option<SpliceTcpHandle> {
+    let inner = stream.as_ref().get_ref();
+    if let Some(handle) = inner.zero_copy_tcp_handle() {
+        return Some(handle);
+    }
+    if let Some(direct) = inner
+        .as_any()
+        .downcast_ref::<crate::component::direct_bridge::controlled::DirectIo>()
+    {
+        return direct.zero_copy_tcp_handle();
+    }
+    None
+}
 
 // ── Bidirectional relay ───────────────────────────────────────────────
 
@@ -54,6 +74,64 @@ where
         copy_one_way(left_read, right_write, left_to_right, upload_limiter),
         copy_one_way(right_read, left_write, right_to_left, download_limiter)
     )
+}
+
+/// Bidirectional metered relay that attempts Linux `splice(2)` zero-copy when
+/// both sides expose host-safe TCP splice handles, transparently falling back
+/// to userspace `copy_one_way` when unavailable or rejected before moving bytes.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn relay_bidirectional_metered_throttled_zero_copy<L, R, F1, F2>(
+    left: L,
+    right: R,
+    left_handle: Option<SpliceTcpHandle>,
+    right_handle: Option<SpliceTcpHandle>,
+    activity: Option<StreamActivity>,
+    mut left_to_right: F1,
+    mut right_to_left: F2,
+    upload_limiter: Option<SharedRateLimiter>,
+    download_limiter: Option<SharedRateLimiter>,
+) -> io::Result<(u64, u64)>
+where
+    L: AsyncRead + AsyncWrite + Send + Unpin,
+    R: AsyncRead + AsyncWrite + Send + Unpin,
+    F1: FnMut(u64),
+    F2: FnMut(u64),
+{
+    if let (Some(left_splice), Some(right_splice)) = (left_handle, right_handle) {
+        match splice_bidirectional_metered_throttled(
+            left_splice,
+            right_splice,
+            &mut left_to_right,
+            &mut right_to_left,
+            upload_limiter.clone(),
+            download_limiter.clone(),
+            activity,
+        )
+        .await
+        {
+            Ok(totals) => return Ok(totals),
+            Err(SpliceError::Unsupported) => {
+                // Kernel/socket rejected splice before moving bytes: fall back cleanly.
+            }
+            Err(SpliceError::Io { side, error }) => {
+                let origin = match side {
+                    SpliceSide::Left => TransportFailureOrigin::Client,
+                    SpliceSide::Right => TransportFailureOrigin::Upstream,
+                };
+                return Err(attributed_error(origin, "splice", error));
+            }
+        }
+    }
+    relay_bidirectional_metered_throttled(
+        left,
+        right,
+        left_to_right,
+        right_to_left,
+        upload_limiter,
+        download_limiter,
+    )
+    .await
 }
 
 /// Uni-directional byte copy with optional rate limiting.

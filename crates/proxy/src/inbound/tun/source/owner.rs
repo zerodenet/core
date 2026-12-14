@@ -45,6 +45,8 @@ impl ResourceLifecycle for Owner {
         // deadlines. Keep the Source waiter alive through both phases.
         #[cfg(target_os = "macos")]
         let deadline = deadline + self.shared.metadata.macos_authorization_allowance();
+        #[cfg(target_os = "windows")]
+        let deadline = deadline.max(Instant::now() + std::time::Duration::from_secs(12));
         let grant = tokio::select! {
             _ = self.shared.cancel.cancelled() => return Err(error(Stage::Prepare, Reason::Revoked)),
             result = timeout_at(deadline, self.resources.open_packet_device(self.name.clone(), witness)) => {

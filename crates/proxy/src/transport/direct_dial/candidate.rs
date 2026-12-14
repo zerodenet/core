@@ -51,6 +51,11 @@ impl std::fmt::Display for RefreshPanic {
 impl std::error::Error for RefreshPanic {}
 pub(crate) trait CandidateOpener: Sync {
     type Socket: Send;
+    /// Native attempts may overlap only when their custody permits concurrent
+    /// originals. A controlled single-original lender keeps the default.
+    fn can_overlap_direct_attempts(&self) -> bool {
+        false
+    }
     /// Observe one actual lookup in its caller, before any query is polled.
     /// Retries and refreshes get distinct calls; this grants no DNS authority.
     fn resolve<'a>(
@@ -95,6 +100,9 @@ pub(in crate::transport) struct LegacyCandidateOpener;
 #[cfg(test)]
 impl CandidateOpener for LegacyCandidateOpener {
     type Socket = TokioSocket;
+    fn can_overlap_direct_attempts(&self) -> bool {
+        true
+    }
     fn local(&self, io: &Self::Socket, _: Option<SocketAddr>) -> Option<SocketAddr> {
         io.local_addr().ok()
     }

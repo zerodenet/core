@@ -250,6 +250,46 @@ async fn suspended_and_expired_host_registration_keep_the_actual_rejection_sourc
     assert!(expired.is_drained());
 }
 
+#[tokio::test]
+async fn diagnostics_report_named_worker_states_across_join_and_host_ack() {
+    let mut scope = hosted(2);
+    let workers = ScopedWorkers::new(scope.registrar().downgrade());
+    let release = CancellationToken::new();
+    let wait = release.clone();
+    workers
+        .spawn_named("endpoint_driver", async move {
+            wait.cancelled().await;
+            Ok(())
+        })
+        .unwrap();
+    workers.spawn_named("tcp_worker", async { Ok(()) }).unwrap();
+    let before = workers.diagnostics();
+    assert_eq!(before.total_records, 2);
+    assert_eq!(before.unjoined, 2);
+    assert_eq!(before.awaiting_host_ack, 0);
+    let rendered = before.to_string();
+    assert!(rendered.contains("endpoint_driver:"), "{rendered}");
+    assert!(rendered.contains("tcp_worker:"), "{rendered}");
+
+    release.cancel();
+    let exit_a = scope.next_receipt().await.unwrap();
+    let exit_b = scope.next_receipt().await.unwrap();
+    let _report = workers.join().await.unwrap();
+    let awaiting_ack = workers.diagnostics();
+    assert_eq!(awaiting_ack.unjoined, 0);
+    assert_eq!(awaiting_ack.awaiting_host_ack, 2);
+
+    scope.acknowledge(&exit_a).unwrap();
+    scope.acknowledge(&exit_b).unwrap();
+    workers.reap();
+    let after_ack = workers.diagnostics();
+    assert_eq!(after_ack.total_records, 0);
+    assert_eq!(after_ack.unjoined, 0);
+    assert_eq!(after_ack.awaiting_host_ack, 0);
+    scope.begin_shutdown();
+    assert!(scope.next_receipt().await.is_none());
+}
+
 impl ScopedWorkers {
     pub(crate) fn test_original_witnesses(&self) -> Vec<TaskJoinWitness> {
         self.state

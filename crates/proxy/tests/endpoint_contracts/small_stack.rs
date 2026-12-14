@@ -72,7 +72,6 @@ fn literal_peer_preparation_restart_and_original_shutdown_fit_one_mib() {
                             .execute_acknowledged(CommandRequest::EndpointRestart(
                                 EndpointOperationCommand {
                                     endpoint_id: "endpoint:small-stack".into(),
-                                    expected_intent_revision: None,
                                     expected_core_instance_id: None,
                                 },
                             ))

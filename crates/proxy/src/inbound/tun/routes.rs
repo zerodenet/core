@@ -32,8 +32,8 @@ enum ReconcileTrigger {
 }
 
 impl ReconcileTrigger {
-    fn invalidates_network(self, routes_changed: bool) -> bool {
-        routes_changed || matches!(self, Self::Manual)
+    fn invalidates_network(self, outcome: zero_tun::RouteReconcileOutcome) -> bool {
+        outcome.invalidates_network() || matches!(self, Self::Manual)
     }
 
     fn should_debounce(self) -> bool {

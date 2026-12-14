@@ -6,6 +6,7 @@ use zero_engine::EngineError;
 
 impl OrchestrationState {
     pub(super) async fn drain_configuration(&mut self, proxy: &Proxy) -> Result<(), EngineError> {
+        self.stop_urltest_schedules();
         // Stop new business first. Actual current/candidate Service operations
         // remain available while the accepted transaction compensates.
         proxy.protocols.stop_component_admission();

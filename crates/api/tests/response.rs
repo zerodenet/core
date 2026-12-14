@@ -44,5 +44,30 @@ fn raw_response_deserializes_string_id() {
     let wire = r#"{"api_id":"zero","id":"znet-sink-1","ok":true,"result":"x"}"#;
     let r: RawResponse = serde_json::from_str(wire).unwrap();
     assert_eq!(r.id, Some(json!("znet-sink-1")));
+    assert_eq!(r.version, None);
     assert!(r.ok);
+}
+
+#[test]
+fn api_response_exposes_kernel_version_and_raw_response_preserves_wire_version() {
+    let ok = serde_json::to_value(ApiResponse::ok("pong")).unwrap();
+    assert_eq!(ok["version"], json!(zero_api::KERNEL_VERSION));
+    assert!(!zero_api::KERNEL_VERSION.is_empty());
+
+    let ok_id = serde_json::to_value(ApiResponse::ok_with_id(Some(json!(1)), "pong")).unwrap();
+    assert_eq!(ok_id["version"], json!(zero_api::KERNEL_VERSION));
+
+    let err_msg =
+        serde_json::to_value(ApiResponse::<()>::error_msg("not_found", "missing")).unwrap();
+    assert_eq!(err_msg["version"], json!(zero_api::KERNEL_VERSION));
+
+    let api_err = zero_api::ApiError::new(zero_api::ApiErrorCode::NotFound, "missing");
+    let from_err = serde_json::to_value(ApiResponse::<()>::from_api_error(&api_err)).unwrap();
+    assert_eq!(from_err["version"], json!(zero_api::KERNEL_VERSION));
+
+    // Remote wire version must be parsed verbatim, never inferred from client build.
+    let remote_wire =
+        r#"{"api_id":"zero.api.v1","version":"9.9.9-remote","id":1,"ok":true,"result":"pong"}"#;
+    let parsed: RawResponse = serde_json::from_str(remote_wire).unwrap();
+    assert_eq!(parsed.version.as_deref(), Some("9.9.9-remote"));
 }

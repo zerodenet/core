@@ -32,12 +32,7 @@ macro_rules! generation {
         }
     )+};
 }
-generation!(
-    ConfigRevision,
-    ResourceGeneration,
-    NetworkGeneration,
-    PolicyRevision
-);
+generation!(ResourceGeneration, NetworkGeneration, PolicyRevision);
 
 /// One concrete component generation, including owners without callable roles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

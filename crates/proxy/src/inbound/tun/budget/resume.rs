@@ -1,7 +1,7 @@
 //! Cancelled starts retain this exact capsule on the new original control.
 use super::*;
 impl Proxy {
-    pub(super) async fn resume_tun_budget_locked(
+    pub(in crate::inbound::tun) async fn resume_tun_budget_locked(
         &self,
         config: Arc<zero_config::RuntimeConfig>,
     ) -> Result<(), EngineError> {
@@ -83,6 +83,8 @@ impl Proxy {
                     },
                     managed_config: Some(desired.clone()),
                     prepared_network: None,
+                    external_fd: None,
+                    protector_pin: None,
                     binding_override: None,
                 },
                 TunStartPreparation {

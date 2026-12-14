@@ -36,9 +36,9 @@ impl OwnedVlessOutboundTransportPlan {
             zero_transport::finalmask::tcp::wrap_prepared(io, self.final_mask.tcp(), false).await?;
         let prepared = bound.material.prepare(bound.resolver.as_deref()).await?;
         let io = prepared.connect(io).await?;
-        let io = zero_transport::outbound_stack::connect_layered_transport_stack(
+        let io = zero_transport::outbound_stack::owned::connect_layered_transport_stack(
             io,
-            zero_transport::outbound_stack::StreamTransportStack {
+            zero_transport::outbound_stack::owned::StreamTransportStack {
                 tls: None::<&OwnedClientTlsProfile>,
                 ws: self.transport.ws.as_ref(),
                 grpc: None::<&OwnedGrpcProfile>,

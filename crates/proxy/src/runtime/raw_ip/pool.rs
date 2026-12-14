@@ -16,6 +16,7 @@ pub(crate) const MAX_RAW_IP_DEVICES: usize = 128;
 #[derive(Default)]
 pub(crate) struct RawIpDevicePool {
     state: Arc<Mutex<PoolState>>,
+    retirement: tokio::sync::Mutex<()>,
 }
 
 #[derive(Default)]
@@ -54,6 +55,37 @@ impl RawIpDevicePool {
             .collect();
         ids.sort_unstable();
         ids
+    }
+
+    /// Update the recorded egress generation for an endpoint whose outer UDP
+    /// path was rebound in-place so subsequent config reloads reuse the same
+    /// live `SharedRawIpDevice` entries without triggering retirement.
+    pub(crate) fn update_egress_generation(&self, tag: &str, generation: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for ((entry_tag, _), entry) in &mut state.entries {
+            if entry_tag == tag {
+                entry.egress_generation = generation;
+            }
+        }
+    }
+
+    /// Triggers an immediate WireGuard rehandshake on matching usable standalone devices.
+    pub(crate) fn trigger_rehandshake(&self, tag: &str, peer_filter: Option<usize>) -> usize {
+        let devices: Vec<Arc<SharedRawIpDevice>> = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state
+                .entries
+                .iter()
+                .filter(|((entry_tag, peer_index), _)| {
+                    entry_tag == tag && peer_filter.is_none_or(|want| want == *peer_index)
+                })
+                .filter_map(|(_, entry)| entry.cell.get().cloned())
+                .collect()
+        };
+        devices
+            .into_iter()
+            .filter(|device| device.trigger_rehandshake())
+            .count()
     }
 
     pub(crate) fn health_snapshot(

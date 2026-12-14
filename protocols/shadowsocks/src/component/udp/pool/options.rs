@@ -23,7 +23,9 @@ impl UdpPoolOptions {
             "UDP pool options require the adapter's original cache root",
         ))?;
         let mut identity = resume.protocol.flow_cache_key().into_bytes();
-        identity.extend_from_slice(format!("{endpoint:?}{binding:?}").as_bytes());
+        identity.extend_from_slice(
+            format!("{endpoint:?}{:?}{:?}", binding.prefix, binding.dial).as_bytes(),
+        );
         let pending = crate::transport::udp_socket::responses::budget::PendingProposal::new(
             &selected.root.budget,
             Default::default(),
@@ -87,6 +89,7 @@ impl UdpPoolOptions {
             identity.extend_from_slice(b"same-process-udp");
             identity.extend_from_slice(&id.0.to_le_bytes());
             identity.extend_from_slice(&startup.as_nanos().to_le_bytes());
+            identity.extend_from_slice(&self.binding.network_generation.0.to_le_bytes());
         }
         identity.extend_from_slice(&self.pending.limits.per_cache.to_le_bytes());
         identity.extend_from_slice(&self.pending.limits.total.to_le_bytes());

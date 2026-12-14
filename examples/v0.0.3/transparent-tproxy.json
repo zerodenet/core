@@ -1,0 +1,44 @@
+{
+  "inbounds": [
+    {
+      "tag": "tproxy-in",
+      "listen": { "address": "0.0.0.0", "port": 12345 },
+      "protocol": {
+        "type": "tproxy",
+        "network": "both"
+      },
+      "sniff": true,
+      "sniff_override_destination": true
+    },
+    {
+      "tag": "redirect-in",
+      "listen": { "address": "0.0.0.0", "port": 12346 },
+      "protocol": {
+        "type": "redirect"
+      },
+      "sniff": true
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "direct-marked",
+      "protocol": { "type": "direct" },
+      "dial": {
+        "routing_mark": 255
+      }
+    },
+    {
+      "tag": "block",
+      "protocol": { "type": "block" }
+    }
+  ],
+  "route": {
+    "rules": [
+      {
+        "condition": { "type": "inbound", "values": ["tproxy-in", "redirect-in"] },
+        "action": { "type": "route", "outbound": "direct-marked" }
+      }
+    ],
+    "final": { "type": "route", "outbound": "direct-marked" }
+  }
+}

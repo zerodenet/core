@@ -91,13 +91,18 @@ impl ComponentSlot {
         &self,
         ordinal: usize,
     ) -> Option<zero_platform_tokio::AcceptedTcpTaskReceiver> {
-        let zero_platform_tokio::contract::component::ResourceDeclaration::TcpListener {
-            destination,
-            accepted: Some(_),
-            ..
-        } = self.recipe.spec().resources.get(ordinal)?
-        else {
-            return None;
+        let destination = match self.recipe.spec().resources.get(ordinal)? {
+            zero_platform_tokio::contract::component::ResourceDeclaration::TcpListener {
+                destination,
+                accepted: Some(_),
+                ..
+            }
+            | zero_platform_tokio::contract::component::ResourceDeclaration::TransparentTcpListener {
+                destination,
+                accepted: Some(_),
+                ..
+            } => destination,
+            _ => return None,
         };
         self.live
             .get()?

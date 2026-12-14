@@ -147,6 +147,7 @@ fn parse_dns(bytes: &[u8]) -> (bool, Vec<IpAddr>) {
                 !address.is_unspecified()
                     && !address.is_loopback()
                     && !address.is_unicast_link_local()
+                    && (address.segments()[0] & 0xffc0) != 0xfec0
                     && !address.is_multicast()
             }
         };

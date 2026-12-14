@@ -2,19 +2,29 @@
 use super::super::checkpoint::Checkpoint;
 use super::*;
 impl FakeIpPersistence {
-    pub(in crate::fake_ip) fn commit_change(
+    pub(in crate::fake_ip) fn check_committed_lease(&self) -> io::Result<()> {
+        let _call = self.lease.begin()?;
+        let grant = self.lease.grant()?;
+        {
+            let journal = self
+                .lease
+                .journal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.ensure_current(&journal, &grant)?;
+        }
+        grant.check_committed_prefix()
+    }
+
+    pub(in crate::fake_ip) fn commit_change<'a>(
         &self,
-        checkpoint: &Checkpoint<'_>,
+        checkpoint_bytes: usize,
+        append_bytes: usize,
+        replace: bool,
         records: &[codec::RecordRef<'_>],
+        checkpoint: impl FnOnce() -> io::Result<Checkpoint<'a>>,
     ) -> io::Result<()> {
         let _call = self.lease.begin()?;
-        let checkpoint_bytes = codec::measured(|writer| checkpoint.encode(&self.metadata, writer))?;
-        let append_bytes = codec::measured(|writer| {
-            for record in records {
-                write_record(writer, record)?;
-            }
-            Ok(())
-        })?;
         let grant = self.lease.grant()?;
         // A new state which cannot be restarted is rejected before any old
         // live mapping or valid retirement history is changed or evicted.
@@ -36,28 +46,35 @@ impl FakeIpPersistence {
                 "Fake-IP append length overflow",
             )
         })?;
-        let replace = total > grant.max_bytes();
+        let replace = replace || total > grant.max_bytes();
         drop(journal);
-        if replace {
-            grant.replace(checkpoint_bytes, |writer| {
-                checkpoint.encode(&self.metadata, writer)
+        let replaced_records = if replace {
+            let checkpoint = checkpoint()?;
+            journal_io(|| {
+                grant.replace(checkpoint_bytes, |writer| {
+                    checkpoint.encode(&self.metadata, writer)
+                })
             })?;
+            Some(checkpoint.records())
         } else {
-            grant.append(append_bytes, |writer| {
-                for record in records {
-                    write_record(writer, record)?;
-                }
-                writer.flush()
+            journal_io(|| {
+                grant.append(append_bytes, |writer| {
+                    for record in records {
+                        write_record(writer, record)?;
+                    }
+                    writer.flush()
+                })
             })?;
-        }
+            None
+        };
         let mut journal = self
             .lease
             .journal
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if replace {
+        if let Some(records) = replaced_records {
             journal.bytes = checkpoint_bytes;
-            journal.records = checkpoint.records();
+            journal.records = records;
         } else {
             journal.bytes = total;
             journal.records = journal.records.saturating_add(records.len());
@@ -78,7 +95,7 @@ impl FakeIpPersistence {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.ensure_current(&journal, &grant)?;
         drop(journal);
-        grant.replace(bytes, |writer| checkpoint.encode(&self.metadata, writer))?;
+        journal_io(|| grant.replace(bytes, |writer| checkpoint.encode(&self.metadata, writer)))?;
         let mut journal = self
             .lease
             .journal
@@ -127,24 +144,18 @@ impl FakeIpPersistence {
     ) -> io::Result<usize> {
         codec::measured(|writer| checkpoint.encode(&self.metadata, writer))
     }
-    pub(in crate::fake_ip) fn check_checkpoint(
-        &self,
-        checkpoint: &Checkpoint<'_>,
-    ) -> io::Result<()> {
-        let bytes = codec::measured(|writer| checkpoint.encode(&self.metadata, writer))?;
-        let grant = self.lease.grant()?;
-        let journal = self
-            .lease
-            .journal
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.ensure_current(&journal, &grant)?;
-        if bytes > grant.max_bytes() {
-            return Err(io::Error::new(
-                io::ErrorKind::FileTooLarge,
-                "complete live Fake-IP checkpoint exceeds recovery envelope",
-            ));
-        }
-        Ok(())
+}
+
+fn journal_io<T>(io: impl FnOnce() -> T) -> T {
+    // Keep synchronous custody in the same allocator operation: no detached
+    // worker can outlive a close or a cancelled DNS query. On the mobile
+    // multi-thread executor, let Tokio hand off other ready tasks while the
+    // one admitted journal call is blocked. Current-thread callers stay inline.
+    if tokio::runtime::Handle::try_current()
+        .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(io)
+    } else {
+        io()
     }
 }

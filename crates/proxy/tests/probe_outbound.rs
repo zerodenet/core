@@ -164,7 +164,7 @@ async fn diagnostics_probe_outbound_echoes_operation_and_generation() {
     let result = response.result.expect("diagnostic result");
     assert_eq!(result["operation_id"], "diagnostic-1");
     assert_eq!(result["core_instance_id"], engine.core_instance_id());
-    assert_eq!(result["config_revision"], 1);
+    assert!(result.get("config_revision").is_none());
     assert_eq!(result["terminal_status"], "succeeded");
     assert_eq!(result["reachable"], true);
     assert_eq!(result["affects_policy_selection"], false);

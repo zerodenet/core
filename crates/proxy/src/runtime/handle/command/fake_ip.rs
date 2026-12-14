@@ -74,7 +74,6 @@ async fn clear_target(
         accepted: true,
         result: Some(serde_json::json!({
             "core_instance_id": proxy.engine().core_instance_id(),
-            "config_revision": proxy.engine().config_revision(),
             "enabled": enabled,
             "scope": scope,
             "domain": domain,

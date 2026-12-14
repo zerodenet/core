@@ -3,6 +3,17 @@
 fn main() {
     emit_git_rerun_paths();
 
+    // The initial Windows thread uses the PE stack reservation, independent
+    // of RUST_MIN_STACK. It drives the application and native TUN/IPC futures.
+    if std::env::var_os("CARGO_CFG_TARGET_OS").as_deref() == Some(std::ffi::OsStr::new("windows")) {
+        const STACK_BYTES: usize = 16 * 1024 * 1024;
+        match std::env::var("CARGO_CFG_TARGET_ENV").as_deref() {
+            Ok("msvc") => println!("cargo:rustc-link-arg-bin=zero=/STACK:{STACK_BYTES}"),
+            Ok("gnu") => println!("cargo:rustc-link-arg-bin=zero=-Wl,--stack,{STACK_BYTES}"),
+            _ => {}
+        }
+    }
+
     // Embed build timestamp using the `time` crate for correct formatting.
     let now = time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)

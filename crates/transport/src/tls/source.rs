@@ -25,10 +25,29 @@ pub(crate) struct FileMaterial {
     pub(crate) ocsp: Option<Vec<u8>>,
 }
 const DEFAULT_FILE_BYTES: usize = 16 * 1024 * 1024;
+#[cfg(feature = "quic")]
+#[derive(Debug)]
+struct DisabledTicketer;
+#[cfg(feature = "quic")]
+impl rustls::server::ProducesTickets for DisabledTicketer {
+    fn enabled(&self) -> bool {
+        false
+    }
+    fn lifetime(&self) -> u32 {
+        0
+    }
+    fn encrypt(&self, _plain: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+    fn decrypt(&self, _cipher: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+}
 enum Backend {
     Rustls {
         certificates: super::refresh::Certificates,
         authorities: super::refresh::Authorities,
+        client_verifier: Option<super::client_auth::DynamicClientCertVerifier>,
         provider: Arc<rustls::crypto::CryptoProvider>,
         config: Arc<rustls::ServerConfig>,
     },
@@ -37,6 +56,7 @@ enum Backend {
 pub struct PreparedServer {
     profile: OwnedServerTlsProfile,
     files: Vec<zero_traits::TlsCertificateFiles>,
+    client_ca_paths: Vec<std::path::PathBuf>,
     backend: Backend,
     bound: AtomicBool,
     max_file_bytes: std::sync::atomic::AtomicUsize,
@@ -88,6 +108,11 @@ impl PreparedServer {
                 "TLS server has no certificate or issuing authority",
             ));
         }
+        let client_ca_paths: Vec<std::path::PathBuf> = options
+            .client_ca_paths
+            .iter()
+            .map(|path| certificates::resolve_path(base, path))
+            .collect();
         let backend = if openssl::use_openssl_server(&profile)? {
             Backend::OpenSsl(openssl::OpenSslServerContext::owned()?)
         } else {
@@ -95,16 +120,21 @@ impl PreparedServer {
                 super::config::provider(&options.parameters, profile.server_fingerprint(), false)?;
             let certificates = super::refresh::Certificates::owned();
             let authorities = super::refresh::Authorities::owned();
+            let client_verifier = (!client_ca_paths.is_empty()).then(|| {
+                super::client_auth::DynamicClientCertVerifier::new(provider.clone(), &options)
+            });
             let config = Arc::new(server::assemble(
                 &profile,
                 quic,
                 provider.clone(),
                 certificates.clone(),
                 authorities.clone(),
+                client_verifier.clone(),
             )?);
             Backend::Rustls {
                 certificates,
                 authorities,
+                client_verifier,
                 provider,
                 config,
             }
@@ -112,6 +142,7 @@ impl PreparedServer {
         Ok(Arc::new(Self {
             profile,
             files,
+            client_ca_paths,
             backend,
             bound: false.into(),
             max_file_bytes: DEFAULT_FILE_BYTES.into(),
@@ -144,11 +175,34 @@ impl PreparedServer {
         &self,
         transport: quinn::TransportConfig,
     ) -> io::Result<quinn::ServerConfig> {
+        self.quic_config_with_zero_rtt(transport, false)
+    }
+    #[cfg(feature = "quic")]
+    pub fn quic_config_with_zero_rtt(
+        &self,
+        transport: quinn::TransportConfig,
+        zero_rtt: bool,
+    ) -> io::Result<quinn::ServerConfig> {
         let crypto: Arc<dyn quinn_proto::crypto::ServerConfig> = match &self.backend {
-            Backend::Rustls { config, .. } => Arc::new(
-                quinn::crypto::rustls::QuicServerConfig::try_from((**config).clone())
-                    .map_err(io::Error::other)?,
-            ),
+            Backend::Rustls { config, .. } => {
+                let mut cfg = (**config).clone();
+                if zero_rtt {
+                    cfg.max_early_data_size = u32::MAX;
+                    cfg.send_tls13_tickets = cfg.send_tls13_tickets.max(2);
+                    if !cfg.session_storage.can_cache() {
+                        cfg.session_storage = rustls::server::ServerSessionMemoryCache::new(256);
+                    }
+                    // TLS 1.3 0-RTT requires stateful resumption in rustls (RFC 8446 section 8.1);
+                    // stateless ticket encryption disables max_early_data_size in NewSessionTicket.
+                    if cfg.ticketer.enabled() {
+                        cfg.ticketer = Arc::new(DisabledTicketer);
+                    }
+                }
+                Arc::new(
+                    quinn::crypto::rustls::QuicServerConfig::try_from(cfg)
+                        .map_err(io::Error::other)?,
+                )
+            }
             Backend::OpenSsl(context) => Arc::new(openssl::quic::OpenSslQuicServerConfig::new(
                 Arc::new(context.clone()),
             )),
@@ -227,6 +281,9 @@ pub fn declare(spec: &mut ComponentSpec, plans: &[Arc<PreparedServer>]) {
                     plan.max_file_bytes.load(Ordering::Acquire),
                 );
             }
+        }
+        for path in &plan.client_ca_paths {
+            files.insert(path.clone(), plan.max_file_bytes.load(Ordering::Acquire));
         }
     }
     for (path, max_bytes) in files {

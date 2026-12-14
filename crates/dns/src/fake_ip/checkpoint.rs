@@ -151,55 +151,13 @@ impl<'a> Checkpoint<'a> {
     }
 }
 
-pub(super) fn persist_allocation(
-    state: &AllocatorState,
-    domain: &str,
-    addresses: &[IpAddr],
-    expires: u64,
-    victim: Option<&str>,
-    reusable_after: u64,
-) -> io::Result<bool> {
-    let Some(persistence) = &state.persistence else {
-        return Ok(false);
-    };
-    let old_addresses = victim
-        .and_then(|domain| state.forward.get(domain))
-        .map(|mapping| mapping.addresses().collect::<Vec<_>>())
-        .unwrap_or_default();
-    let retire = victim.map(|domain| Retire {
-        domain,
-        addresses: &old_addresses,
-        reusable_after,
-    });
-    let checkpoint = Checkpoint::new(
-        state,
-        Some(Upsert {
-            domain,
-            addresses,
-            expires,
-        }),
-        retire,
-    )?;
-    persistence.check_checkpoint(&checkpoint)?;
-    if victim.is_some() {
-        // Commit the victim retirement and complete replacement together. A
-        // rejected/failed allocation cannot first evict a valid old mapping.
-        persistence.compact_checkpoint(&checkpoint)?;
-        Ok(true)
-    } else {
-        Ok(false)
-    }
-}
 pub(super) fn persist_upsert(
-    state: &AllocatorState,
+    state: &mut AllocatorState,
     domain: &str,
     addresses: &[IpAddr],
     expires: u64,
 ) -> io::Result<()> {
-    let Some(persistence) = &state.persistence else {
-        return Ok(());
-    };
-    let checkpoint = Checkpoint::new(
+    persist_change(
         state,
         Some(Upsert {
             domain,
@@ -207,28 +165,15 @@ pub(super) fn persist_upsert(
             expires,
         }),
         None,
-    )?;
-    let mut records = Vec::new();
-    records
-        .try_reserve_exact(addresses.len())
-        .map_err(io::Error::other)?;
-    records.extend(addresses.iter().map(|ip| RecordRef::Upsert {
-        domain,
-        ip: *ip,
-        expires_at_unix_ms: expires,
-    }));
-    persistence.commit_change(&checkpoint, &records)
+    )
 }
 pub(super) fn persist_retire(
-    state: &AllocatorState,
+    state: &mut AllocatorState,
     domain: &str,
     addresses: &[IpAddr],
     reusable_after: u64,
 ) -> io::Result<()> {
-    let Some(persistence) = &state.persistence else {
-        return Ok(());
-    };
-    let checkpoint = Checkpoint::new(
+    persist_change(
         state,
         None,
         Some(Retire {
@@ -236,16 +181,9 @@ pub(super) fn persist_retire(
             addresses,
             reusable_after,
         }),
-    )?;
-    let mut records = Vec::new();
-    records
-        .try_reserve_exact(addresses.len())
-        .map_err(io::Error::other)?;
-    records.extend(addresses.iter().map(|ip| RecordRef::Retire {
-        ip: *ip,
-        reusable_after_unix_ms: reusable_after,
-    }));
-    persistence.commit_change(&checkpoint, &records)
+    )
 }
 
 mod clear;
+mod size;
+pub(super) use size::{persist_change, retired_record_bytes};

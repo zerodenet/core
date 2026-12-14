@@ -17,6 +17,14 @@ impl OwnedDnsQueryTasks {
         cancel: CancellationToken,
         end: Instant,
     ) -> io::Result<NativeSystemLookup> {
+        if let Some(egress) = self.0.egress.get() {
+            egress.ensure_os_dns_allowed()?;
+        } else if cfg!(target_os = "android") {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "system DNS resolver is disabled on Android; configure an explicit protected upstream DNS server",
+            ));
+        }
         self.lookup_system_with(caller, cancel, end, move || {
             (name.as_str(), 0).to_socket_addrs().map(|addresses| {
                 addresses
@@ -131,6 +139,9 @@ impl OwnedDnsQueryTasks {
             state.records.try_reserve(1).map_err(io::Error::other)?;
             state.records.push(record.clone());
         }
+        let egress_bg = self.0.egress.get().cloned();
+        let expected_generation = egress_bg.as_ref().map(|control| control.generation());
+        let cancel_bg = record.cancel.clone();
         let (bound, begin) = std::sync::mpsc::sync_channel(1);
         let (completed, result) = oneshot::channel();
         let callbacks = self.0.registrar.defer_callbacks();
@@ -142,7 +153,30 @@ impl OwnedDnsQueryTasks {
                 if begin.recv().is_err() {
                     return Ok(());
                 }
-                let addresses = work();
+                // Hold the OS DNS admission guard across the blocking lookup so
+                // installing a SocketProtector drains all in-flight OS lookups.
+                let addresses = if cancel_bg.is_cancelled() || Instant::now() >= end {
+                    Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "system DNS lookup cancelled or expired before execution",
+                    ))
+                } else if let Some(egress) = &egress_bg {
+                    let guard = match expected_generation {
+                        Some(gen) => egress.try_acquire_os_dns_guard_for_generation(gen),
+                        None => egress.try_acquire_os_dns_guard(),
+                    };
+                    match guard {
+                        Ok(_os_dns_guard) => work(),
+                        Err(error) => Err(error),
+                    }
+                } else if cfg!(target_os = "android") {
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "system DNS resolver is disabled on Android; configure an explicit protected upstream DNS server",
+                    ))
+                } else {
+                    work()
+                };
                 // A cancelled caller returns custody, not proof of OS completion.
                 let _ = completed.send(addresses);
                 Ok(())

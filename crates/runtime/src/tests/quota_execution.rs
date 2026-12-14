@@ -343,3 +343,77 @@ fn quota_genuine_dirty_notifications_do_not_shorten_the_existing_write_batch() {
     assert!(storage.writer_retirement_complete());
     assert_original_close(&storage);
 }
+
+#[tokio::test(start_paused = true)]
+async fn drive_quota_writer_has_zero_wakes_over_60s_when_storage_is_none() {
+    use std::future::Future;
+    use std::task::{Context, Wake, Waker};
+    #[derive(Default)]
+    struct WakeCount(AtomicUsize);
+    impl Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let source = Arc::new(ConfigurationSource::default());
+    let wakes = Arc::new(WakeCount::default());
+    let waker = Waker::from(wakes.clone());
+    let mut driven = Box::pin(source.drive_quota_writer(std::future::pending::<()>()));
+    assert!(driven
+        .as_mut()
+        .poll(&mut Context::from_waker(&waker))
+        .is_pending());
+    tokio::time::advance(Duration::from_secs(60)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        wakes.0.load(Ordering::Relaxed),
+        0,
+        "drive_quota_writer must arm no timer when quota storage is None"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn drive_quota_writer_has_zero_wakes_over_60s_when_owned_storage_is_idle() {
+    use std::future::Future;
+    use std::task::{Context, Wake, Waker};
+    #[derive(Default)]
+    struct WakeCount(AtomicUsize);
+    impl Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let (_directory, source, storage) = owned();
+    let roots = crate::HostOriginalBudgets::default();
+    source.adopt_quota_memory(&roots).unwrap();
+    let original = storage.downgrade();
+    storage
+        .prepare_writer(move || original.upgrade().unwrap().replace(b"idle"))
+        .unwrap();
+
+    let wakes = Arc::new(WakeCount::default());
+    let waker = Waker::from(wakes.clone());
+    let mut driven = Box::pin(source.drive_quota_writer(std::future::pending::<()>()));
+    assert!(driven
+        .as_mut()
+        .poll(&mut Context::from_waker(&waker))
+        .is_pending());
+    tokio::time::advance(Duration::from_secs(60)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        wakes.0.load(Ordering::Relaxed),
+        0,
+        "idle hosted OwnedQuotaStorage must not wake on any background timer"
+    );
+    drop(driven);
+    storage.shutdown_writer_async().await.unwrap();
+    assert_original_close(&storage);
+}

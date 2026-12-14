@@ -34,8 +34,23 @@ fn timeout_bases_slow_start_threshold_on_all_unacknowledged_segments() {
         );
     }
     let now = Instant::now() + INITIAL_RETRANSMISSION_TIMEOUT;
+    // The same RTO is due while the local TX queue is full. Its storage and
+    // send failure paths must not cut the congestion window.
+    let before = send.congestion_window.load(Ordering::Acquire);
+    for _ in 0..8 {
+        output.try_send_buffer(Vec::new().into()).unwrap();
+    }
     assert!(matches!(
         send.retransmit_due(&output, now),
+        RetransmissionResult::Continue
+    ));
+    assert_eq!(send.congestion_window.load(Ordering::Acquire), before);
+    assert_eq!(send.slow_start_threshold.load(Ordering::Acquire), u32::MAX);
+    for _ in 0..8 {
+        assert!(rx.try_recv().unwrap().is_empty());
+    }
+    assert!(matches!(
+        send.retransmit_due(&output, now + OUTBOUND_QUEUE_RETRY_DELAY),
         RetransmissionResult::Continue
     ));
     let retransmitted = rx.try_recv().unwrap();

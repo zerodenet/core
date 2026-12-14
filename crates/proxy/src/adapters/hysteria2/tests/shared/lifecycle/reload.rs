@@ -169,7 +169,7 @@ async fn hysteria2_public_reload_waits_for_active_tcp_udp_views_and_original_con
         assert_eq!(previous.authenticated.load(Ordering::SeqCst), 1);
         let root = held_udp.owner.original().clone();
         let prior = original(&root);
-        let revision = proxy.engine().config_revision();
+        let before = proxy.engine().runtime_snapshot();
         let original_admission = admission(&proxy);
         let candidate = config(&next, None);
         let applying = tokio::spawn(async move {
@@ -183,17 +183,22 @@ async fn hysteria2_public_reload_waits_for_active_tcp_udp_views_and_original_con
             zero_platform_tokio::contract::Reason::StalePlan
         );
         eprintln!("actual prior HY2 role admission retired; original users/control retained");
-        assert_eq!(
-            proxy.engine().config_revision(),
-            revision,
-            "no ACK/revision while the old actual owner remains open"
+        assert!(
+            proxy
+                .engine()
+                .runtime_snapshot()
+                .same_committed_baseline(&before),
+            "no ACK/commit while the old actual owner remains open"
         );
         assert_eq!(next.authenticated.load(Ordering::SeqCst), 0);
         return_views(held_tcp, held_udp, &prior, &applying).await;
         applying.await.unwrap().unwrap();
         closed(&root, &prior);
         eprintln!("actual old HY2 native/pool close receipts match before successor traffic");
-        assert_eq!(proxy.engine().config_revision(), revision + 1);
+        assert!(!proxy
+            .engine()
+            .runtime_snapshot()
+            .same_committed_baseline(&before));
         let successor_tcp = connect(&proxy, "hy").await;
         let successor_udp = loan(&proxy, 911).await;
         assert_eq!(
@@ -230,7 +235,7 @@ async fn hysteria2_public_same_path_bad_ca_reload_restores_last_good_prepared_cr
         assert_eq!(server.authenticated.load(Ordering::SeqCst), 1);
         let root = held_udp.owner.original().clone();
         let prior = original(&root);
-        let revision = proxy.engine().config_revision();
+        let before = proxy.engine().runtime_snapshot();
         let original_admission = admission(&proxy);
         std::fs::write(&ca, b"invalid replacement CA material").unwrap();
         let candidate = config.clone();
@@ -263,9 +268,11 @@ async fn hysteria2_public_same_path_bad_ca_reload_restores_last_good_prepared_cr
         );
         closed(&root, &prior);
         eprintln!("actual old HY2 native/pool close receipts match before successor traffic");
-        assert_eq!(
-            proxy.engine().config_revision(),
-            revision,
+        assert!(
+            proxy
+                .engine()
+                .runtime_snapshot()
+                .same_committed_baseline(&before),
             "the failed candidate never commits"
         );
         assert_eq!(proxy.engine().config().as_ref(), &config);

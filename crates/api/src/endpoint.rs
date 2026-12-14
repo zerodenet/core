@@ -51,6 +51,11 @@ pub struct EndpointCapabilities {
     pub operation_capabilities: BTreeMap<String, EndpointOperationCapability>,
 }
 
+impl EndpointCapabilities {
+    /// Query operations exposed by observed WireGuard and Tailscale endpoints.
+    pub const QUERY_OPERATIONS: [&'static str; 4] = ["list", "get", "details", "diagnose"];
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EndpointOperationCapability {
     #[serde(default)]
@@ -152,8 +157,6 @@ pub struct EndpointSnapshot {
     pub health: EndpointHealthState,
     pub state_source: EndpointStateSource,
     pub core_instance_id: String,
-    pub config_revision: u64,
-    pub intent_revision: u64,
     pub generation: Option<u64>,
     pub observed_at_unix_ms: u64,
     pub started_at_unix_ms: Option<u64>,
@@ -195,8 +198,6 @@ pub struct EndpointDetailsSnapshot {
     #[serde(default)]
     pub core_instance_id: String,
     #[serde(default)]
-    pub config_revision: u64,
-    #[serde(default)]
     pub observed_at_unix_ms: u64,
     pub generation: Option<u64>,
     pub schema_id: String,
@@ -219,8 +220,6 @@ pub struct EndpointSetStateCommand {
     pub enabled: bool,
     #[serde(default)]
     pub persistence: EndpointPersistence,
-    #[serde(default)]
-    pub expected_intent_revision: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_core_instance_id: Option<String>,
 }
@@ -232,8 +231,6 @@ pub struct EndpointSetDirectionsCommand {
     pub directions: EndpointDirections,
     #[serde(default)]
     pub persistence: EndpointPersistence,
-    #[serde(default)]
-    pub expected_intent_revision: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_core_instance_id: Option<String>,
 }
@@ -242,17 +239,31 @@ pub struct EndpointSetDirectionsCommand {
 #[serde(deny_unknown_fields)]
 pub struct EndpointOperationCommand {
     pub endpoint_id: String,
-    #[serde(default)]
-    pub expected_intent_revision: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_core_instance_id: Option<String>,
+}
+
+/// On-demand diagnostic action for a running endpoint (e.g. Tailscale `refresh` /
+/// `netcheck` / `ping`, or WireGuard `refresh` / `rehandshake`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EndpointDiagnoseCommand {
+    pub endpoint_id: String,
+    #[serde(default)]
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<String>,
 }
 
 /// Reconciliation progress; successful recovery does not imply peer reachability.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EndpointRecovery {
     pub network_generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconciled_network_generation: Option<u64>,
     pub phase: EndpointRecoveryPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     pub observed_at_unix_ms: u64,
     pub retry_after_ms: Option<u64>,
     pub error: Option<String>,

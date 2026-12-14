@@ -147,7 +147,6 @@ async fn live_inbound_contraction_preserves_outbound_replies_and_ends_inbound_bu
                 endpoint_id: "endpoint:wg".into(),
                 directions: EndpointDirections::outbound_only(),
                 persistence: EndpointPersistence::RuntimeOnly,
-                expected_intent_revision: None,
                 expected_core_instance_id: None,
             },
         ))
@@ -194,7 +193,6 @@ async fn live_inbound_contraction_preserves_outbound_replies_and_ends_inbound_bu
             endpoint_id: "endpoint:wg".into(),
             enabled: false,
             persistence: EndpointPersistence::RuntimeOnly,
-            expected_intent_revision: None,
             expected_core_instance_id: None,
         }))
         .await

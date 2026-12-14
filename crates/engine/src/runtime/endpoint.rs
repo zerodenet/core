@@ -114,10 +114,8 @@ impl Engine {
                     outbound_tags: binding.outbound_tags,
                     enabled: intent.enabled(),
                     allowed: intent.directions(),
-                    intent_revision: intent.revision,
                     state_source: intent.source(),
                     core_instance_id: self.core_instance_id().to_owned(),
-                    config_revision: snapshot.config_revision(),
                     observed_at_unix_ms: super::started_at_unix_ms(),
                     counters: zero_api::EndpointCounters {
                         active_stream_flows: Some(stream),
@@ -174,10 +172,8 @@ impl Engine {
             outbound_tags: binding.outbound_tags,
             enabled: intent.enabled(),
             allowed: intent.directions(),
-            intent_revision: intent.revision,
             state_source: intent.source(),
             core_instance_id: self.core_instance_id().to_owned(),
-            config_revision: snapshot.config_revision(),
             observed_at_unix_ms: super::started_at_unix_ms(),
             counters: zero_api::EndpointCounters {
                 active_stream_flows: Some(stream),
@@ -251,5 +247,25 @@ impl Engine {
                 .set_generation(&changed.endpoint_id, changed.generation);
             self.event_log.push_endpoint_state_changed(&changed);
         }
+    }
+
+    /// Emits a structured `endpoint.state_changed` transition event into `zero.event.v2`
+    /// for live protocol-level health, relay, or path transitions.
+    pub fn record_endpoint_transition(
+        &self,
+        endpoint_id: &str,
+        state: zero_api::EndpointRuntimeState,
+        health: zero_api::EndpointHealthState,
+        reason: &str,
+        detail: serde_json::Value,
+    ) {
+        self.event_log
+            .push_endpoint_transition(endpoint_id, state, health, reason, detail);
+    }
+
+    /// Returns a weak reporter for live endpoint state transitions that retains
+    /// neither `Engine` nor configuration snapshots.
+    pub fn endpoint_transition_reporter(&self) -> crate::EndpointTransitionReporter {
+        self.event_log.transition_reporter()
     }
 }

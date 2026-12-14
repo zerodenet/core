@@ -8,8 +8,40 @@ impl ControlledIcmpOwner {
         address: IpAddr,
         egress: Option<&EgressInterface>,
     ) -> Result<ControlledIcmpSocket, IcmpAcquisitionError> {
+        self.bind_with_protector(address, egress, None)
+    }
+    pub fn bind_with_protector(
+        &mut self,
+        address: IpAddr,
+        egress: Option<&EgressInterface>,
+        protector: Option<&dyn crate::SocketProtector>,
+    ) -> Result<ControlledIcmpSocket, IcmpAcquisitionError> {
         let entry = self.reserve(address.is_ipv6())?;
-        self.bind_entry(entry, address, egress, || {})
+        self.bind_entry_protected(entry, address, egress, protector, None, None, || {})
+    }
+    pub fn bind_with_egress(
+        &mut self,
+        address: IpAddr,
+        egress: Option<&crate::EgressInterfaceControl>,
+    ) -> Result<ControlledIcmpSocket, IcmpAcquisitionError> {
+        let entry = self.reserve(address.is_ipv6())?;
+        let protector = if address.is_loopback() {
+            None
+        } else {
+            egress.and_then(crate::EgressInterfaceControl::socket_protector_handle)
+        };
+        let protector_ref = protector
+            .as_ref()
+            .map(crate::socket_protector::SocketProtectorHandle::as_dyn);
+        self.bind_entry_protected(
+            entry,
+            address,
+            None,
+            protector_ref,
+            egress.cloned(),
+            protector.clone(),
+            || {},
+        )
     }
     pub fn bind_for_task(
         &mut self,
@@ -17,13 +49,48 @@ impl ControlledIcmpOwner {
         egress: Option<&EgressInterface>,
         caller: &crate::contract::scope::TaskJoinWitness,
     ) -> Result<ControlledIcmpSocket, IcmpAcquisitionError> {
-        let entry = self.reserve_for(address.is_ipv6(), Some(caller.clone()))?;
-        self.bind_entry(entry, address, egress, || {})
+        self.bind_for_task_with_protector(address, egress, None, caller)
     }
+    pub fn bind_for_task_with_protector(
+        &mut self,
+        address: IpAddr,
+        egress: Option<&EgressInterface>,
+        protector: Option<&dyn crate::SocketProtector>,
+        caller: &crate::contract::scope::TaskJoinWitness,
+    ) -> Result<ControlledIcmpSocket, IcmpAcquisitionError> {
+        let entry = self.reserve_for(address.is_ipv6(), Some(caller.clone()))?;
+        self.bind_entry_protected(entry, address, egress, protector, None, None, || {})
+    }
+    pub fn bind_for_task_with_egress_and_protector(
+        &mut self,
+        address: IpAddr,
+        egress: Option<&EgressInterface>,
+        egress_control: Option<&crate::EgressInterfaceControl>,
+        protector: Option<Arc<dyn crate::SocketProtector>>,
+        caller: &crate::contract::scope::TaskJoinWitness,
+    ) -> Result<ControlledIcmpSocket, IcmpAcquisitionError> {
+        let entry = self.reserve_for(address.is_ipv6(), Some(caller.clone()))?;
+        let handle = protector.map(crate::socket_protector::SocketProtectorHandle::new);
+        let protector_ref = handle
+            .as_ref()
+            .map(crate::socket_protector::SocketProtectorHandle::as_dyn);
+        self.bind_entry_protected(
+            entry,
+            address,
+            egress,
+            protector_ref,
+            egress_control.cloned(),
+            handle.clone(),
+            || {},
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn bind_for_metadata(
         &mut self,
         address: IpAddr,
         egress: Option<&EgressInterface>,
+        egress_control: Option<crate::EgressInterfaceControl>,
+        protector: Option<crate::socket_protector::SocketProtectorHandle>,
         caller: &crate::contract::scope::TaskJoinWitness,
         receiver: crate::controlled_datagram::metadata_pool::MetadataPoolRegistrationObservation,
         observation: &IcmpAttemptObservation,
@@ -31,13 +98,38 @@ impl ControlledIcmpOwner {
         let entry =
             self.reserve_observed(address.is_ipv6(), Some(caller.clone()), Some(receiver))?;
         observation.install(&entry);
-        self.bind_entry(entry, address, egress, || {})
+        let protector_ref = protector
+            .as_ref()
+            .map(crate::socket_protector::SocketProtectorHandle::as_dyn);
+        self.bind_entry_protected(
+            entry,
+            address,
+            egress,
+            protector_ref,
+            egress_control,
+            protector.clone(),
+            || {},
+        )
     }
+    #[allow(dead_code)]
     pub(super) fn bind_entry(
         &mut self,
         entry: Arc<Entry>,
         address: IpAddr,
         egress: Option<&EgressInterface>,
+        after_create: impl FnOnce(),
+    ) -> Result<ControlledIcmpSocket, IcmpAcquisitionError> {
+        self.bind_entry_protected(entry, address, egress, None, None, None, after_create)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn bind_entry_protected(
+        &mut self,
+        entry: Arc<Entry>,
+        address: IpAddr,
+        egress: Option<&EgressInterface>,
+        protector: Option<&dyn crate::SocketProtector>,
+        egress_control: Option<crate::EgressInterfaceControl>,
+        protector_handle: Option<crate::socket_protector::SocketProtectorHandle>,
         after_create: impl FnOnce(),
     ) -> Result<ControlledIcmpSocket, IcmpAcquisitionError> {
         let _creation = totals::Creation(entry.clone());
@@ -77,7 +169,8 @@ impl ControlledIcmpOwner {
                 socket.set_cloexec(true)?;
                 #[cfg(target_vendor = "apple")]
                 socket.set_nosigpipe(true)?;
-                crate::socket_protect::protect_std_udp_socket(original)?;
+                // Fail-closed: protect strictly before bind or any network I/O.
+                crate::socket_protector::protect_socket(original, protector)?;
                 socket.bind(&SocketAddr::new(address, 0).into())?;
                 original.set_nonblocking(true)?;
                 if let Some(interface) = egress {
@@ -92,6 +185,14 @@ impl ControlledIcmpOwner {
         };
         if let Err(source) = configured {
             return Err(self.failed(&entry, source));
+        }
+        {
+            let mut metadata = entry.metadata();
+            metadata.egress = egress_control;
+            metadata.bound_protector =
+                protector_handle.filter(|_| crate::socket_protector::SOCKET_PROTECTOR_EFFECTIVE);
+            metadata.protected_at_bind = crate::socket_protector::SOCKET_PROTECTOR_EFFECTIVE
+                && (protector.is_some() || metadata.bound_protector.is_some());
         }
         {
             let mut native = entry.native();

@@ -1,7 +1,6 @@
 package net.zerode.core
 
 import java.io.Closeable
-import java.util.concurrent.atomic.AtomicLong
 
 class ZeroCoreException(message: String) : RuntimeException(message)
 
@@ -16,6 +15,9 @@ fun interface ProtectCallback {
 /**
  * Idiomatic Kotlin wrapper around `libzero_ffi.so` + `libzero_jni.so`.
  *
+ * Every handle-taking call runs under [lock]; [close] zeroes the handle under
+ * that same lock, so it can never free a handle another thread is still using.
+ *
  * Typical Android `VpnService` usage:
  * ```kotlin
  * val pfd = builder.addAddress("10.66.0.2", 24).setMtu(1400).establish()!!
@@ -26,80 +28,104 @@ fun interface ProtectCallback {
  * ```
  */
 class ZeroCore private constructor(handle: Long) : Closeable {
-    private val handlePtr = AtomicLong(handle)
+    /** Guards [handlePtr] for every native call so [close] cannot race a live handle. */
+    private val lock = Any()
+    private var handlePtr: Long = handle
 
-    fun query(requestJson: String): String {
-        val ptr = requireHandle()
-        return nativeQuery(ptr, requestJson)
+    fun query(requestJson: String): String = withHandle { handle ->
+        nativeQuery(handle, requestJson)
             ?: throw ZeroCoreException(nativeLastError() ?: "zero_query failed")
     }
 
-    fun execute(commandJson: String): String {
-        val ptr = requireHandle()
-        return nativeExecute(ptr, commandJson)
+    fun execute(commandJson: String): String = withHandle { handle ->
+        nativeExecute(handle, commandJson)
             ?: throw ZeroCoreException(nativeLastError() ?: "zero_execute failed")
     }
 
     fun reloadConfigJson(configJson: String, timeoutMs: Long = 15_000L) {
-        val ptr = requireHandle()
-        if (nativeReloadConfigJson(ptr, configJson, timeoutMs) != 0) {
-            throw ZeroCoreException(nativeLastError() ?: "zero_reload_config_json failed")
+        withHandle { handle ->
+            if (nativeReloadConfigJson(handle, configJson, timeoutMs) != 0) {
+                throw ZeroCoreException(nativeLastError() ?: "zero_reload_config_json failed")
+            }
         }
     }
 
-    /**
-     * Triggered from `ConnectivityManager.NetworkCallback` on Wi-Fi <-> Cellular transitions.
-     * Returns the new monotonic egress generation.
-     */
-    fun notifyNetworkChange(networkJson: String? = null): Long {
-        val ptr = requireHandle()
-        val gen = nativeNotifyNetworkChange(ptr, networkJson)
+    /** `ConnectivityManager.NetworkCallback` handoff; returns the new egress generation. */
+    fun notifyNetworkChange(networkJson: String? = null): Long = withHandle { handle ->
+        val gen = nativeNotifyNetworkChange(handle, networkJson)
         if (gen < 0) {
             throw ZeroCoreException(nativeLastError() ?: "zero_notify_network_change failed")
         }
-        return gen
+        gen
     }
 
-    /**
-     * Triggered from `ComponentCallbacks2.onTrimMemory` to flush DNS caches and non-essential state.
-     */
-    fun trimMemory(): String {
-        val ptr = requireHandle()
-        return nativeTrimMemory(ptr)
+    /** `ComponentCallbacks2.onTrimMemory` handoff. */
+    fun trimMemory(): String = withHandle { handle ->
+        nativeTrimMemory(handle)
             ?: throw ZeroCoreException(nativeLastError() ?: "zero_trim_memory failed")
     }
 
+    /** Set or clear (`null`) this instance's host-injected system DNS servers. */
+    fun setSystemDns(dnsServersJson: String?) {
+        withHandle { handle ->
+            if (nativeSetSystemDns(handle, dnsServersJson) != 0) {
+                throw ZeroCoreException(nativeLastError() ?: "zero_set_system_dns failed")
+            }
+        }
+    }
+
     fun attachTunFd(fd: Int, tunOptionsJson: String? = null) {
-        val ptr = requireHandle()
-        if (nativeTunAttachFd(ptr, fd, tunOptionsJson) != 0) {
-            throw ZeroCoreException(nativeLastError() ?: "zero_tun_attach_fd failed")
+        withHandle { handle ->
+            if (nativeTunAttachFd(handle, fd, tunOptionsJson) != 0) {
+                throw ZeroCoreException(nativeLastError() ?: "zero_tun_attach_fd failed")
+            }
         }
     }
 
     fun stopTun() {
-        val ptr = requireHandle()
-        if (nativeTunStop(ptr) != 0) {
-            throw ZeroCoreException(nativeLastError() ?: "zero_tun_stop failed")
+        withHandle { handle ->
+            if (nativeTunStop(handle) != 0) {
+                throw ZeroCoreException(nativeLastError() ?: "zero_tun_stop failed")
+            }
         }
     }
 
+    /** Zeroes the handle under [lock] (waiting for in-flight calls), then shuts down. */
     override fun close() {
-        val ptr = handlePtr.getAndSet(0L)
+        val ptr = synchronized(lock) {
+            val current = handlePtr
+            handlePtr = 0L
+            current
+        }
         if (ptr != 0L) {
             nativeShutdown(ptr)
         }
     }
 
-    private fun requireHandle(): Long {
-        val ptr = handlePtr.get()
+    private fun <T> withHandle(body: (Long) -> T): T = synchronized(lock) {
+        val ptr = handlePtr
         if (ptr == 0L) {
             throw ZeroCoreException("ZeroCore handle is already closed")
         }
-        return ptr
+        body(ptr)
     }
 
+    private external fun nativeShutdown(handlePtr: Long)
+    private external fun nativeQuery(handlePtr: Long, requestJson: String): String?
+    private external fun nativeExecute(handlePtr: Long, commandJson: String): String?
+    private external fun nativeReloadConfigJson(
+        handlePtr: Long,
+        configJson: String,
+        timeoutMs: Long,
+    ): Int
+    private external fun nativeNotifyNetworkChange(handlePtr: Long, networkJson: String?): Long
+    private external fun nativeSetSystemDns(handlePtr: Long, dnsServersJson: String?): Int
+    private external fun nativeTrimMemory(handlePtr: Long): String?
+    private external fun nativeTunAttachFd(handlePtr: Long, fd: Int, tunOptionsJson: String?): Int
+    private external fun nativeTunStop(handlePtr: Long): Int
+
     companion object {
-        const val EXPECTED_ABI_VERSION: Int = 2
+        const val EXPECTED_ABI_VERSION: Int = 3
 
         init {
             System.loadLibrary("zero_ffi")
@@ -111,15 +137,9 @@ class ZeroCore private constructor(handle: Long) : Closeable {
         fun version(): String = nativeVersion() ?: "unknown"
 
         fun validateConfigJson(configJson: String) {
-            if (nativeValidateConfigJson(configJson) != 0) {
-                throw ZeroCoreException(nativeLastError() ?: "invalid Zero configuration")
-            }
-        }
-
-        fun setSystemDns(dnsServersJson: String?) {
-            if (nativeSetSystemDns(dnsServersJson) != 0) {
-                throw ZeroCoreException(nativeLastError() ?: "zero_set_system_dns failed")
-            }
+            if (nativeValidateConfigJson(configJson) != 0) throw ZeroCoreException(
+                nativeLastError() ?: "invalid Zero configuration"
+            )
         }
 
         fun start(
@@ -147,25 +167,5 @@ class ZeroCore private constructor(handle: Long) : Closeable {
             optionsJson: String,
             protectCallback: ProtectCallback?,
         ): Long
-        @JvmStatic private external fun nativeShutdown(handlePtr: Long)
-        @JvmStatic private external fun nativeQuery(handlePtr: Long, requestJson: String): String?
-        @JvmStatic private external fun nativeExecute(handlePtr: Long, commandJson: String): String?
-        @JvmStatic private external fun nativeReloadConfigJson(
-            handlePtr: Long,
-            configJson: String,
-            timeoutMs: Long,
-        ): Int
-        @JvmStatic private external fun nativeNotifyNetworkChange(
-            handlePtr: Long,
-            networkJson: String?,
-        ): Long
-        @JvmStatic private external fun nativeSetSystemDns(dnsServersJson: String?): Int
-        @JvmStatic private external fun nativeTrimMemory(handlePtr: Long): String?
-        @JvmStatic private external fun nativeTunAttachFd(
-            handlePtr: Long,
-            fd: Int,
-            tunOptionsJson: String?,
-        ): Int
-        @JvmStatic private external fun nativeTunStop(handlePtr: Long): Int
     }
 }

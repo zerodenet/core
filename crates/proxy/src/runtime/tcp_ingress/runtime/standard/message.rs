@@ -143,6 +143,26 @@ impl TcpIngressRuntime {
                     upstream,
                 } => {
                     let download = upgrade_context.clone();
+                    #[cfg(target_os = "linux")]
+                    {
+                        let left_handle =
+                            crate::transport::extract_box_stream_splice_handle(&inbound);
+                        let right_handle =
+                            crate::transport::extract_box_stream_splice_handle(&upstream);
+                        crate::transport::relay_bidirectional_metered_throttled_zero_copy(
+                            TcpActivityStream::new(&mut inbound, activity.clone()),
+                            TcpActivityStream::new(upstream, activity.clone()),
+                            left_handle,
+                            right_handle,
+                            Some(activity.clone()),
+                            move |bytes| upgrade_context.record_upload(bytes),
+                            move |bytes| download.record_download(bytes),
+                            rate_limiters.upload(),
+                            rate_limiters.download(),
+                        )
+                        .await?;
+                    }
+                    #[cfg(not(target_os = "linux"))]
                     crate::transport::relay_bidirectional_metered_throttled(
                         TcpActivityStream::new(&mut inbound, activity.clone()),
                         TcpActivityStream::new(upstream, activity.clone()),

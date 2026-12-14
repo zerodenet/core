@@ -1,5 +1,4 @@
-use std::sync::Arc;
-
+use super::UrlTestNotifications;
 use super::{Engine, EngineRuntimeSnapshot, TargetId, UrlTestGroupState, UrlTestMemberState};
 
 impl Engine {
@@ -12,11 +11,31 @@ impl Engine {
         group_id: TargetId,
         members: Vec<UrlTestMemberState>,
     ) -> Option<UrlTestGroupState> {
+        let mut notifications = UrlTestNotifications::default();
+        let state = self.apply_urltest_probe_result_with_notifications(
+            snapshot,
+            group_id,
+            members,
+            &mut notifications,
+        );
+        notifications.notify();
+        state
+    }
+
+    /// Apply the same measurements while retaining callbacks for an outer
+    /// network publication guard. The caller must notify after releasing it.
+    pub fn apply_urltest_probe_result_with_notifications(
+        &self,
+        snapshot: &EngineRuntimeSnapshot,
+        group_id: TargetId,
+        members: Vec<UrlTestMemberState>,
+        notifications: &mut UrlTestNotifications,
+    ) -> Option<UrlTestGroupState> {
         let current = self
             .runtime_snapshot
             .read()
             .expect("runtime snapshot lock poisoned");
-        if !Arc::ptr_eq(current.config(), snapshot.config()) {
+        if !current.same_committed_publication(snapshot) {
             return None;
         }
         let group = snapshot.plan().target(group_id)?.as_urltest()?;
@@ -32,8 +51,14 @@ impl Engine {
             .iter()
             .find(|(id, _)| *id == selection.selected)
             .map(|(_, latency)| *latency);
-        snapshot.update_urltest_state(group_id, selection.selected, latency, members, selection);
-        self.reconcile_urltest_group_health(snapshot, group_id);
+        notifications.selection(snapshot.outbound_group_state.update_urltest_deferred(
+            group_id,
+            selection.selected,
+            latency,
+            members,
+            selection,
+        ));
+        self.reconcile_urltest_group_health_with_notifications(snapshot, group_id, notifications);
         snapshot.urltest_state(group_id)
     }
 }

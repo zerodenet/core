@@ -25,25 +25,31 @@ async fn failed_first_bind_preserves_idle_runtime_for_retry() {
     let handle = ProxyHandle::new(EngineHandle::new(engine.clone()), proxy.clone());
     let running = proxy.spawn();
 
+    let initial_snapshot = engine.runtime_snapshot();
     assert!(handle
         .apply_config_and_wait(with_listener(port), Duration::from_secs(5))
         .await
         .is_err());
     assert!(engine.config().inbounds.is_empty());
-    assert_eq!(engine.config_revision(), 1);
+    assert!(engine
+        .runtime_snapshot()
+        .same_committed_baseline(&initial_snapshot));
     drop(occupied);
     handle
         .apply_config_and_wait(with_listener(port), Duration::from_secs(5))
         .await
         .unwrap();
     assert!(TcpStream::connect(("127.0.0.1", port)).await.is_ok());
-    assert_eq!(engine.config_revision(), 2);
+    let bound_snapshot = engine.runtime_snapshot();
+    assert!(!bound_snapshot.same_committed_baseline(&initial_snapshot));
     handle
         .apply_config_and_wait(empty_config(), Duration::from_secs(5))
         .await
         .unwrap();
     assert!(TcpListener::bind(("127.0.0.1", port)).await.is_ok());
-    assert_eq!(engine.config_revision(), 3);
+    assert!(!engine
+        .runtime_snapshot()
+        .same_committed_baseline(&bound_snapshot));
     tokio::time::timeout(Duration::from_secs(3), running.shutdown())
         .await
         .unwrap()

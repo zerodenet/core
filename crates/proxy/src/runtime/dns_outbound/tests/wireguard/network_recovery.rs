@@ -137,13 +137,16 @@ async fn standalone_wireguard_network_change_and_failed_reload_rebuild_shared_do
         .expect("reconcile_outbound_network must complete without fatal exit")
         .unwrap();
 
-        // Old DoH driver and old WireGuard outer UDP socket must be confirmed retired.
-        assert!(old_doh.task.is_joined());
+        // Old WireGuard outer UDP socket must be deterministically closed and
+        // replaced in-place, and the stale DoH H2 driver retires automatically
+        // on egress generation change while keeping the DoH pool open (CA intact).
         assert!(old_root.closed().unwrap().matches(&old_root));
-
-        // Fresh DoH backend must already be published (accepting CA install) before queries.
-        zero_dns::test_support::install_doh_ca(&proxy.resolver, "alidns", tls.certificate.clone())
-            .expect("network reconciliation must publish a fresh open DoH backend");
+        let new_root = proxy
+            .protocols
+            .test_packet_source_origins(proxy.engine().config().as_ref())
+            .remove(0);
+        assert!(!old_root.same_original(&new_root));
+        assert!(old_doh.task.is_joined());
 
         resolve_default_and_node(&proxy, &mut tls, "after-switch", [198, 51, 100, 2]).await;
 
@@ -204,7 +207,7 @@ async fn rejected_wireguard_candidate_releases_staging_before_tun_generation_rec
         .test_packet_source_origins(proxy.engine().config().as_ref())
         .remove(0);
     native_pending(old_doh.original.as_ref().unwrap(), &old_root);
-    let old_revision = proxy.engine().config_revision();
+    let old_snapshot = proxy.engine().runtime_snapshot();
     let mut candidate = (*proxy.engine().config()).clone();
     candidate.runtime.carrier_max_total_originals = Some(32);
     let handle = crate::ProxyHandle::new(
@@ -219,7 +222,10 @@ async fn rejected_wireguard_candidate_releases_staging_before_tun_generation_rec
         error.contains("actual DNS query or blocking worker remains live"),
         "{error}"
     );
-    assert_eq!(proxy.engine().config_revision(), old_revision);
+    assert!(proxy
+        .engine()
+        .runtime_snapshot()
+        .same_committed_baseline(&old_snapshot));
     assert!(old_root.closed().is_none() && !old_doh.task.is_joined());
 
     let expected = [198, 51, 100, 4];
@@ -262,10 +268,13 @@ async fn rejected_wireguard_candidate_releases_staging_before_tun_generation_rec
     let joined = old_doh.task.try_joined().unwrap();
     assert!(old_doh.task.matches_joined(&joined) && joined.registration_released());
     returned(old_doh.original.as_ref().unwrap());
-    assert_eq!(proxy.engine().config_revision(), old_revision);
+    assert!(proxy
+        .engine()
+        .runtime_snapshot()
+        .same_committed_baseline(&old_snapshot));
 
-    zero_dns::test_support::install_doh_ca(&proxy.resolver, "query", tls.certificate.clone())
-        .unwrap();
+    // DoH pool stayed open with its CA installed; a fresh query dials over the
+    // rebound WireGuard outer UDP socket without rebuilding `proxy.dns_queries`.
     let fresh_lookup = query(&proxy, "reconciled.rejected.wg.test");
     answer_doh(&mut tls, expected).await;
     assert_eq!(

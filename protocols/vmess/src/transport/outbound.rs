@@ -8,7 +8,7 @@ use zero_platform_tokio::{RelayCarrier, TcpRelayStream, TokioSocket};
 use zero_traits::{
     ClientTlsProfile, GrpcTransportProfile, StreamMuxTransportHints, WebSocketTransportProfile,
 };
-use zero_transport::outbound_stack::{
+use zero_transport::outbound_stack::owned::{
     connect_relay_transport_stack, connect_socket_transport_stack, StreamTransportStack,
 };
 use zero_transport::profile::{

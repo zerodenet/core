@@ -13,6 +13,21 @@ use zero_core::packet::{PacketIngress, ReturnAssociation};
 use zero_platform_tokio::PollSender;
 mod admission;
 
+struct CreditPause<'a>(
+    std::time::Instant,
+    u64,
+    &'a zero_traits::tun_telemetry::TunPipelineTelemetry,
+);
+
+impl Drop for CreditPause<'_> {
+    fn drop(&mut self) {
+        self.2.record_rx_credit_pause_end(
+            self.1,
+            self.0.elapsed().as_nanos().try_into().unwrap_or(u64::MAX),
+        );
+    }
+}
+
 pub(super) async fn run(
     shared: Arc<Shared>,
     boot: oneshot::Sender<()>,
@@ -83,6 +98,9 @@ pub(super) async fn run(
     let mut received = PollSender::new(incoming);
     let mut bytes: Option<zero_tun::packet_memory::NativeReadBuffer> = None;
     let mut memory_wait = None;
+    let _registration = crate::net_telemetry::register(&memory);
+    let telemetry = memory.telemetry();
+    let mut pause = None;
     observer.peers(&[]);
     loop {
         if shared.cancel.is_cancelled() {
@@ -148,6 +166,7 @@ pub(super) async fn run(
                     Ok(packet) => packet,
                     Err(_) => unreachable!("same read cannot exceed the actual admitted allocation"),
                 };
+                telemetry.record_tun_rx(size as u64);
                 observer.event(PacketPlane::Inner, None, PacketEvent::Received { identified: false, bytes: size });
                 match IpPacket::new(packet, association) {
                     Ok(packet) => {
@@ -158,7 +177,15 @@ pub(super) async fn run(
                 }
             }
             result = poll_fn(|cx| {
-                std::task::ready!(admission::poll(&shared,&memory,&mut memory_wait,cx))?;
+                let admitted = admission::poll(&shared,&memory,&mut memory_wait,cx);
+                if admitted.is_pending() {
+                    if pause.is_none() {
+                        pause = telemetry.record_rx_credit_pause_begin().map(|epoch| CreditPause(std::time::Instant::now(), epoch, telemetry));
+                    }
+                    return Poll::Pending;
+                }
+                drop(pause.take());
+                std::task::ready!(admitted)?;
                 received.poll_reserve(cx).map_err(|source|error(Stage::Receive,Reason::Io).with_source(source))
             }), if !receiving => {
                 result?;
@@ -179,7 +206,9 @@ pub(super) async fn run(
                 // after consuming this same driver's actual exit.
                 let packet = shared.outgoing.lock().unwrap();
                 let packet = packet.as_ref().expect("actual queued original TUN frame");
-                std::pin::Pin::new(&mut write).poll_write(cx, packet.payload())
+                zero_tun::with_write_telemetry(telemetry, || {
+                    std::pin::Pin::new(&mut write).poll_write(cx, packet.payload())
+                })
             }), if sending => {
                 let written = result.map_err(|source| {
                     observer.event(PacketPlane::Inner, None, PacketEvent::Error { identified: false });
@@ -191,6 +220,7 @@ pub(super) async fn run(
                 }
                 let retired = { shared.outgoing.lock().unwrap().take() };
         drop(retired);
+                telemetry.record_tun_tx_submit(written as u64);
                 observer.event(PacketPlane::Inner, None, PacketEvent::Sent { bytes: written });
                 observer.event(PacketPlane::Inner, None, PacketEvent::Responded { bytes: written });
             }

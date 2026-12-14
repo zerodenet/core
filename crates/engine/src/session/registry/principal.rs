@@ -81,6 +81,16 @@ impl PrincipalFlowIndex {
         })
     }
 
+    pub(super) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub(super) fn transition(&self, principal_key: &str) -> Option<(u64, u64)> {
+        self.active
+            .get(principal_key)
+            .map(|state| (state.last_transition_revision, state.observed_at_unix_ms))
+    }
+
     pub(super) fn snapshot(&self) -> (u64, Vec<PrincipalFlowSnapshot>) {
         let mut principals = self
             .active

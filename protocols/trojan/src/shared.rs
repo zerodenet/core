@@ -7,7 +7,9 @@ use zero_traits::AsyncSocket;
 pub const CMD_TCP: u8 = 0x01;
 pub const CMD_UDP: u8 = 0x03;
 
+#[cfg(feature = "tokio")]
 pub const MUX_COOL_DOMAIN: &str = "v1.mux.cool";
+#[cfg(feature = "tokio")]
 pub const MUX_COOL_PORT: u16 = 666;
 
 /// Address type constants (socks5 compatible).
@@ -128,6 +130,7 @@ fn build_address_body(addr: &Address, port: u16, payload: &[u8]) -> Vec<u8> {
     body
 }
 
+#[cfg(feature = "tokio")]
 pub(crate) fn write_address(buf: &mut Vec<u8>, address: &Address) -> Result<(), Error> {
     match address {
         Address::Ipv4(address) => {
@@ -151,6 +154,7 @@ pub(crate) fn write_address(buf: &mut Vec<u8>, address: &Address) -> Result<(), 
     Ok(())
 }
 
+#[cfg(feature = "tokio")]
 pub(crate) fn parse_address_from_bytes(atyp: u8, bytes: &[u8]) -> Result<Address, Error> {
     match atyp {
         ATYP_IPV4 => bytes

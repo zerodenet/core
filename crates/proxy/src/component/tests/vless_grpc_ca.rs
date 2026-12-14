@@ -195,12 +195,15 @@ async fn bad_ca_new_recipe_fails_before_new_carrier_and_the_exact_old_prepared_r
             std::fs::write(&path, b"not a CA certificate").unwrap();
             let mut candidate = config.clone();
             candidate.runtime.diagnostic_max_operations = Some(7);
-            let revision = proxy.config_revision();
+            let before = proxy.engine().runtime_snapshot();
             assert!(handle
                 .apply_runtime_config_and_wait(candidate, Duration::from_secs(5))
                 .await
                 .is_err());
-            assert_eq!(proxy.config_revision(), revision);
+            assert!(proxy
+                .engine()
+                .runtime_snapshot()
+                .same_committed_baseline(&before));
             assert_eq!(proxy.engine().runtime_snapshot().config().as_ref(), &config);
             assert_eq!(
                 peer.accepts.load(Ordering::SeqCst),

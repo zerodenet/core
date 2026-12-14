@@ -1,5 +1,67 @@
 use super::*;
 #[tokio::test]
+async fn cancelled_binding_wait_returns_its_lease_and_expired_open_never_dials() {
+    use std::{future::Future, task::Poll};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut fixture = Fixture::cold(listener.local_addr().unwrap(), 1, 2, None, None);
+    fixture.start().await;
+    let managed = fixture.managed();
+    let demand = fixture.demand();
+    let guard = managed.serialize_binding(&demand).await.unwrap();
+    {
+        let mut pending = Box::pin(fixture.options.open(fixture.actual, fixture.demand()));
+        std::future::poll_fn(|cx| {
+            assert!(pending.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        assert_eq!(managed.budget.retained(), 1);
+        drop(pending); // No token cancellation or further poll can refund this lease.
+        assert_eq!(managed.budget.retained(), 0);
+    }
+    let cancel = demand.cancel.clone();
+    {
+        let mut pending = std::pin::pin!(fixture.options.open(fixture.actual, demand));
+        std::future::poll_fn(|cx| {
+            assert!(pending.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        assert_eq!(managed.budget.retained(), 1);
+        cancel.cancel();
+        let failure = timeout(Duration::from_secs(2), pending)
+            .await
+            .unwrap()
+            .err()
+            .unwrap();
+        assert_eq!(failure.reason, Reason::Cancelled);
+    }
+    assert_eq!(managed.budget.retained(), 0);
+    drop(guard);
+    let mut expired = fixture.demand();
+    expired.deadline = Some(tokio::time::Instant::now());
+    let failure = fixture
+        .options
+        .open(fixture.actual, expired)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(failure.reason, Reason::Timeout);
+    assert_eq!(
+        failure.delivery,
+        zero_platform_tokio::contract::DeliveryState::NotSubmitted
+    );
+    assert_eq!(fixture.traffic.boundaries.load(Ordering::SeqCst), 0);
+    assert!(managed.records.lock().unwrap().is_empty());
+    drop(managed);
+    let (protocol, tasks) = fixture.close().await;
+    assert!(protocol.is_complete());
+    assert!(protocol.closed_io.is_empty());
+    assert!(tasks.is_complete());
+    assert!(tasks.exited_tasks.is_empty());
+}
+
+#[tokio::test]
 async fn native_owner_refuses_actual_legacy_pool_without_retiring_its_cache_or_admitted_streams() {
     timeout(Duration::from_secs(6), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

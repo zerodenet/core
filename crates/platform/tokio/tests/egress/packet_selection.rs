@@ -89,3 +89,46 @@ fn controlled_packet_selection_uses_the_published_egress_of_each_family() {
     assert!(loopback.interface().is_none());
     assert_eq!(loopback.binding_reason(), EgressBindingReason::Loopback);
 }
+
+#[test]
+fn android_policy_without_protector_fails_closed_for_non_loopback_without_probe() {
+    let control = EgressInterfaceControl::default();
+    let interfaces = control.0.read().unwrap();
+
+    // Non-loopback peers (public, private, unspecified) must fail closed with
+    // SocketProtectorRequired and skipped route lookup when protector is absent.
+    for peer in [
+        "8.8.8.8:53",
+        "192.168.1.1:443",
+        "0.0.0.0:0",
+        "[2001:db8::1]:443",
+    ] {
+        let peer: SocketAddr = peer.parse().unwrap();
+        let snapshot = EgressSelectionSnapshot::capture(&interfaces, peer);
+        let selection = without_probe_with_policy(&snapshot, peer, true)
+            .expect("must short-circuit before raw UDP route probe");
+        assert_eq!(
+            selection.binding_reason(),
+            EgressBindingReason::SocketProtectorRequired
+        );
+        assert_eq!(
+            selection.route_lookup_status(),
+            EgressRouteLookupStatus::Skipped
+        );
+        assert!(selection.route_source().is_none());
+        assert_eq!(
+            selection.ensure_connectable().unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    // Loopback remains exempt for local control/tests even without a protector.
+    for peer in ["127.0.0.1:8080", "[::1]:8080"] {
+        let peer: SocketAddr = peer.parse().unwrap();
+        let snapshot = EgressSelectionSnapshot::capture(&interfaces, peer);
+        let selection = without_probe_with_policy(&snapshot, peer, true)
+            .expect("loopback short-circuits cleanly");
+        assert_eq!(selection.binding_reason(), EgressBindingReason::Loopback);
+        assert!(selection.ensure_connectable().is_ok());
+    }
+}

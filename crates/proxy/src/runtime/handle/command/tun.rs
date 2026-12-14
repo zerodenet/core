@@ -165,7 +165,10 @@ pub(super) fn map_tun_start_error(error: EngineError) -> zero_api::ApiError {
             details: Vec::new(),
         };
     }
-    if kind == Some(io::ErrorKind::InvalidInput) {
+    if matches!(
+        kind,
+        Some(io::ErrorKind::InvalidInput | io::ErrorKind::NotFound)
+    ) {
         return zero_api::ApiError::new(zero_api::ApiErrorCode::InvalidArgument, error.to_string());
     }
     zero_api::ApiError::new(zero_api::ApiErrorCode::Internal, error.to_string())

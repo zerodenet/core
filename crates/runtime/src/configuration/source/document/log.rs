@@ -24,7 +24,15 @@ fn twice(a: usize) -> io::Result<usize> {
 pub(super) fn decode(raw: &str, maximum: usize) -> io::Result<Option<zero_config::LogConfig>> {
     let workspace = walk::workspace(raw.as_bytes())?;
     let available = maximum.checked_sub(workspace).ok_or_else(capacity)?;
-    let original: &RawValue = serde_json::from_str(raw).map_err(invalid)?;
+    let original: &RawValue = match serde_json::from_str(raw) {
+        Ok(original) => original,
+        Err(source) if crate::configuration::raw_json_requires_owned_decode(&source) => {
+            let held = initial_storage(raw.as_bytes(), available)?;
+            let value = serde_json::from_str(raw).map_err(invalid)?;
+            return finish(take_log(value, true), held, available);
+        }
+        Err(source) => return Err(invalid(source)),
+    };
     // The old whole Value visits every subtree, including ones not selected
     // for logging. Keep its actual magic/numeric/error behavior without a tree.
     walk::validate(original, available, 0)?;

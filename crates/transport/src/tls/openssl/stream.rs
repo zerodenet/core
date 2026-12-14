@@ -55,6 +55,13 @@ impl<S> OpenSslTlsStream<S> {
             .servername(openssl::ssl::NameType::HOST_NAME)
     }
 
+    pub(crate) fn peer_certificate_der(&self) -> Option<Vec<u8>> {
+        self.stream
+            .ssl()
+            .peer_certificate()
+            .and_then(|cert| cert.to_der().ok())
+    }
+
     #[cfg(test)]
     pub(super) fn session_reused(&self) -> bool {
         self.stream.ssl().session_reused()

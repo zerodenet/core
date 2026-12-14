@@ -153,7 +153,20 @@ impl Entry {
 pub struct ControlledDatagramSocket {
     entry: Arc<Entry>,
     interface: Option<EgressInterface>,
+    egress_control: Option<crate::EgressInterfaceControl>,
+    bound_protector: Option<crate::socket_protector::SocketProtectorHandle>,
+    protected_at_bind: bool,
     acquiring: Option<AcquisitionGuard>,
+}
+impl ControlledDatagramSocket {
+    pub(crate) fn bound_protector(
+        &self,
+    ) -> Option<&crate::socket_protector::SocketProtectorHandle> {
+        self.bound_protector.as_ref()
+    }
+    pub(crate) fn is_protected_at_bind(&self) -> bool {
+        self.protected_at_bind || self.bound_protector.is_some()
+    }
 }
 impl fmt::Debug for ControlledDatagramOwner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -227,7 +240,11 @@ impl ControlledDatagramOwner {
             .entries
             .values()
             .find_map(|entry| match &*entry.lock() {
-                NativeHandleState::Unknown(source) => {
+                NativeHandleState::Unknown(source)
+                    if !entry
+                        .creation_running
+                        .load(std::sync::atomic::Ordering::Acquire) =>
+                {
                     Some((entry.id, entry.close_failure_source(source)))
                 }
                 _ => None,
@@ -344,7 +361,16 @@ impl ControlledDatagramOwner {
     /// This reports real OS close outcomes, never a task-exit assertion.
     pub fn close_all(&mut self) -> DatagramOwnerReport {
         for entry in self.entries.values() {
-            let _ = entry.close();
+            if entry
+                .creation_running
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                // The protector may still borrow this raw FD. Revoke first;
+                // the acquisition lease must return it before close.
+                entry.retire_io();
+            } else {
+                let _ = entry.close();
+            }
         }
         self.take_report()
     }

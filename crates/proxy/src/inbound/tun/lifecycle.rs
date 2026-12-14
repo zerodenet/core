@@ -21,7 +21,8 @@ impl Proxy {
         &self,
         config: Arc<zero_config::RuntimeConfig>,
     ) -> Result<(), EngineError> {
-        self.reconcile_configured_tun_candidate(
+        let _operation = self.tun_operation_lock.lock().await;
+        self.reconcile_configured_tun_candidate_locked(
             config.runtime.tun.as_ref(),
             config.runtime.network.mtu,
             Some(config.clone()),
@@ -29,7 +30,7 @@ impl Proxy {
         .await
     }
 
-    async fn reconcile_configured_tun_candidate(
+    async fn reconcile_configured_tun_candidate_locked(
         &self,
         desired: Option<&zero_config::TunConfig>,
         network_mtu: u16,
@@ -48,7 +49,7 @@ impl Proxy {
                 )
                 .into());
             }
-            return self.resume_tun_after_packet_budget(config).await;
+            return self.resume_tun_budget_locked(config).await;
         }
         let current = self.tun_info.lock().unwrap().clone();
         #[cfg(feature = "raw-ip-runtime")]
@@ -103,14 +104,14 @@ impl Proxy {
         // An exited body retains the original task/native control until this
         // next supervisor pass actually joins and closes it.
         if current.is_none() && self.tun_control.lock().unwrap().is_some() {
-            self.stop_tun_internal(true).await?;
+            self.stop_tun_locked(true, false).await?;
         }
         if desired.is_none() {
             if current
                 .as_ref()
                 .is_some_and(|current| current.managed_config.is_some())
             {
-                self.stop_tun_internal(true).await?;
+                self.stop_tun_locked(true, false).await?;
             }
             return Ok(());
         }
@@ -122,7 +123,7 @@ impl Proxy {
                     "cannot enable configured TUN while a command-managed TUN is running",
                 )));
             }
-            self.stop_tun_internal(true).await?;
+            self.stop_tun_locked(true, false).await?;
         }
 
         let desired = desired.expect("configured TUN desired state checked above");
@@ -144,7 +145,8 @@ impl Proxy {
                 },
                 managed_config: Some(desired.clone()),
                 prepared_network,
-                #[cfg(feature = "raw-ip-runtime")]
+                external_fd: None,
+                protector_pin: None,
                 binding_override: None,
             },
             TunStartPreparation {
@@ -158,10 +160,11 @@ impl Proxy {
     }
 
     pub(crate) async fn stop_tun_if_running(&self) -> Result<(), EngineError> {
+        let _operation = self.tun_operation_lock.lock().await;
         if self.tun_control.lock().unwrap().is_none() {
             return Ok(());
         }
-        self.stop_tun_internal(true).await
+        self.stop_tun_locked(true, false).await
     }
 
     #[cfg(not(feature = "raw-ip-runtime"))]
@@ -201,13 +204,11 @@ impl Proxy {
         strict: bool,
     ) -> Result<(bool, Vec<IpAddr>), EngineError> {
         let config = self.engine().config();
+        let egress = self.egress_interface.clone();
         let result = tokio::task::spawn_blocking(move || {
-            config::prepare_dns_routes(
-                config.as_ref(),
-                requested,
-                auto_route,
-                zero_platform_tokio::system_dns_servers,
-            )
+            config::prepare_dns_routes(config.as_ref(), requested, auto_route, || {
+                egress.system_dns_servers()
+            })
         })
         .await
         .map_err(|error| io::Error::other(format!("system DNS discovery task failed: {error}")))
@@ -282,26 +283,17 @@ impl Proxy {
         completion.request_source_stop();
         // Both notifications and the actual original JoinHandles remain in
         // this same published control if this waiter is cancelled or expires.
-        let stopped = completion
-            .wait_main(tokio::time::Instant::now() + Duration::from_secs(15))
-            .await;
-        let route_cleanup = completion
-            .wait_routes(tokio::time::Instant::now() + Duration::from_secs(15))
-            .await;
+        let stop_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let stopped = completion.wait_main(stop_deadline).await;
+        let route_cleanup = completion.wait_routes(stop_deadline).await;
         let result = completion::join_results(stopped, route_cleanup);
         #[cfg(any(
             target_os = "linux",
             target_os = "android",
             target_os = "macos",
-            target_os = "ios",
             target_os = "windows"
         ))]
-        let result = completion::join_results(
-            result,
-            completion
-                .wait_native(tokio::time::Instant::now() + Duration::from_secs(15))
-                .await,
-        );
+        let result = completion::join_results(result, completion.wait_native(stop_deadline).await);
         let result = result.map_err(EngineError::Io);
         if completion.resources_complete().await {
             let retired = {

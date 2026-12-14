@@ -19,7 +19,9 @@ impl Shared {
         self.wakes.enter();
         let socket = {
             let mut state = self.state();
-            if let Some(socket) = state.socket.as_ref() {
+            if state.protecting {
+                None
+            } else if let Some(socket) = state.socket.as_ref() {
                 state.metadata = Some(Metadata {
                     local: socket.local_addr().ok(),
                     peer: socket.peer_addr().ok(),

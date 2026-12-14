@@ -47,10 +47,11 @@ impl Replacement {
         receipt: DeclaredCloseReceipt,
         publish: impl FnOnce(&Arc<DeclaredComponentTerminal>) -> Result<(), ChannelError>,
     ) -> Result<Option<ChannelError>, ChannelError> {
-        if receipt.0.instances().len() != self.order.iter().flatten().count()
+        if receipt.0.instances().len() != self.waves.iter().flatten().flatten().count()
             || self
-                .order
+                .waves
                 .iter()
+                .flatten()
                 .flatten()
                 .any(|member| receipt.0.instances().binary_search(member).is_err())
             || !self

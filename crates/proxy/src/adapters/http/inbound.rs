@@ -2,16 +2,18 @@ pub(crate) fn component_options(
     inbound: &zero_config::InboundConfig,
 ) -> Result<http::component::InboundOptions, zero_config::ConfigError> {
     use std::num::NonZeroUsize;
-    if !matches!(
-        inbound.protocol,
-        zero_config::InboundProtocolConfig::HttpConnect
-    ) {
-        return Err(zero_config::ConfigError::InvalidInbound(
-            "HTTP factory received another protocol".into(),
-        ));
-    }
+    use zero_config::InboundProtocolConfig::{HttpConnect, HttpConnectAuthenticated};
+    let basic_token = match &inbound.protocol {
+        HttpConnect => None,
+        HttpConnectAuthenticated { basic_token } => Some(basic_token.0.as_str()),
+        _ => {
+            return Err(zero_config::ConfigError::InvalidInbound(
+                "HTTP factory received another protocol".into(),
+            ));
+        }
+    };
     let address = zero_core::address::socket_addr(&inbound.listen.address, inbound.listen.port);
-    http::component::InboundOptions::new(
+    http::component::InboundOptions::with_basic_token(
         zero_core::request::Destination::new(
             match address.map(|address| address.ip()) {
                 Some(std::net::IpAddr::V4(ip)) => zero_core::Address::Ipv4(ip.octets()),
@@ -26,6 +28,7 @@ pub(crate) fn component_options(
             max_resources_per_socket: 0,
         },
         NonZeroUsize::new(50).unwrap(),
+        basic_token,
     )
     .map_err(|source| zero_config::ConfigError::InvalidInbound(source.to_string()))
 }

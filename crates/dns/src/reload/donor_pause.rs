@@ -46,7 +46,42 @@ impl DnsSystem {
         resources: &DnsReloadResources,
         replaced: &[zero_core::component::ComponentInstanceId],
     ) -> io::Result<()> {
-        self.prepare_donor_pause_for_reload(resources, replaced, false)
+        self.prepare_donor_pause_with_providers(resources, replaced, &[], false)
+    }
+
+    /// Pause DNS providers that hold confirmed-active loans on `replaced` donors
+    /// (including UDP/TCP detour queries not tracked in a persistent DoH pool).
+    pub fn prepare_donor_pause_for_donors(
+        &self,
+        resources: &DnsReloadResources,
+        replaced: &[zero_core::component::ComponentInstanceId],
+        extra_providers: &[zero_core::component::ComponentInstanceId],
+    ) -> io::Result<()> {
+        self.prepare_donor_pause_with_providers(resources, replaced, extra_providers, false)
+    }
+
+    pub fn paused_provider_instances(
+        &self,
+        resources: &DnsReloadResources,
+    ) -> Vec<zero_core::component::ComponentInstanceId> {
+        let prepared = self
+            .prepared_reload
+            .lock()
+            .expect("DNS prepared reload lock poisoned");
+        if !prepared
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &resources.0))
+        {
+            return Vec::new();
+        }
+        resources
+            .0
+            .donor_pause
+            .lock()
+            .expect("DNS donor pause poisoned")
+            .as_ref()
+            .map(|pause| pause.paused_provider_instances())
+            .unwrap_or_default()
     }
 
     /// A configuration replacement may retire active requests that borrow the
@@ -55,6 +90,16 @@ impl DnsSystem {
         &self,
         resources: &DnsReloadResources,
         replaced: &[zero_core::component::ComponentInstanceId],
+        retire_active_queries: bool,
+    ) -> io::Result<()> {
+        self.prepare_donor_pause_with_providers(resources, replaced, &[], retire_active_queries)
+    }
+
+    fn prepare_donor_pause_with_providers(
+        &self,
+        resources: &DnsReloadResources,
+        replaced: &[zero_core::component::ComponentInstanceId],
+        extra_providers: &[zero_core::component::ComponentInstanceId],
         retire_active_queries: bool,
     ) -> io::Result<()> {
         {
@@ -87,8 +132,9 @@ impl DnsSystem {
         }
         // Preparing may inspect/join-observe an original query and release
         // actual witnesses. No token/cache/state lock spans these callbacks.
-        let pause = Arc::new(self.pause_donor_replacement(
+        let pause = Arc::new(self.pause_donor_replacement_with_providers(
             replaced,
+            extra_providers,
             retire_active_queries || resources.0.native_profile_changed,
         )?);
         {

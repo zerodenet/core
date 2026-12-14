@@ -31,14 +31,8 @@ impl Native {
     /// Caller must already match this lookup's actual joined worker. No result
     /// message, cancellation, start notification or body Done permits this.
     pub(in crate::process) fn collect_after_join(&self) -> Result<(), Arc<ChannelError>> {
-        match self.originals.try_lock() {
-            Ok(mut originals) => originals.close_all(),
-            Err(std::sync::TryLockError::Poisoned(source)) => source.into_inner().close_all(),
-            Err(std::sync::TryLockError::WouldBlock) => Err(Arc::new(ChannelError::new(
-                Stage::Close,
-                Reason::Io,
-                Impact::Component,
-            ))),
-        }
+        // The worker can no longer hold the lock across /proc reads. Serialize
+        // the Root and peer collectors rather than reporting contention as I/O.
+        self.originals().close_all()
     }
 }

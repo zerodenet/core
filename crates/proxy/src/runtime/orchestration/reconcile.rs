@@ -166,7 +166,7 @@ impl OrchestrationState {
                 .protocols
                 .prepare_device_components(new_config.clone())
         };
-        let components = match prepared {
+        let mut components = match prepared {
             Ok(plan) => plan,
             Err(error) => {
                 warn!(%error, sources = %crate::logging::sources::Sources(error.as_ref()),
@@ -231,7 +231,7 @@ impl OrchestrationState {
         let retire_active_dns_queries = !compensating
             && !budget_changed
             && self.applied_snapshot.config().runtime == new_snapshot.config().runtime;
-        if let Err(error) = self
+        let released_dns_loans = match self
             .quiesce_dns_donors_for_reload(
                 proxy,
                 &new_snapshot,
@@ -240,11 +240,53 @@ impl OrchestrationState {
             )
             .await
         {
-            // No Source/Host StopOld has run. Restore admission and discard
-            // this exact token/plan, retaining any unconfirmed original work.
-            self.reject_before_start(proxy, &new_snapshot, error.to_string(), true)
-                .await;
-            return;
+            Ok(released) => released,
+            Err(error) => {
+                // No Source/Host StopOld has run. Restore admission and discard
+                // this exact token/plan, retaining any unconfirmed original work.
+                self.reject_before_start(proxy, &new_snapshot, error.to_string(), true)
+                    .await;
+                return;
+            }
+        };
+        if released_dns_loans && retire_active_dns_queries && !tun_restart {
+            // Re-prepare the cold candidate while QueryPause holds so DNS
+            // provider slots whose donor loans were just released are reused
+            // instead of torn down transitively during StopOld.
+            if let Err(error) = proxy
+                .protocols
+                .discard_device_components(
+                    &new_config,
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+                )
+                .await
+            {
+                self.reject_before_start(proxy, &new_snapshot, error.to_string(), true)
+                    .await;
+                return;
+            }
+            match proxy
+                .protocols
+                .prepare_device_components(new_config.clone())
+            {
+                Ok(refreshed) => {
+                    if let Err(error) = self.refresh_dns_component_candidate(
+                        &new_snapshot,
+                        &components,
+                        refreshed.clone(),
+                    ) {
+                        self.reject_before_start(proxy, &new_snapshot, error.to_string(), true)
+                            .await;
+                        return;
+                    }
+                    components = refreshed;
+                }
+                Err(error) => {
+                    self.reject_before_start(proxy, &new_snapshot, error.to_string(), true)
+                        .await;
+                    return;
+                }
+            }
         }
         #[cfg(feature = "managed-stream-runtime")]
         let prepared_services = match proxy.protocols.prepare_inbound_services(&new_config) {
@@ -610,7 +652,6 @@ impl OrchestrationState {
             let message = error.to_string();
             warn!(
                 core_instance_id = proxy.core_instance_id(),
-                config_revision = proxy.config_revision(),
                 reason = "listener_reconcile_error",
                 %error,
                 sources = %crate::logging::sources::Sources(&error),
@@ -796,7 +837,10 @@ impl OrchestrationState {
         // cancellation of the old business sessions in revoked directions.
         if !proxy.pending_reload_matches(&self.applied_snapshot) {
             for (binding, directions) in revoked_directions {
-                proxy.engine.cancel_endpoint_flows(&binding, directions);
+                let _ = proxy.engine.cancel_endpoint_flows(&binding, directions);
+                let _ = proxy
+                    .engine
+                    .begin_close_endpoint_packet_routes(&binding, directions);
             }
         }
         // Accepted applies still hold the unpublished same-device guard at

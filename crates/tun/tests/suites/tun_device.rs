@@ -9,3 +9,5 @@ mod system_routes;
 
 #[path = "../adopt.rs"]
 mod adopt;
+#[path = "../external_fd.rs"]
+mod external_fd;

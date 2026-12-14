@@ -67,7 +67,8 @@ async fn ipc_statistics_reset_waits_for_config_and_endpoint_reconciliation() {
         assert_ne!(confirmed["stats_epoch"], before["stats_epoch"]);
         let actual = reset.traffic().await;
         assert_eq!(confirmed["stats_epoch"], actual["stats_epoch"]);
-        assert_eq!(confirmed["config_revision"], actual["config_revision"]);
+        assert!(confirmed.get("config_revision").is_none());
+        assert!(actual.get("config_revision").is_none());
         let resource_response = resource_reset.read().await;
         let current = resource_reset
             .query(json!({"traffic_stat":{"scope":scope}}))
@@ -87,11 +88,11 @@ async fn ipc_statistics_reset_waits_for_config_and_endpoint_reconciliation() {
                 current["generation"].as_u64().unwrap() > resource["generation"].as_u64().unwrap()
             );
         } else {
-            // Policy edits preserve generation; reset reports the committed
-            // revision while opening only the requested statistics period.
+            // Policy edits preserve generation; reset opens only the requested
+            // statistics period without mutating resource generation.
             assert!(resource_response.ok, "{:?}", resource_response.error);
             let confirmed = resource_response.result.unwrap()["result"]["snapshots"][0].clone();
-            assert_eq!(confirmed["config_revision"], current["config_revision"]);
+            assert!(confirmed.get("config_revision").is_none());
             assert_eq!(confirmed["generation"], current["generation"]);
             assert_eq!(current["generation"], resource["generation"]);
             assert_eq!(confirmed["stats_epoch"], current["stats_epoch"]);

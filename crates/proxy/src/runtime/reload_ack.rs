@@ -12,8 +12,10 @@ pub(crate) struct PendingReloadAck {
 impl std::fmt::Debug for PendingReloadAck {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PendingReloadAck")
-            .field("expected_revision", &self.expected.config_revision())
-            .field("previous_revision", &self.previous.config_revision())
+            .field(
+                "same_baseline",
+                &self.expected.same_committed_baseline(&self.previous),
+            )
             .field("compensating", &self.compensating)
             .field(
                 "wire_metadata_committed",

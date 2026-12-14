@@ -157,19 +157,9 @@ impl Provider {
             ));
         }
         self.release_installed_pending(caller);
-        let bootstrap = match self
-            .network
-            .native_dns
-            .close_bootstrap_descendants(caller, end)
-            .await
-        {
-            Ok(()) => Ok(()),
-            Err(source) => Err(self.retain_io_cleanup_failure(source)?),
-        };
-        let descendants = match self.tasks.close_descendants(caller, end).await {
-            Ok(()) => Ok(()),
-            Err(source) => Err(self.retain_io_cleanup_failure(source)?),
-        };
+        // Settle this caller's own native sockets/loans first so a slow
+        // non-cancellable blocking OS descendant cannot starve native socket
+        // retirement out of the cleanup deadline.
         let entries = self
             .users
             .lock()
@@ -195,14 +185,40 @@ impl Provider {
             drop(removed);
         }
         let pending = self.close_pending_originals(caller, end).await;
-        // Original close and nested Scope joins remain separate gates. A
-        // failed descendant must not prevent collection of socket originals.
-        descendants?;
-        bootstrap?;
-        if let Some(error) = original_failure {
+        let bootstrap = match self
+            .network
+            .native_dns
+            .close_bootstrap_descendants(caller, end)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(source) => Err(self.retain_io_cleanup_failure(source)?),
+        };
+        let descendants = match self.tasks.close_descendants(caller, end).await {
+            Ok(()) => Ok(()),
+            Err(source) => Err(self.retain_io_cleanup_failure(source)?),
+        };
+        // Original close and nested Scope joins remain separate gates. Always
+        // surface any real failure ahead of a pending deadline observation so
+        // an in-flight descendant never hides an independent native/task fault.
+        let mut pending_only = None;
+        for outcome in [
+            original_failure.map_or(Ok(()), Err),
+            pending,
+            descendants,
+            bootstrap,
+        ] {
+            if let Err(error) = outcome {
+                if retirement::pending_observation(&error) {
+                    pending_only.get_or_insert(error);
+                } else {
+                    return Err(error);
+                }
+            }
+        }
+        if let Some(error) = pending_only {
             return Err(error);
         }
-        pending?;
         self.reap(end).await
     }
 

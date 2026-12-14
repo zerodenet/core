@@ -18,6 +18,19 @@ pub(in crate::controlled_carrier) fn try_close_native_slot(
     {
         return Ok(pending());
     }
+    {
+        let state = slot.state();
+        // The original close stamp is immutable. Reading it needs no native
+        // polling gate and consumes no report, user receipt or registration.
+        if state.closed
+            && !state.opening
+            && !state.spawning
+            && !state.view_live
+            && (state.auxiliary.is_none() || state.auxiliary_accepted)
+        {
+            return Ok(CloseReport::default());
+        }
+    }
     let Ok(_closing) = slot.closing.try_lock() else {
         return Ok(pending());
     };
@@ -151,7 +164,7 @@ pub(in crate::controlled_carrier) fn try_close_slot(
             return Ok(report);
         }
         if let Some(owner) = slot.owner.upgrade() {
-            owner.state().confirmed.append(report);
+            owner.state().record_confirmed(report);
         }
     }
     let report = try_close_native_slot(slot)?;

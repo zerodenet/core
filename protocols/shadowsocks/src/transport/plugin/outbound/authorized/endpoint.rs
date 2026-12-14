@@ -46,6 +46,7 @@ impl PluginPlan {
         if (tcp && !self.supports_tcp()) || (!tcp && !self.supports_udp()) {
             return Ok(None);
         }
+        process::ensure_supported()?;
         let mut slot = tokio::select! {biased;_=self.cancel.cancelled()=>return Err(revoked()),slot=self.running.lock()=>slot};
         if self.cancel.is_cancelled() {
             return Err(revoked());

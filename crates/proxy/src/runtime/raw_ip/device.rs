@@ -17,7 +17,7 @@ pub(crate) use standard_packet::PacketSubmission;
 #[cfg(test)]
 mod tests;
 mod wire;
-pub(crate) use wire::{PendingNativeWire, WireStackRecipe};
+pub(crate) use wire::{PendingNativeWire, WireRebindRequest, WireStackRecipe};
 mod workers;
 
 use std::{
@@ -64,6 +64,8 @@ pub(crate) struct SharedRawIpDevice {
     health: Arc<Mutex<DeviceHealth>>,
     retired: AtomicBool,
     ready: watch::Receiver<Option<Result<(), String>>>,
+    rehandshake_tx: Option<watch::Sender<u64>>,
+    transition: Option<(String, zero_engine::EndpointTransitionReporter)>,
     task: Arc<workers::DeviceWorkers>,
     carrier: Option<wire::Carrier>,
     packet_wire_memory: Option<zero_stack::packet_output::memory::PacketWireMemory>,
@@ -90,6 +92,45 @@ impl SharedRawIpDevice {
 
     pub(crate) fn is_usable(&self) -> bool {
         !self.retired.load(Ordering::Acquire) && !self.is_closed()
+    }
+
+    /// Signals a wire-backed standalone device driver to immediately initiate a fresh handshake.
+    pub(crate) fn trigger_rehandshake(&self) -> bool {
+        let Some(tx) = &self.rehandshake_tx else {
+            return false;
+        };
+        if !self.is_usable() {
+            return false;
+        }
+        tx.send_modify(|gen| {
+            *gen = gen.wrapping_add(1);
+        });
+        true
+    }
+
+    pub(crate) fn report_transition(
+        &self,
+        state: zero_api::EndpointRuntimeState,
+        health: zero_api::EndpointHealthState,
+        reason: &str,
+        detail: serde_json::Value,
+    ) {
+        if let Some((endpoint_id, reporter)) = &self.transition {
+            reporter.report(endpoint_id, state, health, reason, detail);
+        }
+    }
+
+    pub(crate) fn set_local_addresses(
+        &self,
+        local_addresses: Vec<IpAddr>,
+    ) -> Result<(), EngineError> {
+        self.tcp
+            .set_local_addresses(local_addresses.clone())
+            .map_err(stack_tcp_error)?;
+        self.udp
+            .set_local_addresses(local_addresses)
+            .map_err(stack_udp_error)?;
+        Ok(())
     }
 
     pub(crate) async fn wait_ready(&self) -> Result<(), EngineError> {

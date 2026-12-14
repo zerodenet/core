@@ -104,10 +104,15 @@ impl OwnedVlessInboundTransportPlan {
             VlessInboundTransportResult::FallbackReplay(replay) => Ok(
                 zero_core::InboundRouteAccept::Fallback(VlessTcpFallbackReplay(replay)),
             ),
-            VlessInboundTransportResult::Stream { stream, sni } => {
+            VlessInboundTransportResult::Stream {
+                stream,
+                sni,
+                verified_client_identity,
+            } => {
                 let mut metadata = VlessInboundStreamMetadata::from_stream(&stream);
                 metadata.sni = sni;
                 metadata.alpn = stream.negotiated_alpn();
+                metadata.verified_client_identity = verified_client_identity;
                 Ok(zero_core::InboundRouteAccept::Route(
                     super::multiplex::VlessInboundTransportStreams {
                         incoming: if let Some(grpc) = self.grpc.as_ref() {
@@ -259,13 +264,22 @@ impl OwnedVlessInboundTransportPlan {
             VlessInboundTransportResult::FallbackReplay(fallback_replay) => {
                 Ok(VlessTcpInboundAcceptResult::FallbackReplay(fallback_replay))
             }
-            VlessInboundTransportResult::Stream { stream, sni } => {
+            VlessInboundTransportResult::Stream {
+                stream,
+                sni,
+                verified_client_identity,
+            } => {
                 let alpn = stream.negotiated_alpn();
                 accept_vless_inbound_carrier(stream, sni, ws, h2, http_upgrade, caller)
                     .await
                     .map(|accepted| {
                         let (stream, sni) = accepted;
-                        VlessTcpInboundAcceptResult::Stream { stream, sni, alpn }
+                        VlessTcpInboundAcceptResult::Stream {
+                            stream,
+                            sni,
+                            alpn,
+                            verified_client_identity,
+                        }
                     })
             }
         }
@@ -278,6 +292,7 @@ pub(super) enum VlessTcpInboundAcceptResult {
         stream: TcpRelayStream,
         sni: Option<String>,
         alpn: Option<String>,
+        verified_client_identity: Option<String>,
     },
     FallbackReplay(crate::inbound::VlessFallbackReplay<TcpRelayStream>),
 }

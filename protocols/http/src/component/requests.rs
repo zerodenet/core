@@ -3,6 +3,7 @@
 use super::connection::Connection;
 use crate::{HttpConnectInbound, HttpInboundCommand};
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use tokio::sync::oneshot;
 use zero_platform_tokio::{
     contract::{
@@ -21,6 +22,7 @@ pub struct Requests {
     client: Option<Connection>,
     started: bool,
     returned: Option<oneshot::Receiver<Option<Connection>>>,
+    basic_token: Option<Arc<[u8]>>,
 }
 impl Requests {
     pub fn new(client: TcpRelayStream) -> Self {
@@ -37,7 +39,12 @@ impl Requests {
             client: Some(Connection::new(client)),
             started: false,
             returned: None,
+            basic_token: None,
         }
+    }
+    pub(super) fn with_basic_token(mut self, token: Option<Arc<[u8]>>) -> Self {
+        self.basic_token = token;
+        self
     }
     pub fn with_connection_facts(mut self, connection: InboundConnectionFacts) -> Self {
         self.connection = connection;
@@ -99,6 +106,7 @@ impl RequestMultiplexer for Requests {
                 client,
                 connection: self.connection.clone(),
                 continuation,
+                basic_token: self.basic_token.clone(),
             })))
         })
     }
@@ -107,6 +115,7 @@ struct Handshake {
     client: Connection,
     connection: InboundConnectionFacts,
     continuation: oneshot::Sender<Option<Connection>>,
+    basic_token: Option<Arc<[u8]>>,
 }
 impl InboundHandshake for Handshake {
     async fn complete(
@@ -114,7 +123,7 @@ impl InboundHandshake for Handshake {
         context: HandshakeContext,
     ) -> Result<AcceptedRequest, ChannelError> {
         let command = match HttpConnectInbound
-            .accept_next_command(&mut self.client)
+            .accept_next_command_with_auth(&mut self.client, self.basic_token.as_deref())
             .await
         {
             Ok(Some(command)) => command,

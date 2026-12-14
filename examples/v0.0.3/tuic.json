@@ -1,0 +1,50 @@
+{
+  "inbounds": [
+    {
+      "tag": "tuic-in",
+      "listen": { "address": "0.0.0.0", "port": 8443 },
+      "protocol": {
+        "type": "tuic",
+        "users": [
+          {
+            "uuid": "00000000-0000-0000-0000-000000000001",
+            "password": "change-me"
+          }
+        ],
+        "cert_path": "server.crt",
+        "key_path": "server.key",
+        "congestion_control": "bbr",
+        "alpn": ["h3"]
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "direct",
+      "protocol": { "type": "direct" }
+    },
+    {
+      "tag": "block",
+      "protocol": { "type": "block" }
+    },
+    {
+      "tag": "tuic-out",
+      "protocol": {
+        "type": "tuic",
+        "server": "example.com",
+        "port": 8443,
+        "uuid": "00000000-0000-0000-0000-000000000001",
+        "password": "change-me",
+        "congestion_control": "bbr",
+        "udp_relay_mode": "native",
+        "heartbeat_secs": 3,
+        "alpn": ["h3"],
+        "server_name": "example.com"
+      }
+    }
+  ],
+  "route": {
+    "rules": [],
+    "final": { "type": "direct" }
+  }
+}

@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use zero_api::{OutboundTrafficStats, StatsSnapshot, UdpUpstreamStats};
 
@@ -113,13 +113,26 @@ impl EngineStats {
 
     /// Update global upload/download rates from monotonic byte counters.
     pub fn sample_throughput(&self) {
-        let now = Instant::now();
-        let up = self.bytes_up.load(Ordering::Relaxed);
-        let down = self.bytes_down.load(Ordering::Relaxed);
+        self.sample_throughput_with_interval(Duration::ZERO);
+    }
+
+    /// A pull reader can refresh rates without admitting a periodic worker or
+    /// moving the rolling baseline more often than the normal sampling cadence.
+    pub(crate) fn sample_throughput_on_query(&self) {
+        self.sample_throughput_with_interval(Duration::from_secs(1));
+    }
+
+    fn sample_throughput_with_interval(&self, minimum: Duration) {
         let mut baseline = self
             .throughput_baseline
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if baseline.is_some_and(|(at, _, _)| now.duration_since(at) < minimum) {
+            return;
+        }
+        let up = self.bytes_up.load(Ordering::Relaxed);
+        let down = self.bytes_down.load(Ordering::Relaxed);
         if let Some((prev_at, prev_up, prev_down)) = *baseline {
             let elapsed = now.saturating_duration_since(prev_at);
             if !elapsed.is_zero() {

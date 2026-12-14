@@ -74,6 +74,10 @@ fn ffi_abi_validation_and_null_pointer_safety() {
     assert!(last_error_text().unwrap().contains("handle"));
     unsafe { zero_shutdown(std::ptr::null_mut()) };
     unsafe { zero_free_string(std::ptr::null_mut()) };
+    assert_eq!(
+        unsafe { zero_set_system_dns(std::ptr::null_mut(), std::ptr::null()) },
+        -1
+    );
 }
 
 #[test]
@@ -121,18 +125,14 @@ fn ffi_mobile_lifecycle_query_network_change_trim_and_reload() {
     assert_eq!(reload_rc, 0, "reload failed: {:?}", last_error_text());
 
     // Clear system DNS override cleanly.
-    assert_eq!(unsafe { zero_set_system_dns(std::ptr::null()) }, 0);
+    assert_eq!(unsafe { zero_set_system_dns(handle, std::ptr::null()) }, 0);
 
     unsafe { zero_shutdown(handle) };
 }
 
 #[test]
 fn ffi_packet_bridge_tun_and_socket_protector_callbacks_end_to_end() {
-    // Start a real local UDP echo server on a non-loopback-like or loopback target?
-    // Note: TUN policy filters loopback destinations (127.0.0.0/8), so we test:
-    // 1. PacketBridge startup, push/pop framing, and clean shutdown via FFI;
-    // 2. SocketProtector callback wiring via a real direct UDP socket / DNS query;
-    // 3. Outbound packet delivery via both pull (`zero_tun_pop_packet`) and callback.
+    // Register both callbacks on every platform, including those without Unix fds.
     let protect_count = Arc::new(AtomicUsize::new(0));
     let outbound_packets: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
 
@@ -153,9 +153,8 @@ fn ffi_packet_bridge_tun_and_socket_protector_callbacks_end_to_end() {
         ctx.outbound_packets.lock().unwrap().push(bytes.to_vec());
     }
 
-    // Bind a local UDP DNS responder so hijacked DNS packets sent into the
-    // packet-bridge TUN flow end-to-end through zero-stack -> zero-dns ->
-    // protect_fd -> responder -> packet_out callback!
+    // Observe protection when the real UDP query arrives, before sending the answer.
+    let observed = protect_count.clone();
     let dns_server = UdpSocket::bind("127.0.0.1:0").unwrap();
     let dns_addr = dns_server.local_addr().unwrap();
     dns_server
@@ -163,22 +162,22 @@ fn ffi_packet_bridge_tun_and_socket_protector_callbacks_end_to_end() {
         .unwrap();
     let server_thread = std::thread::spawn(move || {
         let mut buf = [0u8; 512];
-        if let Ok((n, peer)) = dns_server.recv_from(&mut buf) {
-            if n >= 12 {
-                // Minimal valid DNS A reply for the query ID.
-                let mut reply = buf[..n].to_vec();
-                reply[2] = 0x81; // QR=1, RD=1
-                reply[3] = 0x80; // RA=1, NOERROR
-                reply[6] = 0x00;
-                reply[7] = 0x01; // ANCOUNT=1
-                                 // Pointer to QNAME at offset 12, TYPE=A, CLASS=IN, TTL=60, RDLEN=4, 93.184.216.34
-                reply.extend_from_slice(&[
-                    0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04, 93,
-                    184, 216, 34,
-                ]);
-                let _ = dns_server.send_to(&reply, peer);
-            }
-        }
+        let (n, peer) = dns_server.recv_from(&mut buf).expect("outbound DNS query");
+        let calls = observed.load(Ordering::Relaxed);
+        assert!(n >= 12, "truncated DNS query");
+        let mut reply = buf[..n].to_vec();
+        reply[2] = 0x81; // QR=1, RD=1
+        reply[3] = 0x80; // RA=1, NOERROR
+        reply[6] = 0x00;
+        reply[7] = 0x01; // ANCOUNT=1
+
+        // Pointer to QNAME at offset 12, TYPE=A, CLASS=IN, TTL=60, RDLEN=4, 93.184.216.34
+        reply.extend_from_slice(&[
+            0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04, 93, 184, 216,
+            34,
+        ]);
+        dns_server.send_to(&reply, peer).unwrap();
+        calls
     });
 
     let config = serde_json::json!({
@@ -225,7 +224,6 @@ fn ffi_packet_bridge_tun_and_socket_protector_callbacks_end_to_end() {
     let callbacks = ZeroHostCallbacks {
         protect_fd: Some(on_protect_fd),
         packet_out: Some(on_packet_out),
-        log: None,
         user_data: (&*ctx as *const CallbackCtx).cast_mut().cast(),
     };
 
@@ -257,8 +255,7 @@ fn ffi_packet_bridge_tun_and_socket_protector_callbacks_end_to_end() {
     let push_rc = unsafe { zero_tun_push_packet(handle, raw_ip.as_ptr(), raw_ip.len()) };
     assert_eq!(push_rc, 0, "push packet failed: {:?}", last_error_text());
 
-    // Wait up to 3s for Zero to hijack DNS -> dial mock UDP server (invoking
-    // protect_fd!) -> emit raw IPv4 UDP reply via on_packet_out callback!
+    // Wait for the raw IPv4 UDP reply via on_packet_out.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while std::time::Instant::now() < deadline {
         if !outbound_packets.lock().unwrap().is_empty() {
@@ -272,15 +269,13 @@ fn ffi_packet_bridge_tun_and_socket_protector_callbacks_end_to_end() {
         !replies.is_empty(),
         "expected hijacked DNS reply packet from packet_bridge TUN"
     );
-    assert!(
-        protect_count.load(Ordering::Relaxed) >= 1,
-        "expected protect_fd callback to be invoked for outbound DNS socket"
-    );
     // Verify the returned IP packet contains our DNS transaction ID 0x1234 and resolved IP 93.184.216.34.
     let reply_pkt = &replies[0];
     assert_eq!(reply_pkt[0] >> 4, 4, "expected IPv4 reply packet");
+    let dns = zero_stack::packet::parse_udp(reply_pkt).unwrap().payload;
+    assert_eq!(&dns[..2], &dns_query[..2]);
     assert!(
-        reply_pkt.windows(4).any(|w| w == [93, 184, 216, 34]),
+        dns.windows(4).any(|w| w == [93, 184, 216, 34]),
         "expected resolved A record 93.184.216.34 in TUN reply packet"
     );
 
@@ -298,5 +293,118 @@ fn ffi_packet_bridge_tun_and_socket_protector_callbacks_end_to_end() {
         last_error_text()
     );
     unsafe { zero_shutdown(handle) };
-    let _ = server_thread.join();
+    let calls_at_query = server_thread.join().unwrap();
+    if cfg!(unix) {
+        assert!(calls_at_query >= 1, "expected protect_fd before DNS I/O");
+    } else {
+        assert_eq!(calls_at_query, 0, "non-Unix sockets have no fd to protect");
+        assert_eq!(protect_count.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn ffi_protectors_are_instance_owned_and_do_not_leak_across_shutdown() {
+    use std::net::TcpListener;
+    use zero_ffi::{zero_execute, ZeroHandle};
+    struct Handle(*mut ZeroHandle);
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            unsafe { zero_shutdown(self.0) };
+        }
+    }
+    struct ProtectState {
+        calls: AtomicUsize,
+        reject: bool,
+    }
+    unsafe extern "C" fn protect(_fd: i32, data: *mut c_void) -> i32 {
+        let state = unsafe { &*data.cast::<ProtectState>() };
+        state.calls.fetch_add(1, Ordering::SeqCst);
+        if state.reject {
+            -1
+        } else {
+            0
+        }
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let config = serde_json::json!({
+        "inbounds": [],
+        "outbounds": [{"tag":"peer", "protocol": {
+            "type":"socks5", "server":"127.0.0.1", "port":listener.local_addr().unwrap().port()
+        }}],
+        "route":{"final":{"type":"direct"}}
+    });
+    let options = CString::new(
+        serde_json::json!({
+            "config_json":config.to_string(), "worker_threads":2
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let allow = ProtectState {
+        calls: AtomicUsize::new(0),
+        reject: false,
+    };
+    let deny = ProtectState {
+        calls: AtomicUsize::new(0),
+        reject: true,
+    };
+    let start = |state: &ProtectState| {
+        let callbacks = ZeroHostCallbacks {
+            protect_fd: Some(protect),
+            packet_out: None,
+            user_data: (state as *const ProtectState).cast_mut().cast(),
+        };
+        let ptr = unsafe { zero_start_with_options(options.as_ptr(), &callbacks) };
+        assert!(!ptr.is_null(), "startup failed: {:?}", last_error_text());
+        Handle(ptr)
+    };
+    let first = start(&allow);
+    let second = start(&deny);
+    let command =
+        CString::new(r#"{"method":"diagnostics.probe_target","params":{"target_tag":"peer"}}"#)
+            .unwrap();
+    let probe = |handle: &Handle| {
+        let json = unsafe { read_owned_string(zero_execute(handle.0, command.as_ptr())) };
+        serde_json::from_str::<serde_json::Value>(&json).unwrap()
+    };
+    let assert_allowed = |phase: &str| {
+        let response = probe(&first);
+        let accepted = listener.accept();
+        assert_eq!(
+            response["Ok"]["result"]["reachable"],
+            true,
+            "{phase}: {response}; listener={accepted:?}; allow calls={}; deny calls={}",
+            allow.calls.load(Ordering::SeqCst),
+            deny.calls.load(Ordering::SeqCst),
+        );
+        let (mut peer, _) = accepted.expect("allowing instance reached the real listener");
+        peer.set_nonblocking(false).unwrap();
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .unwrap();
+        assert_eq!(
+            std::io::Read::read(&mut peer, &mut [0; 1])
+                .expect("probe ACK must follow original TCP close"),
+            0,
+            "the probe is connect-only and the original must have closed",
+        );
+    };
+    assert_allowed("first instance while denying instance is live");
+    assert!(allow.calls.load(Ordering::SeqCst) > 0);
+    assert_eq!(deny.calls.load(Ordering::SeqCst), 0);
+    let rejected = probe(&second);
+    assert_eq!(
+        rejected["Ok"]["result"]["reachable"], false,
+        "denying instance: {rejected}"
+    );
+    assert!(deny.calls.load(Ordering::SeqCst) > 0);
+    assert!(
+        matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+    );
+    drop(second);
+    let before = allow.calls.load(Ordering::SeqCst);
+    assert_allowed("first instance after denying instance shutdown");
+    assert!(allow.calls.load(Ordering::SeqCst) > before);
+    drop(first);
 }

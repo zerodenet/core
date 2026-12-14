@@ -3,6 +3,8 @@
 mod demand;
 mod dns;
 mod io;
+#[cfg(target_os = "linux")]
+pub(crate) use io::DirectIo;
 mod refresh;
 use super::super::{business_carrier::BusinessCarrierRequest, instance::invalid};
 use crate::{
@@ -189,6 +191,27 @@ impl ControlledCandidates {
         let user = grant.claim_user_view()?;
         let adoption = grant.adoption();
         let binding = self.binding(NetworkGeneration(selection.generation()));
+        let attempt_cancel = self.context.cancel.child_token();
+        let mut attempt_context = self.context.clone();
+        attempt_context.cancel = attempt_cancel.clone();
+        struct AttemptCancelGuard<'a> {
+            candidates: &'a ControlledCandidates,
+            cancel: zero_platform_tokio::contract::CancellationToken,
+            adoption: Option<CarrierAdoption>,
+        }
+        impl Drop for AttemptCancelGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(adoption) = self.adoption.take() {
+                    self.cancel.cancel();
+                    self.candidates.keep_failure(adoption);
+                }
+            }
+        }
+        let mut guard = AttemptCancelGuard {
+            candidates: self,
+            cancel: attempt_cancel,
+            adoption: Some(adoption.clone()),
+        };
         let result = async {
             let carrier = self
                 .demand
@@ -196,7 +219,7 @@ impl ControlledCandidates {
                 .open(
                     candidate,
                     binding,
-                    self.context.clone(),
+                    attempt_context,
                     grant,
                     &self.demand.tasks,
                     self.services.egress_control(),
@@ -224,8 +247,8 @@ impl ControlledCandidates {
             })
         }
         .await;
-        if result.is_err() {
-            self.keep_failure(adoption);
+        if result.is_ok() {
+            guard.adoption.take();
         }
         result
     }

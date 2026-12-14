@@ -80,7 +80,7 @@ where
     let permits = registry.requests.clone();
     let policy = http1::ReplyPolicy::default();
     let task = tokio::spawn(async move {
-        let (stream, half_close) = match http1::peek_http1_half_close(stream).await {
+        let (stream, half_close) = match http1::peek_http1_half_close(stream, &profile).await {
             Ok(parts) => parts,
             Err(error) => {
                 tracing::debug!(?error, "XHTTP HTTP prefix read failed");

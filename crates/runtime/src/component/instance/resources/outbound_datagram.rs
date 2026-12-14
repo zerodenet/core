@@ -228,8 +228,12 @@ impl HostOutboundDatagramResources {
             Reason::Internal,
             "native outbound datagram acquisition did not complete",
         )));
-        match TokioDatagramSocket::bind_for_peer_with_policy_preserving_port_sync(
-            self.peer, None, &policy, &selection,
+        match TokioDatagramSocket::bind_for_peer_with_policy_preserving_port_sync_with_egress(
+            self.peer,
+            None,
+            &policy,
+            &selection,
+            Some(&self.egress),
         ) {
             Ok(socket) => {
                 state.native_unconfirmed = false;

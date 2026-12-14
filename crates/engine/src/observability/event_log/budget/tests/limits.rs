@@ -75,7 +75,6 @@ fn ordinary_engine_cold_limits_and_hot_grow_use_the_same_actual_history_and_subs
     engine.emit_event(event());
     let actual = rx.recv().unwrap();
     assert!(actual.event.sequence.unwrap() > sequence);
-    assert_eq!(actual.event.config_revision, Some(engine.config_revision()));
     assert_eq!(engine.events_snapshot(&filter()).len(), 1);
     drop(actual);
 }
@@ -88,10 +87,10 @@ fn ordinary_reload_is_busy_until_the_original_subscription_returns_its_pending_b
     let actual = rx.recv().unwrap();
     let retained = actual.event.clone();
     let sequence = engine.latest_event_sequence();
-    let revision = engine.config_revision();
+    let before = engine.runtime_snapshot();
     let target = config(65536, 1);
     would_block(engine.reload_runtime_config(target.clone()).unwrap_err());
-    assert_eq!(engine.config_revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&engine.runtime_snapshot(), &before));
     assert_eq!(engine.latest_event_sequence(), sequence);
     assert_eq!(
         engine.config().runtime.event_subscriber_stats_max_bytes,
@@ -102,7 +101,7 @@ fn ordinary_reload_is_busy_until_the_original_subscription_returns_its_pending_b
     drop(actual);
     assert_eq!(book.load(Ordering::Relaxed), 0);
     engine.reload_runtime_config(target).unwrap();
-    assert_eq!(engine.config_revision(), revision + 1);
+    assert!(!std::sync::Arc::ptr_eq(&engine.runtime_snapshot(), &before));
     // The same old subscriber and a newly registered subscriber both see the
     // installed limit. Their original queues/history are not replaced.
     let (tx2, rx2) = std::sync::mpsc::sync_channel(1);
@@ -134,9 +133,12 @@ fn final_publication_rechecks_bytes_added_after_pure_preparation_without_trimmin
         .into_iter()
         .map(|event| (event.event_id, event.sequence))
         .collect();
-    let revision = engine.config_revision();
+    let before_snapshot = engine.runtime_snapshot();
     would_block(engine.publish_prepared_snapshot(prepared).unwrap_err());
-    assert_eq!(engine.config_revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(
+        &engine.runtime_snapshot(),
+        &before_snapshot
+    ));
     assert_eq!(
         engine.config().runtime.event_subscriber_stats_max_bytes,
         Some(65536)

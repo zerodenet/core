@@ -16,6 +16,10 @@ impl Engine {
         (&self.traffic, &self.session_registry)
     }
 
+    pub(crate) fn principal_policy_registry(&self) -> &crate::principal::PrincipalPolicyRegistry {
+        &self.principal_policies
+    }
+
     pub(crate) fn query_data_roots(
         &self,
     ) -> (
@@ -48,13 +52,12 @@ impl Engine {
     }
 
     pub fn observe_device_load(&self, snapshot: zero_api::DeviceLoadSnapshot) {
-        let mut event = zero_api::ApiEvent::new(
+        let event = zero_api::ApiEvent::new(
             "device-load",
             zero_api::event_type::DEVICE_LOAD_SAMPLED,
             snapshot.sampled_at_unix_ms,
             serde_json::to_value(&snapshot).expect("device load sample serialization"),
         );
-        event.config_revision = Some(self.config_revision());
         *self.device_load() = Some(snapshot);
         self.event_log.push_generated(event);
     }
@@ -67,13 +70,12 @@ impl Engine {
 
     pub fn observe_dns_query(&self, record: zero_api::DnsQueryRecord) {
         let record = self.dns_queries.push(record);
-        let mut event = zero_api::ApiEvent::new(
+        let event = zero_api::ApiEvent::new(
             format!("dns-{}", record.query_id),
             zero_api::event_type::DNS_QUERY_COMPLETED,
             record.occurred_at_unix_ms,
             serde_json::to_value(&record).expect("dns query record serialization"),
         );
-        event.config_revision = Some(self.config_revision());
         self.event_log.push_generated(event);
     }
 
@@ -85,7 +87,23 @@ impl Engine {
     }
 
     pub fn stats_snapshot(&self) -> zero_api::StatsSnapshot {
+        self.stats.sample_throughput_on_query();
         self.stats.snapshot()
+    }
+
+    /// Original notification source for the on-demand runtime sampler. Register
+    /// the subscription before checking [`Self::has_telemetry_readers`], then
+    /// recheck after every wakeup so an install between the two is not missed.
+    pub fn telemetry_reader_activity(&self) -> tokio::sync::watch::Receiver<()> {
+        self.event_log.reader_activity()
+    }
+
+    pub fn has_telemetry_readers(&self) -> bool {
+        self.event_log.has_readers()
+    }
+
+    pub fn sample_telemetry_rates(&self) {
+        self.stats.sample_throughput();
     }
 
     pub fn active_sessions(&self) -> Vec<ActiveSession> {
@@ -95,6 +113,17 @@ impl Engine {
     pub fn principal_flows_snapshot(&self) -> zero_api::PrincipalFlowsSnapshot {
         let (session_registry_revision, principals) = self.session_registry.principal_snapshot();
         zero_api::PrincipalFlowsSnapshot {
+            core_instance_id: self.core_instance_id().to_owned(),
+            session_registry_revision,
+            principals,
+        }
+    }
+
+    pub fn principals_snapshot(&self) -> zero_api::PrincipalsSnapshot {
+        let policy_states = self.principal_policies.all_states();
+        let (session_registry_revision, principals) =
+            self.session_registry.principals_snapshot(&policy_states);
+        zero_api::PrincipalsSnapshot {
             core_instance_id: self.core_instance_id().to_owned(),
             session_registry_revision,
             principals,
@@ -136,8 +165,8 @@ impl Engine {
     }
 
     pub fn push_stats_sampled(&self) {
-        self.stats.sample_throughput();
-        self.event_log.push_stats_sampled(&self.stats_snapshot());
+        self.sample_telemetry_rates();
+        self.event_log.push_stats_sampled(&self.stats.snapshot());
         self.push_traffic_stats_sampled();
     }
 

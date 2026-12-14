@@ -53,9 +53,12 @@ impl AcceptedTaskFailureRegistration {
             }
             if failed {
                 row.failure = Some(joined.clone());
+                row.handed_off = false;
+                rows.total_received_failures = rows.total_received_failures.saturating_add(1);
                 None
             } else {
                 row.reserved = false;
+                row.handed_off = false;
                 row.success = Some(joined.clone());
                 None
             }

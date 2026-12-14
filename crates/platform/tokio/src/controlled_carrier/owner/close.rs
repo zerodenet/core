@@ -1,16 +1,30 @@
 use super::*;
+use std::future::Future;
+
 pub(in crate::controlled_carrier) async fn close_slot(
     slot: &Arc<Slot>,
     deadline: Instant,
 ) -> Result<CloseReport, BuildError> {
-    close_slot_until(slot, deadline, true).await
+    settlement(slot, deadline, true).await
 }
 pub(in crate::controlled_carrier) async fn close_native_slot(
     slot: &Arc<Slot>,
     deadline: Instant,
 ) -> Result<CloseReport, BuildError> {
-    close_slot_until(slot, deadline, false).await
+    settlement(slot, deadline, false).await
 }
+
+// Build the poll pointer here, not in every downstream protocol's async body.
+// Keep the concrete state inline: no allocation, new task or extra wakeup.
+#[inline(never)]
+fn settlement(
+    slot: &Arc<Slot>,
+    deadline: Instant,
+    wait_users: bool,
+) -> impl Future<Output = Result<CloseReport, BuildError>> + '_ {
+    crate::local_poll(close_slot_until(slot, deadline, wait_users))
+}
+
 async fn close_slot_until(
     slot: &Arc<Slot>,
     deadline: Instant,
@@ -71,8 +85,21 @@ async fn close_slot_until(
             })
         }
     }
-    let _closing = match timeout_at(deadline, slot.closing.lock()).await {
-        Ok(guard) => guard,
+    let enter = async {
+        if wait_users {
+            return Some(slot.closing.lock().await);
+        }
+        // A full closer may acquire the gate first, then publish native close
+        // and wait for our caller to exit while still holding it. Race the
+        // immutable stamp with the gate, including if we queued before close.
+        tokio::select! { biased;
+            _ = wait_native_stamp(slot) => None,
+            guard = slot.closing.lock() => Some(guard),
+        }
+    };
+    let _closing = match timeout_at(deadline, enter).await {
+        Ok(Some(guard)) => guard,
+        Ok(None) => return Ok(CloseReport::default()),
         Err(_) => {
             return Ok(CloseReport {
                 unfinished: vec![Unfinished::Io(slot.label())],
@@ -93,7 +120,7 @@ async fn close_slot_until(
         }
         if wait_users {
             if let Some(owner) = slot.owner.upgrade() {
-                owner.state().confirmed.append(report);
+                owner.state().record_confirmed(report);
             }
         }
     }
@@ -167,8 +194,10 @@ async fn close_slot_until(
                 });
             }
             let retained = slot.state().pending_close.take();
-            let mut report = retained.unwrap_or_default();
-            super::task_report::append(slot, &mut report);
+            let report = retained.map_or_else(CloseReport::default, |mut report| {
+                super::task_report::append(slot, &mut report);
+                report
+            });
             drop(_closing);
             slot.remove();
             slot.notify();
@@ -288,5 +317,26 @@ async fn close_slot_until(
             continue;
         }
         return Ok(report);
+    }
+}
+
+async fn wait_native_stamp(slot: &Slot) {
+    loop {
+        let changed = slot.changed.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        let confirmed = {
+            let state = slot.state();
+            state.closed
+                && slot.completion.get().is_some()
+                && !state.opening
+                && !state.spawning
+                && !state.view_live
+                && (state.auxiliary.is_none() || state.auxiliary_accepted)
+        };
+        if confirmed {
+            return;
+        }
+        changed.await;
     }
 }

@@ -68,6 +68,7 @@ async fn unexpected_runtime_exit_waits_for_route_cleanup_before_clearing_egress(
         #[cfg(feature = "raw-ip-runtime")]
         budget_recovery: None,
         route_recovery: None,
+        protector_pin: None,
     });
 
     let acknowledge = tokio::spawn(async move {
@@ -110,6 +111,7 @@ async fn unexpected_runtime_cleanup_failure_retains_egress_and_error() {
         #[cfg(feature = "raw-ip-runtime")]
         budget_recovery: None,
         route_recovery: None,
+        protector_pin: None,
     });
 
     let reject_cleanup = tokio::spawn(async move {

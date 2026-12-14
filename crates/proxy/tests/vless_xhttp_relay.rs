@@ -242,7 +242,19 @@ async fn relay_case_with_pending(mode: &str, tls: bool, nested: bool, pending: b
                     .any(|s| s.port == middle_port)
         );
     }
-    outer.shutdown().await.unwrap();
+    if let Err(error) = outer.shutdown().await {
+        let mut cause: &dyn std::error::Error = &error;
+        let mut causes = vec![cause.to_string()];
+        // io::Error can hide the display of the retained transport failure.
+        while let Some(source) = cause.source() {
+            causes.push(source.to_string());
+            cause = source;
+        }
+        panic!(
+            "outer XHTTP shutdown ({mode}, tls={tls}, nested={nested}): {}",
+            causes.join(": ")
+        );
+    }
     if let Some(middle) = middle {
         middle.shutdown().await.unwrap();
     }

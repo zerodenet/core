@@ -64,7 +64,7 @@ def query(path, pid, name, params=None, timeout=2):
 
 def project_health(raw):
     return {key: raw.get(key) for key in (
-        "engine_build_id", "core_instance_id", "config_revision", "started_at_unix_ms", "healthy",
+        "engine_build_id", "core_instance_id", "started_at_unix_ms", "healthy",
     )}
 
 
@@ -77,7 +77,7 @@ def project_stats(raw):
 
 def project_scope(raw):
     result = {key: raw.get(key) for key in (
-        "core_instance_id", "config_revision", "generation", "stats_epoch",
+        "core_instance_id", "generation", "stats_epoch",
         "epoch_started_at_unix_ms", "sampled_at_monotonic_ns", "sampled_at_unix_ms",
     )}
     result["scope"] = {key: raw.get("scope", {}).get(key) for key in (
@@ -123,19 +123,16 @@ class KernelSampler:
         if self.traffic_supported:
             try:
                 page = ask("traffic_stats", {"offset": self.offset, "limit": 64, **self.fence})
-                if (page.get("core_instance_id"), page.get("config_revision")) != (
-                    instance, health.get("config_revision"),
-                ):
+                if page.get("core_instance_id") != instance:
                     raise QueryError("conflict")
                 value["traffic_page"] = {key: page.get(key) for key in (
-                    "core_instance_id", "config_revision", "registry_revision", "total", "next_offset",
+                    "core_instance_id", "registry_revision", "total", "next_offset",
                 )}
                 value["traffic_page"]["scopes"] = [project_scope(s) for s in page.get("scopes", [])]
                 value["traffic_status"] = "available"
                 self.offset = page.get("next_offset") or 0
                 self.fence = {
                     "expected_core_instance_id": instance,
-                    "expected_config_revision": page["config_revision"],
                     "expected_registry_revision": page["registry_revision"],
                 } if self.offset else {}
             except QueryError as error:
@@ -144,7 +141,4 @@ class KernelSampler:
         after = project_health(ask("health"))
         if after.get("core_instance_id") != instance:
             raise QueryError("core_instance_changed")
-        if after.get("config_revision") != health.get("config_revision"):
-            self.offset, self.fence = 0, {}
-            raise QueryError("config_changed_during_capture")
         return value

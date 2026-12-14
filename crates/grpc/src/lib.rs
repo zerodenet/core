@@ -19,9 +19,14 @@ use tracing::info;
 use zero_api::event::EventFilter;
 use zero_api::{CommandService, EventSource, EventStream, QueryService};
 
+#[allow(clippy::result_large_err)]
 mod pb {
     tonic::include_proto!("zero.api.v1");
 }
+#[cfg(feature = "reverse-control")]
+pub mod reverse;
+#[cfg(feature = "reverse-control")]
+pub use reverse::GrpcControlLinkTransport;
 mod budget;
 mod event_source;
 mod messages;

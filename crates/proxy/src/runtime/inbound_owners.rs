@@ -86,6 +86,15 @@ pub(crate) struct InboundOwnerRegistry {
     terminals: Mutex<HashMap<String, Arc<InboundTerminal>>>,
     reservations: Mutex<bind::BindReservations>,
     retained_states: Mutex<std::collections::BTreeMap<String, state_recovery::RetainedState>>,
+    egress: Option<zero_platform_tokio::EgressInterfaceControl>,
+}
+impl InboundOwnerRegistry {
+    pub(crate) fn with_egress(egress: zero_platform_tokio::EgressInterfaceControl) -> Self {
+        Self {
+            egress: Some(egress),
+            ..Self::default()
+        }
+    }
 }
 impl std::fmt::Debug for InboundOwnerRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -105,6 +114,7 @@ impl std::fmt::Debug for InboundOwnerRegistry {
 pub(crate) struct InboundInstallContext {
     entry: Arc<InboundOwner>,
     protocols: ProtocolInventory,
+    egress: Option<zero_platform_tokio::EgressInterfaceControl>,
     #[cfg(feature = "datagram-route-runtime")]
     native_datagram: Option<std::sync::Weak<bind::native::udp::NativeDatagramGrant>>,
 }
@@ -242,6 +252,7 @@ impl InboundOwnerRegistry {
         Ok(InboundInstallContext {
             entry,
             protocols: protocols.clone(),
+            egress: self.egress.clone(),
             #[cfg(feature = "datagram-route-runtime")]
             native_datagram: None,
         })
@@ -252,6 +263,31 @@ impl InboundOwnerRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(tag)
             .cloned()
+    }
+    pub(crate) fn listener_health_count(&self) -> usize {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+    pub(crate) fn fill_listener_health(
+        &self,
+        out: &mut Vec<zero_api::InboundListenerHealthSnapshot>,
+    ) {
+        let entries: Vec<(String, Arc<InboundOwner>)> = {
+            let guard = self
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .iter()
+                .map(|(tag, owner)| (tag.clone(), owner.clone()))
+                .collect()
+        };
+        for (tag, owner) in entries {
+            out.push(owner.listener_health(&tag));
+        }
+        out.sort_by(|a, b| a.tag.cmp(&b.tag));
     }
     #[cfg(test)]
     pub(crate) async fn shutdown(&self, tag: &str, deadline: Instant) -> Result<(), EngineError> {

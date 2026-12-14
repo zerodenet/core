@@ -73,6 +73,17 @@ enum Origin {
     PendingOriginal(Arc<std::sync::OnceLock<zero_packet_memory::PacketMemoryView>>),
 }
 impl Binding {
+    pub(super) fn telemetry(
+        &self,
+    ) -> Option<&Arc<zero_traits::tun_telemetry::TunPipelineTelemetry>> {
+        match &self.origin {
+            Origin::ExistingStorage => None,
+            Origin::Standalone(root) => Some(root.telemetry()),
+            Origin::Original(view) => Some(view.telemetry()),
+            Origin::PendingOriginal(cell) => cell.get().map(|view| view.telemetry()),
+        }
+    }
+
     fn allocate(
         &self,
         length: usize,

@@ -122,7 +122,8 @@ impl StandardPacketPath {
                 let stop = caller.call.cancel.clone();
                 root = root
                     .with_pending(binding.clone(), Some(caller.pending.clone()))
-                    .with_service_call(caller.call.clone());
+                    .with_service_call(caller.call.clone())
+                    .with_carrier_owner(slot.instance_id());
                 let upstream = UpstreamTransport::new(binding.clone(), Arc::new(root));
                 caller.grant.bind_upstream(&upstream).map_err(failure)?;
                 let loan = role

@@ -6,6 +6,7 @@ use serde::Serialize;
 #[serde(bound(serialize = ""))]
 pub(crate) struct BorrowedMessageResponse<'a, M: std::fmt::Display> {
     api_id: &'static str,
+    version: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     id: Option<&'a serde_json::Value>,
     ok: bool,
@@ -31,6 +32,7 @@ impl<'a, M: std::fmt::Display> BorrowedMessageResponse<'a, M> {
     ) -> Self {
         Self {
             api_id: zero_api::API_ID,
+            version: env!("CARGO_PKG_VERSION"),
             id,
             ok: false,
             error: MessageError {

@@ -16,15 +16,15 @@ fn published_idle_policy_reaches_existing_engine_clones_and_runtime_exports() {
     engine.reload_runtime_config(config(7)).unwrap();
     assert_eq!(caller.udp_upstream_idle_timeout(), Duration::from_secs(7));
     let status = caller.export_status();
-    assert_eq!(status.runtime.config_revision, 2);
     assert_eq!(status.runtime.udp_upstream_idle_timeout_seconds, 7);
     assert_eq!(old.config().runtime.udp_upstream_idle_timeout_seconds, 60);
 
+    let after = caller.runtime_snapshot();
     let mut invalid = config(3);
     invalid.runtime.udp_upstream_idle_timeout_seconds = 0;
     assert!(engine.reload_runtime_config(invalid).is_err());
     assert_eq!(caller.udp_upstream_idle_timeout(), Duration::from_secs(7));
-    assert_eq!(caller.config_revision(), 2);
+    assert!(Arc::ptr_eq(&caller.runtime_snapshot(), &after));
 }
 
 #[test]

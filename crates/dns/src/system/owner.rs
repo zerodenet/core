@@ -13,6 +13,7 @@ const MAX_LOOKUPS: usize = 16;
 #[derive(Default, Debug)]
 pub(super) struct LookupOwner {
     state: Mutex<State>,
+    egress: Option<zero_platform_tokio::EgressInterfaceControl>,
 }
 #[derive(Default, Debug)]
 struct State {
@@ -81,6 +82,12 @@ impl Job {
     }
 }
 impl LookupOwner {
+    pub(super) fn with_egress(egress: zero_platform_tokio::EgressInterfaceControl) -> Self {
+        Self {
+            state: Mutex::default(),
+            egress: Some(egress),
+        }
+    }
     pub(super) fn start(
         &self,
         work: impl FnOnce() -> io::Result<Vec<IpAddress>> + Send + 'static,
@@ -118,8 +125,33 @@ impl LookupOwner {
     }
     pub(super) async fn resolve(&self, domain: String) -> io::Result<Vec<IpAddress>> {
         use std::net::ToSocketAddrs;
+        if let Some(egress) = &self.egress {
+            egress.ensure_os_dns_allowed()?;
+        } else if cfg!(target_os = "android") {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "system DNS resolver is disabled on Android; configure an explicit protected upstream DNS server",
+            ));
+        }
+        let egress = self.egress.clone();
+        let expected_generation = egress.as_ref().map(|control| control.generation());
         self.reap_finished().await;
         let job = self.start(move || {
+            // Hold the OS DNS admission guard across getaddrinfo so installing
+            // a SocketProtector drains all in-flight OS lookups before returning.
+            let _os_dns_guard = if let Some(egress) = &egress {
+                match expected_generation {
+                    Some(gen) => Some(egress.try_acquire_os_dns_guard_for_generation(gen)?),
+                    None => Some(egress.try_acquire_os_dns_guard()?),
+                }
+            } else if cfg!(target_os = "android") {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "system DNS resolver is disabled on Android; configure an explicit protected upstream DNS server",
+                ));
+            } else {
+                None
+            };
             (domain.as_str(), 0).to_socket_addrs().map(|addresses| {
                 addresses
                     .map(|address| ip_addr_to_ip(address.ip()))

@@ -7,6 +7,7 @@ async fn peer_changes_wake_a_parked_listener_without_packet_io() {
             outer_memory: Vec::new(),
             prepared_outer: Vec::new(),
             revision,
+            network_generation: 0,
             devices: vec![],
             initial_endpoints: vec![],
         })

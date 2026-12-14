@@ -211,6 +211,13 @@ async fn actual_wire_query_keeps_the_existing_json_protobuf_and_native_retiremen
             .await
             .unwrap();
         assert_eq!(
+            result
+                .metadata()
+                .get(zero_api::VERSION_GRPC_METADATA)
+                .and_then(|value| value.to_str().ok()),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
+        assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&result.into_inner().payload).unwrap(),
             serde_json::json!({"diagnostics":{"ok":true}})
         );

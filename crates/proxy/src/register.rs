@@ -7,28 +7,14 @@ mod stream_protocols;
 use std::sync::Arc;
 use zero_traits::ProtocolMetadata;
 
+use crate::component::background::BackgroundNetwork;
 use crate::protocol_registry::ProtocolRegistry;
 
 pub(super) struct RegistrationBundle {
     pub(super) registry: ProtocolRegistry,
     pub(super) components: crate::component::ComponentRegistry<zero_config::OutboundConfig>,
     pub(super) devices: crate::adapters::devices::Devices,
-    #[cfg(any(
-        feature = "vless",
-        feature = "shadowsocks",
-        feature = "trojan",
-        feature = "vmess"
-    ))]
     pub(super) background: Option<Arc<crate::component::background::BackgroundNetwork>>,
-    #[cfg(any(
-        feature = "socks5",
-        feature = "vless",
-        feature = "hysteria2",
-        feature = "shadowsocks",
-        feature = "trojan",
-        feature = "vmess",
-        feature = "mieru"
-    ))]
     pub(super) node_network: Option<Arc<crate::component::background::BackgroundNetwork>>,
     #[cfg(feature = "browser-dialer-runtime")]
     pub(super) browser_registry:
@@ -44,7 +30,7 @@ pub(crate) fn compiled_registries() -> (
 }
 
 pub(crate) fn compiled_registries_with_background(
-    background: Option<Arc<crate::component::background::BackgroundNetwork>>,
+    background: Option<Arc<BackgroundNetwork>>,
 ) -> (
     ProtocolRegistry,
     crate::component::ComponentRegistry<zero_config::OutboundConfig>,
@@ -54,8 +40,8 @@ pub(crate) fn compiled_registries_with_background(
 }
 
 pub(crate) fn compiled_registries_with_network(
-    background: Option<Arc<crate::component::background::BackgroundNetwork>>,
-    node_network: Option<Arc<crate::component::background::BackgroundNetwork>>,
+    background: Option<Arc<BackgroundNetwork>>,
+    node_network: Option<Arc<BackgroundNetwork>>,
 ) -> (
     ProtocolRegistry,
     crate::component::ComponentRegistry<zero_config::OutboundConfig>,
@@ -94,6 +80,9 @@ pub(crate) fn compiled_registries_with_network(
         .declare("socks5", "socks5")
         .expect("unique SOCKS5 declaration");
     components
+        .declare("http", "http")
+        .expect("unique HTTP declaration");
+    components
         .declare("trojan", "trojan")
         .expect("unique Trojan declaration");
     components
@@ -102,6 +91,18 @@ pub(crate) fn compiled_registries_with_network(
     components
         .declare("vless", "vless")
         .expect("unique VLESS declaration");
+    components
+        .declare("anytls", "anytls")
+        .expect("unique AnyTLS declaration");
+    components
+        .declare("tuic", "tuic")
+        .expect("unique TUIC declaration");
+    components
+        .declare("masque", "masque")
+        .expect("unique MASQUE declaration");
+    components
+        .declare("shadowtls", "shadowtls")
+        .expect("unique ShadowTLS declaration");
     let mut registry = ProtocolRegistry::default();
     registry
         .inbounds
@@ -119,57 +120,67 @@ pub(crate) fn compiled_registries_with_network(
             },
         )
         .expect("unique built-in Direct inbound component registration");
+    registry
+        .inbounds
+        .register_with_resources(
+            crate::adapters::transparent::TproxyAdapter.descriptor(),
+            crate::adapters::transparent::TproxyFactory,
+            |input, resources| {
+                let defaults = zero_config::RuntimeOptionsConfig::default();
+                let runtime = resources
+                    .candidate()
+                    .map(|candidate| &candidate.runtime)
+                    .unwrap_or(&defaults);
+                crate::adapters::transparent::tproxy_options_in_runtime(input, runtime)
+                    .map_err(Into::into)
+            },
+        )
+        .expect("unique built-in TPROXY inbound component registration");
+    registry
+        .inbounds
+        .register_with_resources(
+            crate::adapters::transparent::RedirectAdapter.descriptor(),
+            crate::adapters::transparent::RedirectFactory,
+            |input, resources| {
+                let defaults = zero_config::RuntimeOptionsConfig::default();
+                let runtime = resources
+                    .candidate()
+                    .map(|candidate| &candidate.runtime)
+                    .unwrap_or(&defaults);
+                crate::adapters::transparent::redirect_options_in_runtime(input, runtime)
+                    .map_err(Into::into)
+            },
+        )
+        .expect("unique built-in REDIRECT inbound component registration");
 
     let mut bundle = RegistrationBundle {
         registry,
         components,
         devices: crate::adapters::devices::Devices::default(),
-        #[cfg(any(
-            feature = "vless",
-            feature = "shadowsocks",
-            feature = "trojan",
-            feature = "vmess"
-        ))]
-        background,
-        #[cfg(any(
-            feature = "socks5",
-            feature = "vless",
-            feature = "hysteria2",
-            feature = "shadowsocks",
-            feature = "trojan",
-            feature = "vmess",
-            feature = "mieru"
-        ))]
-        node_network,
+        background: background.clone(),
+        node_network: node_network.clone(),
         // Cold and allocation-free until an individual compiled adapter requests it.
         #[cfg(feature = "browser-dialer-runtime")]
         browser_registry: std::sync::LazyLock::new(
             zero_transport::browser_dialer::registry::Registry::default,
         ),
     };
-    #[cfg(not(any(
-        feature = "vless",
-        feature = "shadowsocks",
-        feature = "trojan",
-        feature = "vmess"
-    )))]
-    let _ = &background;
-    #[cfg(not(any(
-        feature = "socks5",
-        feature = "vless",
-        feature = "hysteria2",
-        feature = "shadowsocks",
-        feature = "trojan",
-        feature = "vmess",
-        feature = "mieru"
-    )))]
-    let _ = &node_network;
+    let _ = (&bundle.background, &bundle.node_network);
 
-    standard::register_socks5_and_http(&mut bundle);
-    stream_protocols::register_vless(&mut bundle);
-    packet_and_quic::register_hysteria2(&mut bundle);
-    stream_protocols::register_shadowsocks_trojan_vmess(&mut bundle);
-    packet_and_quic::register_mieru_and_wireguard(&mut bundle);
+    standard::register_socks5_and_http(&mut bundle, node_network.as_ref());
+    stream_protocols::register_vless(&mut bundle, background.as_ref(), node_network.as_ref());
+    packet_and_quic::register_hysteria2(&mut bundle, node_network.as_ref());
+    packet_and_quic::register_tuic(&mut bundle);
+    packet_and_quic::register_masque(&mut bundle);
+    stream_protocols::register_shadowsocks_trojan_vmess(
+        &mut bundle,
+        background.as_ref(),
+        node_network.as_ref(),
+    );
+    stream_protocols::register_anytls(&mut bundle);
+    stream_protocols::register_shadowtls(&mut bundle);
+    packet_and_quic::register_mieru_and_wireguard(&mut bundle, node_network.as_ref());
+    packet_and_quic::register_tailscale(&mut bundle);
     standard::register_mixed(&mut bundle);
 
     #[cfg(feature = "udp-runtime")]
@@ -185,6 +196,12 @@ pub(crate) fn compiled_registries_with_network(
     {
         bundle.registry.register_standard_protocol(direct_adapter);
     }
+    bundle
+        .registry
+        .register_standard_protocol(Arc::new(crate::adapters::transparent::TproxyAdapter));
+    bundle
+        .registry
+        .register_standard_protocol(Arc::new(crate::adapters::transparent::RedirectAdapter));
     // Every adapter must exist before the one actual Packet Root is injected.
     // The same network source contains only weak current services.
     bundle.devices.set_node_network(device_network.as_ref());

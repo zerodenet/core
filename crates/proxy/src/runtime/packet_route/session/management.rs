@@ -1,13 +1,29 @@
 use super::*;
 impl PacketSessionPins {
     pub(crate) fn managed(mut self, engine: zero_engine::Engine, inbound: String) -> Self {
+        self.policy_generation = engine.packet_route_policy_generation();
         self.management = Some((engine, inbound));
         self
     }
     pub(crate) async fn management_changed(&mut self) {
         let changed = self.management_changed.clone();
+        let engine = self.management.as_ref().map(|(engine, _)| engine.clone());
+        let mut policy_generation = self.policy_generation;
+        let policy = async {
+            match engine {
+                Some(engine) => {
+                    engine
+                        .wait_packet_route_policy_changed(&mut policy_generation)
+                        .await;
+                }
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             _ = changed.notified() => {},
+            _ = policy => {
+                self.policy_generation = policy_generation;
+            },
             _ = self.standard_management_changed() => {},
         }
     }

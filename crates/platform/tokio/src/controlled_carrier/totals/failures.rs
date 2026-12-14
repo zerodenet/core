@@ -32,12 +32,25 @@ impl CarrierOriginalTotals {
     /// Actual typed resource faults from these same retained rows. Unknown
     /// instance remains visible through failures_with_instances and cannot ACK.
     pub fn resource_failures(&self) -> Vec<Arc<crate::contract::lifecycle::ResourceFailure>> {
-        let metadata = self.lock().metadata.clone();
-        let bound = self.lock().bound.clone();
-        let source = self.lock().source.clone();
-        self.originals()
+        let (originals, metadata, bound, source) = {
+            let state = self.lock();
+            if state.originals.is_empty()
+                && state.metadata.is_empty()
+                && state.bound.is_empty()
+                && state.source.is_empty()
+            {
+                return Vec::new();
+            }
+            (
+                state.originals.values().cloned().collect::<Vec<_>>(),
+                state.metadata.clone(),
+                state.bound.clone(),
+                state.source.clone(),
+            )
+        };
+        originals
             .into_iter()
-            .filter_map(|(_, original)| {
+            .filter_map(|original| {
                 original.observe(original.failure(), original.resource_failure())
             })
             .chain(metadata.into_iter().filter_map(|original| {

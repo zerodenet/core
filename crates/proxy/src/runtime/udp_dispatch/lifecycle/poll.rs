@@ -111,6 +111,29 @@ impl UdpDispatch {
         close_association
     }
 
+    /// Release logical UDP sessions whose upstream receiver terminated due to
+    /// component revocation or cancellation, returning transferred carrier
+    /// views promptly so StopOld does not wait on idle ingress loops.
+    pub(crate) fn release_revoked_logical_flows(
+        &mut self,
+        error: &zero_engine::EngineError,
+    ) -> usize {
+        #[cfg(feature = "managed-stream-runtime")]
+        {
+            let sessions = self.flow_state.revoked_logical_sessions_for_error(error);
+            let count = sessions.len();
+            for session_id in sessions {
+                let _ = self.finish_cancelled_flow(UdpFlowCancellation::new(session_id, false));
+            }
+            count
+        }
+        #[cfg(not(feature = "managed-stream-runtime"))]
+        {
+            let _ = error;
+            0
+        }
+    }
+
     /// View of the active upstream association, if established.
     #[cfg(feature = "upstream-association-runtime")]
     pub(crate) fn upstream_association_view(&self) -> Option<UpstreamAssociationView<'_>> {

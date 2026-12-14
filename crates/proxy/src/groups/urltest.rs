@@ -146,30 +146,54 @@ impl UrlTestRuntime {
             "urltest group started"
         );
 
+        let mut rounds = Box::pin(self.run_rounds(
+            group_id,
+            &probe,
+            interval_seconds,
+            &probe_notify,
+            &probe_operations,
+        ));
+        tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|stopped| *stopped) => {},
+            _ = &mut rounds => {},
+        }
+        self.services
+            .engine()
+            .probe_trigger_registry()
+            .remove(&group_tag);
+        // Dropping the round relinquishes each waiting member. The Host, not
+        // the schedule, still owns and drains the accepted probe originals.
+        drop(rounds);
+        info!(group_tag = %group_tag, "urltest group stopped");
+        Ok(())
+    }
+
+    async fn run_rounds(
+        &self,
+        group_id: TargetId,
+        probe: &OutboundProbeRequest,
+        interval_seconds: u64,
+        probe_notify: &Notify,
+        probe_operations: &Mutex<ProbeOperationState>,
+    ) {
         let mut schedule = interval(Duration::from_secs(interval_seconds));
         schedule.set_missed_tick_behavior(MissedTickBehavior::Skip);
         schedule.tick().await;
         self.run_probe_operation(
             group_id,
-            &probe,
+            probe,
             "startup",
             generated_operation_id(),
-            probe_operations.as_ref(),
+            probe_operations,
         )
         .await;
         schedule.reset();
 
         loop {
             tokio::select! {
-                changed = shutdown.changed() => {
-                    match changed {
-                        Ok(()) if *shutdown.borrow() => break,
-                        Ok(()) => {}
-                        Err(_) => break,
-                    }
-                }
                 _ = probe_notify.notified() => {
-                    debug!(group_tag = %group_tag, "urltest probe triggered by api");
+                    debug!(group_id = group_id.index(), "urltest probe triggered by api");
                     let operation_id = probe_operations
                         .lock()
                         .expect("urltest probe operation lock poisoned")
@@ -177,10 +201,10 @@ impl UrlTestRuntime {
                     if let Some(operation_id) = operation_id {
                         self.run_probe_operation(
                             group_id,
-                            &probe,
+                            probe,
                             "manual",
                             operation_id,
-                            probe_operations.as_ref(),
+                            probe_operations,
                         ).await;
                     }
                     schedule.reset();
@@ -188,22 +212,15 @@ impl UrlTestRuntime {
                 _ = schedule.tick() => {
                     self.run_probe_operation(
                         group_id,
-                        &probe,
+                        probe,
                         "scheduled",
                         generated_operation_id(),
-                        probe_operations.as_ref(),
+                        probe_operations,
                     ).await;
                     schedule.reset();
                 }
             }
         }
-
-        self.services
-            .engine()
-            .probe_trigger_registry()
-            .remove(&group_tag);
-        info!(group_tag = %group_tag, "urltest group stopped");
-        Ok(())
     }
 
     async fn run_probe_operation(

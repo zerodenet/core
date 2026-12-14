@@ -69,8 +69,8 @@ pub(crate) mod udp_socket;
 
 pub use handle::{
     ConfigApplyReconciler, ConfigReconcileResult, MemoryTrimReport, ProxyCapabilitiesQuery,
-    ProxyControlQuery, ProxyEndpointQuery, ProxyEndpointQueryError, ProxyEndpointQueryGuard,
-    ProxyHandle, ProxyHealthQuery,
+    ProxyControlQuery, ProxyDiagnosticsQuery, ProxyEndpointQuery, ProxyEndpointQueryError,
+    ProxyEndpointQueryGuard, ProxyHandle, ProxyHealthQuery,
 };
 mod reload_ack;
 use reload_ack::PendingReloadAck;
@@ -139,7 +139,9 @@ pub(crate) struct TunControl {
     pub completion: Arc<crate::inbound::tun::completion::TunCompletion>,
     #[cfg(feature = "raw-ip-runtime")]
     pub budget_recovery: Option<Arc<crate::inbound::tun::budget::TunBudgetRecovery>>,
-    pub route_recovery: Option<tokio::sync::mpsc::Sender<oneshot::Sender<Result<(), String>>>>,
+    pub route_recovery: Option<tokio::sync::mpsc::Sender<oneshot::Sender<std::io::Result<()>>>>,
+    #[allow(dead_code)]
+    pub protector_pin: Option<Arc<zero_platform_tokio::SocketProtectorPin>>,
 }
 
 impl Proxy {
@@ -204,8 +206,9 @@ impl Proxy {
         let fake_ip_state_path = config
             .source_dir()
             .map(zero_dns::default_fake_ip_state_path);
-        let dns = DnsSystem::build_with_native_queries(
+        let dns = DnsSystem::build_with_native_queries_and_hosts(
             config.runtime.dns.as_ref(),
+            &config.effective_hosts(),
             dns_dispatch,
             egress_interface.clone(),
             fake_ip_state_path,
@@ -218,43 +221,6 @@ impl Proxy {
             dns.with_native_query_queries(node_network.query_dns.clone())
                 .with_native_node_queries(node_network.native_dns.clone()),
         );
-        {
-            let engine = engine.clone();
-            resolver.set_query_observer(Arc::new(move |obs| {
-                engine.observe_dns_query(zero_api::DnsQueryRecord {
-                    query_id: 0,
-                    occurred_at_unix_ms: obs.occurred_at_unix_ms,
-                    origin: match obs.origin {
-                        zero_dns::DnsObservedOrigin::Wire => zero_api::DnsQueryOrigin::Wire,
-                        zero_dns::DnsObservedOrigin::Internal => zero_api::DnsQueryOrigin::Internal,
-                        zero_dns::DnsObservedOrigin::NodeBootstrap => {
-                            zero_api::DnsQueryOrigin::NodeBootstrap
-                        }
-                    },
-                    qname: obs.qname,
-                    qtype: obs.qtype,
-                    server_tag: obs.server_tag,
-                    outcome: match obs.outcome {
-                        zero_dns::DnsObservedOutcome::CacheHit => {
-                            zero_api::DnsQueryOutcome::CacheHit
-                        }
-                        zero_dns::DnsObservedOutcome::FakeIp => zero_api::DnsQueryOutcome::FakeIp,
-                        zero_dns::DnsObservedOutcome::UpstreamAnswer => {
-                            zero_api::DnsQueryOutcome::UpstreamAnswer
-                        }
-                        zero_dns::DnsObservedOutcome::NxDomain => {
-                            zero_api::DnsQueryOutcome::NxDomain
-                        }
-                        zero_dns::DnsObservedOutcome::Error => zero_api::DnsQueryOutcome::Error,
-                    },
-                    rcode: obs.rcode,
-                    answers: obs.answers,
-                    ttl_secs: obs.ttl_secs,
-                    latency_ms: obs.latency_ms,
-                    error: obs.error,
-                });
-            }));
-        }
         protocols
             .runtime_host()
             .components()
@@ -278,7 +244,9 @@ impl Proxy {
             engine.packet_route_capacity(),
             component_tasks.clone(),
         ));
-        let inbound_owners = Arc::new(inbound_owners::InboundOwnerRegistry::default());
+        let inbound_owners = Arc::new(inbound_owners::InboundOwnerRegistry::with_egress(
+            egress_interface.clone(),
+        ));
         let current_services = Arc::new(current_services::CurrentServiceSource::new(
             engine.clone(),
             &resolver,
@@ -288,6 +256,52 @@ impl Proxy {
             &retired_datagrams,
             &inbound_owners,
         ));
+        {
+            let services = Arc::downgrade(&current_services);
+            resolver.set_query_observer(Arc::new(move |obs| {
+                let Some(services) = services.upgrade() else {
+                    return;
+                };
+                services
+                    .engine()
+                    .observe_dns_query(zero_api::DnsQueryRecord {
+                        query_id: 0,
+                        occurred_at_unix_ms: obs.occurred_at_unix_ms,
+                        origin: match obs.origin {
+                            zero_dns::DnsObservedOrigin::Wire => zero_api::DnsQueryOrigin::Wire,
+                            zero_dns::DnsObservedOrigin::Internal => {
+                                zero_api::DnsQueryOrigin::Internal
+                            }
+                            zero_dns::DnsObservedOrigin::NodeBootstrap => {
+                                zero_api::DnsQueryOrigin::NodeBootstrap
+                            }
+                        },
+                        qname: obs.qname,
+                        qtype: obs.qtype,
+                        server_tag: obs.server_tag,
+                        outcome: match obs.outcome {
+                            zero_dns::DnsObservedOutcome::CacheHit => {
+                                zero_api::DnsQueryOutcome::CacheHit
+                            }
+                            zero_dns::DnsObservedOutcome::FakeIp => {
+                                zero_api::DnsQueryOutcome::FakeIp
+                            }
+                            zero_dns::DnsObservedOutcome::UpstreamAnswer => {
+                                zero_api::DnsQueryOutcome::UpstreamAnswer
+                            }
+                            zero_dns::DnsObservedOutcome::NxDomain => {
+                                zero_api::DnsQueryOutcome::NxDomain
+                            }
+                            zero_dns::DnsObservedOutcome::Error => zero_api::DnsQueryOutcome::Error,
+                        },
+                        rcode: obs.rcode,
+                        answers: obs.answers,
+                        ttl_secs: obs.ttl_secs,
+                        latency_ms: obs.latency_ms,
+                        error: obs.error,
+                    });
+            }));
+        }
         node_network.install(&resolver, Arc::downgrade(&current_services));
         let proxy = Self {
             config,
@@ -336,6 +350,46 @@ impl Proxy {
     /// underlay selection and generation changes as proxy and DNS sockets.
     pub fn egress_interface_control(&self) -> zero_platform_tokio::EgressInterfaceControl {
         self.egress_interface.clone()
+    }
+
+    /// Install, replace, or clear the platform outbound socket protector hook
+    /// (for example Android `VpnService.protect(fd)`).
+    ///
+    /// Changing the protector advances the network generation so pooled
+    /// outbound connections and DNS clients rebuild sockets under the new hook.
+    /// Clearing to `None` is refused while an external TUN session is active.
+    pub fn set_socket_protector(
+        &self,
+        protector: Option<Arc<dyn zero_platform_tokio::SocketProtector>>,
+    ) -> Result<(), EngineError> {
+        self.egress_interface
+            .set_socket_protector(protector)
+            .map_err(EngineError::Io)
+    }
+
+    /// Notify the proxy runtime that the host's underlying network topology
+    /// changed (for example Wi-Fi <-> cellular handoff on mobile).
+    ///
+    /// Advances the shared network generation, causing idle connection pools,
+    /// QUIC/MUX/gRPC/WireGuard carriers, direct UDP caches, and DNS caches/clients
+    /// to evict stale sockets and dial fresh ones. Returns the new generation.
+    pub fn notify_network_changed(&self) -> u64 {
+        let previous = self.egress_interface.generation();
+        self.egress_interface.invalidate_network();
+        let current = self.egress_interface.generation();
+        info!(
+            event_type = "network_generation_changed",
+            previous_generation = previous,
+            generation = current,
+            cause = "host_network_changed",
+            "host notified network topology change"
+        );
+        current
+    }
+
+    /// Current monotonic network topology generation.
+    pub fn network_generation(&self) -> u64 {
+        self.egress_interface.generation()
     }
 
     /// Transfer the existing Host's concrete custody root to application-owned
@@ -574,7 +628,12 @@ impl Proxy {
                     .configuration_source()
                     .drive_quota_writer(operation),
             );
-        driven.await.map_err(inbound_owners::preserve_io_kind)
+        crate::net_telemetry::drive(
+            self.host.original_budgets().packet.telemetry().clone(),
+            driven,
+        )
+        .await
+        .map_err(inbound_owners::preserve_io_kind)
     }
 
     pub async fn probe_outbound_single(
@@ -590,6 +649,7 @@ impl Proxy {
             outbound_probe::OutboundProbeRuntime::new(proxy.tcp_runtime_services())
                 .probe_target_tag(&target_tag, &request)
                 .await
+                .map(outbound_probe::ProbeMeasurement::latency_ms)
                 .map_err(|error| EngineError::Io(std::io::Error::other(error)))
         })
         .await?

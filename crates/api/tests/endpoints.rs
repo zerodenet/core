@@ -54,7 +54,8 @@ fn endpoint_commands_require_admin_and_default_to_runtime_only() {
 }
 
 #[test]
-fn every_endpoint_mutation_accepts_both_optional_preconditions() {
+fn every_endpoint_mutation_accepts_core_instance_precondition_and_rejects_removed_revision_fields()
+{
     for (method, extra) in [
         ("endpoints.set_state", json!({"enabled":false})),
         (
@@ -64,16 +65,36 @@ fn every_endpoint_mutation_accepts_both_optional_preconditions() {
         ("endpoints.restart", json!({})),
         ("endpoints.clear_overrides", json!({})),
     ] {
-        let mut params = extra;
+        let mut params = extra.clone();
         params["endpoint_id"] = json!("opaque-id");
         params["expected_core_instance_id"] = json!("instance-a");
-        params["expected_intent_revision"] = json!(9);
         let command: CommandRequest =
             serde_json::from_value(json!({"method":method,"params":params})).unwrap();
         let encoded = serde_json::to_value(command).unwrap();
         assert_eq!(encoded["params"]["expected_core_instance_id"], "instance-a");
-        assert_eq!(encoded["params"]["expected_intent_revision"], 9);
+
+        // Removed revision fields must be rejected by strict parameter decoding.
+        let mut stale_intent = extra.clone();
+        stale_intent["endpoint_id"] = json!("opaque-id");
+        stale_intent["expected_intent_revision"] = json!(9);
+        assert!(serde_json::from_value::<CommandRequest>(
+            json!({"method":method,"params":stale_intent})
+        )
+        .is_err());
     }
+
+    assert!(
+        serde_json::from_value::<zero_api::PacketRouteCloseCommand>(json!({
+            "route_id": "r1",
+            "expected_core_instance_id": "instance-a",
+            "expected_config_revision": 1
+        }))
+        .is_err()
+    );
+    assert!(serde_json::from_value::<zero_api::TrafficListQuery>(json!({
+        "expected_config_revision": 1
+    }))
+    .is_err());
 }
 
 #[test]

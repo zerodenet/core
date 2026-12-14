@@ -150,9 +150,9 @@ fn late_urltest_results_and_historical_chains_cannot_pollute_a_new_plan() {
         .stage_runtime_config(config(&["b", "a", "c"], json!([auto()])))
         .unwrap();
     let staged = engine.runtime_snapshot();
-    // Staging retains the committed revision, so revision equality cannot be
+    // Staging shares the committed baseline, so baseline equality cannot be
     // used as a substitute for generation ownership.
-    assert_eq!(old.config_revision(), staged.config_revision());
+    assert!(old.same_committed_baseline(&staged));
     publish_old_result();
     let policy = engine.export_status().config.outbound_groups.remove(0);
     assert_eq!(policy.selected.as_deref(), Some("b"));
@@ -253,7 +253,6 @@ fn rejected_staging_restores_the_original_policy_state_and_snapshot() {
             .as_deref(),
         Some("b")
     );
-    assert_eq!(engine.config_revision(), 1);
     assert!(engine
         .resolve_target_id_in_snapshot(&rejected, rejected.plan().target_id("select").unwrap())
         .is_some());
@@ -290,5 +289,4 @@ fn explicit_embedded_restore_keeps_the_original_choices_after_staged_selector_ac
             .as_deref(),
         Some("b")
     );
-    assert_eq!(engine.config_revision(), 1);
 }

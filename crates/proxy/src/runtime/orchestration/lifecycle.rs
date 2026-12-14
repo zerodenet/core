@@ -118,7 +118,6 @@ where
             _ = &mut shutdown => {
                 info!(
                     core_instance_id = proxy.core_instance_id(),
-                    config_revision = proxy.config_revision(),
                     reason = "shutdown_signal",
                     "proxy orchestration shutdown requested"
                 );
@@ -128,7 +127,6 @@ where
             Ok(()) = state.reload_changes.changed() => {
                 info!(
                     core_instance_id = proxy.core_instance_id(),
-                    config_revision = proxy.config_revision(),
                     reason = "config_reload",
                     "proxy orchestration reload requested"
                 );
@@ -138,6 +136,8 @@ where
                     tokio::pin!(reconciliation);
                     tokio::select! { biased;
                         _ = &mut shutdown => {
+                            proxy.engine.probe_trigger_registry().clear();
+                            proxy.host.stop_probes();
                             proxy.host.apply().begin_shutdown();
                             proxy.protocols.stop_component_admission();
                             preparing.begin_shutdown();
@@ -157,9 +157,19 @@ where
             failure = proxy.host.apply().observe_failure() => {
                 return Err(io::Error::other(failure).into());
             }
-            retired = proxy.retired_datagrams.progress_retired(
-                tokio::time::Instant::now() + crate::component::datagram_retirement::PROGRESS_BUDGET
-            ) => {
+            retired = async {
+                // Notification-only while this owner has no retiring original,
+                // so the idle supervisor arms no progress deadline; the finite
+                // budget starts only once actual retirement work exists.
+                proxy.retired_datagrams.wait_for_retirement().await;
+                proxy
+                    .retired_datagrams
+                    .progress_retired(
+                        tokio::time::Instant::now()
+                            + crate::component::datagram_retirement::PROGRESS_BUDGET,
+                    )
+                    .await
+            } => {
                 // The last UDP caller may already be gone. Advance the same
                 // retained originals here without spawning a second driver.
                 match retired {
@@ -181,6 +191,8 @@ where
                     tokio::pin!(reconciliation);
                     tokio::select! { biased;
                         _ = &mut shutdown => {
+                            proxy.engine.probe_trigger_registry().clear();
+                            proxy.host.stop_probes();
                             proxy.host.apply().begin_shutdown();
                             proxy.protocols.stop_component_admission();
                             preparing.begin_shutdown();
@@ -201,7 +213,6 @@ where
                 ) {
                     error!(
                         core_instance_id = proxy.core_instance_id(),
-                        config_revision = proxy.config_revision(),
                         expected_listener_exits = state.expected_listener_exits,
                         active_listener_tasks = state.listeners.len(),
                         reason = "listener_task_exit",
@@ -215,7 +226,6 @@ where
                 if let Err(urltest_error) = handle_urltest_result(result, false) {
                     error!(
                         core_instance_id = proxy.core_instance_id(),
-                        config_revision = proxy.config_revision(),
                         active_listener_tasks = state.listeners.len(),
                         active_urltest_tasks = state.urltests.len(),
                         reason = "urltest_task_exit",

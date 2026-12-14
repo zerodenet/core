@@ -58,6 +58,11 @@ impl<S> SwitchableTlsStream<S> {
             rustls::Connection::Client(_) => None,
         }
     }
+    pub(super) fn peer_certificates(
+        &self,
+    ) -> Option<&[rustls::pki_types::CertificateDer<'static>]> {
+        self.connection.peer_certificates()
+    }
     pub(super) fn control(&self) -> Option<TransportBypassControl> {
         self.control.clone()
     }

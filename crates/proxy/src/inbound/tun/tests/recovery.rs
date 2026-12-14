@@ -22,7 +22,9 @@ async fn manual_recovery_requires_a_running_route_runtime() {
 async fn manual_recovery_waits_for_the_audit_and_returns_its_failure() {
     for outcome in [
         Ok(()),
-        Err("physical default route is still unavailable".to_owned()),
+        Err(std::io::Error::other(
+            "physical default route is still unavailable",
+        )),
     ] {
         let proxy = proxy();
         let (requests, mut receiver) = tokio::sync::mpsc::channel(1);
@@ -35,6 +37,7 @@ async fn manual_recovery_waits_for_the_audit_and_returns_its_failure() {
             #[cfg(feature = "raw-ip-runtime")]
             budget_recovery: None,
             route_recovery: Some(requests),
+            protector_pin: None,
         });
         let recovery = proxy.recover_tun();
         tokio::pin!(recovery);
@@ -42,7 +45,7 @@ async fn manual_recovery_waits_for_the_audit_and_returns_its_failure() {
             result = &mut recovery => panic!("returned before route audit: {result:?}"),
             request = receiver.recv() => request.unwrap(),
         };
-        let expected = outcome.clone();
+        let expected = outcome.as_ref().map(|_| ()).map_err(|e| e.to_string());
         acknowledgement.send(outcome).unwrap();
         let result = recovery.await;
         match expected {
@@ -92,6 +95,7 @@ async fn explicit_stop_interrupts_recovery_without_waiting_for_its_timeout() {
         #[cfg(feature = "raw-ip-runtime")]
         budget_recovery: None,
         route_recovery: Some(requests),
+        protector_pin: None,
     });
     let recovering = proxy.clone();
     let recovery = tokio::spawn(async move { recovering.recover_tun().await });
@@ -139,6 +143,7 @@ async fn ipc_stop_waits_for_tun_cleanup_without_waiting_for_outbound_recovery() 
         completion,
         budget_recovery: None,
         route_recovery: None,
+        protector_pin: None,
     });
 
     let stopped = handle.execute_acknowledged(CommandRequest::TunStop(zero_api::TunStopCommand {}));
@@ -296,6 +301,7 @@ async fn stopped_tun_with_unconfirmed_cleanup_reports_consistent_status_and_reap
         #[cfg(feature = "raw-ip-runtime")]
         budget_recovery: None,
         route_recovery: None,
+        protector_pin: None,
     });
 
     let QueryResponse::TunStatus(status) = handle
@@ -363,6 +369,7 @@ async fn stopped_tun_with_unconfirmed_cleanup_reports_consistent_status_and_reap
         #[cfg(feature = "raw-ip-runtime")]
         budget_recovery: None,
         route_recovery: None,
+        protector_pin: None,
     });
 
     let collision = proxy
@@ -392,4 +399,120 @@ async fn stopped_tun_with_unconfirmed_cleanup_reports_consistent_status_and_reap
     );
     assert!(proxy.tun_control.lock().unwrap().is_none());
     assert!(proxy.tun_last_error.lock().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn reconcile_configured_tun_waits_for_tun_operation_lock() {
+    let config = zero_config::RuntimeConfig::parse(
+        r#"{
+            "outbounds": [{ "tag": "direct", "protocol": { "type": "direct" } }],
+            "route": { "final": { "type": "direct" } }
+        }"#,
+    )
+    .expect("parse config");
+    let proxy = Proxy::new(config.clone()).expect("create proxy");
+    let operation_guard = proxy.tun_operation_lock.lock().await;
+
+    let proxy_for_task = proxy.clone();
+    let config_for_task = std::sync::Arc::new(config);
+    let mut reconcile_task = tokio::spawn(async move {
+        proxy_for_task
+            .reconcile_configured_tun_for_config(config_for_task)
+            .await
+    });
+
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(80), &mut reconcile_task)
+            .await
+            .is_err(),
+        "config-driven TUN reconcile must wait while tun_operation_lock is held"
+    );
+
+    drop(operation_guard);
+    tokio::time::timeout(std::time::Duration::from_secs(2), reconcile_task)
+        .await
+        .expect("reconcile completes once tun_operation_lock is released")
+        .expect("reconcile task did not panic")
+        .expect("reconcile with no configured TUN succeeds cleanly");
+}
+
+#[tokio::test]
+async fn recover_tun_preserves_permission_denied_error_kind_for_api_mapping() {
+    use zero_api::{ApiErrorCode, CommandRequest, CommandService, TunRecoverCommand};
+    let proxy = proxy();
+    let handle = crate::ProxyHandle::new(
+        zero_engine::EngineHandle::new(proxy.engine().clone()),
+        proxy.clone(),
+    );
+    let (requests, mut receiver) = tokio::sync::mpsc::channel(1);
+    let (shutdown, _) = tokio::sync::watch::channel(false);
+    let (_done, done) = tokio::sync::oneshot::channel();
+    *proxy.tun_control.lock().unwrap() = Some(TunControl {
+        id: 91,
+        shutdown,
+        completion: super::super::completion::TunCompletion::new(done, None),
+        #[cfg(feature = "raw-ip-runtime")]
+        budget_recovery: None,
+        route_recovery: Some(requests),
+        protector_pin: None,
+    });
+    let task = tokio::spawn(async move {
+        handle
+            .execute_acknowledged(CommandRequest::TunRecover(TunRecoverCommand {}))
+            .await
+    });
+    let reply = receiver.recv().await.unwrap();
+    reply
+        .send(Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "route table update requires elevation",
+        )))
+        .unwrap();
+    let err = task
+        .await
+        .unwrap()
+        .expect_err("permission denied must fail");
+    assert_eq!(err.code, ApiErrorCode::InsufficientOsPrivilege);
+}
+
+#[cfg(feature = "udp-runtime")]
+#[tokio::test]
+async fn non_strict_start_tun_rejects_dns_hijack_without_dns_and_leaves_clean_state() {
+    let proxy = proxy();
+    let err = proxy
+        .start_tun(
+            super::super::TunInterfaceOptions {
+                name: Some("zero-nonstrict-nodns"),
+                addr: "10.66.0.1/24",
+                mask: "255.255.255.0",
+                secondary_addr: None,
+            },
+            1500,
+            "tun-test",
+            super::super::TunRuntimeOptions {
+                auto_route: false,
+                include_cidrs: Vec::new(),
+                exclude_cidrs: Vec::new(),
+                dual_stack: false,
+                strict_route: false,
+                dns_hijack: true,
+            },
+        )
+        .await
+        .expect_err("dns_hijack without configured DNS must fail even when strict_route=false");
+    assert!(
+        err.to_string()
+            .contains("TUN DNS hijack requires a configured DNS server"),
+        "{err}"
+    );
+    assert!(proxy.tun_control.lock().unwrap().is_none());
+    assert!(proxy.tun_info.lock().unwrap().is_none());
+    // Outbound egress must remain connectable (no stale tunnel_addresses published).
+    let peer = "192.0.2.1:443".parse().unwrap();
+    assert!(!proxy.egress_interface.select_for_peer(peer).tun_active());
+    proxy
+        .egress_interface
+        .select_for_peer(peer)
+        .ensure_connectable()
+        .unwrap();
 }

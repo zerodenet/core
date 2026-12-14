@@ -105,6 +105,7 @@ async fn exited_main_failure_is_reported_while_its_quiescent_control_is_reclaime
         #[cfg(feature = "raw-ip-runtime")]
         budget_recovery: None,
         route_recovery: None,
+        protector_pin: None,
     });
     let error = proxy.stop_tun_if_running().await.unwrap_err();
     assert!(error.to_string().contains("actual main runtime failure"));

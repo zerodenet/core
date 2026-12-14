@@ -2,10 +2,8 @@
 use super::*;
 use crate::transport::extract_tcp_stream;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout_at;
 use zero_core::{Network, ProtocolType, Session};
-use zero_engine::EngineError;
 impl OutboundProbeRuntime {
     pub(super) async fn run_accepted_probe(
         &self,
@@ -15,7 +13,7 @@ impl OutboundProbeRuntime {
         credit: zero_runtime::ProbeAdmission,
         original: Arc<ProbeOriginal>,
         deadline_cap: Option<tokio::time::Instant>,
-    ) -> Result<u64, OutboundProbeError> {
+    ) -> Result<ProbeMeasurement, OutboundProbeError> {
         if original.cancelled.load(Ordering::Acquire) {
             return Err(cancelled_probe());
         }
@@ -43,6 +41,7 @@ impl OutboundProbeRuntime {
                 "probe deadline elapsed",
             ));
         }
+        let timeout_ms = deadline.duration_since(now).as_millis();
         let purpose = if intent == crate::runtime::tcp_dispatch::TcpDispatchIntent::PolicyProbe {
             zero_core::request::ServicePurpose::HealthProbe
         } else {
@@ -63,7 +62,7 @@ impl OutboundProbeRuntime {
                     OutboundProbeError::from_engine(std::io::Error::other(source).into())
                 })?;
                 runtime
-                    .probe_resolved_outbound(resolved, &request, intent, call)
+                    .probe_resolved_outbound(resolved, &request, intent, call, timeout_ms)
                     .await
             },
         )
@@ -77,7 +76,8 @@ impl OutboundProbeRuntime {
         request: &OutboundProbeRequest,
         intent: crate::runtime::tcp_dispatch::TcpDispatchIntent,
         call: zero_runtime::ProbeCall,
-    ) -> Result<u64, OutboundProbeError> {
+        timeout_ms: u128,
+    ) -> Result<ProbeMeasurement, OutboundProbeError> {
         if matches!(resolved, ResolvedOutbound::Relay { .. }) {
             return Err(OutboundProbeError::new(
                 "unsupported_target",
@@ -86,8 +86,14 @@ impl OutboundProbeRuntime {
         }
 
         let services = self.services.with_current_snapshot();
-        let timeout_ms = self.probe_deadline().timeout_ms;
-        match timeout_at(call.deadline(), async {
+        // Copy the accepted call's deadline before its publication moves into
+        // the invocation; the HTTP phase still races that same deadline.
+        let deadline = call.deadline();
+        // Opt-in timing semantics. The default keeps the historical single
+        // end-to-end measurement and its exact deadline cost.
+        let mode = services.snapshot().config().runtime.latency_test_mode;
+        let in_http_phase = AtomicBool::new(false);
+        let outcome = timeout_at(deadline, async {
             let started_at = Instant::now();
             let session = Session::new(
                 0,
@@ -99,7 +105,7 @@ impl OutboundProbeRuntime {
             let outbound = crate::runtime::tcp_dispatch::dispatch_tcp_outbound(
                 services.clone().with_service_invocation(
                     crate::component::direct_bridge::ServiceInvocation {
-                        deadline: call.deadline(),
+                        deadline,
                         caller: Some(call),
                         purpose: if intent
                             == crate::runtime::tcp_dispatch::TcpDispatchIntent::PolicyProbe
@@ -116,16 +122,17 @@ impl OutboundProbeRuntime {
                 intent,
             )
             .await
-            .map_err(|failure| failure.error)?;
-            let result = extract_tcp_stream(outbound)?;
+            .map_err(|failure| OutboundProbeError::from_engine(failure.error))?;
+            let result = extract_tcp_stream(outbound).map_err(OutboundProbeError::from_engine)?;
             let mut socket = result.upstream;
-            socket
-                .write_all(request.request.as_bytes())
-                .await
-                .map_err(EngineError::from)?;
-            socket.flush().await.map_err(EngineError::from)?;
-
-            let latency_ms = read_http_probe_response(&mut socket, started_at).await?;
+            // Everything up to here resolved the node and completed the actual
+            // carrier/protocol handshake on the accepted call.
+            let transport_setup_ms = started_at.elapsed().as_millis() as u64;
+            in_http_phase.store(true, Ordering::Release);
+            let (cold_latency_ms, unified_latency_ms) =
+                http::exchange(&mut socket, request, mode, started_at, deadline)
+                    .await
+                    .map_err(OutboundProbeError::from_http_exchange)?;
             if intent == crate::runtime::tcp_dispatch::TcpDispatchIntent::PolicyProbe
                 && !result.is_direct
             {
@@ -134,67 +141,28 @@ impl OutboundProbeRuntime {
                     &result.outbound_tag,
                 );
             }
-            Ok(latency_ms)
+            Ok(ProbeMeasurement {
+                admission_wait_ms: 0,
+                transport_setup_ms,
+                cold_latency_ms,
+                unified_latency_ms,
+            })
         })
-        .await
-        {
-            Ok(result) => result.map_err(OutboundProbeError::from_engine),
-            Err(_) => Err(OutboundProbeError::new(
-                "probe_timeout",
-                format!("outbound latency probe timed out after {timeout_ms} ms"),
-            )),
-        }
-    }
-}
-
-async fn read_http_probe_response(
-    socket: &mut (impl tokio::io::AsyncRead + Unpin),
-    started_at: Instant,
-) -> std::io::Result<u64> {
-    use std::io::{Error, ErrorKind};
-
-    let mut line = [0_u8; 1024];
-    let mut used = socket.read(&mut line).await?;
-    if used == 0 {
-        return Err(Error::new(
-            ErrorKind::UnexpectedEof,
-            "outbound probe target closed without an HTTP response",
-        ));
-    }
-    let latency_ms = started_at.elapsed().as_millis() as u64;
-    let mut checked = 0;
-    if line[0] == b'H' {
-        loop {
-            if let Some(end) = line[checked..used].iter().position(|&byte| byte == b'\n') {
-                if is_http_status_line(&line[..checked + end + 1]) {
-                    return Ok(latency_ms);
+        .await;
+        match outcome {
+            Ok(result) => result,
+            // The deadline is the same for both phases; report the phase that
+            // was actually pending so the sanitized failure stage stays true.
+            Err(_) => {
+                if in_http_phase.load(Ordering::Acquire) {
+                    Err(OutboundProbeError::http_timeout(timeout_ms))
+                } else {
+                    Err(OutboundProbeError::new(
+                        "probe_timeout",
+                        format!("outbound latency probe timed out after {timeout_ms} ms"),
+                    ))
                 }
-                break;
             }
-            if used == line.len() {
-                break;
-            }
-            checked = used;
-            let read = socket.read(&mut line[used..]).await?;
-            if read == 0 {
-                break;
-            }
-            used += read;
         }
     }
-    Err(Error::new(
-        ErrorKind::InvalidData,
-        "outbound probe target did not return a valid HTTP status line",
-    ))
-}
-
-fn is_http_status_line(line: &[u8]) -> bool {
-    let Some(status) = line.strip_suffix(b"\r\n").and_then(|line| {
-        line.strip_prefix(b"HTTP/1.1 ")
-            .or_else(|| line.strip_prefix(b"HTTP/1.0 "))
-    }) else {
-        return false;
-    };
-    matches!(status, [b'1'..=b'5', b'0'..=b'9', b'0'..=b'9'])
-        || matches!(status, [b'1'..=b'5', b'0'..=b'9', b'0'..=b'9', b' ', ..])
 }

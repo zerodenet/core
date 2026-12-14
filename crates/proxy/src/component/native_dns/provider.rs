@@ -58,24 +58,26 @@ impl Provider {
         #[cfg(feature="dns")]
         metadata: &[zero_platform_tokio::controlled_datagram::metadata_pool::MetadataPoolOwner],
     ) -> Self {
+        let tasks = OwnedDnsQueryTasks::new_critical_with_budget(
+            &context.tasks,
+            NonZeroUsize::new(
+                options
+                    .budget
+                    .limits()
+                    .queries
+                    .get()
+                    .max(options.budget.limits().blocking_jobs.get())
+                    .max(options.budget.limits().h2_drivers.get()),
+            )
+            .unwrap(),
+            options.budget.tasks(),
+        );
+        tasks.bind_egress(egress.clone());
         Self {
             purpose: options.purpose,
             memory,
             resources: context.resources.clone(),
-            tasks: OwnedDnsQueryTasks::new_critical_with_budget(
-                &context.tasks,
-                NonZeroUsize::new(
-                    options
-                        .budget
-                        .limits()
-                        .queries
-                        .get()
-                        .max(options.budget.limits().blocking_jobs.get())
-                        .max(options.budget.limits().h2_drivers.get()),
-                )
-                .unwrap(),
-                options.budget.tasks(),
-            ),
+            tasks,
             budget: options.budget.clone(),
             registrar: context.tasks.clone(),
             cancel: context.cancel.clone(),

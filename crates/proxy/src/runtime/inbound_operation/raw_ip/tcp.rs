@@ -14,6 +14,7 @@ use zero_traits::{IpAddress, SocketAddress, TcpStack};
 /// The existing DNS consumer plus this actual Source's input admission. The
 /// standalone stack fixture deliberately has no Source/native-wire identity.
 pub(super) struct TcpSourceTasks {
+    telemetry: Option<Arc<zero_traits::tun_telemetry::TunPipelineTelemetry>>,
     limits: super::RawIpSourceLimits,
     dns: Option<crate::runtime::raw_ip::tasks::scoped::ScopedSourceTasks<Result<(), io::Error>>>,
     input: SourceInput,
@@ -25,6 +26,7 @@ enum SourceInput {
 }
 impl TcpSourceTasks {
     pub(super) fn hosted(
+        telemetry: Arc<zero_traits::tun_telemetry::TunPipelineTelemetry>,
         dns: Option<
             crate::runtime::raw_ip::tasks::scoped::ScopedSourceTasks<Result<(), io::Error>>,
         >,
@@ -32,6 +34,7 @@ impl TcpSourceTasks {
         limits: super::RawIpSourceLimits,
     ) -> Self {
         Self {
+            telemetry: Some(telemetry),
             dns,
             input: SourceInput::Hosted(admission),
             limits,
@@ -40,6 +43,7 @@ impl TcpSourceTasks {
     #[cfg(test)]
     pub(super) fn fixture() -> Self {
         Self {
+            telemetry: None,
             dns: None,
             input: SourceInput::ExplicitStackFixture,
             limits: super::RawIpSourceLimits::default(),
@@ -158,30 +162,43 @@ pub(super) async fn accept(
             .as_ref()
             .filter(|policy| policy.sniff)
             .map(|policy| policy.sniff_override_destination);
+        let telemetry = source_tasks
+            .telemetry
+            .as_ref()
+            .filter(|root| tun.is_some() && root.is_enabled())
+            .map(crate::net_telemetry::for_root);
         let registered = group.spawn_bound(&host, move |binding| async move {
             binding.wait_bound().await.map_err(std::io::Error::other)?;
             let stop = binding.cancellation();
             native.bind_caller(binding).map_err(std::io::Error::other)?;
             let runtime = runtime.with_caller_native(native.registration());
-            let (session, stream) = if let Some(override_destination) = sniff_policy {
-                tokio::select! { biased;
-                    sniffed = crate::inbound::tun::sniff_tcp_target_with_options(session, stream, override_destination) => sniffed,
-                    _ = stop.cancelled() => return Ok(()),
+            let generation = || runtime.upstream_services().network_generation();
+            let work = async {
+                let (session, stream) = if let Some(override_destination) = sniff_policy {
+                    tokio::select! { biased;
+                        sniffed = crate::inbound::tun::sniff_tcp_target_with_options(session, stream, override_destination) => sniffed,
+                        _ = stop.cancelled() => return Ok(()),
+                    }
+                } else {
+                    (session, ReplayStream::new(stream, Vec::new()))
+                };
+                if stop.is_cancelled() {
+                    return Ok(());
                 }
+                native.enter().map_err(std::io::Error::other)?;
+                let protocol = NoClientResponseStreamProtocol::new();
+                let result = tokio::select! { biased;
+                    result = runtime.serve(session, stream, &protocol) => result,
+                    _ = stop.cancelled() => Ok(()),
+                };
+                native.registration().note_no_gateway_opened();
+                native.consume_business_result(result)
+            };
+            if let Some(owner) = telemetry {
+                crate::net_telemetry::scope(owner, generation, work).await
             } else {
-                (session, ReplayStream::new(stream, Vec::new()))
-            };
-            if stop.is_cancelled() {
-                return Ok(());
+                work.await
             }
-            native.enter().map_err(std::io::Error::other)?;
-            let protocol = NoClientResponseStreamProtocol::new();
-            let result = tokio::select! { biased;
-                result = runtime.serve(session, stream, &protocol) => result,
-                _ = stop.cancelled() => Ok(()),
-            };
-            native.registration().note_no_gateway_opened();
-            native.consume_business_result(result)
         });
         if let Err(source) = registered {
             if crate::runtime::raw_ip::tasks::capacity::source_admission(&source) {

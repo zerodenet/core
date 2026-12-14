@@ -1,3 +1,4 @@
+#![cfg_attr(not(any(test, feature = "inbound-sniff-runtime")), allow(dead_code))]
 use std::net::IpAddr;
 
 use regex::Regex;

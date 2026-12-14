@@ -34,8 +34,9 @@ impl DatagramOutbound for Outbound {
     ) -> Result<DatagramSession<Self::Tx, Self::Rx, Self::Control>, ChannelError> {
         let session = self.admission.check(&context)?;
         if context.upstream.binding().dial != self.options.binding.dial
-            || context.upstream.binding().network_generation
-                != self.options.binding.network_generation
+            || (self.process.is_some()
+                && context.upstream.binding().network_generation
+                    != self.options.binding.network_generation)
         {
             return Err(self.admission.error(
                 session,
@@ -49,8 +50,11 @@ impl DatagramOutbound for Outbound {
             .actual(self.pool)
             .map_err(|error| self.admission.attach(error, session))?;
         if session.is_some() && context.upstream.binding().prefix.is_empty() {
-            let flow = tokio::select! {biased;_=context.cancel.cancelled()=>return Err(self.admission.error(session,Stage::Dial,Reason::Cancelled,DeliveryState::Unknown)),result=pool.open(context.deadline)=>result.map_err(|error|self.admission.attach(error,session))?};
-            let original = pool.origin()?;
+            let (flow, original) = tokio::select! {
+                biased;
+                _ = context.cancel.cancelled() => return Err(self.admission.error(session, Stage::Dial, Reason::Cancelled, DeliveryState::Unknown)),
+                result = pool.open(Some(context.upstream.binding().clone()), context.deadline) => result.map_err(|error| self.admission.attach(error, session))?,
+            };
             context.upstream.observe_carrier_origin(&original);
             let logical =
                 pool.register_logical(flow, original, self.admission.clone(), &context)?;

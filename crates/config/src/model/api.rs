@@ -242,6 +242,10 @@ pub struct ControlApiConfig {
     /// change the HTTP control endpoint.
     #[serde(default)]
     pub grpc: Option<ControlGrpcConfig>,
+    /// Optional outbound reverse control link (`wss://`, `ws://`, `grpcs://`,
+    /// or `grpc://`). Operates independently of passive `enabled`/`listen`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect: Option<super::api_connect::ControlConnectConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

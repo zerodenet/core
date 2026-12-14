@@ -4,10 +4,12 @@
 use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "raw-ip-runtime")]
 use zero_engine::EngineError;
 use zero_platform_tokio::EgressInterface;
 
 use super::ProxyHandle;
+#[cfg(feature = "raw-ip-runtime")]
 use crate::TunInterfaceOptions;
 
 /// Result returned by [`ProxyHandle::trim_memory`] for host diagnostics.
@@ -33,12 +35,20 @@ impl ProxyHandle {
         dns_servers: Option<Vec<IpAddr>>,
     ) -> u64 {
         if let Some(servers) = dns_servers {
-            zero_platform_tokio::set_system_dns_override(Some(servers));
+            self.proxy
+                .egress_interface
+                .set_system_dns_override(Some(servers));
         }
         let _ = self.proxy.resolver.clear_cache().await;
         self.proxy
             .egress_interface
             .notify_network_change(ipv4, ipv6)
+    }
+
+    /// Set or clear only this instance's host DNS discovery override.
+    pub async fn set_system_dns(&self, servers: Option<Vec<IpAddr>>) {
+        self.proxy.egress_interface.set_system_dns_override(servers);
+        let _ = self.proxy.resolver.clear_cache().await;
     }
 
     /// Reclaim non-essential cached memory in response to mobile OS pressure
@@ -74,12 +84,7 @@ impl ProxyHandle {
     /// (Android `VpnService` fd or iOS `utun` fd).
     #[cfg(all(
         feature = "raw-ip-runtime",
-        any(
-            target_os = "linux",
-            target_os = "android",
-            target_os = "macos",
-            target_os = "ios"
-        )
+        any(target_os = "macos", target_os = "ios")
     ))]
     pub async fn start_adopted_tun(
         &self,
@@ -93,10 +98,5 @@ impl ProxyHandle {
         self.proxy
             .start_adopted_tun(fd, interface, mtu, tag, dual_stack, dns_hijack)
             .await
-    }
-
-    /// Stop the currently running TUN inbound, if any.
-    pub async fn stop_tun(&self) -> Result<(), EngineError> {
-        self.proxy.stop_tun().await
     }
 }

@@ -3,6 +3,45 @@ use std::net::IpAddr;
 
 use super::RouteInterface;
 
+/// Structured outcome of reconciling system TUN routes or leak-protection rules.
+///
+/// Separating desired egress/exclusion transitions from local OS route repairs
+/// prevents external capture-route churn (for example, macOS `wifip2pd` deleting
+/// a single TUN route that Zero immediately re-adds) from triggering global
+/// network-generation invalidation when physical egress context is unchanged.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RouteReconcileOutcome {
+    /// Physical egress interface, gateway, family reachability, or TUN index changed.
+    pub egress_or_gateway_changed: bool,
+    /// Host bypass / exclusion policy set changed.
+    pub exclusions_changed: bool,
+    /// One or more OS routes or firewall rules were re-installed locally while
+    /// physical egress context remained unchanged.
+    pub routes_repaired: bool,
+}
+
+impl RouteReconcileOutcome {
+    pub const fn any_change(self) -> bool {
+        self.egress_or_gateway_changed || self.exclusions_changed || self.routes_repaired
+    }
+
+    /// True only when underlying physical egress, gateway, family availability,
+    /// or exclusion policy actually changed and upstream network generations
+    /// must be invalidated.
+    pub const fn invalidates_network(self) -> bool {
+        self.egress_or_gateway_changed || self.exclusions_changed
+    }
+
+    pub const fn merge(self, other: Self) -> Self {
+        Self {
+            egress_or_gateway_changed: self.egress_or_gateway_changed
+                || other.egress_or_gateway_changed,
+            exclusions_changed: self.exclusions_changed || other.exclusions_changed,
+            routes_repaired: self.routes_repaired || other.routes_repaired,
+        }
+    }
+}
+
 pub(super) trait RouteReconcileState {
     type Gateway: Clone + PartialEq;
 
@@ -24,13 +63,13 @@ pub(super) fn reconcile_route_state<T: RouteReconcileState>(
     desired_egress: RouteInterface,
     desired_gateway: T::Gateway,
     desired_exclusions: Vec<IpAddr>,
-) -> io::Result<bool> {
-    let changed =
+) -> io::Result<RouteReconcileOutcome> {
+    let mut outcome =
         reconcile_desired_state(state, desired_egress, desired_gateway, desired_exclusions)?;
     // Desired state and the journal are intent/ownership, never proof that the
     // operating system retained a route across a link flap or sleep/wake.
-    let repaired = state.repair_routes()?;
-    Ok(changed || repaired)
+    outcome.routes_repaired = state.repair_routes()?;
+    Ok(outcome)
 }
 
 fn reconcile_desired_state<T: RouteReconcileState>(
@@ -38,11 +77,12 @@ fn reconcile_desired_state<T: RouteReconcileState>(
     desired_egress: RouteInterface,
     desired_gateway: T::Gateway,
     desired_exclusions: Vec<IpAddr>,
-) -> io::Result<bool> {
+) -> io::Result<RouteReconcileOutcome> {
     let target_changed =
         state.current_egress() != &desired_egress || state.current_gateway() != &desired_gateway;
-    if !target_changed && state.current_exclusions() == desired_exclusions {
-        return Ok(false);
+    let exclusions_changed = state.current_exclusions() != desired_exclusions;
+    if !target_changed && !exclusions_changed {
+        return Ok(RouteReconcileOutcome::default());
     }
     if !target_changed {
         let old_exclusions = state.current_exclusions().to_vec();
@@ -57,7 +97,11 @@ fn reconcile_desired_state<T: RouteReconcileState>(
             return Err(with_rollback_error(error, rollback));
         }
         state.set_current_exclusions(desired_exclusions);
-        return Ok(true);
+        return Ok(RouteReconcileOutcome {
+            egress_or_gateway_changed: false,
+            exclusions_changed: true,
+            routes_repaired: false,
+        });
     }
 
     let old_egress = state.current_egress().clone();
@@ -81,7 +125,11 @@ fn reconcile_desired_state<T: RouteReconcileState>(
         })();
         return Err(with_rollback_error(error, rollback));
     }
-    Ok(true)
+    Ok(RouteReconcileOutcome {
+        egress_or_gateway_changed: true,
+        exclusions_changed,
+        routes_repaired: false,
+    })
 }
 
 pub(super) fn with_rollback_error(error: io::Error, rollback: io::Result<()>) -> io::Error {

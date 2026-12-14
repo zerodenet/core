@@ -140,7 +140,7 @@ impl UpstreamOpener for ResolvingCarrierOpener {
                             DeliveryState::NotSubmitted,
                         ));
                     }
-                    answer
+                    let raw_peers: Vec<SocketAddr> = answer
                         .addresses
                         .into_iter()
                         .map(|ip| {
@@ -156,7 +156,9 @@ impl UpstreamOpener for ResolvingCarrierOpener {
                                 endpoint.port,
                             )
                         })
-                        .collect()
+                        .collect();
+                    let prefer_ipv6 = raw_peers.first().is_some_and(SocketAddr::is_ipv6);
+                    crate::dial::sort_candidates_rfc8305(raw_peers, prefer_ipv6)
                 }
                 _ => vec![match endpoint.address {
                     Address::Ipv4(ip) => {

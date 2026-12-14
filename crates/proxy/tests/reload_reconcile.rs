@@ -103,13 +103,13 @@ async fn acknowledged_reload_restarts_changed_same_tag_listener() {
     let handle = ProxyHandle::new(EngineHandle::new(engine.clone()), proxy.clone());
     let running = proxy.spawn();
     wait_for_connect(old_port).await;
-    assert_eq!(engine.config_revision(), 1);
+    let before = engine.runtime_snapshot();
 
     handle
         .apply_config_and_wait(config(new_port), Duration::from_secs(5))
         .await
         .expect("listener reconcile acknowledgement");
-    assert_eq!(engine.config_revision(), 2);
+    assert!(!engine.runtime_snapshot().same_committed_baseline(&before));
     wait_for_connect(new_port).await;
     assert!(TcpStream::connect(("127.0.0.1", old_port)).await.is_err());
 
@@ -129,13 +129,14 @@ async fn runtime_only_reload_does_not_replace_operator_config_file() {
     let handle = ProxyHandle::new(EngineHandle::new(engine.clone()), proxy.clone());
     let running = proxy.spawn();
     wait_for_connect(old_port).await;
+    let before = engine.runtime_snapshot();
 
     handle
         .apply_runtime_config_and_wait(config(new_port), Duration::from_secs(5))
         .await
         .expect("runtime-only listener reconcile acknowledgement");
 
-    assert_eq!(engine.config_revision(), 2);
+    assert!(!engine.runtime_snapshot().same_committed_baseline(&before));
     wait_for_connect(new_port).await;
     assert_eq!(engine.config().inbounds[0].listen.port, new_port);
     let persisted =
@@ -159,13 +160,14 @@ async fn failed_runtime_only_reload_rolls_back_without_replacing_operator_config
     let handle = ProxyHandle::new(EngineHandle::new(engine.clone()), proxy.clone());
     let running = proxy.spawn();
     wait_for_connect(old_port).await;
+    let before = engine.runtime_snapshot();
 
     handle
         .apply_runtime_config_and_wait(config(occupied_port), Duration::from_secs(5))
         .await
         .expect_err("occupied runtime-only listener must reject reload");
 
-    assert_eq!(engine.config_revision(), 1);
+    assert!(engine.runtime_snapshot().same_committed_baseline(&before));
     assert_eq!(engine.config().inbounds[0].listen.port, old_port);
     let persisted =
         zero_runtime::configuration::ConfigurationSource::load_document(&config_path).unwrap();
@@ -210,13 +212,14 @@ async fn failed_listener_rebind_restores_last_known_good_config() {
     let handle = ProxyHandle::new(EngineHandle::new(engine.clone()), proxy.clone());
     let running = proxy.spawn();
     wait_for_connect(old_port).await;
+    let before = engine.runtime_snapshot();
 
     let error = handle
         .apply_config_and_wait(config(occupied_port), Duration::from_secs(5))
         .await
         .expect_err("occupied listener must reject acknowledged reload");
     assert!(!error.is_empty());
-    assert_eq!(engine.config_revision(), 1);
+    assert!(engine.runtime_snapshot().same_committed_baseline(&before));
     assert_eq!(engine.config().inbounds[0].listen.port, old_port);
     wait_for_connect(old_port).await;
 
@@ -425,6 +428,7 @@ async fn application_reconcile_failure_restores_proxy_file_and_services() {
         .with_config_apply_reconciler(reconciler.clone());
     let running = proxy.spawn();
     wait_for_connect(old_port).await;
+    let before = engine.runtime_snapshot();
 
     let error = handle
         .apply_config_and_wait(config(new_port), Duration::from_secs(5))
@@ -435,7 +439,7 @@ async fn application_reconcile_failure_restores_proxy_file_and_services() {
         error.contains("restored last-known-good configuration"),
         "{error}"
     );
-    assert_eq!(engine.config_revision(), 1);
+    assert!(engine.runtime_snapshot().same_committed_baseline(&before));
     assert_eq!(engine.config().inbounds[0].listen.port, old_port);
     assert_eq!(
         zero_runtime::configuration::ConfigurationSource::load_document(&config_path)

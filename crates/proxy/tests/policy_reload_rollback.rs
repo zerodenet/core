@@ -84,7 +84,6 @@ async fn assert_rollback(application_failure: bool) {
         );
     }
     assert!(Arc::ptr_eq(&engine.runtime_snapshot(), &original));
-    assert_eq!(engine.config_revision(), 1);
     assert_eq!(
         engine.export_status().config.outbound_groups[0]
             .selected

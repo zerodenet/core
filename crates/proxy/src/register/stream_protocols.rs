@@ -1,31 +1,29 @@
-//! VLESS, Shadowsocks, Trojan, and VMess protocol registrations.
-#[cfg(any(
-    feature = "vless",
-    feature = "shadowsocks",
-    feature = "trojan",
-    feature = "vmess"
-))]
+//! VLESS, Shadowsocks, Trojan, VMess, AnyTLS, and ShadowTLS protocol registrations.
+#[allow(unused_imports)]
 use std::sync::Arc;
-#[cfg(any(
-    feature = "vless",
-    feature = "shadowsocks",
-    feature = "trojan",
-    feature = "vmess"
-))]
+#[allow(unused_imports)]
 use zero_traits::ProtocolMetadata;
 
-use super::RegistrationBundle;
+use super::{BackgroundNetwork, RegistrationBundle};
 
-pub(super) fn register_vless(bundle: &mut RegistrationBundle) {
+pub(super) fn register_vless(
+    bundle: &mut RegistrationBundle,
+    background: Option<&Arc<BackgroundNetwork>>,
+    node_network: Option<&Arc<BackgroundNetwork>>,
+) {
     let _ = bundle;
+    let _ = node_network;
+    let _ = background;
     #[cfg(feature = "vless")]
     {
+        use zero_traits::ProtocolMetadata;
+
         use crate::adapters::vless::VlessAdapter;
         let mut adapter = VlessAdapter::default();
         adapter.set_browser_registry(bundle.browser_registry.clone());
-        adapter.native_node_dns = bundle.node_network.is_some() || bundle.background.is_some();
+        adapter.native_node_dns = node_network.is_some() || background.is_some();
         let adapter = Arc::new(adapter);
-        if let Some(network) = bundle.background.clone() {
+        if let Some(network) = background.cloned() {
             let factory = Arc::new(crate::component::background::pool::Factory::new(network));
             let projected = adapter.clone();
             let selected = adapter.clone();
@@ -67,7 +65,7 @@ pub(super) fn register_vless(bundle: &mut RegistrationBundle) {
                         true
                     }
                 });
-        } else if let Some(network) = bundle.node_network.clone() {
+        } else if let Some(network) = node_network.cloned() {
             let factory = Arc::new(crate::component::background::pool::Factory::new(network));
             let projected = adapter.clone();
             let selected = adapter.clone();
@@ -179,10 +177,18 @@ pub(super) fn register_vless(bundle: &mut RegistrationBundle) {
     }
 }
 
-pub(super) fn register_shadowsocks_trojan_vmess(bundle: &mut RegistrationBundle) {
+pub(super) fn register_shadowsocks_trojan_vmess(
+    bundle: &mut RegistrationBundle,
+    background: Option<&Arc<BackgroundNetwork>>,
+    node_network: Option<&Arc<BackgroundNetwork>>,
+) {
     let _ = bundle;
+    let _ = node_network;
+    let _ = background;
     #[cfg(feature = "shadowsocks")]
     {
+        use zero_traits::ProtocolMetadata;
+
         use crate::adapters::shadowsocks::ShadowsocksAdapter;
         let adapter = Arc::new(ShadowsocksAdapter::default());
         let inbound_adapter = adapter.clone();
@@ -205,10 +211,7 @@ pub(super) fn register_shadowsocks_trojan_vmess(bundle: &mut RegistrationBundle)
             .expect("unique native Shadowsocks inbound registration");
         let component_adapter = adapter.clone();
         let replay_factory = Arc::new(::shadowsocks::component::ReplayFactory);
-        let stream_network = bundle
-            .node_network
-            .clone()
-            .or_else(|| bundle.background.clone());
+        let stream_network = node_network.cloned().or_else(|| background.cloned());
         let packet_network = stream_network.is_some();
         bundle
             .components
@@ -240,12 +243,14 @@ pub(super) fn register_shadowsocks_trojan_vmess(bundle: &mut RegistrationBundle)
     }
     #[cfg(feature = "trojan")]
     {
+        use zero_traits::ProtocolMetadata;
+
         use crate::adapters::trojan::TrojanAdapter;
         let mut adapter = TrojanAdapter::default();
         adapter.browser = bundle.browser_registry.clone();
-        adapter.native_node_dns = bundle.node_network.is_some() || bundle.background.is_some();
+        adapter.native_node_dns = node_network.is_some() || background.is_some();
         let adapter = Arc::new(adapter);
-        if let Some(network) = bundle.background.clone() {
+        if let Some(network) = background.cloned() {
             let factory = Arc::new(crate::component::background::pool::Factory::new(network));
             let projected = adapter.clone();
             bundle
@@ -270,7 +275,7 @@ pub(super) fn register_shadowsocks_trojan_vmess(bundle: &mut RegistrationBundle)
                     },
                 )
                 .expect("unique owned trojan component registration");
-        } else if let Some(network) = bundle.node_network.clone() {
+        } else if let Some(network) = node_network.cloned() {
             let factory = Arc::new(crate::component::background::pool::Factory::new(network));
             let projected = adapter.clone();
             let selected = adapter.clone();
@@ -358,12 +363,14 @@ pub(super) fn register_shadowsocks_trojan_vmess(bundle: &mut RegistrationBundle)
     }
     #[cfg(feature = "vmess")]
     {
+        use zero_traits::ProtocolMetadata;
+
         use crate::adapters::vmess::VmessAdapter;
         let mut adapter = VmessAdapter::default();
         adapter.browser = bundle.browser_registry.clone();
-        adapter.native_node_dns = bundle.node_network.is_some() && bundle.background.is_none();
+        adapter.native_node_dns = node_network.is_some() && background.is_none();
         let adapter = Arc::new(adapter);
-        if let Some(network) = bundle.background.clone() {
+        if let Some(network) = background.cloned() {
             let factory = Arc::new(crate::component::background::pool::Factory::new(network));
             let projected = adapter.clone();
             bundle
@@ -395,7 +402,7 @@ pub(super) fn register_shadowsocks_trojan_vmess(bundle: &mut RegistrationBundle)
                     ::vmess::metadata::VmessProtocol.descriptor(),
                     crate::adapters::vmess::component::mux::Factory,
                     {
-                        let native = bundle.node_network.is_some();
+                        let native = node_network.is_some();
                         move |input| {
                             (if native {
                                 crate::adapters::vmess::component::grpc::owned_eligible(input)
@@ -406,7 +413,7 @@ pub(super) fn register_shadowsocks_trojan_vmess(bundle: &mut RegistrationBundle)
                     },
                     {
                         let adapter = adapter.clone();
-                        let network = bundle.node_network.clone();
+                        let network = node_network.cloned();
                         let pool = network.clone().map(|network| {
                             Arc::new(crate::component::background::pool::Factory::new(network))
                         });
@@ -440,8 +447,8 @@ pub(super) fn register_shadowsocks_trojan_vmess(bundle: &mut RegistrationBundle)
                 )
                 .expect("unique VMess component registration");
         }
-        if bundle.background.is_none() {
-            let native = bundle.node_network.is_some();
+        if background.is_none() {
+            let native = node_network.is_some();
             let selector = adapter.clone();
             bundle
                 .components
@@ -492,6 +499,164 @@ pub(super) fn register_shadowsocks_trojan_vmess(bundle: &mut RegistrationBundle)
                 },
             )
             .expect("unique standard VMess inbound registration");
+        bundle.registry.register_standard_protocol(adapter);
+    }
+}
+
+pub(super) fn register_anytls(bundle: &mut RegistrationBundle) {
+    let _ = bundle;
+    #[cfg(feature = "anytls")]
+    {
+        use crate::adapters::anytls::AnytlsAdapter;
+        let adapter = Arc::new(AnytlsAdapter::default());
+        let pool_factory = bundle
+            .background
+            .clone()
+            .or_else(|| bundle.node_network.clone())
+            .map(|network| Arc::new(crate::component::background::pool::Factory::new(network)));
+        let outbound_adapter = adapter.clone();
+        bundle
+            .components
+            .register_with_resources(
+                ::anytls::AnytlsProtocol.descriptor(),
+                ::anytls::component::RoleFactory,
+                move |input, resources| {
+                    outbound_adapter.outbound_options(input, resources, pool_factory.clone())
+                },
+            )
+            .expect("unique AnyTLS outbound registration");
+        bundle.components.set_legacy_connect_stage(
+            "anytls",
+            crate::adapters::anytls::outbound::LEGACY_CONNECT_STAGE,
+        );
+        let inbound_adapter = adapter.clone();
+        bundle
+            .registry
+            .inbounds
+            .register_with_resources(
+                ::anytls::AnytlsProtocol.descriptor(),
+                ::anytls::component::InboundFactory,
+                move |input, resources| {
+                    let defaults = zero_config::RuntimeOptionsConfig::default();
+                    let runtime = resources
+                        .candidate()
+                        .map(|candidate| &candidate.runtime)
+                        .unwrap_or(&defaults);
+                    let options = inbound_adapter.inbound_options(input, resources.source_dir())?;
+                    let limits =
+                        crate::adapters::source_budgets::limits(runtime, options.source_limits());
+                    options
+                        .with_inbound_source_limits(limits)?
+                        .with_tls_file_limit(
+                            std::num::NonZeroUsize::new(
+                                runtime.effective_tls_material_max_file_bytes(),
+                            )
+                            .unwrap(),
+                        )?
+                        .with_inbound_work_limits(
+                            std::num::NonZeroUsize::new(
+                                runtime.effective_inbound_max_tasks_per_carrier(516),
+                            )
+                            .unwrap(),
+                            runtime.effective_inbound_max_resources_per_carrier(257),
+                            std::num::NonZeroUsize::new(
+                                runtime.effective_inbound_max_in_flight_requests(256),
+                            )
+                            .unwrap(),
+                        )
+                        .map_err(crate::component::RegistrationError::Planning)
+                },
+            )
+            .expect("unique AnyTLS inbound registration");
+        bundle.registry.register_standard_protocol(adapter);
+    }
+}
+
+pub(super) fn register_shadowtls(bundle: &mut RegistrationBundle) {
+    let _ = bundle;
+    #[cfg(feature = "shadowtls")]
+    {
+        use crate::adapters::shadowtls::ShadowtlsAdapter;
+        let adapter = Arc::new(ShadowtlsAdapter::default());
+        if let Some(network) = bundle
+            .node_network
+            .clone()
+            .or_else(|| bundle.background.clone())
+        {
+            bundle
+                .components
+                .register_with_resources(
+                    ::shadowtls::ShadowTlsProtocol.descriptor(),
+                    crate::component::background::stateless::Factory(
+                        ::shadowtls::component::OutboundFactory,
+                    ),
+                    move |input, resources| {
+                        crate::adapters::shadowtls::outbound::stateless_options(
+                            input,
+                            resources,
+                            network.clone(),
+                        )
+                    },
+                )
+                .expect("unique ShadowTLS outbound component registration");
+        } else {
+            bundle
+                .components
+                .register_with_resources(
+                    ::shadowtls::ShadowTlsProtocol.descriptor(),
+                    ::shadowtls::component::OutboundFactory,
+                    |input, resources| {
+                        let defaults = zero_config::RuntimeOptionsConfig::default();
+                        let max_file_bytes = resources
+                            .candidate()
+                            .map(|candidate| candidate.runtime.effective_file_read_max_bytes())
+                            .unwrap_or_else(|| defaults.effective_file_read_max_bytes());
+                        crate::adapters::shadowtls::outbound::component_options(
+                            input,
+                            resources.source_dir(),
+                            max_file_bytes,
+                        )
+                    },
+                )
+                .expect("unique ShadowTLS outbound component registration");
+        }
+        bundle.components.set_legacy_connect_stage(
+            "shadowtls",
+            crate::adapters::shadowtls::outbound::LEGACY_CONNECT_STAGE,
+        );
+        let inbound_adapter = adapter.clone();
+        bundle
+            .registry
+            .inbounds
+            .register_with_resources(
+                ::shadowtls::ShadowTlsProtocol.descriptor(),
+                ::shadowtls::component::InboundFactory,
+                move |input, resources| {
+                    let defaults = zero_config::RuntimeOptionsConfig::default();
+                    let runtime = resources
+                        .candidate()
+                        .map(|candidate| &candidate.runtime)
+                        .unwrap_or(&defaults);
+                    let options = inbound_adapter.inbound_options(input, resources.source_dir())?;
+                    let limits =
+                        crate::adapters::source_budgets::limits(runtime, options.source_limits());
+                    options
+                        .with_inbound_source_limits(limits)?
+                        .with_inbound_work_limits(
+                            std::num::NonZeroUsize::new(
+                                runtime.effective_inbound_max_tasks_per_carrier(8),
+                            )
+                            .unwrap(),
+                            runtime.effective_inbound_max_resources_per_carrier(8),
+                            std::num::NonZeroUsize::new(
+                                runtime.effective_inbound_max_in_flight_requests(256),
+                            )
+                            .unwrap(),
+                        )
+                        .map_err(crate::component::RegistrationError::Planning)
+                },
+            )
+            .expect("unique ShadowTLS inbound registration");
         bundle.registry.register_standard_protocol(adapter);
     }
 }

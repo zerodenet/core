@@ -143,8 +143,19 @@ impl OutboundGroupStateStore {
         members: Vec<UrlTestMemberState>,
         selection: UrlTestSelection,
     ) {
+        wake(self.update_urltest_deferred(group_id, selected, latency_ms, members, selection));
+    }
+
+    pub(crate) fn update_urltest_deferred(
+        &self,
+        group_id: TargetId,
+        selected: TargetId,
+        latency_ms: Option<u64>,
+        members: Vec<UrlTestMemberState>,
+        selection: UrlTestSelection,
+    ) -> Vec<std::task::Waker> {
         let now = unix_timestamp_ms();
-        let waiters = {
+        {
             let mut states = self
                 .urltest
                 .lock()
@@ -183,8 +194,7 @@ impl OutboundGroupStateStore {
                     Vec::new()
                 }
             }
-        };
-        wake(waiters);
+        }
     }
 
     pub(crate) fn selected_target(&self, group_id: TargetId) -> Option<TargetId> {
@@ -193,21 +203,33 @@ impl OutboundGroupStateStore {
     }
 
     /// Change selection without fabricating a probe or overwriting new results.
+    #[cfg(test)]
     pub(crate) fn switch_urltest(
         &self,
         group_id: TargetId,
         expected: &UrlTestGroupState,
         selection: UrlTestSelection,
     ) -> bool {
+        let Some(waiters) = self.switch_urltest_deferred(group_id, expected, selection) else {
+            return false;
+        };
+        wake(waiters);
+        true
+    }
+
+    pub(crate) fn switch_urltest_deferred(
+        &self,
+        group_id: TargetId,
+        expected: &UrlTestGroupState,
+        selection: UrlTestSelection,
+    ) -> Option<Vec<std::task::Waker>> {
         let mut states = self
             .urltest
             .lock()
             .expect("urltest group state lock poisoned");
-        let Some(state) = states.get_mut(&group_id) else {
-            return false;
-        };
+        let state = states.get_mut(&group_id)?;
         if &state.state != expected {
-            return false;
+            return None;
         }
         let waiters = if state.state.selected != selection.selected {
             state.signal.advance()
@@ -218,8 +240,7 @@ impl OutboundGroupStateStore {
         state.state.latency_ms = selection.best_latency_ms;
         state.state.selection = Some(selection);
         drop(states);
-        wake(waiters);
-        true
+        Some(waiters)
     }
 
     pub(crate) fn urltest_state(&self, group_id: TargetId) -> Option<UrlTestGroupState> {

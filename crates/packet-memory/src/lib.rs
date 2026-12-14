@@ -12,7 +12,7 @@ pub use metadata::{
 mod notifications;
 pub use notifications::{PacketMemoryNotifications, PacketRootNotifications};
 mod view;
-pub use view::PacketMemoryView;
+pub use view::{PacketBudgetObserver, PacketMemoryView};
 mod datagram;
 mod received;
 mod workspaces;
@@ -58,6 +58,7 @@ struct State {
 /// RuntimeHost. Old, failed and retiring buffers retain this exact same Arc.
 /// Independent library callers explicitly own their own configured instance.
 pub struct PacketReturnTotals {
+    telemetry: Arc<zero_traits::tun_telemetry::TunPipelineTelemetry>,
     state: Mutex<State>,
     metadata: Arc<zero_traits::packet_metadata::PacketMetadataCounter>,
     changed: Notify,
@@ -79,6 +80,10 @@ impl Default for PacketReturnTotals {
     }
 }
 impl PacketReturnTotals {
+    pub fn telemetry(&self) -> &Arc<zero_traits::tun_telemetry::TunPipelineTelemetry> {
+        &self.telemetry
+    }
+
     pub fn new(returns: PacketMemoryLimit, native: PacketMemoryLimit) -> Self {
         Self::new_with_transmit(
             returns,
@@ -112,6 +117,7 @@ impl PacketReturnTotals {
     ) -> Result<Self, PacketMemoryError> {
         let metadata = zero_traits::packet_metadata::PacketMetadataCounter::new_owned(metadata)?;
         Ok(Self {
+            telemetry: Arc::new(zero_traits::tun_telemetry::TunPipelineTelemetry::new()),
             state: Mutex::new(State {
                 returns: PacketMemorySnapshot {
                     limit: returns,
@@ -257,14 +263,19 @@ impl PacketReturnTotals {
             Lane::Transmit => &state.transmit,
             Lane::RequestedRing => unreachable!("ring requests use their exact scalar admission"),
         };
-        if frames > current.limit.frames || bytes > current.limit.bytes {
+        let limit = if matches!(lane, Lane::Transmit) {
+            transmit::outbound_limit(current.limit)
+        } else {
+            current.limit
+        };
+        if frames > limit.frames || bytes > limit.bytes {
             return Err(PacketMemoryError::Capacity);
         }
         if state.paused {
             return Err(PacketMemoryError::Paused);
         }
-        if frames > current.limit.frames.saturating_sub(current.occupied.frames)
-            || bytes > current.limit.bytes.saturating_sub(current.occupied.bytes)
+        if frames > limit.frames.saturating_sub(current.occupied.frames)
+            || bytes > limit.bytes.saturating_sub(current.occupied.bytes)
         {
             return Err(PacketMemoryError::Busy);
         }

@@ -192,7 +192,10 @@ async fn local_echo_does_not_claim_other_ips_in_assigned_prefix_and_follows_addr
         assert_eq!(response[offset], if offset == 20 { 3 } else { 1 });
     }
     let EndpointProtocolConfig::Wireguard { addresses, .. } =
-        &mut zero.config.endpoints[0].protocol;
+        &mut zero.config.endpoints[0].protocol
+    else {
+        panic!("expected WireGuard endpoint");
+    };
     addresses[0] = "10.70.1.13/24".into();
     // Reparse canonical configuration to regenerate its internal role views.
     let next = RuntimeConfig::parse(&serde_json::to_string(&zero.config).unwrap()).unwrap();
@@ -226,7 +229,6 @@ async fn local_echo_requires_allowed_peer_source_and_inbound_direction() {
                 directions: EndpointDirections::outbound_only(),
                 persistence: EndpointPersistence::RuntimeOnly,
                 expected_core_instance_id: Some(before.core_instance_id),
-                expected_intent_revision: Some(before.intent_revision),
             },
         ))
         .await

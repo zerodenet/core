@@ -7,10 +7,10 @@ impl PeerTunnel {
         self.engine.next_timer_delay()
     }
 
-    /// GoTATun has already cleared expired sessions/queued packets. Its timer
-    /// stays inert until incoming authentication or outgoing demand revives it.
+    /// Returns true while the protocol timer has scheduled work (active timers
+    /// or bounded persistent-keepalive recovery probes after expiration).
     pub fn timer_enabled(&self) -> bool {
-        !self.engine.is_expired()
+        self.engine.next_timer_delay().is_some()
     }
 
     pub fn tick(&mut self) -> Result<Vec<TunnelAction>, TunnelError> {

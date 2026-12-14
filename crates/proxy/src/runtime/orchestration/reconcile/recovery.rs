@@ -83,7 +83,6 @@ impl OrchestrationState {
                 can_restore = false;
                 warn!(
                     core_instance_id = proxy.core_instance_id(),
-                    config_revision = proxy.config_revision(),
                     reason = "reload_rollback_error",
                     %rollback_error,
                     "failed to restore last known-good config after reload failure"
@@ -99,7 +98,6 @@ impl OrchestrationState {
                     can_restore = false;
                     warn!(
                         core_instance_id = proxy.core_instance_id(),
-                        config_revision = proxy.config_revision(),
                         reason = "tun_reload_rollback_error",
                         %error,
                         "failed to restore last-known-good TUN after reload failure"
@@ -418,8 +416,9 @@ pub(super) async fn prepare_recovery_dns<'a>(
     let dispatch = snapshot.dns_dispatch();
     let token = proxy
         .resolver
-        .prepare_reload_resources_with_host_scopes(
+        .prepare_reload_resources_with_host_scopes_and_hosts(
             config.runtime.dns.as_ref(),
+            &config.effective_hosts(),
             dispatch,
             &std::collections::BTreeSet::new(),
             |instance, scope| {
