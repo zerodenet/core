@@ -72,8 +72,10 @@ pub(super) fn lookup(
                 .and_then(|path| std::path::Path::new(path).file_name())
                 .map(|name| name.to_string_lossy().into_owned())
         });
+        let uid = pidinfo::<BSDInfo>(pid, 0).ok().map(|info| info.pbi_uid);
         return Ok(Some(LocalProcessInfo {
             pid: pid as u32,
+            uid,
             name,
             path,
         }));

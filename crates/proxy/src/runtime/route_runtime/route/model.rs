@@ -201,6 +201,16 @@ impl InboundRouteRuntimeFactory {
         }
         let engine = services.engine();
         let snapshot = engine.runtime_snapshot();
+        if snapshot.requires_flow_context()
+            && matches!(
+                protocol,
+                Some(zero_stack::packet::IPPROTO_TCP | zero_stack::packet::IPPROTO_UDP)
+            )
+        {
+            // Rules depend on L4/session/process/MAC/SNI facts unavailable to
+            // destination-IP-only packet routing; defer TCP/UDP to Flow mode.
+            return crate::inventory::PacketRouteTarget::Flow;
+        }
         let trace = engine
             .evaluate_ip_route_cached_in_snapshot(
                 &snapshot,

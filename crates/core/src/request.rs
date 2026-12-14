@@ -19,6 +19,7 @@ impl Destination {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessFacts {
     pub id: Option<u32>,
+    pub uid: Option<u32>,
     pub name: Option<String>,
     pub path: Option<String>,
 }

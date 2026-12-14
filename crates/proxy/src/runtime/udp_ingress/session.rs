@@ -78,6 +78,7 @@ impl UdpIngressRuntime {
                 };
                 if let Some(info) = info {
                     session.process_id = Some(info.pid);
+                    session.process_uid = info.uid;
                     session.process_name = info.name;
                     session.process_path = info.path;
                 }

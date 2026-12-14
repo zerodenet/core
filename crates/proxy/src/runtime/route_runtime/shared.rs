@@ -194,6 +194,7 @@ pub(crate) async fn route_trace_for_session(
         .with_protocol(protocol)
         .with_process_name(session.process_name.as_deref())
         .with_process_path(session.process_path.as_deref())
+        .with_process_uid(session.process_uid)
         .with_user(
             session
                 .auth

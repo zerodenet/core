@@ -85,6 +85,7 @@ impl TcpIngressRuntime {
         if let Some(addr) = self.source_addr {
             if let Some(info) = self.lookup_local_process(addr).await? {
                 session.process_id = Some(info.pid);
+                session.process_uid = info.uid;
                 session.process_name = info.name;
                 session.process_path = info.path;
             }

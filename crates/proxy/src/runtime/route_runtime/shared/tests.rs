@@ -219,3 +219,62 @@ async fn route_trace_for_session_evaluates_source_mac_rules() {
     let trace = route_trace_for_session(&services, &unmatched).await;
     assert_eq!(trace.decision, RouteDecision::Reject);
 }
+
+#[tokio::test]
+async fn route_trace_for_session_evaluates_process_path_regex_and_uid_rules() {
+    let config = zero_config::RuntimeConfig::parse(
+        &serde_json::json!({
+            "outbounds": [
+                { "tag": "game-out", "protocol": { "type": "direct" } },
+                { "tag": "uid-out", "protocol": { "type": "direct" } }
+            ],
+            "route": {
+                "rules": [
+                    {
+                        "condition": {
+                            "type": "process_path_regex",
+                            "values": ["(?i)^C:/Games/.*\\.exe$"]
+                        },
+                        "action": { "type": "route", "outbound": "game-out" }
+                    },
+                    {
+                        "condition": {
+                            "type": "process_uid",
+                            "values": [10042]
+                        },
+                        "action": { "type": "route", "outbound": "uid-out" }
+                    }
+                ],
+                "final": { "type": "reject" }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let proxy = crate::runtime::Proxy::new(config).unwrap();
+    let services = proxy.tcp_runtime_services();
+    assert!(services.snapshot().requires_process_info());
+    assert!(services.snapshot().requires_flow_context());
+
+    let mut game_session = Session::new(
+        1,
+        Address::Domain("match.example".into()),
+        443,
+        Network::Tcp,
+        ProtocolType::UNKNOWN,
+    );
+    game_session.process_path = Some(r"C:\Games\Arena\client.exe".to_owned());
+    let trace = route_trace_for_session(&services, &game_session).await;
+    assert_eq!(trace.decision, RouteDecision::Route("game-out".to_owned()));
+
+    let mut uid_session = Session::new(
+        2,
+        Address::Domain("match.example".into()),
+        443,
+        Network::Tcp,
+        ProtocolType::UNKNOWN,
+    );
+    uid_session.process_uid = Some(10042);
+    let trace = route_trace_for_session(&services, &uid_session).await;
+    assert_eq!(trace.decision, RouteDecision::Route("uid-out".to_owned()));
+}

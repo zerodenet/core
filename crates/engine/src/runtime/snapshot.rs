@@ -137,6 +137,17 @@ impl EngineRuntimeSnapshot {
         self.router.requires_source_mac() || self.bypass.requires_source_mac()
     }
 
+    /// Returns true when any active route or bypass rule matches on local process metadata.
+    pub fn requires_process_info(&self) -> bool {
+        self.router.requires_process_info() || self.bypass.requires_process_info()
+    }
+
+    /// Returns true when any active route or bypass rule depends on L4/session/endpoint
+    /// context unavailable to destination-IP-only packet routing.
+    pub fn requires_flow_context(&self) -> bool {
+        self.router.requires_flow_context() || self.bypass.requires_flow_context()
+    }
+
     /// Immutable Direct policy identity for a concrete outbound. `None`
     /// identifies the implicit route action, independent of a tag named direct.
     pub fn direct_dial_policy(&self, tag: Option<&str>) -> Option<(zero_traits::DialPolicy, u64)> {

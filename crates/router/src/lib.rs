@@ -197,6 +197,22 @@ impl RuleSet {
             .iter()
             .any(|rule| condition::requires_source_mac(&rule.condition))
     }
+
+    /// Returns true if any rule in this set matches on local process metadata.
+    pub fn requires_process_info(&self) -> bool {
+        self.rules
+            .iter()
+            .any(|rule| condition::requires_process_info(&rule.condition))
+    }
+
+    /// Returns true if any rule requires L4/session/endpoint/process/MAC context
+    /// beyond destination IP + inbound tag (meaning raw-IP packet fast-path must
+    /// defer TCP/UDP traffic to L4 Flow routing).
+    pub fn requires_flow_context(&self) -> bool {
+        self.rules
+            .iter()
+            .any(|rule| condition::requires_flow_context(&rule.condition))
+    }
 }
 
 /// The rule that produced a routing decision (for `diagnostics.trace_route`).
@@ -230,6 +246,7 @@ pub struct RouteContext<'a> {
     pub protocol: Option<&'a str>,
     pub process_name: Option<&'a str>,
     pub process_path: Option<&'a str>,
+    pub process_uid: Option<u32>,
     pub user: Option<&'a str>,
     pub principal: Option<&'a str>,
 }
@@ -248,6 +265,7 @@ impl<'a> RouteContext<'a> {
             protocol: None,
             process_name: None,
             process_path: None,
+            process_uid: None,
             user: None,
             principal: None,
         }
@@ -300,6 +318,11 @@ impl<'a> RouteContext<'a> {
 
     pub const fn with_process_path(mut self, process_path: Option<&'a str>) -> Self {
         self.process_path = process_path;
+        self
+    }
+
+    pub const fn with_process_uid(mut self, process_uid: Option<u32>) -> Self {
+        self.process_uid = process_uid;
         self
     }
 

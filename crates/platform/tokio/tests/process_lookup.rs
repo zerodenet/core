@@ -208,3 +208,12 @@ async fn resolves_ipv4_mapped_ipv6_tcp_and_dual_stack_udp_sources_on_windows() {
     assert_eq!(udp_process.pid, std::process::id());
     caller.finish().await;
 }
+
+#[test]
+fn proc_net_row_parser_extracts_uid_and_inode_together() {
+    let row = "   4: 0100007F:C350 0100007F:01BB 01 00000000:00000000 00:00000000 00000000  10042        0 987654 1 0000000000000000 20 4 0 10 -1";
+    let parsed = zero_platform_tokio::proc_net::match_proc_net_row_with_uid(
+        row, "0100007F", "00000000", "C350",
+    );
+    assert_eq!(parsed, Some((true, 987654, Some(10042))));
+}

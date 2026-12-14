@@ -187,6 +187,12 @@ pub enum RuleConditionConfig {
     ProcessName { values: Vec<String> },
     #[serde(rename = "process_path")]
     ProcessPath { values: Vec<String> },
+    /// Regex match against local process executable path.
+    #[serde(rename = "process_path_regex")]
+    ProcessPathRegex { values: Vec<String> },
+    /// Match local process owner UID (Linux/macOS/Android).
+    #[serde(rename = "process_uid")]
+    ProcessUid { values: Vec<u32> },
     #[serde(rename = "user")]
     User { values: Vec<String> },
     /// Match authenticated principal identity (exact or segment-boundary `/*` prefix).

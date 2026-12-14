@@ -165,6 +165,25 @@ impl RuleConditionConfig {
             Self::Protocol { values } => validate_values("protocol", values),
             Self::ProcessName { values } => validate_values("process_name", values),
             Self::ProcessPath { values } => validate_values("process_path", values),
+            Self::ProcessPathRegex { values } => {
+                validate_values("process_path_regex", values)?;
+                for pattern in values {
+                    zero_router::CompiledRegex::new(pattern.clone()).map_err(|error| {
+                        ConfigError::InvalidRuleCondition(format!(
+                            "invalid `process_path_regex` pattern: {error}"
+                        ))
+                    })?;
+                }
+                Ok(())
+            }
+            Self::ProcessUid { values } => {
+                if values.is_empty() {
+                    return Err(ConfigError::InvalidRuleCondition(
+                        "`process_uid` condition requires at least one UID".to_owned(),
+                    ));
+                }
+                Ok(())
+            }
             Self::User { values } => validate_values("user", values),
             Self::Principal { values } => validate_values("principal", values),
             Self::SpiffeTrustDomain { values } => {

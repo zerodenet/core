@@ -66,7 +66,12 @@ pub(super) fn lookup(
         .as_deref()
         .and_then(|path| std::path::Path::new(path).file_name())
         .map(|name| name.to_string_lossy().into_owned());
-    Ok(Some(LocalProcessInfo { pid, name, path }))
+    Ok(Some(LocalProcessInfo {
+        pid,
+        uid: None,
+        name,
+        path,
+    }))
 }
 fn tcp_table(family: u32, limit: usize) -> Result<Option<Vec<u32>>, Arc<ChannelError>> {
     let mut size = 0_u32;

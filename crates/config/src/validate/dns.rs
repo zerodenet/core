@@ -356,6 +356,8 @@ fn validate_dns_condition(
         | RuleConditionConfig::Protocol { .. }
         | RuleConditionConfig::ProcessName { .. }
         | RuleConditionConfig::ProcessPath { .. }
+        | RuleConditionConfig::ProcessPathRegex { .. }
+        | RuleConditionConfig::ProcessUid { .. }
         | RuleConditionConfig::User { .. }
         | RuleConditionConfig::Principal { .. }
         | RuleConditionConfig::SpiffeTrustDomain { .. } => {

@@ -54,10 +54,12 @@ pub(crate) fn facts(session: &Session, ingress: &IngressIdentity) -> RequestFact
         protocol: session.protocol,
         sni: session.sni.clone(),
         process: (session.process_id.is_some()
+            || session.process_uid.is_some()
             || session.process_name.is_some()
             || session.process_path.is_some())
         .then(|| ProcessFacts {
             id: session.process_id,
+            uid: session.process_uid,
             name: session.process_name.clone(),
             path: session.process_path.clone(),
         }),

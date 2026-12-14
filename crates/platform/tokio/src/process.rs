@@ -11,6 +11,7 @@ pub use lookup::{LocalProcessLookup, LocalProcessLookupStart, LocalProcessTransp
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalProcessInfo {
     pub pid: u32,
+    pub uid: Option<u32>,
     pub name: Option<String>,
     pub path: Option<String>,
 }

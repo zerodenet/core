@@ -3881,6 +3881,11 @@ fn parses_and_validates_rich_route_conditions() {
         r#"{"route":{"rules":[{"condition":{"type":"source_mac","values":["not-a-mac"]},"action":{"type":"direct"}}],"final":{"type":"direct"}}}"#,
         r#"{"route":{"rules":[{"condition":{"type":"source_mac","values":["aa:bb-cc:dd:ee:ff"]},"action":{"type":"direct"}}],"final":{"type":"direct"}}}"#,
         r#"{"runtime":{"dns":{"servers":{"d":{"type":"udp","host":"1.1.1.1","port":53}},"default_server":"d","dispatch":[{"condition":{"type":"source_mac","values":["aa:bb:cc:dd:ee:ff"]},"server":"d"}]}},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"route":{"rules":[{"condition":{"type":"process_path_regex","values":[]},"action":{"type":"direct"}}],"final":{"type":"direct"}}}"#,
+        r#"{"route":{"rules":[{"condition":{"type":"process_path_regex","values":["[unclosed"]},"action":{"type":"direct"}}],"final":{"type":"direct"}}}"#,
+        r#"{"route":{"rules":[{"condition":{"type":"process_uid","values":[]},"action":{"type":"direct"}}],"final":{"type":"direct"}}}"#,
+        r#"{"runtime":{"dns":{"servers":{"d":{"type":"udp","host":"1.1.1.1","port":53}},"default_server":"d","dispatch":[{"condition":{"type":"process_uid","values":[1000]},"server":"d"}]}},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"runtime":{"dns":{"servers":{"d":{"type":"udp","host":"1.1.1.1","port":53}},"default_server":"d","dispatch":[{"condition":{"type":"process_path_regex","values":["^/usr/bin/.*"]},"server":"d"}]}},"route":{"final":{"type":"direct"}}}"#,
     ] {
         assert!(
             RuntimeConfig::parse(invalid).is_err(),
@@ -3888,7 +3893,7 @@ fn parses_and_validates_rich_route_conditions() {
         );
     }
 
-    let mac_cfg = RuntimeConfig::parse(
+    let extended_cfg = RuntimeConfig::parse(
         r#"{
             "route": {
                 "rules": [
@@ -3898,14 +3903,28 @@ fn parses_and_validates_rich_route_conditions() {
                             "values": ["AA:BB:CC:DD:EE:01", "aa-bb-cc-dd-ee-02"]
                         },
                         "action": { "type": "direct" }
+                    },
+                    {
+                        "condition": {
+                            "type": "process_path_regex",
+                            "values": ["(?i)^/usr/bin/curl$", "^C:/Games/.*\\.exe$"]
+                        },
+                        "action": { "type": "direct" }
+                    },
+                    {
+                        "condition": {
+                            "type": "process_uid",
+                            "values": [0, 1000, 10042]
+                        },
+                        "action": { "type": "direct" }
                     }
                 ],
                 "final": { "type": "reject" }
             }
         }"#,
     )
-    .expect("valid source_mac config should parse");
-    assert_eq!(mac_cfg.route.rules.len(), 1);
+    .expect("valid source_mac, process_path_regex, and process_uid config should parse");
+    assert_eq!(extended_cfg.route.rules.len(), 3);
 }
 
 #[test]

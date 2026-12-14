@@ -60,12 +60,12 @@ impl Lines {
         }
     }
 }
-pub(super) fn inode(
+pub(super) fn inode_and_uid(
     originals: &mut Originals,
     source: SocketAddr,
     transport: LocalProcessTransport,
     limit: usize,
-) -> Result<Option<u64>, Arc<ChannelError>> {
+) -> Result<Option<(u64, Option<u32>)>, Arc<ChannelError>> {
     let (table, ip, wildcard) = match source.ip() {
         std::net::IpAddr::V4(ip) => {
             let octets = ip.octets();
@@ -111,11 +111,11 @@ pub(super) fn inode(
     {
         return Ok(None);
     }
-    let result: Result<Option<u64>, Arc<ChannelError>> = (|| {
+    let result: Result<Option<(u64, Option<u32>)>, Arc<ChannelError>> = (|| {
         let mut lines = Lines::new(limit);
         let mut header = true;
         let port = format!("{:04X}", source.port());
-        let mut wildcard_inode = None;
+        let mut wildcard_entry = None;
         while let Some(line) = lines.next(originals)? {
             if header {
                 header = false;
@@ -124,17 +124,17 @@ pub(super) fn inode(
             // Kernel TIME_WAIT and orphan sockets remain in /proc/net/tcp with
             // inode == 0 while the ephemeral local port is reused by new live
             // 4-tuples. Skip zero inodes so active descriptors are still found.
-            let Some((exact, inode)) =
-                crate::process::proc_net::match_proc_net_row(&line, &ip, wildcard, &port)
+            let Some((exact, inode, uid)) =
+                crate::process::proc_net::match_proc_net_row_with_uid(&line, &ip, wildcard, &port)
             else {
                 continue;
             };
             if exact {
-                return Ok(Some(inode));
+                return Ok(Some((inode, uid)));
             }
-            wildcard_inode.get_or_insert(inode);
+            wildcard_entry.get_or_insert((inode, uid));
         }
-        Ok(wildcard_inode)
+        Ok(wildcard_entry)
     })();
     if let Err(source) = &result {
         originals.retain_operation_failure(source.clone());

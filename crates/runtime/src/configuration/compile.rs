@@ -381,6 +381,27 @@ impl ConditionCompilation for RuleConditionConfig {
                 validate_non_empty_values("process_path", values)?;
                 Ok(RuleCondition::ProcessPath(values.clone()))
             }
+            Self::ProcessPathRegex { values } => {
+                validate_non_empty_values("process_path_regex", values)?;
+                let compiled: Result<Vec<_>, _> = values
+                    .iter()
+                    .map(|p| zero_router::CompiledRegex::new(p.clone()))
+                    .collect();
+                match compiled {
+                    Ok(regexes) => Ok(RuleCondition::ProcessPathRegex(regexes)),
+                    Err(e) => Err(ConfigError::InvalidRuleCondition(format!(
+                        "invalid `process_path_regex` pattern: {e}"
+                    ))),
+                }
+            }
+            Self::ProcessUid { values } => {
+                if values.is_empty() {
+                    return Err(ConfigError::InvalidRuleCondition(
+                        "`process_uid` condition requires at least one UID".to_owned(),
+                    ));
+                }
+                Ok(RuleCondition::ProcessUid(values.clone()))
+            }
             Self::User { values } => {
                 validate_non_empty_values("user", values)?;
                 Ok(RuleCondition::User(values.clone()))

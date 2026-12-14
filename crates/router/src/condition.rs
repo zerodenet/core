@@ -142,6 +142,10 @@ pub enum RuleCondition {
     Protocol(Vec<String>),
     ProcessName(Vec<String>),
     ProcessPath(Vec<String>),
+    /// Regex match against local process executable path (matched against raw and `/`-normalized path).
+    ProcessPathRegex(Vec<CompiledRegex>),
+    /// Match local process owner UID (Linux/macOS/Android).
+    ProcessUid(Vec<u32>),
     User(Vec<String>),
     /// Exact or segment-boundary `/*` prefix match against authenticated principal identity.
     Principal(Vec<String>),
@@ -191,6 +195,14 @@ pub fn condition_describe(condition: &RuleCondition) -> String {
         RuleCondition::Protocol(values) => format!("protocol: {}", join(values)),
         RuleCondition::ProcessName(values) => format!("process_name: {}", join(values)),
         RuleCondition::ProcessPath(values) => format!("process_path: {}", join(values)),
+        RuleCondition::ProcessPathRegex(values) => {
+            let patterns: Vec<&str> = values.iter().map(CompiledRegex::pattern).collect();
+            format!("process_path_regex: {}", patterns.join(", "))
+        }
+        RuleCondition::ProcessUid(values) => {
+            let uids: Vec<String> = values.iter().map(ToString::to_string).collect();
+            format!("process_uid: {}", uids.join(", "))
+        }
         RuleCondition::User(values) => format!("user: {}", join(values)),
         RuleCondition::Principal(values) => format!("principal: {}", join(values)),
         RuleCondition::SpiffeTrustDomain(values) => {
@@ -320,6 +332,25 @@ pub(crate) fn condition_matches(
                     .any(|candidate| path_matches(&normalize_path(candidate), &normalized))
             })
             .unwrap_or(false),
+        RuleCondition::ProcessPathRegex(patterns) => context
+            .process_path
+            .map(|path| {
+                if patterns.iter().any(|regex| regex.re.is_match(path)) {
+                    return true;
+                }
+                if path.contains('\\') {
+                    let slash_normalized = path.replace('\\', "/");
+                    return patterns
+                        .iter()
+                        .any(|regex| regex.re.is_match(&slash_normalized));
+                }
+                false
+            })
+            .unwrap_or(false),
+        RuleCondition::ProcessUid(uids) => context
+            .process_uid
+            .map(|uid| uids.contains(&uid))
+            .unwrap_or(false),
         RuleCondition::User(values) => context
             .user
             .map(|user| values.iter().any(|candidate| candidate == user))
@@ -407,6 +438,8 @@ pub(crate) fn requires_resolved_ip(condition: &RuleCondition) -> bool {
         | RuleCondition::Protocol(_)
         | RuleCondition::ProcessName(_)
         | RuleCondition::ProcessPath(_)
+        | RuleCondition::ProcessPathRegex(_)
+        | RuleCondition::ProcessUid(_)
         | RuleCondition::User(_)
         | RuleCondition::Principal(_)
         | RuleCondition::SpiffeTrustDomain(_) => false,
@@ -421,6 +454,50 @@ pub(crate) fn requires_source_mac(condition: &RuleCondition) -> bool {
             conditions.iter().any(requires_source_mac)
         }
         _ => false,
+    }
+}
+
+pub(crate) fn requires_process_info(condition: &RuleCondition) -> bool {
+    match condition {
+        RuleCondition::ProcessName(_)
+        | RuleCondition::ProcessPath(_)
+        | RuleCondition::ProcessPathRegex(_)
+        | RuleCondition::ProcessUid(_) => true,
+        RuleCondition::Not(inner) => requires_process_info(inner),
+        RuleCondition::And(conditions) | RuleCondition::Or(conditions) => {
+            conditions.iter().any(requires_process_info)
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn requires_flow_context(condition: &RuleCondition) -> bool {
+    match condition {
+        RuleCondition::Sni(_)
+        | RuleCondition::Port(_)
+        | RuleCondition::SourceIp(_)
+        | RuleCondition::SourcePort(_)
+        | RuleCondition::SourceMac(_)
+        | RuleCondition::Network(_)
+        | RuleCondition::Protocol(_)
+        | RuleCondition::ProcessName(_)
+        | RuleCondition::ProcessPath(_)
+        | RuleCondition::ProcessPathRegex(_)
+        | RuleCondition::ProcessUid(_)
+        | RuleCondition::User(_)
+        | RuleCondition::Principal(_)
+        | RuleCondition::SpiffeTrustDomain(_) => true,
+        RuleCondition::Not(inner) => requires_flow_context(inner),
+        RuleCondition::And(conditions) | RuleCondition::Or(conditions) => {
+            conditions.iter().any(requires_flow_context)
+        }
+        RuleCondition::Inbound(_)
+        | RuleCondition::Domain(_)
+        | RuleCondition::DomainKeyword(_)
+        | RuleCondition::DomainRegex(_)
+        | RuleCondition::Ip(_)
+        | RuleCondition::RuleSet(_)
+        | RuleCondition::GeoIp(_) => false,
     }
 }
 

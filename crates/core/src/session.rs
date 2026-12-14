@@ -144,6 +144,8 @@ pub struct Session {
     pub inbound_local: Option<(Address, u16)>,
     /// Local process ID that initiated this connection, if resolved.
     pub process_id: Option<u32>,
+    /// Local process owner UID (Linux/macOS/Android), if resolved.
+    pub process_uid: Option<u32>,
     /// Local process name, if resolved.
     pub process_name: Option<String>,
     /// Local process executable path, if resolved.
@@ -184,6 +186,7 @@ impl Session {
             source_mac: None,
             inbound_local: None,
             process_id: None,
+            process_uid: None,
             process_name: None,
             process_path: None,
         }

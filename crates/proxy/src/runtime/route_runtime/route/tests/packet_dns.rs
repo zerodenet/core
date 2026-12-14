@@ -188,3 +188,43 @@ async fn fake_ip_packets_never_escape_through_a_native_wireguard_packet_sink() {
     ));
     running.shutdown().await.unwrap();
 }
+
+#[test]
+fn packet_route_target_defers_tcp_and_udp_to_flow_when_rules_require_process_or_mac_context() {
+    for condition in [
+        serde_json::json!({ "type": "process_name", "values": ["curl"] }),
+        serde_json::json!({ "type": "process_path_regex", "values": ["^/usr/bin/.*"] }),
+        serde_json::json!({ "type": "process_uid", "values": [1000] }),
+        serde_json::json!({ "type": "source_mac", "values": ["aa:bb:cc:dd:ee:01"] }),
+    ] {
+        let proxy = Proxy::new(
+            RuntimeConfig::parse(
+                &serde_json::json!({
+                    "route": {
+                        "rules": [
+                            {
+                                "condition": condition,
+                                "action": { "type": "direct" }
+                            }
+                        ],
+                        "final": { "type": "reject" },
+                        "final_mode": "packet"
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let factory = factory(&proxy);
+        for protocol in [IPPROTO_TCP, IPPROTO_UDP] {
+            assert!(
+                matches!(
+                    factory.packet_route_target("203.0.113.1".parse().unwrap(), Some(protocol)),
+                    PacketRouteTarget::Flow
+                ),
+                "expected TCP/UDP to defer to Flow for condition {condition}"
+            );
+        }
+    }
+}

@@ -40,7 +40,8 @@ fn find(
 ) -> Result<Option<LocalProcessInfo>, Arc<ChannelError>> {
     let limit = original.read_limit();
     let mut root = directory::Cursor::new(limit)?;
-    let Some(inode) = table::inode(originals, original.source(), original.transport(), limit)?
+    let Some((inode, uid)) =
+        table::inode_and_uid(originals, original.source(), original.transport(), limit)?
     else {
         return Ok(None);
     };
@@ -114,7 +115,12 @@ fn find(
                 }
                 Err(_) => None,
             };
-            return Ok(Some(LocalProcessInfo { pid, name, path }));
+            return Ok(Some(LocalProcessInfo {
+                pid,
+                uid,
+                name,
+                path,
+            }));
         }
     }
     Ok(None)

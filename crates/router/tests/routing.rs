@@ -498,3 +498,68 @@ fn matches_source_mac_and_tracks_on_demand_requirement() {
         RouteAction::Direct
     );
 }
+
+#[test]
+fn matches_process_path_regex_and_process_uid_and_flags_flow_context() {
+    let ip_only = RuleSet::new(
+        vec![Rule {
+            condition: RuleCondition::Ip(vec!["10.0.0.0/8".parse().unwrap()]),
+            action: RouteAction::Direct,
+            mode: RouteMode::Auto,
+        }],
+        RouteAction::Reject,
+    );
+    assert!(!ip_only.requires_process_info());
+    assert!(!ip_only.requires_flow_context());
+
+    let ruleset = RuleSet::new(
+        vec![
+            Rule {
+                condition: RuleCondition::ProcessPathRegex(vec![zero_router::CompiledRegex::new(
+                    r"(?i)^C:/Program Files/Games/.*\.exe$".to_owned(),
+                )
+                .unwrap()]),
+                action: RouteAction::Route("gaming".to_owned()),
+                mode: RouteMode::Auto,
+            },
+            Rule {
+                condition: RuleCondition::ProcessUid(vec![1000, 10042]),
+                action: RouteAction::Route("work-profile".to_owned()),
+                mode: RouteMode::Auto,
+            },
+        ],
+        RouteAction::Direct,
+    );
+    assert!(ruleset.requires_process_info());
+    assert!(ruleset.requires_flow_context());
+
+    let dst = Address::Ipv4([1, 1, 1, 1]);
+    // Windows backslash path still matches forward-slash regex via normalized fallback.
+    let game_trace = ruleset.decide_trace_with_context(
+        RouteContext::new(&dst)
+            .with_process_path(Some(r"C:\Program Files\Games\Launcher\game.exe")),
+    );
+    assert_eq!(game_trace.action, RouteAction::Route("gaming".to_owned()));
+    assert!(game_trace
+        .matched_rule
+        .as_ref()
+        .is_some_and(|m| m.condition.contains("process_path_regex:")));
+
+    // UID matches cleanly (e.g., Linux/macOS/Android app UID).
+    let uid_trace =
+        ruleset.decide_trace_with_context(RouteContext::new(&dst).with_process_uid(Some(10042)));
+    assert_eq!(
+        uid_trace.action,
+        RouteAction::Route("work-profile".to_owned())
+    );
+    assert!(uid_trace
+        .matched_rule
+        .as_ref()
+        .is_some_and(|m| m.condition.contains("process_uid: 1000, 10042")));
+
+    // Non-matching UID falls through to Direct.
+    assert_eq!(
+        ruleset.decide_with_context(RouteContext::new(&dst).with_process_uid(Some(0))),
+        RouteAction::Direct
+    );
+}
