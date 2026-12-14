@@ -1,18 +1,15 @@
-//! WireGuard transport data session with auto-zeroized keys and deferred replay commit.
+//! WireGuard transport data session with ASM-accelerated ChaCha20-Poly1305 and deferred replay commit.
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Mutex,
 };
 
-use bytes::BufMut;
-use chacha20poly1305::{
-    aead::{AeadInPlace, KeyInit},
-    ChaCha20Poly1305, Tag,
-};
+use bytes::{Buf, BufMut};
+use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
 use zeroize::Zeroize;
 
 use super::{
-    crypto::{counter_nonce, TAG_LEN},
+    crypto::TAG_LEN,
     errors::WireGuardError,
     packet::{Packet, WgData, DATA_HEADER_LEN, DATA_OVERHEAD, TYPE_DATA},
     replay::{ReplayWindow, REJECT_AFTER_MESSAGES},
@@ -20,11 +17,18 @@ use super::{
 
 pub(crate) const REKEY_AFTER_MESSAGES: u64 = 1u64 << 60;
 
+#[inline]
+fn ring_counter_nonce(counter: u64) -> Nonce {
+    let mut nonce = [0u8; 12];
+    nonce[4..12].copy_from_slice(&counter.to_le_bytes());
+    Nonce::assume_unique_for_key(nonce)
+}
+
 pub(crate) struct Session {
     pub(crate) receiving_index: u32,
     pub(crate) sending_index: u32,
-    sending_key: ChaCha20Poly1305,
-    receiving_key: ChaCha20Poly1305,
+    sending_key: LessSafeKey,
+    receiving_key: LessSafeKey,
     sending_counter: AtomicU64,
     replay: Mutex<ReplayWindow>,
 }
@@ -33,14 +37,20 @@ impl Session {
     pub(crate) fn new(
         receiving_index: u32,
         sending_index: u32,
-        sending_key: [u8; 32],
-        receiving_key: [u8; 32],
+        mut sending_key: [u8; 32],
+        mut receiving_key: [u8; 32],
     ) -> Self {
+        let send_unbound = UnboundKey::new(&CHACHA20_POLY1305, &sending_key)
+            .expect("32-byte ChaCha20Poly1305 key");
+        let recv_unbound = UnboundKey::new(&CHACHA20_POLY1305, &receiving_key)
+            .expect("32-byte ChaCha20Poly1305 key");
+        sending_key.zeroize();
+        receiving_key.zeroize();
         Self {
             receiving_index,
             sending_index,
-            sending_key: ChaCha20Poly1305::new(&sending_key.into()),
-            receiving_key: ChaCha20Poly1305::new(&receiving_key.into()),
+            sending_key: LessSafeKey::new(send_unbound),
+            receiving_key: LessSafeKey::new(recv_unbound),
             sending_counter: AtomicU64::new(0),
             replay: Mutex::new(ReplayWindow::new()),
         }
@@ -94,16 +104,15 @@ impl Session {
             Packet::from_bytes(buf)
         };
 
-        let nonce = counter_nonce(counter);
         let tag = self
             .sending_key
-            .encrypt_in_place_detached(
-                &nonce,
-                &[],
+            .seal_in_place_separate_tag(
+                ring_counter_nonce(counter),
+                Aad::empty(),
                 &mut out.buf[DATA_HEADER_LEN..DATA_HEADER_LEN + padded_len],
             )
             .expect("ChaCha20Poly1305 data encrypt");
-        out.buf[DATA_HEADER_LEN + padded_len..wire_len].copy_from_slice(&tag);
+        out.buf[DATA_HEADER_LEN + padded_len..wire_len].copy_from_slice(tag.as_ref());
 
         if plaintext.has_owned_custody() {
             out.retain_prior(plaintext);
@@ -132,12 +141,11 @@ impl Session {
         out.buf[0..4].copy_from_slice(&TYPE_DATA.to_le_bytes());
         out.buf[4..8].copy_from_slice(&self.sending_index.to_le_bytes());
         out.buf[8..16].copy_from_slice(&counter.to_le_bytes());
-        let nonce = counter_nonce(counter);
         let tag = self
             .sending_key
-            .encrypt_in_place_detached(&nonce, &[], &mut [])
+            .seal_in_place_separate_tag(ring_counter_nonce(counter), Aad::empty(), &mut [])
             .expect("ChaCha20Poly1305 keepalive encrypt");
-        out.buf[DATA_HEADER_LEN..DATA_OVERHEAD].copy_from_slice(&tag);
+        out.buf[DATA_HEADER_LEN..DATA_OVERHEAD].copy_from_slice(tag.as_ref());
         Ok(WgData(out))
     }
 
@@ -154,26 +162,21 @@ impl Session {
         }
         let payload_len = packet.buf.len() - DATA_OVERHEAD;
         let tag_offset = DATA_HEADER_LEN + payload_len;
-        let tag_bytes: [u8; TAG_LEN] = packet.buf[tag_offset..tag_offset + TAG_LEN]
-            .try_into()
-            .unwrap();
-        let tag = Tag::from_slice(&tag_bytes);
-        let nonce = counter_nonce(counter);
         if self
             .receiving_key
-            .decrypt_in_place_detached(
-                &nonce,
-                &[],
-                &mut packet.buf[DATA_HEADER_LEN..tag_offset],
-                tag,
+            .open_in_place(
+                ring_counter_nonce(counter),
+                Aad::empty(),
+                &mut packet.buf[DATA_HEADER_LEN..],
             )
             .is_err()
         {
             packet.buf[DATA_HEADER_LEN..tag_offset].zeroize();
             return Err(WireGuardError::InvalidAeadTag);
         }
-        // Shift decrypted plaintext to front of buffer without reallocating so custody stays intact.
-        packet.buf.copy_within(DATA_HEADER_LEN..tag_offset, 0);
+        // Advance past the 16-byte WireGuard header in O(1) without memmove so
+        // the underlying allocation and prepaid custody remain intact.
+        packet.buf.advance(DATA_HEADER_LEN);
         packet.buf.truncate(payload_len);
         Ok((counter, packet))
     }
