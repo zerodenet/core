@@ -79,10 +79,10 @@ impl TcpPacketSpec<'_> {
         if output.len() != self.length()? {
             return Err(PacketDeriveError::LayoutMismatch);
         }
-        output.fill(0);
-        fill_ip(output, self.source, self.destination, IPPROTO_TCP);
         let offset = ip_header(self.source, self.destination)?;
         let header = self.tcp_header_len() as u8;
+        output[..offset + usize::from(header)].fill(0);
+        fill_ip(output, self.source, self.destination, IPPROTO_TCP);
         output[offset..offset + 2].copy_from_slice(&self.source_port.to_be_bytes());
         output[offset + 2..offset + 4].copy_from_slice(&self.destination_port.to_be_bytes());
         output[offset + 4..offset + 8].copy_from_slice(&self.sequence.to_be_bytes());

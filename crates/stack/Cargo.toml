@@ -28,3 +28,7 @@ path = "tests/suites/stack_packet.rs"
 [[test]]
 name = "stack_io"
 path = "tests/suites/stack_io.rs"
+
+[[bench]]
+name = "data_plane"
+harness = false

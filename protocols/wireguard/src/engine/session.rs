@@ -4,6 +4,7 @@ use std::sync::{
     Mutex,
 };
 
+use bytes::BufMut;
 use chacha20poly1305::{
     aead::{AeadInPlace, KeyInit},
     ChaCha20Poly1305, Tag,
@@ -56,34 +57,42 @@ impl Session {
         let padded_len = plaintext.owned_padding().unwrap_or(plaintext.len());
         let wire_len = DATA_OVERHEAD + padded_len;
 
-        let mut out = if plaintext.has_owned_custody() {
-            match plaintext.take_prepaid_cipher(wire_len) {
-                Ok(Some(cipher)) => cipher,
-                Ok(None) | Err(()) => return Err(plaintext),
-            }
-        } else {
-            let mut buf = bytes::BytesMut::zeroed(wire_len);
-            buf.resize(wire_len, 0);
-            Packet::from_bytes(buf)
-        };
-
         let counter = self.sending_counter.fetch_add(1, Ordering::Relaxed);
         if counter >= REJECT_AFTER_MESSAGES {
             self.sending_counter.fetch_sub(1, Ordering::Relaxed);
-            if plaintext.has_owned_custody() {
-                let _ = plaintext.install_prepaid_cipher(out);
-            }
             return Err(plaintext);
         }
 
-        let src = plaintext.owned_plaintext();
-        debug_assert!(src.len() <= padded_len);
-
-        out.buf[0..4].copy_from_slice(&TYPE_DATA.to_le_bytes());
-        out.buf[4..8].copy_from_slice(&self.sending_index.to_le_bytes());
-        out.buf[8..16].copy_from_slice(&counter.to_le_bytes());
-        out.buf[DATA_HEADER_LEN..DATA_HEADER_LEN + src.len()].copy_from_slice(src);
-        out.buf[DATA_HEADER_LEN + src.len()..DATA_HEADER_LEN + padded_len].fill(0);
+        let mut out = if plaintext.has_owned_custody() {
+            match plaintext.take_prepaid_cipher(wire_len) {
+                Ok(Some(mut cipher)) => {
+                    let src = plaintext.owned_plaintext();
+                    debug_assert!(src.len() <= padded_len);
+                    cipher.buf[0..4].copy_from_slice(&TYPE_DATA.to_le_bytes());
+                    cipher.buf[4..8].copy_from_slice(&self.sending_index.to_le_bytes());
+                    cipher.buf[8..16].copy_from_slice(&counter.to_le_bytes());
+                    cipher.buf[DATA_HEADER_LEN..DATA_HEADER_LEN + src.len()].copy_from_slice(src);
+                    cipher.buf[DATA_HEADER_LEN + src.len()..DATA_HEADER_LEN + padded_len].fill(0);
+                    cipher
+                }
+                Ok(None) | Err(()) => {
+                    self.sending_counter.fetch_sub(1, Ordering::Relaxed);
+                    return Err(plaintext);
+                }
+            }
+        } else {
+            // Write header, plaintext, zero padding, and tag slot directly without
+            // pre-zeroing the full ciphertext buffer.
+            let src = plaintext.owned_plaintext();
+            debug_assert!(src.len() <= padded_len);
+            let mut buf = bytes::BytesMut::with_capacity(wire_len);
+            buf.put_slice(&TYPE_DATA.to_le_bytes());
+            buf.put_slice(&self.sending_index.to_le_bytes());
+            buf.put_slice(&counter.to_le_bytes());
+            buf.put_slice(src);
+            buf.put_bytes(0, padded_len - src.len() + TAG_LEN);
+            Packet::from_bytes(buf)
+        };
 
         let nonce = counter_nonce(counter);
         let tag = self

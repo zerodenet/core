@@ -45,3 +45,8 @@ path = "tests/suites/wireguard_model.rs"
 [[test]]
 name = "runtime"
 required-features = ["runtime"]
+
+[[bench]]
+name = "wireguard_dataplane"
+harness = false
+required-features = ["runtime"]

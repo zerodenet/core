@@ -9,7 +9,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 mod checksums;
 pub use checksums::checksum;
-use checksums::{tcp_checksum_v4, tcp_checksum_v6, udp_checksum_v4, udp_checksum_v6};
+use checksums::{
+    tcp_checksum_v4, tcp_checksum_v6, udp_checksum_v4, udp_checksum_v6, update_checksum_incremental,
+};
 mod fragment;
 mod icmp;
 mod identity;
@@ -103,9 +105,12 @@ pub fn advance_ip_hop(packet: &mut [u8]) -> bool {
     match packet[0] >> 4 {
         4 if packet[8] > 1 && checksum(&packet[..header_len]) == 0 => {
             packet[8] -= 1;
-            packet[10..12].fill(0);
-            let checksum = checksum(&packet[..header_len]);
-            packet[10..12].copy_from_slice(&checksum.to_be_bytes());
+            // RFC 1624 incremental update for TTL decrement (-0x0100 in network order).
+            let old = u32::from(u16::from_be_bytes([packet[10], packet[11]]));
+            let sum = old + 0x0100;
+            let updated = ((sum & 0xffff) + (sum >> 16)) as u16;
+            let updated = if updated == 0xffff { 0 } else { updated };
+            packet[10..12].copy_from_slice(&updated.to_be_bytes());
             true
         }
         6 if packet[7] > 1 => {
@@ -119,15 +124,17 @@ pub fn advance_ip_hop(packet: &mut [u8]) -> bool {
 /// Undo a successfully advanced hop after downstream admission failed.
 /// Only the hop field and IPv4 header checksum change; payload stays in place.
 pub fn restore_ip_hop(packet: &mut [u8], hop: u8) -> bool {
-    let Some((_, _, header_len, _)) = parse_ip(packet) else {
+    let Some((_, _, _, _)) = parse_ip(packet) else {
         return false;
     };
     match packet[0] >> 4 {
         4 => {
+            let old_word = [packet[8], packet[9]];
+            let new_word = [hop, packet[9]];
             packet[8] = hop;
-            packet[10..12].fill(0);
-            let value = checksum(&packet[..header_len]);
-            packet[10..12].copy_from_slice(&value.to_be_bytes());
+            let old_csum = u16::from_be_bytes([packet[10], packet[11]]);
+            let updated = update_checksum_incremental(old_csum, &old_word, &new_word);
+            packet[10..12].copy_from_slice(&updated.to_be_bytes());
             true
         }
         6 => {
@@ -218,18 +225,17 @@ pub fn update_tcp_timestamps(packet: &mut [u8], tsval: u32, tsecr: u32) -> bool 
     if data_offset <= 20 || transport.offset + data_offset > transport.end {
         return false;
     }
-    let opt_start = transport.offset + 20;
-    let opt_end = transport.offset + data_offset;
+    let tcp_offset = transport.offset;
+    let opt_start = tcp_offset + 20;
+    let opt_end = tcp_offset + data_offset;
     let mut pos = opt_start;
-    let mut updated = false;
+    let mut ts_pos = None;
     while pos < opt_end {
         match packet[pos] {
             0 => break,
             1 => pos += 1,
             8 if pos + 10 <= opt_end && packet[pos + 1] == 10 => {
-                packet[pos + 2..pos + 6].copy_from_slice(&tsval.to_be_bytes());
-                packet[pos + 6..pos + 10].copy_from_slice(&tsecr.to_be_bytes());
-                updated = true;
+                ts_pos = Some(pos + 2);
                 break;
             }
             _ if pos + 2 <= opt_end => {
@@ -242,21 +248,26 @@ pub fn update_tcp_timestamps(packet: &mut [u8], tsval: u32, tsecr: u32) -> bool 
             _ => break,
         }
     }
-    if !updated {
+    let Some(ts_abs) = ts_pos else {
         return false;
-    }
-    let tcp_offset = transport.offset;
-    let tcp_end = transport.end;
-    packet[tcp_offset + 16..tcp_offset + 18].fill(0);
-    let sum = match (transport.src, transport.dst) {
-        (IpAddr::V4(src), IpAddr::V4(dst)) => {
-            tcp_checksum_v4(&src, &dst, &packet[tcp_offset..tcp_end])
-        }
-        (IpAddr::V6(src), IpAddr::V6(dst)) => {
-            tcp_checksum_v6(&src, &dst, &packet[tcp_offset..tcp_end])
-        }
-        _ => return false,
     };
+    // Align the 8-byte timestamp field to a 2-byte boundary relative to tcp_offset
+    // (8 bytes when even-aligned, 10 bytes when odd-aligned) and apply O(1) RFC 1624 update.
+    let rel_start = (ts_abs - tcp_offset) & !1;
+    let rel_end = ((ts_abs + 8 - tcp_offset) + 1) & !1;
+    let win_start = tcp_offset + rel_start;
+    let win_end = tcp_offset + rel_end;
+    let mut old_window = [0_u8; 10];
+    let win_len = win_end - win_start;
+    old_window[..win_len].copy_from_slice(&packet[win_start..win_end]);
+    packet[ts_abs..ts_abs + 4].copy_from_slice(&tsval.to_be_bytes());
+    packet[ts_abs + 4..ts_abs + 8].copy_from_slice(&tsecr.to_be_bytes());
+    let old_csum = u16::from_be_bytes([packet[tcp_offset + 16], packet[tcp_offset + 17]]);
+    let sum = update_checksum_incremental(
+        old_csum,
+        &old_window[..win_len],
+        &packet[win_start..win_end],
+    );
     packet[tcp_offset + 16..tcp_offset + 18].copy_from_slice(&sum.to_be_bytes());
     true
 }

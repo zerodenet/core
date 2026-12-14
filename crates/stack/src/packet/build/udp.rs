@@ -46,9 +46,9 @@ impl UdpPacketSpec<'_> {
         if output.len() != self.length()? {
             return Err(PacketDeriveError::LayoutMismatch);
         }
-        output.fill(0);
-        fill_ip(output, self.source, self.destination, IPPROTO_UDP);
         let offset = ip_header(self.source, self.destination)?;
+        output[..offset + 8].fill(0);
+        fill_ip(output, self.source, self.destination, IPPROTO_UDP);
         let length = (output.len() - offset) as u16;
         output[offset..offset + 2].copy_from_slice(&self.source_port.to_be_bytes());
         output[offset + 2..offset + 4].copy_from_slice(&self.destination_port.to_be_bytes());
