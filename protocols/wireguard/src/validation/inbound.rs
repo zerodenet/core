@@ -224,9 +224,6 @@ pub fn validate_inbound(
             [first, second, third] => Some([*first, *second, *third]),
             _ => return Err(InboundValidationError::InvalidReservedLength { peer: peer_index }),
         };
-        if reserved.is_some_and(|bytes| bytes != [0; 3]) {
-            return Err(InboundValidationError::UnsupportedReserved { peer: peer_index });
-        }
         peers.push(ValidatedInboundPeer {
             public_key,
             pre_shared_key,

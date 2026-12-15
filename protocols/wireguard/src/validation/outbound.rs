@@ -232,9 +232,6 @@ fn validate_profile(
             [first, second, third] => Some([*first, *second, *third]),
             _ => return Err(ValidationError::InvalidReservedLength { peer: peer_index }),
         };
-        if reserved.is_some_and(|reserved| reserved != [0; 3]) {
-            return Err(ValidationError::UnsupportedReserved { peer: peer_index });
-        }
         peers.push(ValidatedPeer {
             public_key,
             pre_shared_key,

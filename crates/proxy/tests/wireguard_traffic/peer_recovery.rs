@@ -234,7 +234,10 @@ fn peer_health(health: &serde_json::Value, peer_index: u64) -> &serde_json::Valu
 async fn bidirectional_machome_keepalive_health_alignment_and_peer_isolation() {
     let socks_port = support::free_port();
     let mac_listen_port = support::free_udp_port();
-    let offline_udp_port = support::free_udp_port();
+    // Hold an actual bound UDP socket for the offline peer so no concurrent
+    // test can accidentally bind this port and answer handshakes.
+    let _offline_udp_guard = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let offline_udp_port = _offline_udp_guard.local_addr().unwrap().port();
 
     let peer0 = spawn_controllable_peer(162, 161, "16.10.1.2/32", 1).await;
     let peer1 = spawn_controllable_peer(163, 161, "16.1.1.4/32", 1).await;

@@ -167,11 +167,15 @@ pub(super) fn receive_scratch(
     original: &Arc<PacketBuffer>,
     mut decode: zero_tun::packet_memory::NativeReadBuffer,
     data: bool,
+    strip_reserved: bool,
 ) -> Result<Packet, PacketDeriveError> {
     if decode.as_mut_bytes().len() < original.len() {
         return Err(PacketDeriveError::LayoutMismatch);
     }
     decode.as_mut_bytes()[..original.len()].copy_from_slice(original);
+    if strip_reserved && original.len() >= 4 {
+        decode.as_mut_bytes()[1..4].copy_from_slice(&[0; 3]);
+    }
     let mut buffer = decode
         .into_packet(original.len())
         .map_err(|_| PacketDeriveError::LayoutMismatch)?;
@@ -188,8 +192,9 @@ pub(super) fn receive_scratch(
 
 // Kept protocol-private: neither the Host nor generic memory storage knows
 // WireGuard packet types. Full structural/MAC/replay validation stays in SDK.
+// Reserved header bytes [1..4] are validated independently by peer/device rules.
 pub(super) fn is_data_datagram(packet: &[u8]) -> bool {
-    packet.len() >= WgData::OVERHEAD && packet.starts_with(&4_u32.to_le_bytes())
+    packet.len() >= WgData::OVERHEAD && packet[0] == 4
 }
 
 #[cfg(test)]

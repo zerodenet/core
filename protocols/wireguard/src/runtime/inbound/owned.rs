@@ -71,6 +71,18 @@ impl InboundDevice {
         decode_owner: &zero_tun::packet_memory::NativeReadGrant,
         control: PacketBuffer,
     ) -> OwnedTunnelResult<InboundDispatch> {
+        let wire_reserved = match extract_wire_reserved(&original) {
+            Ok(bytes) if self.accepts_wire_reserved(bytes) => bytes,
+            Ok(_) | Err(_) => {
+                return failed(
+                    TunnelError::InvalidWirePacket,
+                    None,
+                    Some(original),
+                    control,
+                );
+            }
+        };
+        let strip_reserved = wire_reserved != [0; 3];
         if let Err(error) = check_wire_datagram(&original) {
             return failed(error, None, Some(original), control);
         }
@@ -84,17 +96,18 @@ impl InboundDevice {
             }
         }
         let original = Arc::new(original);
-        let packet = match super::super::owned::receive_scratch(&original, decode, data) {
-            Ok(packet) => packet,
-            Err(storage) => {
-                return failed(
-                    TunnelError::Engine,
-                    Some(storage),
-                    Arc::try_unwrap(original).ok(),
-                    control,
-                )
-            }
-        };
+        let packet =
+            match super::super::owned::receive_scratch(&original, decode, data, strip_reserved) {
+                Ok(packet) => packet,
+                Err(storage) => {
+                    return failed(
+                        TunnelError::Engine,
+                        Some(storage),
+                        Arc::try_unwrap(original).ok(),
+                        control,
+                    )
+                }
+            };
         let observed = source.is_some();
         let remote = source.unwrap_or(SocketAddr::V4(std::net::SocketAddrV4::new(
             std::net::Ipv4Addr::UNSPECIFIED,
@@ -112,6 +125,11 @@ impl InboundDevice {
                 );
             }
             Err(TunnResult::WriteToNetwork(cookie)) => {
+                let mut cookie_packet: Packet = cookie.into();
+                apply_wire_reserved(
+                    cookie_packet.buf_mut(),
+                    strip_reserved.then_some(wire_reserved),
+                );
                 return OwnedTunnelResult {
                     result: Ok(InboundDispatch {
                         peer_index: None,
@@ -119,7 +137,7 @@ impl InboundDevice {
                         authenticated_data: false,
                         source_rejected_packets: 0,
                         actions: vec![TunnelAction::SendNetwork(super::super::owned_packet(
-                            cookie.into(),
+                            cookie_packet,
                         ))],
                     }),
                     unused_control: Some(control),
@@ -159,6 +177,7 @@ impl InboundDevice {
         let candidates = initial
             .into_iter()
             .chain((0..self.peers.len()).filter(|index| !initiation && Some(*index) != initial))
+            .filter(|&index| self.peer_accepts_wire_reserved(index, wire_reserved))
             .collect::<Vec<_>>();
         let mut verified = Some(packet);
         // Keep the SDK's exact control allocation across failed peer candidates.
@@ -187,7 +206,12 @@ impl InboundDevice {
                     .try_buffer()
                     .map_err(memory_error)
                     .and_then(|buffer| {
-                        super::super::owned::receive_scratch(&original, buffer, data)
+                        super::super::owned::receive_scratch(
+                            &original,
+                            buffer,
+                            data,
+                            strip_reserved,
+                        )
                     })
                     .and_then(|packet| {
                         packet

@@ -59,6 +59,17 @@ impl PeerTunnel {
                 }));
             }
         }
+        let wire_reserved = match extract_wire_reserved(&datagram) {
+            Ok(bytes) if reserved_matches(bytes, self.reserved) => bytes,
+            Ok(_) | Err(_) => {
+                return self.finish_owned_operation(Err(OwnedTunnelFailure {
+                    error: TunnelError::InvalidWirePacket,
+                    storage: None,
+                    original: Some(datagram),
+                }));
+            }
+        };
+        let strip_reserved = wire_reserved != [0; 3];
         let result = match check_wire_datagram(&datagram) {
             Err(error) => Err(OwnedTunnelFailure {
                 error,
@@ -67,7 +78,7 @@ impl PeerTunnel {
             }),
             Ok(()) => {
                 let original = Arc::new(datagram);
-                match super::receive_scratch(&original, decode, data) {
+                match super::receive_scratch(&original, decode, data, strip_reserved) {
                     Err(storage) => Err(OwnedTunnelFailure {
                         error: TunnelError::Engine,
                         storage: Some(storage),

@@ -77,6 +77,11 @@ impl PeerTunnel {
             storage,
             original: None,
         };
+        let wire_reserved =
+            extract_wire_reserved(original).map_err(|error| failure(error, None))?;
+        if !reserved_matches(wire_reserved, self.reserved) {
+            return Err(failure(TunnelError::InvalidWirePacket, None));
+        }
         check_wire_datagram(original).map_err(|error| failure(error, None))?;
         if self.prepared_data.as_ref().is_some_and(PendingData::live) {
             return Err(failure(
@@ -92,6 +97,9 @@ impl PeerTunnel {
             ));
         }
         decode.as_mut_bytes()[..original.len()].copy_from_slice(original);
+        if wire_reserved != [0; 3] {
+            decode.as_mut_bytes()[1..4].copy_from_slice(&[0; 3]);
+        }
         let buffer = decode
             .into_packet(original.len())
             .unwrap_or_else(|_| unreachable!("same checked original length"));

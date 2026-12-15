@@ -36,11 +36,30 @@ const UNKNOWN_SOURCE_HANDSHAKES_PER_SECOND: u64 = 100;
 // A conservative fail-closed ceiling, far below WireGuard's 2^64 message limit.
 const MAX_DATA_MESSAGES: u64 = 1 << 32;
 
-fn check_wire_datagram(datagram: &[u8]) -> Result<(), TunnelError> {
-    if datagram.is_empty() || datagram.len() > MAX_WIRE_DATAGRAM {
+pub(super) fn extract_wire_reserved(datagram: &[u8]) -> Result<[u8; 3], TunnelError> {
+    if datagram.len() < 4 || datagram.len() > MAX_WIRE_DATAGRAM {
         return Err(TunnelError::InvalidWirePacket);
     }
-    if datagram.len() >= 16 && datagram.starts_with(&4_u32.to_le_bytes()) {
+    Ok([datagram[1], datagram[2], datagram[3]])
+}
+
+pub(super) fn reserved_matches(wire: [u8; 3], configured: Option<[u8; 3]>) -> bool {
+    wire == [0; 3] || configured == Some(wire)
+}
+
+pub(super) fn apply_wire_reserved(buf: &mut [u8], reserved: Option<[u8; 3]>) {
+    if let Some(bytes) = reserved {
+        if buf.len() >= 4 {
+            buf[1..4].copy_from_slice(&bytes);
+        }
+    }
+}
+
+fn check_wire_datagram(datagram: &[u8]) -> Result<(), TunnelError> {
+    if datagram.len() < 4 || datagram.len() > MAX_WIRE_DATAGRAM {
+        return Err(TunnelError::InvalidWirePacket);
+    }
+    if datagram.len() >= 16 && datagram[0] == 4 {
         let counter =
             u64::from_le_bytes(datagram[8..16].try_into().expect("counter length checked"));
         if counter >= MAX_DATA_MESSAGES {
@@ -166,6 +185,7 @@ pub struct PeerTunnel {
     prepared_data: Option<prepared::PendingData>,
     rate_limiter: Arc<RateLimiter>,
     mtu: usize,
+    reserved: Option<[u8; 3]>,
     emitted_data_messages: u64,
     unknown_source_handshakes: UnknownSourceHandshakeLimiter,
 }
@@ -198,6 +218,10 @@ impl PeerTunnel {
 
     fn set_mtu(&mut self, mtu: u16) {
         self.mtu = usize::from(mtu);
+    }
+
+    pub(super) fn reserved(&self) -> Option<[u8; 3]> {
+        self.reserved
     }
 
     pub fn from_validated(
@@ -265,9 +289,7 @@ impl PeerTunnel {
         reserved: Option<[u8; 3]>,
         context: Option<(IndexTable, Arc<RateLimiter>)>,
     ) -> Result<Self, TunnelError> {
-        if reserved.is_some_and(|reserved| reserved != [0; 3]) {
-            return Err(TunnelError::UnsupportedReserved);
-        }
+        let reserved = reserved.filter(|bytes| *bytes != [0; 3]);
         if mtu > crate::validation::MAX_MTU {
             return Err(TunnelError::InvalidMtu);
         }
@@ -300,6 +322,7 @@ impl PeerTunnel {
             .map_err(|_| TunnelError::Engine)?,
             rate_limiter,
             mtu: usize::from(mtu),
+            reserved,
             emitted_data_messages: 0,
             prepared_data: None,
             unknown_source_handshakes: UnknownSourceHandshakeLimiter::new(),
@@ -361,8 +384,16 @@ impl PeerTunnel {
         source: Option<SocketAddr>,
         datagram: &[u8],
     ) -> Result<ReceivedDatagram, TunnelError> {
+        let wire_reserved = extract_wire_reserved(datagram)?;
+        if !reserved_matches(wire_reserved, self.reserved) {
+            return Err(TunnelError::InvalidWirePacket);
+        }
         check_wire_datagram(datagram)?;
-        self.receive_prepared_packet(source, Packet::copy_from(datagram))
+        let mut packet = Packet::copy_from(datagram);
+        if wire_reserved != [0; 3] {
+            packet.buf_mut()[1..4].copy_from_slice(&[0; 3]);
+        }
+        self.receive_prepared_packet(source, packet)
     }
     fn receive_prepared_packet(
         &mut self,
@@ -454,7 +485,8 @@ impl PeerTunnel {
                     }
                     self.emitted_data_messages += 1;
                 }
-                let packet: Packet = packet.into();
+                let mut packet: Packet = packet.into();
+                apply_wire_reserved(packet.buf_mut(), self.reserved);
                 Ok(vec![TunnelAction::SendNetwork(owned_packet(packet))])
             }
             TunnResult::WriteToTunnel(packet) if packet.is_empty() => Ok(Vec::new()),

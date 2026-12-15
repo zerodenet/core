@@ -311,12 +311,25 @@ fn rejects_mtu_outside_ip_and_wire_datagram_limits() {
 }
 
 #[test]
-fn rejects_non_zero_reserved_bytes_before_runtime() {
+fn accepts_non_zero_3_byte_reserved_bytes_and_rejects_wrong_lengths() {
     let private = key(1);
     let public = key(2);
     let allowed = ["10.0.0.2/32"];
     let peers = [PeerInput {
-        reserved: &[1, 0, 0],
+        reserved: &[1, 2, 3],
+        ..peer(&public, &allowed)
+    }];
+    let validated = validate_outbound(OutboundInput {
+        private_key: &private,
+        addresses: &["10.0.0.1/32"],
+        mtu: DEFAULT_MTU,
+        peers: &peers,
+    })
+    .expect("non-zero 3-byte reserved header should validate");
+    assert_eq!(validated.peers[0].reserved, Some([1, 2, 3]));
+
+    let bad_len = [PeerInput {
+        reserved: &[1, 2],
         ..peer(&public, &allowed)
     }];
     assert_eq!(
@@ -324,9 +337,9 @@ fn rejects_non_zero_reserved_bytes_before_runtime() {
             private_key: &private,
             addresses: &["10.0.0.1/32"],
             mtu: DEFAULT_MTU,
-            peers: &peers,
+            peers: &bad_len,
         }),
-        Err(ValidationError::UnsupportedReserved { peer: 0 })
+        Err(ValidationError::InvalidReservedLength { peer: 0 })
     );
 }
 

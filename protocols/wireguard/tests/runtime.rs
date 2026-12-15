@@ -558,6 +558,153 @@ fn inbound_device_routes_transport_packets_to_each_authenticated_peer() {
     }
 }
 
+#[test]
+fn non_zero_reserved_bytes_round_trip_and_isolate_peers() {
+    let server_private = key(91);
+    let client_a_private = key(92);
+    let client_b_private = key(93);
+    let server_public = public_key(91);
+    let client_a_public = public_key(92);
+    let client_b_public = public_key(93);
+    let reserved_a = [0x12, 0x34, 0x56];
+    let reserved_b = [0x78, 0x9a, 0xbc];
+
+    let inbound_peers = [
+        InboundPeerInput {
+            public_key: &client_a_public,
+            pre_shared_key: None,
+            allowed_ips: &["10.90.0.2/32"],
+            keepalive_secs: 0,
+            reserved: &reserved_a,
+        },
+        InboundPeerInput {
+            public_key: &client_b_public,
+            pre_shared_key: None,
+            allowed_ips: &["10.90.0.3/32"],
+            keepalive_secs: 0,
+            reserved: &reserved_b,
+        },
+    ];
+    let mut server = PreparedInbound::from_input(InboundInput {
+        addresses: &["10.90.0.1/32"],
+        private_key: &server_private,
+        mtu: 1420,
+        peers: &inbound_peers,
+    })
+    .unwrap()
+    .into_device()
+    .unwrap();
+
+    let client_a_peers = [PeerInput {
+        public_key: &server_public,
+        pre_shared_key: None,
+        endpoint: "127.0.0.1:51820",
+        allowed_ips: &["0.0.0.0/0"],
+        keepalive_secs: 0,
+        reserved: &reserved_a,
+    }];
+    let client_a_profile = validate_outbound(OutboundInput {
+        private_key: &client_a_private,
+        addresses: &["10.90.0.2/32"],
+        mtu: 1420,
+        peers: &client_a_peers,
+    })
+    .unwrap();
+    let mut client_a = PeerTunnel::from_validated(&client_a_profile, 0).unwrap();
+
+    // Client A's handshake initiation must stamp reserved_a into wire bytes [1..4].
+    let req_a = ipv4_packet(
+        Ipv4Addr::new(10, 90, 0, 2),
+        Ipv4Addr::new(10, 90, 0, 1),
+        b"reserved-a-hello",
+    );
+    let init_a = network_packets(client_a.send_ip_packet(&req_a).unwrap());
+    assert_eq!(&init_a[0][1..4], &reserved_a);
+
+    // Mismatched reserved bytes (neither [0,0,0] nor peer's configured reserved) must be rejected.
+    let mut forged_reserved = init_a[0].clone();
+    forged_reserved[1..4].copy_from_slice(&[0xde, 0xad, 0xbe]);
+    assert_eq!(
+        server
+            .receive_datagram(outer(IpAddr::V4(Ipv4Addr::LOCALHOST)), &forged_reserved)
+            .err(),
+        Some(TunnelError::InvalidWirePacket)
+    );
+    // Peer B's reserved bytes must NOT be accepted for Peer A's handshake!
+    let mut cross_peer_reserved = init_a[0].clone();
+    cross_peer_reserved[1..4].copy_from_slice(&reserved_b);
+    assert!(server
+        .receive_datagram(outer(IpAddr::V4(Ipv4Addr::LOCALHOST)), &cross_peer_reserved)
+        .is_err());
+
+    // Valid reserved_a handshake succeeds, and server response also carries reserved_a.
+    let resp_dispatch = server
+        .receive_datagram(outer(IpAddr::V4(Ipv4Addr::LOCALHOST)), &init_a[0])
+        .unwrap();
+    assert_eq!(resp_dispatch.peer_index, Some(0));
+    assert!(resp_dispatch.authenticated);
+    let resp_pkts = network_packets(resp_dispatch.actions);
+    assert_eq!(&resp_pkts[0][1..4], &reserved_a);
+
+    // Client A also accepts WARP-style zeroed reserved [0,0,0] on replies (and matching reserved_a).
+    let mut warp_zero_reply = resp_pkts[0].clone();
+    warp_zero_reply[1..4].copy_from_slice(&[0, 0, 0]);
+    let queued = network_packets(
+        client_a
+            .receive_datagram(
+                Some(outer(IpAddr::V4(Ipv4Addr::LOCALHOST))),
+                &warp_zero_reply,
+            )
+            .unwrap(),
+    );
+    assert!(!queued.is_empty());
+    for pkt in &queued {
+        assert_eq!(&pkt[1..4], &reserved_a);
+    }
+
+    // Encrypted data packets carrying reserved_a decrypt cleanly on server.
+    let mut delivered = false;
+    for pkt in queued {
+        let dispatch = server
+            .receive_datagram(outer(IpAddr::V4(Ipv4Addr::LOCALHOST)), &pkt)
+            .unwrap();
+        assert_eq!(dispatch.peer_index, Some(0));
+        assert!(dispatch.authenticated_data);
+        delivered |= dispatch.actions.iter().any(
+            |action| matches!(action, TunnelAction::ReceiveIp { packet, .. } if packet == &req_a),
+        );
+    }
+    assert!(delivered);
+
+    // Server -> Client A data carries reserved_a and decrypts cleanly on Client A.
+    let reply_a = ipv4_packet(
+        Ipv4Addr::new(10, 90, 0, 1),
+        Ipv4Addr::new(10, 90, 0, 2),
+        b"reserved-a-reply",
+    );
+    let server_out = network_packets(server.send_ip_packet(0, &reply_a).unwrap());
+    assert_eq!(&server_out[0][1..4], &reserved_a);
+    let client_in = client_a
+        .receive_datagram(Some(outer(IpAddr::V4(Ipv4Addr::LOCALHOST))), &server_out[0])
+        .unwrap();
+    assert!(client_in.iter().any(
+        |action| matches!(action, TunnelAction::ReceiveIp { packet, .. } if packet == &reply_a)
+    ));
+
+    // Client A rejects data packets with wrong non-zero reserved bytes.
+    let mut bad_client_in = server_out[0].clone();
+    bad_client_in[1..4].copy_from_slice(&reserved_b);
+    assert_eq!(
+        client_a
+            .receive_datagram(Some(outer(IpAddr::V4(Ipv4Addr::LOCALHOST))), &bad_client_in)
+            .err(),
+        Some(TunnelError::InvalidWirePacket)
+    );
+
+    // Unused variable guard for client_b_private.
+    let _ = client_b_private;
+}
+
 #[path = "runtime/multi_peer.rs"]
 mod multi_peer;
 

@@ -14,7 +14,8 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
 use super::{
-    check_wire_datagram, PeerTunnel, TunnelAction, TunnelError, UnknownSourceHandshakeLimiter,
+    apply_wire_reserved, check_wire_datagram, extract_wire_reserved, reserved_matches, PeerTunnel,
+    TunnelAction, TunnelError, UnknownSourceHandshakeLimiter,
 };
 use crate::routing::PeerRoutes;
 use crate::validation::{validate_inbound, InboundInput, InboundValidationError, ValidatedInbound};
@@ -201,6 +202,16 @@ impl InboundDevice {
         })
     }
 
+    pub(super) fn accepts_wire_reserved(&self, wire: [u8; 3]) -> bool {
+        wire == [0; 3] || self.peers.iter().any(|peer| peer.reserved() == Some(wire))
+    }
+
+    pub(super) fn peer_accepts_wire_reserved(&self, peer_index: usize, wire: [u8; 3]) -> bool {
+        self.peers
+            .get(peer_index)
+            .is_some_and(|peer| reserved_matches(wire, peer.reserved()))
+    }
+
     pub fn receive_datagram(
         &mut self,
         source: SocketAddr,
@@ -214,6 +225,10 @@ impl InboundDevice {
         source: Option<SocketAddr>,
         datagram: &[u8],
     ) -> Result<InboundDispatch, TunnelError> {
+        let wire_reserved = extract_wire_reserved(datagram)?;
+        if !self.accepts_wire_reserved(wire_reserved) {
+            return Err(TunnelError::InvalidWirePacket);
+        }
         check_wire_datagram(datagram)?;
         let observed_source = source.is_some();
         let authenticated_source = source;
@@ -222,10 +237,11 @@ impl InboundDevice {
             0,
         )));
         self.rate_limiter.try_reset_count();
-        let packet = match self
-            .rate_limiter
-            .verify_packet(source, Packet::copy_from(datagram))
-        {
+        let mut wire_packet = Packet::copy_from(datagram);
+        if wire_reserved != [0; 3] {
+            wire_packet.buf_mut()[1..4].copy_from_slice(&[0; 3]);
+        }
+        let packet = match self.rate_limiter.verify_packet(source, wire_packet) {
             Ok(packet) => packet,
             // A source-less carrier cannot validate a cookie against a real
             // IP:port. Reject excess handshakes instead of accepting a
@@ -234,7 +250,11 @@ impl InboundDevice {
                 return Err(TunnelError::RateLimited);
             }
             Err(TunnResult::WriteToNetwork(cookie)) => {
-                let packet: Packet = cookie.into();
+                let mut packet: Packet = cookie.into();
+                apply_wire_reserved(
+                    packet.buf_mut(),
+                    (wire_reserved != [0; 3]).then_some(wire_reserved),
+                );
                 return Ok(InboundDispatch {
                     peer_index: None,
                     authenticated: false,
@@ -280,6 +300,7 @@ impl InboundDevice {
                 (0..self.peers.len())
                     .filter(|index| !is_initiation && Some(*index) != initial_peer),
             )
+            .filter(|&index| self.peer_accepts_wire_reserved(index, wire_reserved))
             .collect();
         let mut verified = Some(packet);
         let mut selected = None;
@@ -287,9 +308,14 @@ impl InboundDevice {
         for peer_index in candidates {
             let packet = match verified.take() {
                 Some(packet) => packet,
-                None => Packet::copy_from(datagram)
-                    .try_into_wg()
-                    .map_err(|_| TunnelError::InvalidWirePacket)?,
+                None => {
+                    let mut copy = Packet::copy_from(datagram);
+                    if wire_reserved != [0; 3] {
+                        copy.buf_mut()[1..4].copy_from_slice(&[0; 3]);
+                    }
+                    copy.try_into_wg()
+                        .map_err(|_| TunnelError::InvalidWirePacket)?
+                }
             };
             match self.peers[peer_index].handle_verified_packet(packet) {
                 Ok(received) => {
