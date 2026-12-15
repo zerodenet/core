@@ -25,6 +25,34 @@ impl Pool {
 }
 
 impl ControlledTcpListener {
+    /// Original control and pool only; neither observer owns the transferred view.
+    #[cfg(feature = "test-support")]
+    pub fn routed_probe(
+        &self,
+    ) -> (
+        impl Fn() + Send + Sync + 'static,
+        impl Fn() -> (bool, AcceptedTcpEvidence, usize) + Send + Sync + 'static,
+    ) {
+        let control = self.shared.clone();
+        let original = control.clone();
+        (
+            // Same operation as ControlledTcpListenerOwner::revoke, not Source stop.
+            move || control.cancel_admission(),
+            move || {
+                let pool = original.accepted.as_ref().unwrap();
+                let closed = {
+                    let state = original.state.lock().unwrap();
+                    state.closed && state.confirmed == 1 && state.error.is_none()
+                };
+                (
+                    closed,
+                    pool.evidence(),
+                    pool.task_failures.get().unwrap().stats().reserved_cells,
+                )
+            },
+        )
+    }
+
     /// Same persistent owner; finite library opt-in. No handshake or task starts.
     pub async fn accept_owned(&mut self) -> Result<(AcceptedTcp, SocketAddr), ChannelError> {
         self.accept_owned_with(|| {}).await
@@ -40,6 +68,37 @@ impl ControlledTcpListener {
     pub(crate) async fn accept_routed(
         &mut self,
     ) -> Result<(AcceptedTcp, SocketAddr), ChannelError> {
+        // A UDP win or pause drops this future. Keep the receiver in the
+        // unique view across such cancellations, until explicit publication.
+        if let Some(start) = &mut self.routed_start {
+            let published = async {
+                if start.wait_for(|open| *open).await.is_err() {
+                    // Failed publication: leave retirement to the original owner.
+                    std::future::pending::<()>().await;
+                }
+            };
+            #[cfg(feature = "test-support")]
+            let published = async {
+                let mut wait = std::pin::pin!(published);
+                poll_fn(|cx| {
+                    let result = wait.as_mut().poll(cx);
+                    if result.is_pending() {
+                        if let Some(counts) = &self.routed_counts {
+                            counts[0].fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    result
+                })
+                .await
+            };
+            tokio::select! { biased;
+                _ = self.shared.cancel.cancelled() => return Err(failure(
+                    Stage::Prepare, Reason::Revoked, "accepted TCP admission revoked",
+                )),
+                _ = published => {}
+            }
+            self.routed_start = None;
+        }
         self.accept_wait(true).await
     }
 
@@ -117,6 +176,10 @@ impl ControlledTcpListener {
             )
         })?;
         let reservation = pool.reserve()?;
+        #[cfg(feature = "test-support")]
+        if let Some(counts) = &self.routed_counts {
+            counts[4].fetch_add(1, Ordering::Relaxed);
+        }
         let waiter = pool.relay.waiter();
         let cancelled = self.shared.cancel.clone().cancelled_owned();
         tokio::pin!(cancelled);
@@ -151,6 +214,10 @@ impl ControlledTcpListener {
                     return Poll::Pending;
                 }
             };
+            #[cfg(feature = "test-support")]
+            if let (Some(counts), Some(_)) = (&self.routed_counts, &lookup) {
+                counts[5].fetch_add(1, Ordering::Relaxed);
+            }
             if let Err(error) = before() {
                 return Poll::Ready(Err(error));
             }
@@ -197,6 +264,10 @@ impl ControlledTcpListener {
                     }
                 }
             };
+            #[cfg(feature = "test-support")]
+            if let Some(counts) = &self.routed_counts {
+                counts[1].fetch_add(1, Ordering::Relaxed);
+            }
             match listener.poll_accept(&mut native_cx) {
                 Poll::Pending => {
                     reservation.entry.state().phase = Phase::Waiting;
@@ -217,6 +288,10 @@ impl ControlledTcpListener {
                     Poll::Ready(Err(pool.remember(&reservation.entry, error, true)))
                 }
                 Poll::Ready(Ok((socket, peer))) => {
+                    #[cfg(feature = "test-support")]
+                    if let Some(counts) = &self.routed_counts {
+                        counts[2].fetch_add(1, Ordering::Relaxed);
+                    }
                     let (io, control) = ControlledTcpStream::from_accepted(
                         socket,
                         reservation.entry.cancel.clone(),

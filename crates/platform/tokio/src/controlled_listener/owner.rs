@@ -260,6 +260,9 @@ impl ControlledTcpListenerOwner {
         self.acquired = true;
         attempt.publish_view();
         Ok(ControlledTcpListener {
+            routed_start: None,
+            #[cfg(feature = "test-support")]
+            routed_counts: None,
             cancelled: Box::pin(shared.cancel.clone().cancelled_owned()),
             shared: shared.clone(),
             attempt: Some(attempt),

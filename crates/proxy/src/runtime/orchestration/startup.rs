@@ -199,7 +199,11 @@ impl OrchestrationState {
         eprintln!(
             "actual startup early phase: device invocation installed; before actual listener bind"
         );
-        self.start_inbounds(proxy).await?;
+        // The shutdown branch retains this exact phase even after we detach
+        // it from the runtime factory below. Reloads never inherit this gate.
+        let preparing = self.preparing_inbounds.clone();
+        let (publish, start) = watch::channel(false);
+        let check_listeners = self.start_inbounds(proxy, start).await?;
         #[cfg(feature = "managed-stream-runtime")]
         self.services
             .replace(
@@ -218,10 +222,20 @@ impl OrchestrationState {
             .await?;
         #[cfg(test)]
         eprintln!("actual startup early phase: all listeners ready; before candidate commit");
+        #[cfg(all(test, feature = "managed-stream-runtime"))]
+        let action = super::tests::startup_admission::checkpoint().await;
+        preparing.ensure_open()?;
+        check_listeners().map_err(std::io::Error::other)?;
         proxy
             .protocols
-            .commit_components(&config, || Ok(()))
+            .commit_components(&config, || {
+                #[cfg(all(test, feature = "managed-stream-runtime"))]
+                action.commit()?;
+                Ok(())
+            })
             .map_err(|error| EngineError::Io(std::io::Error::other(error)))?;
+        #[cfg(all(test, feature = "managed-stream-runtime"))]
+        action.after_commit()?;
         #[cfg(feature = "raw-ip-runtime")]
         proxy.protocols.finish_device_publication(&config).await?;
         self.inbound_runtime_factory = self.inbound_runtime_factory.clone().without_preparing();
@@ -243,12 +257,32 @@ impl OrchestrationState {
             proxy.publish_reconciled_device_generation(self.device_generation);
             proxy.set_device_reconciliation_active(true);
         }
-        proxy.mark_orchestration_ready();
-
-        Ok(())
+        #[cfg(all(test, feature = "managed-stream-runtime"))]
+        super::tests::startup_admission::before_publish().await;
+        preparing.ensure_open()?;
+        // Serialize this short final publication with host shutdown as well.
+        proxy
+            .host
+            .apply()
+            .commit(|| {
+                check_listeners()?;
+                publish.send_replace(true);
+                #[cfg(all(test, feature = "managed-stream-runtime"))]
+                super::tests::startup_admission::published(0);
+                proxy.mark_orchestration_ready();
+                #[cfg(all(test, feature = "managed-stream-runtime"))]
+                super::tests::startup_admission::published(1);
+                Ok(())
+            })
+            .map_err(|error| EngineError::Io(std::io::Error::other(error)))
     }
 
-    async fn start_inbounds(&mut self, proxy: &Proxy) -> Result<(), EngineError> {
+    async fn start_inbounds(
+        &mut self,
+        proxy: &Proxy,
+        start: watch::Receiver<bool>,
+    ) -> Result<impl Fn() -> Result<(), String> + 'static, EngineError> {
+        let mut gated = Vec::new();
         let source_dir = self.source_dir.clone();
         let snapshot = self.applied_snapshot.clone();
         for inbound in &snapshot.config().inbounds {
@@ -271,8 +305,13 @@ impl OrchestrationState {
             if let Err(error) = &bound {
                 proxy.observe_startup_bind_failure(inbound, error);
             }
-            let bound = bound?;
-            listeners::spawn_inbound_listener(
+            let mut bound = bound?;
+            let admission = bound.primary_tcp().map(|view| {
+                #[cfg(all(test, feature = "managed-stream-runtime"))]
+                super::tests::startup_admission::observe(view);
+                view.defer_routed_accept(start.clone())
+            });
+            let owner = listeners::spawn_inbound_listener(
                 &proxy.protocols,
                 source_dir.as_deref(),
                 &self.inbound_runtime_factory,
@@ -280,11 +319,27 @@ impl OrchestrationState {
                 bound,
                 tx,
                 &mut self.listeners,
-            )?
-            .wait_ready()
-            .await?;
+            )?;
+            owner.wait_ready().await?;
+            if let Some(open) = admission {
+                gated.push((owner, open));
+            }
+            #[cfg(all(test, feature = "managed-stream-runtime"))]
+            super::tests::startup_admission::after_listener().await;
         }
-        Ok(())
+        // Readiness is a past acknowledgement. Recheck the original Source
+        // and native gate at startup only, never on each accept or reload.
+        Ok(move || {
+            for (owner, open) in &gated {
+                if owner.live_tcp_addr().is_none() || !open() {
+                    return Err(format!(
+                        "cold TCP listener {:?} stopped before publication",
+                        owner.identity()
+                    ));
+                }
+            }
+            Ok(())
+        })
     }
 
     fn start_urltests(&mut self) {

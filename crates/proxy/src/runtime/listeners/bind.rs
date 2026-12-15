@@ -14,6 +14,13 @@ pub(in crate::runtime) enum PendingInbound {
     Leased(LeasedInbound),
 }
 impl PendingInbound {
+    pub(in crate::runtime) fn primary_tcp(
+        &mut self,
+    ) -> Option<&mut zero_platform_tokio::ControlledTcpListener> {
+        match self {
+            Self::Leased(lease) => lease.primary_tcp(),
+        }
+    }
     pub(super) fn shutdown_sender(&self, _legacy: &watch::Sender<bool>) -> watch::Sender<bool> {
         match self {
             Self::Leased(lease) => lease.shutdown_sender(),

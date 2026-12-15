@@ -1,6 +1,8 @@
 mod notification;
 #[cfg(feature = "managed-datagram-runtime")]
 mod publication;
+#[cfg(feature = "managed-stream-runtime")]
+pub(super) mod startup_admission;
 use zero_engine::EngineError;
 use zero_runtime::configuration::RuntimeConfigPreparation;
 #[cfg(all(unix, feature = "shadowsocks"))]

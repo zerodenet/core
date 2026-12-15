@@ -87,10 +87,31 @@ impl Shared {
 /// Accepted sockets belong to the caller and require their own lifecycle owner.
 pub struct ControlledTcpListener {
     shared: Arc<Shared>,
+    routed_start: Option<tokio::sync::watch::Receiver<bool>>,
+    #[cfg(feature = "test-support")]
+    routed_counts: Option<Arc<[std::sync::atomic::AtomicUsize; 6]>>,
     cancelled: Pin<Box<dyn Future<Output = ()> + Send>>,
     attempt: Option<Arc<totals::Attempt>>,
 }
 impl ControlledTcpListener {
+    /// Delay only routed accepts on this view, before any reservation. The
+    /// publisher must explicitly signal true; dropping it never grants access.
+    /// Return a read-only check for this exact native listener. Revocation can
+    /// precede the Source driver being polled again, even on a single thread.
+    pub fn defer_routed_accept(
+        &mut self,
+        start: tokio::sync::watch::Receiver<bool>,
+    ) -> impl Fn() -> bool + 'static {
+        self.routed_start = Some(start);
+        let cancel = self.shared.cancel.clone();
+        move || !cancel.is_cancelled()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn observe_routed_accept(&mut self, counts: Arc<[std::sync::atomic::AtomicUsize; 6]>) {
+        self.routed_counts = Some(counts);
+    }
+
     /// The installation seam distinguishes an actual admission revocation from
     /// a native address-query failure while holding the same ownership lock.
     pub(crate) fn activation_address(&self) -> Result<SocketAddr, crate::contract::ChannelError> {
@@ -138,6 +159,9 @@ impl ControlledTcpListener {
         });
         (
             Self {
+                routed_start: None,
+                #[cfg(feature = "test-support")]
+                routed_counts: None,
                 cancelled: Box::pin(shared.cancel.clone().cancelled_owned()),
                 shared: shared.clone(),
                 attempt: None,
@@ -209,6 +233,10 @@ impl Drop for ControlledTcpListener {
     fn drop(&mut self) {
         if let Some(attempt) = &self.attempt {
             attempt.return_view();
+            #[cfg(feature = "test-support")]
+            if let Some(counts) = &self.routed_counts {
+                counts[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         self.shared.cancel_admission();
     }
