@@ -154,6 +154,7 @@ impl ComponentPlan {
                                 stage_remaining_ms,
                                 elapsed_ms,
                                 error = %error,
+                                source = ?std::error::Error::source(error),
                                 "component retirement failed"
                             );
                         }

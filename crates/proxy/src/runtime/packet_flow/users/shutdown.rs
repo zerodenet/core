@@ -45,7 +45,10 @@ impl FlowUsers {
                     .get(index)
                     .cloned();
                 let Some(record) = record else { break };
-                if record.packet_closed.is_none() && record.packet_driver.is_none() {
+                if record.packet_closed.is_none()
+                    && record.packet_driver.is_none()
+                    && record.logical_closed.is_none()
+                {
                     if let Some(actual) =
                         record.caller.as_ref().filter(|actual| !actual.is_joined())
                     {

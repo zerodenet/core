@@ -119,8 +119,12 @@ impl FlowUsers {
             return Err(revoked());
         }
         let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let user =
-            self.acquire_with_completion(Some(FlowCaller { witness }), Some(closed.clone()), None)?;
+        let user = self.acquire_with_completion(
+            Some(FlowCaller { witness }),
+            Some(closed.clone()),
+            None,
+            None,
+        )?;
         Ok((
             user,
             PacketSourceClose {
@@ -129,17 +133,36 @@ impl FlowUsers {
             },
         ))
     }
+    /// Multiplexed ingress UDP associations (TUN/SOCKS5/inbound) can outlive a
+    /// single revoked outbound Datagram session. Closure requires both returned
+    /// views and confirmed logical virtual-socket quiescence (`FlowLogicalClose`),
+    /// without waiting for the shared association task to exit.
+    pub(crate) fn acquire_logical_datagram(
+        self: &Arc<Self>,
+        witness: TaskJoinWitness,
+    ) -> Result<FlowUser, ChannelError> {
+        if witness.is_joined() || !witness.scope_identity().resource_open() {
+            return Err(revoked());
+        }
+        self.acquire_with_completion(
+            Some(FlowCaller { witness }),
+            None,
+            None,
+            Some(Arc::new(std::sync::atomic::AtomicBool::new(false))),
+        )
+    }
     pub(super) fn acquire(
         self: &Arc<Self>,
         caller: Option<FlowCaller>,
     ) -> Result<FlowUser, ChannelError> {
-        self.acquire_with_completion(caller, None, None)
+        self.acquire_with_completion(caller, None, None, None)
     }
     fn acquire_with_completion(
         self: &Arc<Self>,
         caller: Option<FlowCaller>,
         packet_closed: Option<Arc<std::sync::atomic::AtomicBool>>,
         packet_driver: Option<zero_platform_tokio::contract::component::PacketDriverCallRetained>,
+        logical_closed: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<FlowUser, ChannelError> {
         self.reap();
         let first = self
@@ -160,9 +183,11 @@ impl FlowUsers {
             caller: caller.map(|caller| caller.witness),
             failed_caller: std::sync::OnceLock::new(),
             packet_closed,
-            logical_closed: packet_driver
-                .as_ref()
-                .map(|_| Arc::new(std::sync::atomic::AtomicBool::new(false))),
+            logical_closed: logical_closed.or_else(|| {
+                packet_driver
+                    .as_ref()
+                    .map(|_| Arc::new(std::sync::atomic::AtomicBool::new(false)))
+            }),
             packet_driver,
             released: std::sync::atomic::AtomicBool::new(false),
             receiver: std::sync::OnceLock::new(),

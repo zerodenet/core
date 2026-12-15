@@ -60,7 +60,10 @@ impl SharedRawIpDevice {
             .task
             .flow_users()
             .ok_or_else(|| ChannelError::new(Stage::Prepare, Reason::Revoked, Impact::Session))?;
-        let user = users.acquire_from_packet_call(borrowed.caller, borrowed.custody)?;
+        let user = match borrowed.custody {
+            Some(custody) => users.acquire_from_packet_call(borrowed.caller, Some(custody))?,
+            None => users.acquire_logical_datagram(borrowed.caller)?,
+        };
         let receiver = user.receiver_binding();
         let socket = match self.udp.bind_observed(local, borrowed.observer) {
             Ok(socket) => socket,

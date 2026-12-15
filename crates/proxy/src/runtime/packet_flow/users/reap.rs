@@ -23,7 +23,10 @@ impl FlowUsers {
                 if !record.returned() {
                     continue;
                 }
-                if record.packet_closed.is_none() && record.packet_driver.is_none() {
+                if record.packet_closed.is_none()
+                    && record.packet_driver.is_none()
+                    && record.logical_closed.is_none()
+                {
                     if let Some(joined) = record
                         .caller
                         .as_ref()
@@ -101,7 +104,10 @@ impl Record {
                                     && (custody.retained() || custody.settled())
                             })
                     }
-                    None => self.caller.as_ref().is_some_and(TaskJoinWitness::is_joined),
+                    None => match &self.logical_closed {
+                        Some(closed) => closed.load(std::sync::atomic::Ordering::Acquire),
+                        None => self.caller.as_ref().is_some_and(TaskJoinWitness::is_joined),
+                    },
                 },
             }
     }

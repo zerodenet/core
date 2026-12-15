@@ -27,12 +27,14 @@ type Cancelled = Pin<Box<dyn Future<Output = ()> + Send>>;
 pub(super) struct Tx {
     shared: Arc<Shared>,
     cancelled: Cancelled,
+    user_stop: CancellationToken,
     users_cancelled: Cancelled,
     _user: Arc<crate::runtime::packet_flow::FlowUser>,
 }
 pub(super) struct Rx {
     shared: Arc<Shared>,
     cancelled: Cancelled,
+    user_stop: CancellationToken,
     users_cancelled: Cancelled,
     _user: Arc<crate::runtime::packet_flow::FlowUser>,
 }
@@ -97,12 +99,14 @@ pub(super) fn session(
         tx: Tx {
             shared: shared.clone(),
             cancelled: Box::pin(shared.cancel.clone().cancelled_owned()),
+            user_stop: user_stop.clone(),
             users_cancelled: Box::pin(user_stop.clone().cancelled_owned()),
             _user: user.clone(),
         },
         rx: Rx {
             shared: shared.clone(),
             cancelled: Box::pin(shared.cancel.clone().cancelled_owned()),
+            user_stop: user_stop.clone(),
             users_cancelled: Box::pin(user_stop.clone().cancelled_owned()),
             _user: user.clone(),
         },
@@ -170,9 +174,11 @@ impl DatagramRx for Rx {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Result<Option<Datagram>, ChannelError>> {
-        if self.cancelled.as_mut().poll(cx).is_ready()
-            || self.users_cancelled.as_mut().poll(cx).is_ready()
-        {
+        if self.user_stop.is_cancelled() || self.users_cancelled.as_mut().poll(cx).is_ready() {
+            self.shared.stop();
+            return Poll::Ready(Err(failure(Stage::Receive, Reason::Revoked)));
+        }
+        if !self.shared.cancel.is_cancelled() && self.cancelled.as_mut().poll(cx).is_ready() {
             self.shared.stop();
         }
         let shared = &self.shared;

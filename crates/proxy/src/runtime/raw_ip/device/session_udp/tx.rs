@@ -6,7 +6,8 @@ impl DatagramTx for Tx {
         cx: &mut Context<'_>,
         frame: &Datagram,
     ) -> Poll<Result<SendReceipt, SendFailure>> {
-        if self.cancelled.as_mut().poll(cx).is_ready()
+        if (!self.shared.cancel.is_cancelled() && self.cancelled.as_mut().poll(cx).is_ready())
+            || self.user_stop.is_cancelled()
             || self.users_cancelled.as_mut().poll(cx).is_ready()
         {
             self.shared.stop();

@@ -1,7 +1,7 @@
 use std::future::Future;
 use std::io;
 
-use tracing::{debug, error, info, warn};
+use tracing::{error, info};
 use zero_engine::EngineError;
 
 use super::logging::log_stopped;
@@ -27,9 +27,11 @@ fn run_owned_until<'a>(
             .statistics
             .drive(Box::pin(
                 proxy.protocols.drive_component_supervision(Box::pin(
-                    proxy
-                        .inbound_services
-                        .drive(Box::pin(run_supervised_until(proxy, shutdown))),
+                    proxy.inbound_services.drive(Box::pin(
+                        proxy
+                            .retired_datagrams
+                            .drive(Box::pin(run_supervised_until(proxy, shutdown))),
+                    )),
                 )),
             ))
             .await
@@ -154,20 +156,6 @@ where
             }
             failure = proxy.host.apply().observe_failure() => {
                 return Err(io::Error::other(failure).into());
-            }
-            retired = proxy.retired_datagrams.progress_retired(
-                tokio::time::Instant::now() + crate::component::datagram_retirement::PROGRESS_BUDGET
-            ) => {
-                // The last UDP caller may already be gone. Advance the same
-                // retained originals here without spawning a second driver.
-                match retired {
-                    Ok(report) if !report.closed_io.is_empty() || !report.unfinished.is_empty() => {
-                        debug!(closed = report.closed_io.len(), unfinished = report.unfinished.len(),
-                            "advanced retired Datagram controllers");
-                    }
-                    Ok(_) => {},
-                    Err(error) => warn!(error = %error, "retired Datagram close remains owned"),
-                }
             }
             network_guard = network_change => {
                 let _network_guard = network_guard;

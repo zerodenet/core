@@ -341,3 +341,154 @@ async fn round_trip(port: u16) {
     .await
     .expect("actual independent TCP Source stopped after WG cleanup fault");
 }
+
+#[cfg(feature = "socks5")]
+#[tokio::test]
+async fn disabling_standalone_wireguard_endpoint_with_idle_socks5_udp_association_retires_without_close_timeout(
+) {
+    // Reproduces toggling an outbound-only WireGuard endpoint off while a
+    // multiplexed ingress UDP association (e.g. TUN/SOCKS5) stays open & idle
+    // after sending a datagram through that WireGuard outbound.
+    let config = zero_config::RuntimeConfig::parse(
+        &serde_json::json!({
+            "endpoints": [{
+                "tag": "starters",
+                "directions": {"inbound": false, "outbound": true},
+                "protocol": {
+                    "type": "wireguard",
+                    "private_key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+                    "addresses": ["10.10.0.11/32"],
+                    "peers": [{
+                        "public_key": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
+                        "endpoint": "127.0.0.1:9",
+                        "allowed_ips": ["10.10.0.0/24"]
+                    }]
+                }
+            }],
+            "inbounds": [{
+                "tag": "socks-in",
+                "listen": {"address": "127.0.0.1", "port": 0},
+                "protocol": {"type": "socks5"}
+            }],
+            "route": {
+                "rules": [{
+                    "condition": {"type": "ip", "values": ["10.10.0.0/24"]},
+                    "action": {"type": "route", "outbound": "starters"}
+                }],
+                "final": {"type": "direct"}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let proxy = Proxy::new(config).unwrap();
+    let handle = crate::ProxyHandle::new(
+        zero_engine::EngineHandle::new(proxy.engine().clone()),
+        proxy.clone(),
+    );
+    let running = proxy.clone().spawn();
+    running
+        .wait_ready(Instant::now() + Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    let socks_addr = proxy.test_original_listener_address("socks-in");
+
+    // Open a SOCKS5 UDP ASSOCIATE session and keep the TCP control channel open
+    // so the ingress UDP association task remains live & idle during endpoint stop.
+    let mut control = TcpStream::connect(socks_addr).await.unwrap();
+    control.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+    let mut method = [0u8; 2];
+    control.read_exact(&mut method).await.unwrap();
+    assert_eq!(method, [0x05, 0x00]);
+    control
+        .write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+        .await
+        .unwrap();
+    let mut reply = [0u8; 10];
+    control.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply[0..4], [0x05, 0x00, 0x00, 0x01]);
+    let relay_addr = std::net::SocketAddr::from((
+        [reply[4], reply[5], reply[6], reply[7]],
+        u16::from_be_bytes([reply[8], reply[9]]),
+    ));
+
+    // Send one UDP datagram routed through `starters`, creating a live
+    // WireGuard DatagramSession adopted into `proxy.retired_datagrams`.
+    let udp_client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut packet = vec![0x00, 0x00, 0x00, 0x01, 10, 10, 0, 2, 0x00, 0x35];
+    packet.extend_from_slice(b"wg-udp-probe");
+    udp_client.send_to(&packet, relay_addr).await.unwrap();
+
+    // Wait until the UDP flow through `starters` is actually established.
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let active = proxy.engine().active_sessions();
+            if active
+                .iter()
+                .any(|s| s.outbound_tag.as_deref() == Some("starters"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("UDP flow must establish over starters before toggling endpoint");
+
+    // Toggle the WireGuard endpoint OFF while the SOCKS5 UDP association is
+    // still open and idle. Must retire cleanly without `Close: Timeout`.
+    let started = Instant::now();
+    let disabled = timeout(
+        Duration::from_secs(4),
+        handle.execute_acknowledged(zero_api::CommandRequest::EndpointSetState(
+            zero_api::EndpointSetStateCommand {
+                endpoint_id: "endpoint:starters".into(),
+                enabled: false,
+                persistence: zero_api::EndpointPersistence::RuntimeOnly,
+                expected_core_instance_id: None,
+            },
+        )),
+    )
+    .await
+    .expect("disabling endpoint must not stall until StopOld timeout");
+    assert!(
+        disabled.is_ok(),
+        "disabling WireGuard endpoint with live idle UDP association failed in {:?}: {:?}",
+        started.elapsed(),
+        disabled
+    );
+    let snap = proxy
+        .engine()
+        .endpoint_snapshot(&zero_api::EndpointGetQuery {
+            endpoint_id: "endpoint:starters".into(),
+        })
+        .unwrap();
+    assert_eq!(snap.state, zero_api::EndpointRuntimeState::Stopped);
+
+    // Re-enable the endpoint while the same idle SOCKS5 control channel exists.
+    let reenabled = timeout(
+        Duration::from_secs(4),
+        handle.execute_acknowledged(zero_api::CommandRequest::EndpointSetState(
+            zero_api::EndpointSetStateCommand {
+                endpoint_id: "endpoint:starters".into(),
+                enabled: true,
+                persistence: zero_api::EndpointPersistence::RuntimeOnly,
+                expected_core_instance_id: None,
+            },
+        )),
+    )
+    .await
+    .expect("re-enabling endpoint must not time out");
+    assert!(
+        reenabled.is_ok(),
+        "re-enabling endpoint failed: {reenabled:?}"
+    );
+
+    drop(udp_client);
+    drop(control);
+    running
+        .shutdown()
+        .await
+        .expect("clean shutdown after disabling and re-enabling WireGuard endpoint");
+}

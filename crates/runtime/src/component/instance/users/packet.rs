@@ -98,7 +98,14 @@ impl PacketRx for Rx {
 }
 impl DynChannelControl for Control {
     fn revoked(&self) -> BoxFuture<'static, ()> {
-        self._lease.cancellation()
+        let lease = self._lease.cancellation();
+        let inner = self.inner.revoked();
+        Box::pin(async move {
+            tokio::select! {
+                () = lease => {}
+                () = inner => {}
+            }
+        })
     }
 
     fn cancel(&self, reason: CloseReason) {

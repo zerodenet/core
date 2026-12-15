@@ -78,7 +78,9 @@ impl FlowUsers {
                 .get(index)
                 .cloned();
             let Some(record) = record else { return false };
-            if record.packet_closed.is_some() {
+            if record.packet_closed.is_some()
+                || (record.packet_driver.is_none() && record.logical_closed.is_some())
+            {
                 return false;
             }
             let Some(caller) = &record.caller else {

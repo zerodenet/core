@@ -81,6 +81,6 @@ impl FlowUsers {
         {
             return Err(revoked());
         }
-        self.acquire_with_completion(Some(FlowCaller { witness }), None, Some(custody))
+        self.acquire_with_completion(Some(FlowCaller { witness }), None, Some(custody), None)
     }
 }
