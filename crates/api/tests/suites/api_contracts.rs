@@ -8,6 +8,8 @@ mod capability_contract;
 mod endpoints;
 #[path = "../forward_compat.rs"]
 mod forward_compat;
+#[path = "../maintenance.rs"]
+mod maintenance;
 #[path = "../query_request.rs"]
 mod query_request;
 #[path = "../response.rs"]

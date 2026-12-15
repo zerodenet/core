@@ -9,9 +9,14 @@ pub(in crate::runtime::handle) fn host_sampling() -> bool {
         false
     }
 }
-pub(super) fn extend(capabilities: &mut zero_api::ApiCapabilities, endpoint_control: bool) {
+pub(super) fn extend(
+    capabilities: &mut zero_api::ApiCapabilities,
+    endpoint_control: bool,
+    maintenance_enabled: bool,
+) {
     visit_codes(
         endpoint_control,
+        maintenance_enabled,
         |code| capabilities.features.push(code.to_owned()),
         |code| capabilities.global_limitations.push(code.to_owned()),
     );
@@ -31,9 +36,13 @@ pub(super) fn extend(capabilities: &mut zero_api::ApiCapabilities, endpoint_cont
 }
 pub(in crate::runtime::handle) fn visit_codes(
     endpoint_control: bool,
+    maintenance_enabled: bool,
     mut feature: impl FnMut(&'static str),
     mut limitation: impl FnMut(&'static str),
 ) {
+    if maintenance_enabled {
+        feature(zero_api::MAINTENANCE_NOTIFY_CAPABILITY);
+    }
     for code in [
         "diagnostic_probe_health_isolation_v1",
         "network_endpoint_catalog_v1",

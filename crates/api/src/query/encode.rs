@@ -39,6 +39,7 @@ impl Serialize for QueryRequest {
             Self::Endpoints(v) => entry(serializer, "endpoints", v),
             Self::Endpoint(v) => entry(serializer, "endpoint", v),
             Self::EndpointDetails(v) => entry(serializer, "endpoint_details", v),
+            Self::MaintenanceStatus(v) => entry(serializer, "maintenance.status", v),
             Self::Unknown(v) => v.serialize(serializer),
         }
     }
@@ -71,6 +72,7 @@ impl Serialize for QueryResponse {
             Self::Endpoints(v) => entry(serializer, "endpoints", v),
             Self::Endpoint(v) => entry(serializer, "endpoint", v),
             Self::EndpointDetails(v) => entry(serializer, "endpoint_details", v),
+            Self::MaintenanceStatus(v) => entry(serializer, "maintenance.status", v),
             Self::Unknown(v) => v.serialize(serializer),
         }
     }

@@ -180,7 +180,43 @@ pub(super) fn validate_api(
         validate_optional_non_empty("outbox_path", path)?;
     }
 
+    validate_maintenance_api(&api.maintenance)?;
+
     validate_control_api(&api.control, route_target_tags)
+}
+
+fn validate_maintenance_api(maintenance: &crate::MaintenanceConfig) -> Result<(), ConfigError> {
+    if !maintenance.enabled {
+        if maintenance.handoff_dir.is_some() || !maintenance.allowed_kinds.is_empty() {
+            return Err(ConfigError::InvalidApi(
+                "`api.maintenance` fields require `enabled: true`".to_owned(),
+            ));
+        }
+        return Ok(());
+    }
+
+    let Some(dir) = maintenance.handoff_dir.as_deref() else {
+        return Err(ConfigError::InvalidApi(
+            "`api.maintenance.enabled` requires `handoff_dir`".to_owned(),
+        ));
+    };
+    validate_optional_non_empty("api.maintenance.handoff_dir", dir)?;
+    if dir.contains('\0') {
+        return Err(ConfigError::InvalidApi(
+            "`api.maintenance.handoff_dir` must not contain NUL bytes".to_owned(),
+        ));
+    }
+
+    let mut seen = HashSet::new();
+    for kind in &maintenance.allowed_kinds {
+        if !seen.insert(*kind) {
+            return Err(ConfigError::InvalidApi(format!(
+                "`api.maintenance.allowed_kinds` contains duplicate kind `{}`",
+                kind.as_str()
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn validate_event_sink_events(tag: &str, events: &[String]) -> Result<(), ConfigError> {

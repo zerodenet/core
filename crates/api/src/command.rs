@@ -55,6 +55,8 @@ pub enum CommandRequest {
     EndpointDiagnose(crate::EndpointDiagnoseCommand),
     #[serde(rename = "tun.recover")]
     TunRecover(TunRecoverCommand),
+    #[serde(rename = "maintenance.notify")]
+    MaintenanceNotify(crate::MaintenanceNotifyCommand),
 }
 
 impl CommandRequest {
@@ -84,7 +86,8 @@ impl CommandRequest {
             | Self::EndpointSetDirections(_)
             | Self::EndpointRestart(_)
             | Self::EndpointClearOverrides(_)
-            | Self::EndpointDiagnose(_) => Permission::Admin,
+            | Self::EndpointDiagnose(_)
+            | Self::MaintenanceNotify(_) => Permission::Admin,
         }
     }
 }

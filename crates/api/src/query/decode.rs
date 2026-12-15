@@ -70,6 +70,9 @@ impl<'de> Deserialize<'de> for QueryRequest {
             "endpoint_details" => serde_json::from_value(std::mem::take(inner))
                 .map(Self::EndpointDetails)
                 .map_err(D::Error::custom),
+            "maintenance.status" => serde_json::from_value(std::mem::take(inner))
+                .map(Self::MaintenanceStatus)
+                .map_err(D::Error::custom),
             _ => Ok(Self::Unknown(value)),
         }
     }
@@ -158,6 +161,9 @@ impl<'de> Deserialize<'de> for QueryResponse {
                 .map_err(D::Error::custom),
             "endpoint_details" => serde_json::from_value(std::mem::take(inner))
                 .map(Self::EndpointDetails)
+                .map_err(D::Error::custom),
+            "maintenance.status" => serde_json::from_value(std::mem::take(inner))
+                .map(Self::MaintenanceStatus)
                 .map_err(D::Error::custom),
             _ => Ok(Self::Unknown(value)),
         }

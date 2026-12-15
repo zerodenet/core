@@ -24,10 +24,12 @@ impl ProxyHandle {
             .protocols
             .control_capability_descriptors(workspace)?;
         let endpoint_control = self.proxy.protocols.endpoint_control_available();
+        let maintenance_enabled = self.proxy.engine.config().api.maintenance.enabled;
         let mut features_count = zero_engine::CONTROL_CAPABILITY_FEATURES.len();
         let mut limitations_count = 0usize;
         visit_codes(
             endpoint_control,
+            maintenance_enabled,
             |_| features_count += 1,
             |_| limitations_count += 1,
         );
@@ -47,6 +49,7 @@ impl ProxyHandle {
         features.extend_from_slice(zero_engine::CONTROL_CAPABILITY_FEATURES);
         visit_codes(
             endpoint_control,
+            maintenance_enabled,
             |code| features.push(code),
             |code| limitations.push(code),
         );

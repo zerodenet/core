@@ -13,6 +13,8 @@ mod schema_version;
 
 #[path = "../listener_addresses.rs"]
 mod listener_addresses;
+#[path = "../maintenance.rs"]
+mod maintenance;
 #[path = "../outbound_dial.rs"]
 mod outbound_dial;
 #[path = "../transparent_proxy.rs"]

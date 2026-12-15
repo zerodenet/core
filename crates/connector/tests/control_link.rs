@@ -813,3 +813,239 @@ async fn wss_control_link_reloads_rotated_mtls_client_cert_on_trigger_reconnect_
     assert!(link.retirement_complete());
     budget.confirm_released().unwrap();
 }
+
+#[tokio::test]
+async fn reverse_control_link_routes_maintenance_notify_and_recovers_status_after_reconnect() {
+    use zero_api::{
+        MaintenanceNotifyAck, MaintenanceOperationState, MaintenanceOperationStatus,
+        MaintenanceStatusSnapshot,
+    };
+
+    #[derive(Clone)]
+    struct MaintenanceMockService {
+        state: Arc<Mutex<Option<MaintenanceOperationStatus>>>,
+    }
+
+    impl QueryService for MaintenanceMockService {
+        fn query(&self, request: QueryRequest) -> ApiResult<QueryResponse> {
+            match request {
+                QueryRequest::MaintenanceStatus(q) => {
+                    let guard = self.state.lock().unwrap();
+                    let op = match (&q.operation_id, &*guard) {
+                        (Some(id), Some(cur)) if &cur.operation_id == id => Some(cur.clone()),
+                        (Some(id), _) => {
+                            return Err(ApiError::new(
+                                ApiErrorCode::NotFound,
+                                format!("maintenance operation `{id}` not found"),
+                            ));
+                        }
+                        (None, cur) => cur.clone(),
+                    };
+                    Ok(QueryResponse::MaintenanceStatus(
+                        MaintenanceStatusSnapshot {
+                            enabled: true,
+                            operation: op,
+                            recent_operations: Vec::new(),
+                        },
+                    ))
+                }
+                _ => Err(ApiError::new(
+                    ApiErrorCode::Unsupported,
+                    "unsupported mock query",
+                )),
+            }
+        }
+    }
+
+    impl CommandService for MaintenanceMockService {
+        fn execute(&self, request: CommandRequest) -> ApiResult<CommandResponse> {
+            match request {
+                CommandRequest::MaintenanceNotify(cmd) => {
+                    let mut guard = self.state.lock().unwrap();
+                    let deduplicated = guard
+                        .as_ref()
+                        .is_some_and(|cur| cur.operation_id == cmd.operation_id);
+                    let current_state = if deduplicated {
+                        guard.as_ref().unwrap().state
+                    } else {
+                        *guard = Some(MaintenanceOperationStatus {
+                            operation_id: cmd.operation_id.clone(),
+                            kind: cmd.kind,
+                            state: MaintenanceOperationState::Accepted,
+                            accepted_at_unix_ms: Some(1_765_773_600_000),
+                            updated_at_unix_ms: Some(1_765_773_600_000),
+                            message: None,
+                            target_version: None,
+                            current_version: Some("0.0.3".to_owned()),
+                        });
+                        MaintenanceOperationState::Accepted
+                    };
+                    let ack = MaintenanceNotifyAck {
+                        operation_id: cmd.operation_id,
+                        kind: cmd.kind,
+                        state: current_state,
+                        deduplicated,
+                        accepted_at_unix_ms: Some(1_765_773_600_000),
+                        updated_at_unix_ms: Some(1_765_773_600_000),
+                        message: None,
+                    };
+                    Ok(CommandResponse {
+                        accepted: true,
+                        result: Some(serde_json::to_value(ack).unwrap()),
+                    })
+                }
+                _ => Err(ApiError::new(
+                    ApiErrorCode::Unsupported,
+                    "unsupported command",
+                )),
+            }
+        }
+    }
+
+    impl EventSource for MaintenanceMockService {
+        type Stream = MockEventStream;
+
+        fn subscribe(&self, _filter: EventFilter) -> ApiResult<Self::Stream> {
+            let (_tx, rx) = std_mpsc::channel();
+            Ok(MockEventStream { rx: Mutex::new(rx) })
+        }
+
+        fn latest(&self, _limit: usize, _filter: EventFilter) -> ApiResult<Vec<RawApiEvent>> {
+            Ok(Vec::new())
+        }
+
+        fn since(
+            &self,
+            sequence: u64,
+            _limit: usize,
+            _filter: EventFilter,
+        ) -> ApiResult<EventReplay> {
+            Ok(EventReplay {
+                core_instance_id: "core-maint-link".to_owned(),
+                requested_after: sequence,
+                actual_from: sequence,
+                has_gap: false,
+                events: Vec::new(),
+            })
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cfg = base_connect_config(vec![format!("ws://127.0.0.1:{}/ctrl", addr.port())]);
+    let state = Arc::new(Mutex::new(None));
+    let svc = MaintenanceMockService {
+        state: Arc::clone(&state),
+    };
+
+    let budget = test_budget();
+    let transports = ControlLinkTransports::new().with_transport(Arc::new(WsControlLinkTransport));
+    let link = prepare_control_link(
+        Some(&cfg),
+        ControlLinkOptions::new("core-maint-link", transports),
+        Arc::new(SystemControlLinkDialer),
+        budget.clone(),
+    )
+    .unwrap();
+    link.start(svc).await.unwrap();
+
+    // Session 1: send maintenance.notify over reverse control link and verify ACK = accepted.
+    let (tcp1, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+        .await
+        .expect("accept conn 1")
+        .unwrap();
+    let mut ws1 = tokio_tungstenite::accept_async(tcp1).await.unwrap();
+
+    let notify_frame = serde_json::json!({
+        "type": "command",
+        "id": "n-1",
+        "method": "maintenance.notify",
+        "params": {
+            "operation_id": "10042",
+            "kind": "kernel_update"
+        }
+    });
+    ws1.send(Message::Text(notify_frame.to_string()))
+        .await
+        .unwrap();
+    let raw_ack = match tokio::time::timeout(Duration::from_secs(3), ws1.next())
+        .await
+        .expect("receive notify ack")
+        .unwrap()
+        .unwrap()
+    {
+        Message::Text(t) => t,
+        other => panic!("expected text frame, got {other:?}"),
+    };
+    let parsed: RawResponse = serde_json::from_str(&raw_ack).unwrap();
+    assert!(parsed.ok);
+    assert_eq!(parsed.id, Some(serde_json::json!("n-1")));
+    let result = parsed.result.unwrap();
+    assert_eq!(result["accepted"], true);
+    assert_eq!(result["result"]["operation_id"], "10042");
+    assert_eq!(result["result"]["kind"], "kernel_update");
+    assert_eq!(result["result"]["state"], "accepted");
+    assert_eq!(result["result"]["deduplicated"], false);
+
+    // Simulate external host executor progressing to succeeded while the reverse link drops.
+    {
+        let mut guard = state.lock().unwrap();
+        let op = guard.as_mut().unwrap();
+        op.state = MaintenanceOperationState::Succeeded;
+        op.target_version = Some("0.1.0".to_owned());
+        op.message = Some("kernel updated and verified".to_owned());
+    }
+    drop(ws1);
+
+    // Session 2: link reconnects automatically; controller queries maintenance.status.
+    let (tcp2, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+        .await
+        .expect("accept conn 2 after reconnect")
+        .unwrap();
+    let mut ws2 = tokio_tungstenite::accept_async(tcp2).await.unwrap();
+
+    let status_frame = serde_json::json!({
+        "type": "query",
+        "id": "s-1",
+        "request": {
+            "maintenance.status": {
+                "operation_id": "10042"
+            }
+        }
+    });
+    ws2.send(Message::Text(status_frame.to_string()))
+        .await
+        .unwrap();
+    let raw_status = match tokio::time::timeout(Duration::from_secs(3), ws2.next())
+        .await
+        .expect("receive status response")
+        .unwrap()
+        .unwrap()
+    {
+        Message::Text(t) => t,
+        other => panic!("expected text frame, got {other:?}"),
+    };
+    let parsed: RawResponse = serde_json::from_str(&raw_status).unwrap();
+    assert!(parsed.ok);
+    assert_eq!(parsed.id, Some(serde_json::json!("s-1")));
+    let result = parsed.result.unwrap();
+    assert_eq!(result["maintenance.status"]["enabled"], true);
+    assert_eq!(
+        result["maintenance.status"]["operation"]["operation_id"],
+        "10042"
+    );
+    assert_eq!(
+        result["maintenance.status"]["operation"]["state"],
+        "succeeded"
+    );
+    assert_eq!(
+        result["maintenance.status"]["operation"]["target_version"],
+        "0.1.0"
+    );
+
+    drop(ws2);
+    budget.close_admission();
+    link.shutdown().await.unwrap();
+    assert!(link.retirement_complete());
+    budget.confirm_released().unwrap();
+}

@@ -37,6 +37,7 @@ pub enum QueryRequest {
     Endpoints(crate::EndpointListQuery),
     Endpoint(crate::EndpointGetQuery),
     EndpointDetails(crate::EndpointGetQuery),
+    MaintenanceStatus(crate::MaintenanceStatusQuery),
     /// Catch-all for unknown query types from newer clients.
     Unknown(serde_json::Value),
 }
@@ -80,6 +81,7 @@ pub enum QueryResponse {
     Endpoints(crate::EndpointListSnapshot),
     Endpoint(crate::EndpointSnapshot),
     EndpointDetails(crate::EndpointDetailsSnapshot),
+    MaintenanceStatus(crate::MaintenanceStatusSnapshot),
     /// Catch-all for unknown response types from newer servers.
     /// Preserves the raw JSON so consumers can inspect it if needed.
     Unknown(serde_json::Value),

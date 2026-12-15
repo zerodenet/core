@@ -81,6 +81,7 @@ impl serde::Serialize for Flat<'_> {
             QueryResponse::Endpoints(value) => value.serialize(serializer),
             QueryResponse::Endpoint(value) => value.serialize(serializer),
             QueryResponse::EndpointDetails(value) => value.serialize(serializer),
+            QueryResponse::MaintenanceStatus(value) => value.serialize(serializer),
             QueryResponse::Config(value) => value.serialize(serializer),
             QueryResponse::Runtime(value) => value.serialize(serializer),
             QueryResponse::TrafficStat(value) => value.serialize(serializer),

@@ -45,6 +45,10 @@ impl zero_api::QueryService for ProxyHandle {
         if let Some(response) = self.query_endpoint(&request) {
             return response;
         }
+        if let zero_api::QueryRequest::MaintenanceStatus(query) = &request {
+            return super::maintenance::query_maintenance_status(self, query)
+                .map(zero_api::QueryResponse::MaintenanceStatus);
+        }
         if let zero_api::QueryRequest::Health(_) = &request {
             let response = self.inner.query(request)?;
             let zero_api::QueryResponse::Health(mut health) = response else {
@@ -137,6 +141,7 @@ impl zero_api::QueryService for ProxyHandle {
             capabilities::extend(
                 &mut capabilities,
                 self.proxy.protocols.endpoint_control_available(),
+                self.proxy.engine.config().api.maintenance.enabled,
             );
             return Ok(zero_api::QueryResponse::Capabilities(capabilities));
         }
