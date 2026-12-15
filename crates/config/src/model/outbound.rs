@@ -384,6 +384,8 @@ pub enum OutboundProtocolConfig {
         advertise_exit_node: bool,
         #[serde(default = "default_tailscale_accept_dns")]
         accept_dns: bool,
+        #[serde(default = "default_tailscale_enable_portmap")]
+        enable_portmap: bool,
         #[serde(default = "default_tailscale_mtu")]
         mtu: u16,
         #[serde(default)]

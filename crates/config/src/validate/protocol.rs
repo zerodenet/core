@@ -1342,6 +1342,7 @@ pub(super) fn validate_outbound_protocol(
             advertise_routes,
             advertise_exit_node,
             accept_dns,
+            enable_portmap,
             mtu,
             udp_port,
         } => {
@@ -1361,6 +1362,7 @@ pub(super) fn validate_outbound_protocol(
                 advertise_routes: &advertise_routes,
                 advertise_exit_node: *advertise_exit_node,
                 accept_dns: *accept_dns,
+                enable_portmap: *enable_portmap,
                 mtu: *mtu,
                 udp_port: *udp_port,
             };

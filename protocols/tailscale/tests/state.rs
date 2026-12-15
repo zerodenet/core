@@ -103,3 +103,60 @@ fn load_or_create_persists_and_reloads_atomically() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn node_state_rejects_oversized_file() {
+    let path = unique_temp_path("oversized-state.json");
+    let dir = path.parent().unwrap().to_path_buf();
+    fs::create_dir_all(&dir).expect("create temp dir");
+    fs::write(&path, vec![b' '; 65 * 1024]).expect("write oversized file");
+
+    let err = NodeState::load_or_create(&path).expect_err("must reject oversized state file");
+    assert!(
+        matches!(err, StateError::FileTooLarge(_)),
+        "expected FileTooLarge, got {err:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn node_state_rejects_symlink_on_load_and_save() {
+    let target = unique_temp_path("real-state.json");
+    let dir = target.parent().unwrap().to_path_buf();
+    let (original, created) = NodeState::load_or_create(&target).expect("create target state");
+    assert!(created);
+
+    let link = dir.join("symlink-state.json");
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(&target, &link).is_ok();
+    #[cfg(windows)]
+    let linked = std::os::windows::fs::symlink_file(&target, &link).is_ok();
+    #[cfg(not(any(unix, windows)))]
+    let linked = false;
+
+    if linked {
+        let load_err = NodeState::load_or_create(&link).expect_err("must reject symlink on load");
+        assert!(
+            matches!(load_err, StateError::Symlink),
+            "expected Symlink on load, got {load_err:?}"
+        );
+
+        let replacement = NodeState::generate();
+        let save_err = replacement
+            .save_atomic(&link)
+            .expect_err("must reject symlink on save");
+        assert!(
+            matches!(save_err, StateError::Symlink),
+            "expected Symlink on save, got {save_err:?}"
+        );
+
+        let (still_original, _) = NodeState::load_or_create(&target).expect("reload target");
+        assert_eq!(
+            still_original.node_private.to_bytes(),
+            original.node_private.to_bytes()
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -355,6 +355,8 @@ struct MockControlState {
     assign_ipv6: bool,
     derp_map: DerpMap,
     dns_config: DnsConfig,
+    expire_node_key_once: Option<NodePublic>,
+    register_attempts: Vec<NodePublic>,
 }
 
 struct MockControlServer {
@@ -380,6 +382,8 @@ impl MockControlServer {
                     domains: vec!["example.ts.net".to_string()],
                     ..Default::default()
                 },
+                expire_node_key_once: None,
+                register_attempts: Vec::new(),
             }),
             shutdown,
         })
@@ -395,6 +399,14 @@ impl MockControlServer {
 
     fn set_derp_map(&self, derp_map: DerpMap) {
         self.state.lock().unwrap().derp_map = derp_map;
+    }
+
+    fn set_expire_node_key_once(&self, key: NodePublic) {
+        self.state.lock().unwrap().expire_node_key_once = Some(key);
+    }
+
+    fn register_attempts(&self) -> Vec<NodePublic> {
+        self.state.lock().unwrap().register_attempts.clone()
     }
 
     fn push_derp_map(&self, derp_map: DerpMap) {
@@ -642,48 +654,56 @@ impl MockControlServer {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "node".to_string());
 
-            {
+            let expired = {
                 let mut state = self.state.lock().unwrap();
-                if !state.nodes.contains_key(&parsed.node_key) {
-                    let next_id = state.next_id;
-                    state.next_id += 1;
-                    let (assigned_ip, assigned_ip6) = match hostname.as_str() {
-                        "node-a" => (
-                            Ipv4Addr::new(100, 64, 0, 1),
-                            Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 1),
-                        ),
-                        "node-b" => (
-                            Ipv4Addr::new(100, 64, 0, 2),
-                            Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 2),
-                        ),
-                        _ => (
-                            Ipv4Addr::new(100, 64, 0, next_id as u8),
-                            Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, next_id as u16),
-                        ),
-                    };
-                    let ip6 = state.assign_ipv6.then_some(assigned_ip6);
-                    state.nodes.insert(
-                        parsed.node_key,
-                        ControlNodeRecord {
-                            id: next_id,
-                            hostname,
-                            ip: assigned_ip,
-                            ip6,
-                            node_key: parsed.node_key,
-                            disco_key: None,
-                            endpoints: Vec::new(),
-                            endpoint_types: Vec::new(),
-                            home_derp: 1,
-                            derp_latency: BTreeMap::new(),
-                            last_net_info: None,
-                            stream_tx: None,
-                        },
-                    );
+                state.register_attempts.push(parsed.node_key);
+                if state.expire_node_key_once == Some(parsed.node_key) {
+                    state.expire_node_key_once = None;
+                    true
+                } else {
+                    if !state.nodes.contains_key(&parsed.node_key) {
+                        let next_id = state.next_id;
+                        state.next_id += 1;
+                        let (assigned_ip, assigned_ip6) = match hostname.as_str() {
+                            "node-a" => (
+                                Ipv4Addr::new(100, 64, 0, 1),
+                                Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 1),
+                            ),
+                            "node-b" => (
+                                Ipv4Addr::new(100, 64, 0, 2),
+                                Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 2),
+                            ),
+                            _ => (
+                                Ipv4Addr::new(100, 64, 0, next_id as u8),
+                                Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, next_id as u16),
+                            ),
+                        };
+                        let ip6 = state.assign_ipv6.then_some(assigned_ip6);
+                        state.nodes.insert(
+                            parsed.node_key,
+                            ControlNodeRecord {
+                                id: next_id,
+                                hostname,
+                                ip: assigned_ip,
+                                ip6,
+                                node_key: parsed.node_key,
+                                disco_key: None,
+                                endpoints: Vec::new(),
+                                endpoint_types: Vec::new(),
+                                home_derp: 1,
+                                derp_latency: BTreeMap::new(),
+                                last_net_info: None,
+                                stream_tx: None,
+                            },
+                        );
+                    }
+                    false
                 }
-            }
+            };
 
             let reply = serde_json::to_vec(&RegisterResponse {
-                machine_authorized: true,
+                machine_authorized: !expired,
+                node_key_expired: expired,
                 ..Default::default()
             })
             .unwrap();
@@ -1210,6 +1230,7 @@ fn node_config(hostname: &str) -> NodeConfig {
         advertise_routes: Vec::new(),
         advertise_exit_node: false,
         accept_dns: true,
+        enable_portmap: true,
         mtu: DEFAULT_MTU,
         udp_port: 0,
     }
@@ -2191,6 +2212,7 @@ async fn udp_rx_survives_transient_connection_reset() {
         advertise_routes: Vec::new(),
         advertise_exit_node: false,
         accept_dns: true,
+        enable_portmap: true,
         mtu: DEFAULT_MTU,
         udp_port: 0,
     };
@@ -2323,6 +2345,7 @@ async fn stale_state_home_derp_903_offline_fails_over_to_904_and_updates_control
         advertise_routes: Vec::new(),
         advertise_exit_node: false,
         accept_dns: true,
+        enable_portmap: true,
         mtu: DEFAULT_MTU,
         udp_port: 0,
     };
@@ -2463,6 +2486,7 @@ async fn netcheck_selects_faster_healthy_derp_and_reports_latencies() {
         advertise_routes: Vec::new(),
         advertise_exit_node: false,
         accept_dns: true,
+        enable_portmap: true,
         mtu: DEFAULT_MTU,
         udp_port: 0,
     };
@@ -2529,6 +2553,7 @@ async fn derp_map_avoid_and_removal_reselects_home_derp() {
         advertise_routes: Vec::new(),
         advertise_exit_node: false,
         accept_dns: true,
+        enable_portmap: true,
         mtu: DEFAULT_MTU,
         udp_port: 0,
     };
@@ -2631,6 +2656,7 @@ async fn multi_region_stun_fallback_discovers_reflexive_endpoint_when_home_stun_
         advertise_routes: Vec::new(),
         advertise_exit_node: false,
         accept_dns: true,
+        enable_portmap: true,
         mtu: DEFAULT_MTU,
         udp_port: 0,
     };
@@ -2741,6 +2767,7 @@ async fn host_network_change_refreshes_local_ips_and_reconnects_derp() {
         advertise_routes: Vec::new(),
         advertise_exit_node: false,
         accept_dns: true,
+        enable_portmap: true,
         mtu: DEFAULT_MTU,
         udp_port: 0,
     };
@@ -2810,6 +2837,7 @@ async fn all_derp_regions_offline_backs_off_and_recovers_when_backup_returns() {
         advertise_routes: Vec::new(),
         advertise_exit_node: false,
         accept_dns: true,
+        enable_portmap: true,
         mtu: DEFAULT_MTU,
         udp_port: 0,
     };
@@ -2898,6 +2926,7 @@ async fn pcp_portmap_advertises_external_endpoint_and_reports_netinfo_and_snapsh
         advertise_routes: Vec::new(),
         advertise_exit_node: false,
         accept_dns: true,
+        enable_portmap: true,
         mtu: DEFAULT_MTU,
         udp_port: 0,
     };
@@ -3013,6 +3042,7 @@ async fn symmetric_nat_detection_reports_mapping_varies_by_dest_ip_to_control_an
         advertise_routes: Vec::new(),
         advertise_exit_node: false,
         accept_dns: true,
+        enable_portmap: true,
         mtu: DEFAULT_MTU,
         udp_port: 0,
     };
@@ -3095,6 +3125,7 @@ async fn derp_node_falls_back_from_broken_ipv4_to_working_ipv6() {
         advertise_routes: Vec::new(),
         advertise_exit_node: false,
         accept_dns: true,
+        enable_portmap: true,
         mtu: DEFAULT_MTU,
         udp_port: 0,
     };
@@ -3141,6 +3172,7 @@ async fn probe_peer_and_wait_returns_fresh_disco_pong_rtt() {
         advertise_routes: Vec::new(),
         advertise_exit_node: false,
         accept_dns: true,
+        enable_portmap: true,
         mtu: DEFAULT_MTU,
         udp_port: 0,
     };
@@ -3186,4 +3218,210 @@ async fn probe_peer_and_wait_returns_fresh_disco_pong_rtt() {
     spawner_a.assert_all_finished(Duration::from_secs(2)).await;
     spawner_b.assert_all_finished(Duration::from_secs(2)).await;
     net.shutdown();
+}
+
+#[tokio::test]
+async fn pcp_portmap_releases_mapping_on_shutdown_and_respects_disable_flag() {
+    // Part 1: enabled portmap establishes a PCP lease and sends lifetime=0 with matching nonce on shutdown.
+    let net = MockControlAndDerpNetwork::new();
+    let gateway_ip = Ipv4Addr::new(192, 168, 51, 1);
+    let pcp_sock = net.udp.bind(SocketAddr::new(IpAddr::V4(gateway_ip), 5351));
+    let mapped_ext = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 212)), 54322);
+
+    let mapped_nonce = Arc::new(Mutex::new(None::<[u8; 12]>));
+    let released_matching_nonce = Arc::new(AtomicBool::new(false));
+    let mapped_nonce_srv = Arc::clone(&mapped_nonce);
+    let released_srv = Arc::clone(&released_matching_nonce);
+    let pcp_cancel = net.shutdown.child_token();
+    let pcp_task = tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        loop {
+            let next = pcp_cancel
+                .run_until_cancelled(pcp_sock.recv_from(&mut buf))
+                .await;
+            let Some(Ok((n, src))) = next else { break };
+            if n >= 60 && buf[0] == 2 && buf[1] == 1 {
+                let lifetime = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+                let mut nonce = [0u8; 12];
+                nonce.copy_from_slice(&buf[24..36]);
+                if lifetime == 0 {
+                    if *mapped_nonce_srv.lock().unwrap() == Some(nonce) {
+                        released_srv.store(true, Ordering::SeqCst);
+                    }
+                    continue;
+                }
+                *mapped_nonce_srv.lock().unwrap() = Some(nonce);
+                let mut resp = [0u8; 60];
+                resp[0] = 2;
+                resp[1] = 0x81;
+                resp[3] = 0;
+                resp[4..8].copy_from_slice(&7200u32.to_be_bytes());
+                resp[24..36].copy_from_slice(&nonce);
+                resp[36] = 17;
+                resp[40..42].copy_from_slice(&buf[40..42]);
+                resp[42..44].copy_from_slice(&mapped_ext.port().to_be_bytes());
+                if let IpAddr::V4(v4) = mapped_ext.ip() {
+                    resp[44..60].copy_from_slice(&v4.to_ipv6_mapped().octets());
+                }
+                let _ = pcp_sock.send_to(&resp, src).await;
+            }
+        }
+    });
+
+    let spawner = TrackingSpawner::new();
+    let cancel = CancellationToken::new();
+    let udp_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 51, 10)), 41642);
+    let cfg = node_config("pcp-release-node");
+    let (handle, _events) = TailscaleNode::start(
+        cfg,
+        net.transport_for_node_with_gateway(udp_addr, gateway_ip),
+        Arc::clone(&spawner) as Arc<dyn NodeTaskSpawner>,
+        cancel.clone(),
+    )
+    .expect("start node with PCP gateway");
+
+    wait_for("PCP lease established", || {
+        let snap = handle.snapshot();
+        snap.portmap_protocol == Some("pcp") && snap.portmap_external_addr == Some(mapped_ext)
+    })
+    .await;
+
+    handle.request_shutdown();
+    spawner.assert_all_finished(Duration::from_secs(2)).await;
+    wait_for("PCP lifetime=0 release received with exact nonce", || {
+        released_matching_nonce.load(Ordering::SeqCst)
+    })
+    .await;
+    net.shutdown();
+    let _ = pcp_task.await;
+
+    // Part 2: enable_portmap = false must send zero packets to the LAN gateway.
+    let net_off = MockControlAndDerpNetwork::new();
+    let gateway_off = Ipv4Addr::new(192, 168, 52, 1);
+    let pcp_off_sock = net_off
+        .udp
+        .bind(SocketAddr::new(IpAddr::V4(gateway_off), 5351));
+    let gateway_packets = Arc::new(AtomicUsize::new(0));
+    let gateway_packets_srv = Arc::clone(&gateway_packets);
+    let off_cancel = net_off.shutdown.child_token();
+    let off_task = tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        loop {
+            let next = off_cancel
+                .run_until_cancelled(pcp_off_sock.recv_from(&mut buf))
+                .await;
+            let Some(Ok((_n, _src))) = next else { break };
+            gateway_packets_srv.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let spawner_off = TrackingSpawner::new();
+    let cancel_off = CancellationToken::new();
+    let mut cfg_off = node_config("pcp-disabled-node");
+    cfg_off.enable_portmap = false;
+    let udp_off = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 52, 10)), 41643);
+    let (handle_off, _events_off) = TailscaleNode::start(
+        cfg_off,
+        net_off.transport_for_node_with_gateway(udp_off, gateway_off),
+        Arc::clone(&spawner_off) as Arc<dyn NodeTaskSpawner>,
+        cancel_off,
+    )
+    .expect("start node with portmap disabled");
+
+    wait_for("node enters Running with portmap disabled", || {
+        handle_off.snapshot().phase == NodePhase::Running
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        gateway_packets.load(Ordering::SeqCst),
+        0,
+        "enable_portmap=false must never probe the LAN gateway"
+    );
+    assert_eq!(handle_off.snapshot().portmap_protocol, None);
+    assert_eq!(handle_off.snapshot().portmap_external_addr, None);
+
+    handle_off.request_shutdown();
+    spawner_off
+        .assert_all_finished(Duration::from_secs(2))
+        .await;
+    net_off.shutdown();
+    let _ = off_task.await;
+}
+
+#[tokio::test]
+async fn node_key_rotation_aborts_cleanly_when_state_path_persistence_fails() {
+    let mut nonce = [0u8; 8];
+    rand::RngCore::fill_bytes(&mut rand::rng(), &mut nonce);
+    let temp_dir = std::env::temp_dir().join(format!("zero-ts-rotate-fail-{}", hex::encode(nonce)));
+    let state_path = temp_dir.join("node.state");
+    let (initial_state, created) =
+        tailscale::state::NodeState::load_or_create(&state_path).expect("seed state file");
+    assert!(created);
+    let original_pub = initial_state.node_private.public();
+
+    // Replace the state file with a directory AFTER loading is impossible unless we
+    // trigger expiration on first register: instead, create the state file so start()
+    // loads it, hold registration until we swap state_path -> directory? Wait: even
+    // simpler, start() loads state synchronously BEFORE control_loop connects over TCP,
+    // so replacing state_path with a directory immediately after start() or before
+    // register fails atomic rename when NodeKeyExpired triggers rotation!
+    // To avoid any scheduling race, we block TLS accept until state_path is replaced.
+    let net = MockControlAndDerpNetwork::new();
+    net.control.set_expire_node_key_once(original_pub);
+    let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+    let ctrl_srv = Arc::clone(&net.control);
+    net.register_tls_handler(
+        "control.example",
+        443,
+        Arc::new(move |stream| {
+            let srv = Arc::clone(&ctrl_srv);
+            let mut rx = gate_rx.clone();
+            tokio::spawn(async move {
+                let _ = rx.wait_for(|ready| *ready).await;
+                srv.accept_http_connection(stream);
+            });
+        }),
+    );
+
+    let spawner = TrackingSpawner::new();
+    let cancel = CancellationToken::new();
+    let udp_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 53, 10)), 41644);
+    let mut cfg = node_config("rotate-fail-node");
+    cfg.state_path = Some(state_path.clone());
+    let (handle, _events) = TailscaleNode::start(
+        cfg,
+        net.transport_for_node(udp_addr),
+        Arc::clone(&spawner) as Arc<dyn NodeTaskSpawner>,
+        cancel,
+    )
+    .expect("start node with seeded state file");
+    assert_eq!(handle.snapshot().self_node_key, original_pub);
+
+    // Replace state_path with a directory so save_atomic cannot persist a rotated key.
+    std::fs::remove_file(&state_path).expect("remove seeded state file");
+    std::fs::create_dir(&state_path).expect("replace state_path with directory");
+    let _ = gate_tx.send(true);
+
+    wait_for("control loop reports state_path persistence error", || {
+        handle
+            .snapshot()
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("failed to persist rotated node key"))
+    })
+    .await;
+
+    // Live node key MUST remain the original key, and NO unpersisted rotated key was registered.
+    assert_eq!(handle.snapshot().self_node_key, original_pub);
+    let attempts = net.control.register_attempts();
+    assert!(
+        !attempts.is_empty() && attempts.iter().all(|k| *k == original_pub),
+        "must never register an unpersisted rotated node key; attempts={attempts:?}"
+    );
+
+    handle.request_shutdown();
+    spawner.assert_all_finished(Duration::from_secs(2)).await;
+    net.shutdown();
+    let _ = std::fs::remove_dir_all(&temp_dir);
 }

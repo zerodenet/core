@@ -36,6 +36,7 @@ pub struct EndpointInput<'a> {
     pub advertise_routes: &'a [&'a str],
     pub advertise_exit_node: bool,
     pub accept_dns: bool,
+    pub enable_portmap: bool,
     pub mtu: u16,
     pub udp_port: u16,
 }
@@ -54,6 +55,7 @@ impl Default for EndpointInput<'static> {
             advertise_routes: &[],
             advertise_exit_node: false,
             accept_dns: true,
+            enable_portmap: true,
             mtu: DEFAULT_MTU,
             udp_port: 0,
         }
@@ -338,6 +340,7 @@ pub struct ValidatedEndpoint {
     pub advertise_routes: Vec<IpPrefix>,
     pub advertise_exit_node: bool,
     pub accept_dns: bool,
+    pub enable_portmap: bool,
     pub mtu: u16,
     pub udp_port: u16,
 }
@@ -359,6 +362,7 @@ impl fmt::Debug for ValidatedEndpoint {
             .field("advertise_routes", &self.advertise_routes)
             .field("advertise_exit_node", &self.advertise_exit_node)
             .field("accept_dns", &self.accept_dns)
+            .field("enable_portmap", &self.enable_portmap)
             .field("mtu", &self.mtu)
             .field("udp_port", &self.udp_port)
             .finish()
@@ -500,6 +504,7 @@ pub fn validate_endpoint(input: &EndpointInput<'_>) -> Result<ValidatedEndpoint,
         advertise_routes,
         advertise_exit_node: input.advertise_exit_node,
         accept_dns: input.accept_dns,
+        enable_portmap: input.enable_portmap,
         mtu: input.mtu,
         udp_port: input.udp_port,
     })

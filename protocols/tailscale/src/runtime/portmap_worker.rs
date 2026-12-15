@@ -10,11 +10,12 @@ use zero_platform_tokio::contract::CancellationToken;
 
 use crate::portmap::{
     build_nat_pmp_external_ip_request, build_nat_pmp_udp_map_request, build_pcp_udp_map_request,
-    build_ssdp_msearch, build_upnp_add_port_mapping_request, build_upnp_get_external_ip_request,
+    build_ssdp_msearch, build_upnp_add_port_mapping_request,
+    build_upnp_delete_port_mapping_request, build_upnp_get_external_ip_request,
     extract_igd_control_url, parse_http_url, parse_nat_pmp_external_ip_response,
     parse_nat_pmp_udp_map_response, parse_pcp_udp_map_response, parse_ssdp_location,
-    parse_upnp_external_ip_response, PortmapMapping, PortmapProtocol,
-    DEFAULT_MAPPING_LIFETIME_SECS, PCP_NAT_PMP_PORT, SSDP_MULTICAST_ADDR,
+    parse_upnp_external_ip_response, PortmapLease, PortmapLeaseDetails, PortmapMapping,
+    PortmapProtocol, DEFAULT_MAPPING_LIFETIME_SECS, PCP_NAT_PMP_PORT, SSDP_MULTICAST_ADDR,
 };
 
 use super::transport::{NodeTransport, NodeUdpSocket};
@@ -22,6 +23,7 @@ use super::transport::{NodeTransport, NodeUdpSocket};
 const UDP_PROBE_TIMEOUT: Duration = Duration::from_millis(1200);
 const SSDP_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 const UPNP_HTTP_TIMEOUT: Duration = Duration::from_secs(3);
+const RELEASE_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_UPNP_HTTP_BYTES: usize = 64 * 1024;
 const MIN_RENEW_LIFETIME_SECS: u32 = 120;
 
@@ -29,6 +31,7 @@ const MIN_RENEW_LIFETIME_SECS: u32 = 120;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct PortmapOutcome {
     pub mapping: Option<PortmapMapping>,
+    pub lease: Option<PortmapLease>,
     pub pcp_supported: Option<bool>,
     pub pmp_supported: Option<bool>,
     pub upnp_supported: Option<bool>,
@@ -53,9 +56,12 @@ pub(crate) async fn probe_portmap(
     };
 
     // 1. PCP (RFC 6887)
-    if let Some(mapping) = try_pcp(sock.as_ref(), gateway, local_ip, local_port, &cancel).await {
+    if let Some((mapping, lease)) =
+        try_pcp(sock.as_ref(), gateway, local_ip, local_port, &cancel).await
+    {
         outcome.pcp_supported = Some(true);
         outcome.mapping = Some(mapping);
+        outcome.lease = Some(lease);
         return outcome;
     }
     if cancel.is_cancelled() {
@@ -64,9 +70,12 @@ pub(crate) async fn probe_portmap(
     outcome.pcp_supported = Some(false);
 
     // 2. NAT-PMP (RFC 6886)
-    if let Some(mapping) = try_nat_pmp(sock.as_ref(), gateway, local_port, &cancel).await {
+    if let Some((mapping, lease)) =
+        try_nat_pmp(sock.as_ref(), gateway, local_ip, local_port, &cancel).await
+    {
         outcome.pmp_supported = Some(true);
         outcome.mapping = Some(mapping);
+        outcome.lease = Some(lease);
         return outcome;
     }
     if cancel.is_cancelled() {
@@ -75,7 +84,7 @@ pub(crate) async fn probe_portmap(
     outcome.pmp_supported = Some(false);
 
     // 3. UPnP IGD (SSDP + SOAP)
-    if let Some(mapping) = try_upnp(
+    if let Some((mapping, lease)) = try_upnp(
         sock.as_ref(),
         transport.as_ref(),
         gateway,
@@ -87,6 +96,7 @@ pub(crate) async fn probe_portmap(
     {
         outcome.upnp_supported = Some(true);
         outcome.mapping = Some(mapping);
+        outcome.lease = Some(lease);
         return outcome;
     }
     if !cancel.is_cancelled() {
@@ -95,13 +105,77 @@ pub(crate) async fn probe_portmap(
     outcome
 }
 
+/// Best-effort bounded cleanup of an active LAN port mapping (PCP `lifetime=0`,
+/// NAT-PMP `lifetime=0`, or UPnP `DeletePortMapping`) on shutdown or roam.
+pub(crate) async fn release_portmap(
+    lease: &PortmapLease,
+    udp_socket: Option<&dyn NodeUdpSocket>,
+    transport: Arc<dyn NodeTransport>,
+) {
+    let target = SocketAddr::new(IpAddr::V4(lease.gateway), PCP_NAT_PMP_PORT);
+    match &lease.details {
+        PortmapLeaseDetails::Pcp { nonce } => {
+            let req = build_pcp_udp_map_request(
+                *nonce,
+                lease.local_ip,
+                lease.local_port,
+                lease.external_port,
+                0,
+            );
+            if let Some(sock) = udp_socket {
+                let _ = tokio::time::timeout(RELEASE_TIMEOUT, sock.send_to(&req, target)).await;
+            } else if let Ok(Ok(sock)) =
+                tokio::time::timeout(RELEASE_TIMEOUT, transport.open_udp(0)).await
+            {
+                let _ = tokio::time::timeout(RELEASE_TIMEOUT, sock.send_to(&req, target)).await;
+            }
+        }
+        PortmapLeaseDetails::NatPmp => {
+            let req = build_nat_pmp_udp_map_request(lease.local_port, 0, 0);
+            if let Some(sock) = udp_socket {
+                let _ = tokio::time::timeout(RELEASE_TIMEOUT, sock.send_to(&req, target)).await;
+            } else if let Ok(Ok(sock)) =
+                tokio::time::timeout(RELEASE_TIMEOUT, transport.open_udp(0)).await
+            {
+                let _ = tokio::time::timeout(RELEASE_TIMEOUT, sock.send_to(&req, target)).await;
+            }
+        }
+        PortmapLeaseDetails::Upnp {
+            control_host,
+            control_port,
+            control_path,
+            service_type,
+        } => {
+            let authority = format_http_authority(control_host, *control_port);
+            let req = build_upnp_delete_port_mapping_request(
+                &authority,
+                control_path,
+                service_type,
+                lease.external_port,
+            );
+            let cancel = CancellationToken::new();
+            let _ = tokio::time::timeout(
+                RELEASE_TIMEOUT,
+                http_exchange(
+                    transport.as_ref(),
+                    control_host,
+                    *control_port,
+                    &req,
+                    &cancel,
+                ),
+            )
+            .await;
+        }
+    }
+}
+
 async fn try_pcp(
     sock: &dyn NodeUdpSocket,
     gateway: Ipv4Addr,
     local_ip: Ipv4Addr,
     local_port: u16,
     cancel: &CancellationToken,
-) -> Option<PortmapMapping> {
+) -> Option<(PortmapMapping, PortmapLease)> {
     let mut nonce = [0u8; 12];
     rand::rng().fill_bytes(&mut nonce);
     let req = build_pcp_udp_map_request(
@@ -115,19 +189,28 @@ async fn try_pcp(
     let resp = udp_exchange(sock, target, &req, UDP_PROBE_TIMEOUT, cancel).await?;
     let (external_addr, lifetime_secs) = parse_pcp_udp_map_response(&resp, &nonce).ok()?;
     let lifetime = Duration::from_secs(u64::from(lifetime_secs.max(MIN_RENEW_LIFETIME_SECS)));
-    Some(PortmapMapping {
+    let mapping = PortmapMapping {
         protocol: PortmapProtocol::Pcp,
         external_addr,
         lifetime,
-    })
+    };
+    let lease = PortmapLease {
+        gateway,
+        local_ip,
+        local_port,
+        external_port: external_addr.port(),
+        details: PortmapLeaseDetails::Pcp { nonce },
+    };
+    Some((mapping, lease))
 }
 
 async fn try_nat_pmp(
     sock: &dyn NodeUdpSocket,
     gateway: Ipv4Addr,
+    local_ip: Ipv4Addr,
     local_port: u16,
     cancel: &CancellationToken,
-) -> Option<PortmapMapping> {
+) -> Option<(PortmapMapping, PortmapLease)> {
     let target = SocketAddr::new(IpAddr::V4(gateway), PCP_NAT_PMP_PORT);
     let ext_req = build_nat_pmp_external_ip_request();
     let ext_resp = udp_exchange(sock, target, &ext_req, UDP_PROBE_TIMEOUT, cancel).await?;
@@ -139,11 +222,19 @@ async fn try_nat_pmp(
     let (_internal, external_port, lifetime_secs) =
         parse_nat_pmp_udp_map_response(&map_resp).ok()?;
     let lifetime = Duration::from_secs(u64::from(lifetime_secs.max(MIN_RENEW_LIFETIME_SECS)));
-    Some(PortmapMapping {
+    let mapping = PortmapMapping {
         protocol: PortmapProtocol::NatPmp,
         external_addr: SocketAddr::new(IpAddr::V4(ext_ip), external_port),
         lifetime,
-    })
+    };
+    let lease = PortmapLease {
+        gateway,
+        local_ip,
+        local_port,
+        external_port,
+        details: PortmapLeaseDetails::NatPmp,
+    };
+    Some((mapping, lease))
 }
 
 async fn try_upnp(
@@ -153,7 +244,7 @@ async fn try_upnp(
     local_ip: Ipv4Addr,
     local_port: u16,
     cancel: &CancellationToken,
-) -> Option<PortmapMapping> {
+) -> Option<(PortmapMapping, PortmapLease)> {
     let msearch = build_ssdp_msearch("urn:schemas-upnp-org:device:InternetGatewayDevice:1");
     let unicast = SocketAddr::new(IpAddr::V4(gateway), 1900);
     let _ = cancel
@@ -213,11 +304,24 @@ async fn try_upnp(
         return None;
     }
     let ext_ip = parse_upnp_external_ip_response(&ip_resp)?;
-    Some(PortmapMapping {
+    let mapping = PortmapMapping {
         protocol: PortmapProtocol::Upnp,
         external_addr: SocketAddr::new(IpAddr::V4(ext_ip), local_port),
         lifetime: Duration::from_secs(u64::from(DEFAULT_MAPPING_LIFETIME_SECS)),
-    })
+    };
+    let lease = PortmapLease {
+        gateway,
+        local_ip,
+        local_port,
+        external_port: local_port,
+        details: PortmapLeaseDetails::Upnp {
+            control_host: ctrl_host,
+            control_port: ctrl_port,
+            control_path: ctrl_path,
+            service_type,
+        },
+    };
+    Some((mapping, lease))
 }
 
 async fn udp_exchange(

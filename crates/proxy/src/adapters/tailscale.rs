@@ -163,6 +163,7 @@ impl TailscaleAdapter {
             advertise_routes,
             advertise_exit_node,
             accept_dns,
+            enable_portmap,
             mtu,
             udp_port,
         } = &input.protocol
@@ -188,6 +189,7 @@ impl TailscaleAdapter {
                 advertise_routes: &advertise_refs,
                 advertise_exit_node: *advertise_exit_node,
                 accept_dns: *accept_dns,
+                enable_portmap: *enable_portmap,
                 mtu: *mtu,
                 udp_port: *udp_port,
             })
@@ -227,6 +229,7 @@ impl TailscaleAdapter {
             advertise_routes: validated.advertise_routes,
             advertise_exit_node: validated.advertise_exit_node,
             accept_dns: validated.accept_dns,
+            enable_portmap: validated.enable_portmap,
             mtu: validated.mtu,
             udp_port: validated.udp_port,
         };

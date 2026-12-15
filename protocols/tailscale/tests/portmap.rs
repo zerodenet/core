@@ -5,7 +5,8 @@ use tailscale::key::{DiscoPrivate, NodePrivate};
 use tailscale::magicsock::{MagicAction, Magicsock, NatTelemetry};
 use tailscale::portmap::{
     build_nat_pmp_external_ip_request, build_nat_pmp_udp_map_request, build_pcp_udp_map_request,
-    build_ssdp_msearch, build_upnp_add_port_mapping_request, build_upnp_get_external_ip_request,
+    build_ssdp_msearch, build_upnp_add_port_mapping_request,
+    build_upnp_delete_port_mapping_request, build_upnp_get_external_ip_request,
     extract_igd_control_url, parse_http_url, parse_nat_pmp_external_ip_response,
     parse_nat_pmp_udp_map_response, parse_pcp_udp_map_response, parse_ssdp_location,
     parse_upnp_external_ip_response, PortmapError, PortmapProtocol,
@@ -139,6 +140,15 @@ fn upnp_ssdp_igd_xml_and_soap_roundtrip() {
     assert!(add_str
         .contains("SOAPACTION: \"urn:schemas-upnp-org:service:WANIPConnection:2#AddPortMapping\""));
     assert!(add_str.contains("<NewInternalClient>192.168.1.20</NewInternalClient>"));
+
+    let del_req =
+        build_upnp_delete_port_mapping_request("192.168.1.1:5000", "/ctl/IPConn", &svc, 41641);
+    let del_str = std::str::from_utf8(&del_req).unwrap();
+    assert!(del_str.contains(
+        "SOAPACTION: \"urn:schemas-upnp-org:service:WANIPConnection:2#DeletePortMapping\""
+    ));
+    assert!(del_str.contains("<NewExternalPort>41641</NewExternalPort>"));
+    assert!(del_str.contains("<NewProtocol>UDP</NewProtocol>"));
 
     let ip_req = build_upnp_get_external_ip_request("192.168.1.1:5000", "/ctl/IPConn", &svc);
     assert!(std::str::from_utf8(&ip_req)

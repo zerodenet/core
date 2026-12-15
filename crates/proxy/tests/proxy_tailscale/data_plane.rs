@@ -1819,8 +1819,14 @@ async fn tailscale_inbound_routed_icmp_echo_forwards_direct_and_rejects_blocked(
     assert_eq!(&blocked_reply[28 + 12..28 + 16], &PEER_IP.octets());
     assert_eq!(&blocked_reply[28 + 16..28 + 20], &blocked_dst.octets());
 
-    // 2. Routed ICMP Echo to 127.0.0.1 (direct route) must return an authentic
-    //    ICMP Echo Reply (or clean ICMP unreachable if host restricts ICMP).
+    // 2. Routed ICMP Echo to 127.0.0.1 (direct route):
+    //    Probe whether this host permits raw or unprivileged ping ICMP sockets.
+    //    When the host supports ICMP sockets, strictly require an authentic ICMP
+    //    Echo Reply and NEVER accept ICMP Destination Unreachable as success.
+    //    Only when the host itself denies ICMP socket creation may the relay fall
+    //    back to an ICMP Destination Unreachable error.
+    let host_icmp_available =
+        zero_platform_tokio::IcmpSocket::bind(IpAddr::V4(Ipv4Addr::UNSPECIFIED), None).is_ok();
     let direct_dst = Ipv4Addr::LOCALHOST;
     let payload = b"ts-exit-node-icmp";
     let direct_req = build_ipv4_icmp_echo_request(PEER_IP, direct_dst, 0x4321, 7, payload);
@@ -1832,7 +1838,13 @@ async fn tailscale_inbound_routed_icmp_echo_forwards_direct_and_rejects_blocked(
         .await
         .expect("receive direct icmp response within 8s")
         .expect("direct icmp response packet");
-    if let Some(echo) = zero_stack::packet::parse_icmp_echo_reply(&direct_reply) {
+    if host_icmp_available {
+        let echo = zero_stack::packet::parse_icmp_echo_reply(&direct_reply).unwrap_or_else(|| {
+            panic!(
+                "host supports ICMP sockets, expected authentic ICMP Echo Reply (type=0) from {direct_dst}, got ICMP type={:?}",
+                direct_reply.get(20)
+            )
+        });
         assert_eq!(echo.source, IpAddr::V4(direct_dst));
         assert_eq!(echo.destination, IpAddr::V4(PEER_IP));
         assert_eq!(echo.identifier, 0x4321);
@@ -1844,7 +1856,10 @@ async fn tailscale_inbound_routed_icmp_echo_forwards_direct_and_rejects_blocked(
             Some(zero_stack::packet::IPPROTO_ICMP)
         );
         assert!(direct_reply.len() >= 20 + 8 + 20);
-        assert_eq!(direct_reply[20], 3);
+        assert_eq!(
+            direct_reply[20], 3,
+            "without host ICMP socket privileges, direct relay must return ICMPv4 Destination Unreachable"
+        );
         assert_eq!(&direct_reply[28 + 16..28 + 20], &direct_dst.octets());
     }
 

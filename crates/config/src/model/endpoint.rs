@@ -4,9 +4,9 @@ use serde::{Deserialize, Serialize};
 use zero_api::EndpointDirections;
 
 use super::{
-    default_tailscale_accept_dns, default_tailscale_control_url, default_tailscale_mtu,
-    InboundConfig, InboundProtocolConfig, ListenConfig, OutboundConfig, OutboundDialConfig,
-    OutboundProtocolConfig, RuntimeConfig, TailscaleSecret, UdpPolicyConfig,
+    default_tailscale_accept_dns, default_tailscale_control_url, default_tailscale_enable_portmap,
+    default_tailscale_mtu, InboundConfig, InboundProtocolConfig, ListenConfig, OutboundConfig,
+    OutboundDialConfig, OutboundProtocolConfig, RuntimeConfig, TailscaleSecret, UdpPolicyConfig,
     WireguardInboundPeerConfig, WireguardPeerConfig, WireguardSecret,
 };
 use crate::ConfigError;
@@ -65,6 +65,8 @@ pub enum EndpointProtocolConfig {
         advertise_exit_node: bool,
         #[serde(default = "default_tailscale_accept_dns")]
         accept_dns: bool,
+        #[serde(default = "default_tailscale_enable_portmap")]
+        enable_portmap: bool,
         #[serde(default = "default_tailscale_mtu")]
         mtu: u16,
         #[serde(default)]
@@ -136,6 +138,7 @@ impl EndpointConfig {
                 advertise_routes,
                 advertise_exit_node,
                 accept_dns,
+                enable_portmap,
                 mtu,
                 udp_port,
             } => OutboundConfig {
@@ -152,6 +155,7 @@ impl EndpointConfig {
                     advertise_routes: advertise_routes.clone(),
                     advertise_exit_node: *advertise_exit_node,
                     accept_dns: *accept_dns,
+                    enable_portmap: *enable_portmap,
                     mtu: *mtu,
                     udp_port: *udp_port,
                 },

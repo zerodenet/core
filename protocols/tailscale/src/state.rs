@@ -5,7 +5,7 @@
 
 use std::fmt;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use rand::RngCore;
@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::key::{KeyError, MachinePrivate, NodePrivate};
 
 const STATE_FORMAT_VERSION: u32 = 1;
+const MAX_STATE_FILE_BYTES: usize = 64 * 1024;
 
 /// Errors returned when serializing, parsing, loading, or persisting [`NodeState`].
 #[derive(Debug)]
@@ -26,6 +27,10 @@ pub enum StateError {
     InvalidBackendLogId,
     /// Unsupported state schema version.
     UnsupportedVersion(u32),
+    /// State path is a symlink or reparse point, which is rejected for key safety.
+    Symlink,
+    /// State file exceeds the maximum allowed size.
+    FileTooLarge(usize),
     /// Filesystem I/O failure.
     Io(io::Error),
 }
@@ -41,6 +46,13 @@ impl fmt::Display for StateError {
             Self::UnsupportedVersion(version) => {
                 write!(f, "unsupported tailscale state version {version}")
             }
+            Self::Symlink => f.write_str("tailscale state path must not be a symlink"),
+            Self::FileTooLarge(limit) => {
+                write!(
+                    f,
+                    "tailscale state file exceeds maximum size of {limit} bytes"
+                )
+            }
             Self::Io(err) => write!(f, "tailscale state I/O error: {err}"),
         }
     }
@@ -52,7 +64,10 @@ impl std::error::Error for StateError {
             Self::Json(err) => Some(err),
             Self::Key(err) => Some(err),
             Self::Io(err) => Some(err),
-            Self::InvalidBackendLogId | Self::UnsupportedVersion(_) => None,
+            Self::InvalidBackendLogId
+            | Self::UnsupportedVersion(_)
+            | Self::Symlink
+            | Self::FileTooLarge(_) => None,
         }
     }
 }
@@ -153,8 +168,18 @@ impl NodeState {
     /// Returns `(state, created)` where `created` is `true` when a new state
     /// was generated and written.
     pub fn load_or_create(path: &Path) -> Result<(Self, bool), StateError> {
-        match fs::read(path) {
-            Ok(bytes) => {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) {
+                    return Err(StateError::Symlink);
+                }
+                let file = fs::File::open(path)?;
+                let mut bytes = Vec::new();
+                file.take((MAX_STATE_FILE_BYTES + 1) as u64)
+                    .read_to_end(&mut bytes)?;
+                if bytes.len() > MAX_STATE_FILE_BYTES {
+                    return Err(StateError::FileTooLarge(MAX_STATE_FILE_BYTES));
+                }
                 let state = Self::from_json_bytes(&bytes)?;
                 Ok((state, false))
             }
@@ -171,9 +196,27 @@ impl NodeState {
     /// directories as needed and syncing both the file and (on Unix) its
     /// parent directory so key rotations survive power loss cleanly.
     pub fn save_atomic(&self, path: &Path) -> Result<(), StateError> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if is_symlink_or_reparse(&meta) => return Err(StateError::Symlink),
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(StateError::Io(err)),
+        }
         let bytes = self.to_json_bytes()?;
         write_atomic(path, &bytes)
     }
+}
+
+#[cfg(windows)]
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+#[cfg(not(windows))]
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
 }
 
 fn is_valid_backend_log_id(id: &str) -> bool {

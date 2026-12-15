@@ -149,6 +149,7 @@ fn validate_endpoint_accepts_valid_configurations() {
         advertise_routes: &routes,
         advertise_exit_node: false,
         accept_dns: true,
+        enable_portmap: true,
         mtu: DEFAULT_MTU,
         udp_port: 41641,
     };

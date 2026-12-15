@@ -77,6 +77,7 @@ pub struct NodeConfig {
     pub advertise_routes: Vec<IpPrefix>,
     pub advertise_exit_node: bool,
     pub accept_dns: bool,
+    pub enable_portmap: bool,
     pub mtu: u16,
     pub udp_port: u16,
 }
@@ -98,6 +99,7 @@ impl fmt::Debug for NodeConfig {
             .field("advertise_routes", &self.advertise_routes)
             .field("advertise_exit_node", &self.advertise_exit_node)
             .field("accept_dns", &self.accept_dns)
+            .field("enable_portmap", &self.enable_portmap)
             .field("mtu", &self.mtu)
             .field("udp_port", &self.udp_port)
             .finish()

@@ -39,6 +39,7 @@ fn parses_tailscale_endpoint_defaults_and_materializes_outbound_only() {
         advertise_routes,
         advertise_exit_node,
         accept_dns,
+        enable_portmap,
         mtu,
         udp_port,
     } = &parsed.endpoints[0].protocol
@@ -59,6 +60,7 @@ fn parses_tailscale_endpoint_defaults_and_materializes_outbound_only() {
     assert!(advertise_routes.is_empty());
     assert!(!advertise_exit_node);
     assert!(*accept_dns);
+    assert!(*enable_portmap);
     assert_eq!(*mtu, 1280);
     assert_eq!(*udp_port, 0);
 
@@ -71,6 +73,7 @@ fn parses_tailscale_endpoint_defaults_and_materializes_outbound_only() {
         OutboundProtocolConfig::Tailscale {
             mtu: 1280,
             accept_dns: true,
+            enable_portmap: true,
             ..
         }
     ));
@@ -96,6 +99,7 @@ fn parses_tailscale_endpoint_with_all_fields_and_bidirectional_without_listen() 
                 "advertise_routes": ["10.20.0.0/16", "fd00:20::/64"],
                 "advertise_exit_node": false,
                 "accept_dns": false,
+                "enable_portmap": false,
                 "mtu": 1400,
                 "udp_port": 41641
             }
@@ -120,6 +124,7 @@ fn parses_tailscale_endpoint_with_all_fields_and_bidirectional_without_listen() 
         advertise_routes,
         advertise_exit_node,
         accept_dns,
+        enable_portmap,
         mtu,
         udp_port,
     } = &parsed.outbounds[0].protocol
@@ -140,6 +145,7 @@ fn parses_tailscale_endpoint_with_all_fields_and_bidirectional_without_listen() 
     assert_eq!(advertise_routes, &["10.20.0.0/16", "fd00:20::/64"]);
     assert!(!advertise_exit_node);
     assert!(!accept_dns);
+    assert!(!enable_portmap);
     assert_eq!(*mtu, 1400);
     assert_eq!(*udp_port, 41641);
 

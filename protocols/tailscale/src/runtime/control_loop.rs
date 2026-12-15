@@ -364,12 +364,25 @@ async fn register_with_retry(
         if resp.node_key_expired && attempt == 0 {
             let prev_pub = args.node_state.node_private.public();
             let rotated = NodePrivate::generate();
-            args.node_state.node_private = rotated.clone();
+            // Persist rotated identity BEFORE mutating live state or registering
+            // the new key with the control server, so a disk/permission failure
+            // cannot orphan the node key on disk from the server-side registration.
             if let Some(path) = &args.config.state_path {
-                if let Err(err) = persist_node_state(path, &args.node_state) {
-                    tracing::warn!(path = %path.display(), %err, "failed to persist rotated node key");
-                }
+                let mut candidate_state = args.node_state.clone();
+                candidate_state.node_private = rotated.clone();
+                persist_node_state(path, &candidate_state).map_err(|err| {
+                    tracing::error!(
+                        path = %path.display(),
+                        %err,
+                        "aborting node key rotation: failed to persist state_path"
+                    );
+                    format!(
+                        "failed to persist rotated node key to {}: {err}",
+                        path.display()
+                    )
+                })?;
             }
+            args.node_state.node_private = rotated.clone();
             if let Ok(mut snap) = args.snapshot.write() {
                 snap.self_node_key = rotated.public();
             }

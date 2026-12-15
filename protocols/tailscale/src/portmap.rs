@@ -41,6 +41,32 @@ pub struct PortmapMapping {
     pub lifetime: Duration,
 }
 
+/// Protocol-specific material required to explicitly release/unmap an active
+/// gateway port mapping on shutdown or network change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PortmapLeaseDetails {
+    Pcp {
+        nonce: [u8; 12],
+    },
+    NatPmp,
+    Upnp {
+        control_host: String,
+        control_port: u16,
+        control_path: String,
+        service_type: String,
+    },
+}
+
+/// Active gateway lease tracked by the Tailscale driver for explicit cleanup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortmapLease {
+    pub gateway: Ipv4Addr,
+    pub local_ip: Ipv4Addr,
+    pub local_port: u16,
+    pub external_port: u16,
+    pub details: PortmapLeaseDetails,
+}
+
 /// Wire parsing error for PCP / NAT-PMP / UPnP responses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PortmapError {
@@ -349,6 +375,39 @@ pub fn build_upnp_add_port_mapping_request(
          Host: {host_header}\r\n\
          Content-Type: text/xml; charset=\"utf-8\"\r\n\
          SOAPACTION: \"{service_type}#AddPortMapping\"\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\
+         \r\n\
+         {body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+/// Builds an HTTP/1.1 SOAP `DeletePortMapping` request for UPnP IGD cleanup.
+pub fn build_upnp_delete_port_mapping_request(
+    host_header: &str,
+    path: &str,
+    service_type: &str,
+    external_port: u16,
+) -> Vec<u8> {
+    let body = format!(
+        "<?xml version=\"1.0\"?>\
+         <s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" \
+         s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">\
+         <s:Body>\
+         <u:DeletePortMapping xmlns:u=\"{service_type}\">\
+         <NewRemoteHost></NewRemoteHost>\
+         <NewExternalPort>{external_port}</NewExternalPort>\
+         <NewProtocol>UDP</NewProtocol>\
+         </u:DeletePortMapping>\
+         </s:Body></s:Envelope>"
+    );
+    format!(
+        "POST {path} HTTP/1.1\r\n\
+         Host: {host_header}\r\n\
+         Content-Type: text/xml; charset=\"utf-8\"\r\n\
+         SOAPACTION: \"{service_type}#DeletePortMapping\"\r\n\
          Content-Length: {}\r\n\
          Connection: close\r\n\
          \r\n\

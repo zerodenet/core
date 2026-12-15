@@ -27,7 +27,7 @@ use super::dns_forward::{spawn_dns_forward, OwnedDnsQuery};
 use super::dns_packet::{build_magic_dns_reply, parse_magic_dns_query};
 use super::driver_netmap::{collect_stun_targets, effective_advertised_routes};
 use super::icmp::{build_icmp_echo_reply, is_icmp_echo_candidate};
-use super::portmap_worker::{probe_portmap, PortmapOutcome};
+use super::portmap_worker::{probe_portmap, release_portmap, PortmapOutcome};
 use super::transport::{NodeTaskSpawner, NodeTransport, NodeUdpSocket};
 use super::{DiagnosticCommand, NodeConfig, NodeEvent, NodePhase, NodeSnapshot};
 
@@ -316,6 +316,14 @@ impl NodeDriver {
         }
 
         derp_pool.shutdown_all();
+        if let Some(lease) = self.portmap_outcome.lease.take() {
+            release_portmap(
+                &lease,
+                self.udp_socket.as_deref(),
+                Arc::clone(&self.transport),
+            )
+            .await;
+        }
         self.mark_stopped();
     }
 
@@ -696,7 +704,7 @@ impl NodeDriver {
         child_cancel: &CancellationToken,
         portmap_tx: &mpsc::Sender<PortmapOutcome>,
     ) {
-        if self.portmap_inflight || self.cancel.is_cancelled() {
+        if !self.config.enable_portmap || self.portmap_inflight || self.cancel.is_cancelled() {
             return;
         }
         let Some(gateway) = self.transport.default_gateway() else {
@@ -864,6 +872,14 @@ impl NodeDriver {
         self.derp_selector.on_network_change();
         self.home_derp_retry_at = None;
         self.pending_home_retry_region = None;
+        if let Some(lease) = self.portmap_outcome.lease.take() {
+            release_portmap(
+                &lease,
+                self.udp_socket.as_deref(),
+                Arc::clone(&self.transport),
+            )
+            .await;
+        }
         self.portmap_outcome = PortmapOutcome::default();
         self.next_portmap_probe_at = None;
         derp_pool.reconnect_for_network_change();

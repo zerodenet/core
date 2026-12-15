@@ -44,6 +44,10 @@ pub(super) const fn default_tailscale_accept_dns() -> bool {
     true
 }
 
+pub(super) const fn default_tailscale_enable_portmap() -> bool {
+    true
+}
+
 pub(super) const fn default_tailscale_mtu() -> u16 {
     ::tailscale::validation::DEFAULT_MTU
 }
