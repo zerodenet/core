@@ -45,6 +45,10 @@ async fn record(path: PathBuf) -> serde_json::Value {
 }
 #[tokio::test]
 async fn standard_sip003_modes_confirm_originals_and_reap_before_same_port_replacement() {
+    #[cfg(target_os = "macos")]
+    if crate::socket_fixture::isolated::ran_in_child() {
+        return;
+    }
     timeout(Duration::from_secs(25), async {
         let _ = tracing_subscriber::fmt()
             .with_env_filter("zero_proxy=debug")
@@ -53,8 +57,21 @@ async fn standard_sip003_modes_confirm_originals_and_reap_before_same_port_repla
         for mode in ["tcp_only", "udp_only", "tcp_and_udp"] {
             let root = tempfile::tempdir().unwrap();
             let proxy = ready_proxy(config(root.path(), mode)).await;
-            let input = proxy.engine().config().inbounds[0].clone();
-            let running = test_listener::start(&proxy, input.clone()).await;
+            // The plugin releases its endpoint between child generations.
+            // Keep it outside Darwin's ephemeral pool so outgoing connections
+            // cannot claim the replacement port during original-child reaping.
+            let mut input = proxy.engine().config().inbounds[0].clone();
+            let (tcp, udp) = (18000u16..20000)
+                .find_map(|port| {
+                    let addr = (std::net::Ipv4Addr::LOCALHOST, port);
+                    let tcp = std::net::TcpListener::bind(addr).ok()?;
+                    let udp = std::net::UdpSocket::bind(addr).ok()?;
+                    Some((tcp, udp))
+                })
+                .expect("reserve paired plugin endpoint");
+            input.listen.port = tcp.local_addr().unwrap().port();
+            let running =
+                test_listener::start_with_handoff(&proxy, input.clone(), || drop((tcp, udp))).await;
             let address = running.address;
             let first = record(root.path().join("child.json")).await;
             let pid = first["pid"].as_u64().unwrap();

@@ -10,6 +10,7 @@ ShadowTLS v3 是伪装为真实 TLS 1.3 握手的传输层包装协议：服务�
 |------|------|
 | 参照实现 | [ihciah/shadow-tls](https://github.com/ihciah/shadow-tls) |
 | 对标版本 | `v0.2.25` |
+| 上游提交 | `dee3a5a819d6f56cfdd56c44a0d42be186c44238` |
 | 本实现 | `shadowtls` crate (`version = "0.2.25"`) |
 
 ## 功能对齐状态

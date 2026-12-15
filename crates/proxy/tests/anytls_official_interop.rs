@@ -6,7 +6,7 @@ use support::interop::{
     init_logs, socks5_tcp_echo, socks5_udp_echo_sequence, spawn_bound_tcp_echo, ExternalProcess,
     TempMaterial,
 };
-use support::{free_port, spawn_engine, wait_for_listener};
+use support::{spawn_engine, wait_for_listener};
 use tokio::net::UdpSocket;
 use tokio::time::{timeout, Duration};
 use zero_config::RuntimeConfig;
@@ -47,10 +47,13 @@ async fn zero_client_reaches_official_anytls_server_over_tcp_and_udp() {
         let binary = std::env::var("ANYTLS_SERVER_BIN")
             .expect("ANYTLS_SERVER_BIN must point to official anytls-go v0.0.13 anytls-server");
         let material = TempMaterial::new("zero-anytls-official-server");
-        let server_port = free_port();
-        let socks_port = free_port();
+        let server_socket = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let server_port = server_socket.local_addr().unwrap().port();
+        let socks_socket = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let socks_port = socks_socket.local_addr().unwrap().port();
         let server_listen = format!("127.0.0.1:{server_port}");
 
+        drop(server_socket);
         let mut official = ExternalProcess::start(
             binary,
             &["-l", &server_listen, "-p", PASSWORD],
@@ -85,9 +88,9 @@ async fn zero_client_reaches_official_anytls_server_over_tcp_and_udp() {
             }],
             "route": { "rules": [], "final": { "type": "route", "outbound": "anytls" } }
         });
-        let zero = spawn_engine(
-            Proxy::new(RuntimeConfig::parse(&zero_config.to_string()).unwrap()).unwrap(),
-        );
+        let proxy = Proxy::new(RuntimeConfig::parse(&zero_config.to_string()).unwrap()).unwrap();
+        drop(socks_socket);
+        let zero = spawn_engine(proxy);
         wait_for_listener(socks_port).await;
 
         let echoed = socks5_tcp_echo(socks_port, tcp_echo_port, tcp_payload).await;
@@ -115,8 +118,10 @@ async fn official_anytls_client_reaches_zero_server_over_tcp_and_udp() {
             .expect("ANYTLS_CLIENT_BIN must point to official anytls-go v0.0.13 anytls-client");
         let material = TempMaterial::new("official-anytls-client-zero-server");
         let (cert_path, key_path) = write_self_signed_cert(&material);
-        let server_port = free_port();
-        let socks_port = free_port();
+        let server_socket = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let server_port = server_socket.local_addr().unwrap().port();
+        let socks_socket = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let socks_port = socks_socket.local_addr().unwrap().port();
 
         let tcp_payload = b"official-anytls-client-to-zero-server-tcp";
         let (tcp_echo_port, tcp_echo_task) = spawn_bound_tcp_echo(tcp_payload.len()).await;
@@ -139,13 +144,14 @@ async fn official_anytls_client_reaches_zero_server_over_tcp_and_udp() {
             "outbounds": [],
             "route": { "rules": [], "final": { "type": "direct" } }
         });
-        let zero = spawn_engine(
-            Proxy::new(RuntimeConfig::parse(&zero_config.to_string()).unwrap()).unwrap(),
-        );
+        let proxy = Proxy::new(RuntimeConfig::parse(&zero_config.to_string()).unwrap()).unwrap();
+        drop(server_socket);
+        let zero = spawn_engine(proxy);
         wait_for_listener(server_port).await;
 
         let socks_listen = format!("127.0.0.1:{socks_port}");
         let server_addr = format!("127.0.0.1:{server_port}");
+        drop(socks_socket);
         let mut official = ExternalProcess::start(
             binary,
             &["-l", &socks_listen, "-s", &server_addr, "-p", PASSWORD],

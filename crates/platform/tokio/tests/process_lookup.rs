@@ -2,6 +2,11 @@ use tokio::net::{TcpListener, TcpStream};
 #[path = "process_lookup/owned.rs"]
 mod owned;
 use owned::LookupCaller;
+// Keep live Darwin owner probes out of the parent test process. A sibling
+// starting a process can briefly share its open sockets across fork/exec.
+#[cfg(target_os = "macos")]
+#[path = "support/isolated.rs"]
+mod isolated;
 
 async fn wait_for_tcp_process(
     caller: &mut LookupCaller,
@@ -25,6 +30,10 @@ async fn wait_for_tcp_process(
 #[tokio::test]
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 async fn resolves_the_process_that_owns_a_live_tcp_source() {
+    #[cfg(target_os = "macos")]
+    if isolated::ran_in_child() {
+        return;
+    }
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind listener");
@@ -51,6 +60,10 @@ async fn resolves_the_process_that_owns_a_live_tcp_source() {
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn resolves_a_tcp_socket_beyond_the_darwin_descriptor_read_limit() {
+    // A concurrent close could put the client back into a low FD slot.
+    if isolated::ran_in_child() {
+        return;
+    }
     use std::{fs::File, num::NonZeroUsize, os::fd::AsRawFd};
 
     // Keep more than 512 lower descriptors open across the real lookup so
@@ -87,6 +100,10 @@ async fn resolves_a_tcp_socket_beyond_the_darwin_descriptor_read_limit() {
 #[tokio::test]
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 async fn resolves_the_process_that_owns_a_bound_udp_source() {
+    #[cfg(target_os = "macos")]
+    if isolated::ran_in_child() {
+        return;
+    }
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
         .await
         .expect("bind UDP source");
@@ -106,6 +123,10 @@ async fn resolves_the_process_that_owns_a_bound_udp_source() {
 #[tokio::test]
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 async fn resolves_ipv6_tcp_and_udp_sources() {
+    #[cfg(target_os = "macos")]
+    if isolated::ran_in_child() {
+        return;
+    }
     let listener = TcpListener::bind("[::1]:0").await.expect("bind IPv6 TCP");
     let listener_addr = listener.local_addr().expect("IPv6 listener address");
     let client = TcpStream::connect(listener_addr)

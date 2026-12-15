@@ -26,7 +26,7 @@ BASELINES = {
         "crate": "shadowtls",
         "repo": "https://github.com/ihciah/shadow-tls.git",
         "tag": "v0.2.25",
-        "commit": None,
+        "commit": "dee3a5a819d6f56cfdd56c44a0d42be186c44238",
     },
     "tailscale": {
         "manifest": "protocols/tailscale/Cargo.toml",
@@ -73,7 +73,9 @@ def check_baseline(root: Path, protocols: list[str]) -> None:
             raise SystemExit(
                 f"{name}: Cargo.lock versions {locked} do not match package version {version}"
             )
-        pin = spec["commit"] or f"tag:{expected_tag}"
+        pin = spec["commit"]
+        if not re.fullmatch(r"[0-9a-f]{40}", pin or ""):
+            raise SystemExit(f"{name}: immutable upstream commit required")
         print(f"{name:<10} version={version:<8} tag={expected_tag:<18} pin={pin}")
 
 
@@ -89,7 +91,7 @@ def clone_reference(protocol: str, output_dir: Path) -> None:
         head = subprocess.check_output(
             ["git", "-C", str(dest), "rev-parse", "HEAD"], text=True
         ).strip()
-        if spec["commit"] and head != spec["commit"]:
+        if head != spec["commit"]:
             raise SystemExit(
                 f"{protocol}: expected commit {spec['commit']}, got {head}"
             )

@@ -223,9 +223,10 @@ async fn live_inbound_contraction_preserves_outbound_replies_and_ends_inbound_bu
 
 #[tokio::test]
 async fn disabled_endpoint_does_not_bind_its_physical_listener() {
-    let port = free_udp_port();
-    let occupied = UdpSocket::bind(("127.0.0.1", port)).await.unwrap();
-    let socks = free_port();
+    let occupied = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = occupied.local_addr().unwrap().port();
+    let reservation = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let socks = reservation.local_addr().unwrap().port();
     let config = json!({"endpoints":[{"tag":"wg","enabled":false,
         "listen":{"address":"127.0.0.1","port":port}, "protocol":{
             "type":"wireguard", "private_key":STANDARD.encode([41;32]), "addresses":["10.0.0.1/32"],
@@ -235,6 +236,7 @@ async fn disabled_endpoint_does_not_bind_its_physical_listener() {
         "route":{"rules":[],"final":{"type":"route","outbound":"wg"}}});
     let proxy = Proxy::new(RuntimeConfig::parse(&config.to_string()).unwrap()).unwrap();
     let handle = ProxyHandle::new(EngineHandle::new(proxy.engine().clone()), proxy.clone());
+    drop(reservation);
     let running = spawn_engine(proxy);
     wait_for_listener(socks).await;
     let QueryResponse::Endpoint(endpoint) = handle

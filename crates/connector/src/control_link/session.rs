@@ -530,7 +530,7 @@ where
                                 commands.spawn(execute_command(
                                     cmd_handle,
                                     id,
-                                    command,
+                                    *command,
                                     cmd_budget,
                                     cmd_tx,
                                     request_permit,

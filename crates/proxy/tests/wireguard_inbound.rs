@@ -802,11 +802,10 @@ async fn authenticated_wireguard_peer_roams_to_new_udp_source_port() {
 
 #[tokio::test]
 async fn outbound_peer_uses_authenticated_new_udp_source_port() {
-    let first = UdpSocket::bind((Ipv4Addr::LOCALHOST, free_udp_port()))
-        .await
-        .unwrap();
+    let first = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let second = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let socks_port = free_port();
+    let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let socks_port = reservation.local_addr().unwrap().port();
     let first_port = first.local_addr().unwrap().port();
     let client_private = STANDARD.encode([91_u8; 32]);
     let server_private = STANDARD.encode([92_u8; 32]);
@@ -822,7 +821,9 @@ async fn outbound_peer_uses_authenticated_new_udp_source_port() {
     }}"#
     ))
     .unwrap();
-    let client = spawn_engine(Proxy::new(config).unwrap());
+    let proxy = Proxy::new(config).unwrap();
+    drop(reservation);
+    let client = spawn_engine(proxy);
     wait_for_listener(socks_port).await;
 
     let peers = [PeerInput {

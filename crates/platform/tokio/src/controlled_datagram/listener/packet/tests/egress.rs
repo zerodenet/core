@@ -1,15 +1,13 @@
+#[path = "../../../../../tests/support/host.rs"]
+mod host;
 use super::*;
 use crate::EgressInterface;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn host_peer() -> tokio::net::UdpSocket {
-    let probe = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
-    probe.connect("192.0.2.1:9").unwrap();
-    let address = std::env::var("ZERO_TEST_HOST_IPV4")
-        .map(|value| value.parse::<std::net::IpAddr>().unwrap())
-        .unwrap_or_else(|_| probe.local_addr().unwrap().ip());
-    assert!(!address.is_loopback() && !address.is_unspecified());
-    tokio::net::UdpSocket::bind((address, 0)).await.unwrap()
+    tokio::net::UdpSocket::bind((host::non_loopback_host_ipv4(), 0))
+        .await
+        .unwrap()
 }
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn receive(peer: &tokio::net::UdpSocket, expected: &[u8], port: u16) {

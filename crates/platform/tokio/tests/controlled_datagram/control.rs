@@ -1,9 +1,16 @@
+#[cfg(target_os = "macos")]
+#[path = "../support/isolated.rs"]
+mod isolated;
 use super::*;
 use crate::EgressInterfaceControl;
 use zero_traits::DialPolicy;
 
 #[tokio::test]
 async fn exact_original_control_is_unique_foreign_isolated_and_drop_never_closes() {
+    #[cfg(target_os = "macos")]
+    if isolated::ran_in_child() {
+        return;
+    }
     let target = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let peer = target.local_addr().unwrap();
     let selected = EgressInterfaceControl::default()
@@ -57,6 +64,10 @@ async fn exact_original_control_is_unique_foreign_isolated_and_drop_never_closes
 
 #[tokio::test]
 async fn original_controls_reuse_one_fd_slot_for_sixty_five_actual_acquisitions() {
+    #[cfg(target_os = "macos")]
+    if isolated::ran_in_child() {
+        return;
+    }
     let peer = "127.0.0.1:9".parse().unwrap();
     let selected = EgressInterfaceControl::default()
         .select_for_peer_with_policy(peer, &DialPolicy::default())
@@ -176,6 +187,10 @@ async fn native_fault_received_after_actual_close_still_requires_root_handoff_an
 
 #[tokio::test]
 async fn wait_closed_awaits_in_progress_close_lease_until_release_or_deadline() {
+    #[cfg(target_os = "macos")]
+    if isolated::ran_in_child() {
+        return;
+    }
     use std::future::Future;
     let target = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let peer = target.local_addr().unwrap();

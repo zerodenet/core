@@ -26,7 +26,7 @@ pub(crate) enum DispatchOutcome {
     /// Async command ready to spawn into the session's bounded command set.
     SpawnCommand {
         id: Option<serde_json::Value>,
-        command: CommandRequest,
+        command: Box<CommandRequest>,
         request_permit: ControlBudgetPermit,
         command_permit: ControlBudgetPermit,
     },
@@ -116,7 +116,7 @@ where
             };
             DispatchOutcome::SpawnCommand {
                 id,
-                command,
+                command: Box::new(command),
                 request_permit,
                 command_permit,
             }

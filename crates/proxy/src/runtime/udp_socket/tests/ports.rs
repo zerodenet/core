@@ -19,6 +19,10 @@ async fn port_reservation() -> tokio::net::UdpSocket {
 
 #[tokio::test]
 async fn default_auto_reuses_preferred_port_through_repeated_final_flow_retirement() {
+    #[cfg(target_os = "macos")]
+    if crate::socket_fixture::isolated::ran_in_child() {
+        return;
+    }
     let proxy = proxy();
     let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let target = peer.local_addr().unwrap();

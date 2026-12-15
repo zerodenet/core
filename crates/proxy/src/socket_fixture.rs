@@ -50,6 +50,10 @@ fn tcp_udp_with(
 #[path = "socket_fixture/tests.rs"]
 mod tests;
 
+#[cfg(target_os = "macos")]
+#[path = "../../platform/tokio/tests/support/isolated.rs"]
+pub(crate) mod isolated;
+
 #[path = "../tests/support/host.rs"]
 mod host;
 pub(crate) use host::non_loopback_host_ipv4;

@@ -2,22 +2,62 @@ use crate::support;
 use support::listener::EchoListener;
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpListener, TcpStream};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
 use support::{
-    acquire_port_lock, free_port, http_get, http_post_json, remove_temp_file, wait_for_child_port,
+    acquire_port_lock, http_get, http_post_json, remove_temp_file, wait_for_child_port,
     wait_for_port, write_temp_config,
 };
+
+// Reserve the command and data listeners together. A status companion may
+// be bound on the adjacent port before any business listener is started.
+struct StatusPorts {
+    socks: TcpListener,
+    status: TcpListener,
+    _companion: Option<TcpListener>,
+}
+
+impl StatusPorts {
+    fn reserve() -> Self {
+        let socks = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        for _ in 0..32 {
+            let status = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let companion = if cfg!(feature = "grpc-api") {
+                let Some(port) = status.local_addr().unwrap().port().checked_add(1) else {
+                    continue;
+                };
+                let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) else {
+                    continue;
+                };
+                Some(listener)
+            } else {
+                None
+            };
+            return Self {
+                socks,
+                status,
+                _companion: companion,
+            };
+        }
+        panic!("no free status and companion port pair")
+    }
+
+    fn spawn(self, command: &mut Command) -> std::process::Child {
+        drop(self);
+        command.spawn().expect("spawn zero run")
+    }
+}
 
 #[test]
 fn local_status_listener_exposes_live_runtime_view() {
     let _lock = acquire_port_lock();
-    let socks_port = free_port();
-    let status_port = free_port();
+    let ports = StatusPorts::reserve();
+    let socks_port = ports.socks.local_addr().unwrap().port();
+    let status_port = ports.status.local_addr().unwrap().port();
     // With `grpc-api` enabled the run command also binds status_port + 1.
     // Ephemeral ports returned by Windows are commonly consecutive, so avoid
     // accidentally assigning that companion port to the echo server.
@@ -58,17 +98,17 @@ fn local_status_listener_exposes_live_runtime_view() {
     });
     ready_rx.recv().expect("wait for echo listener");
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_zero"))
-        .args([
-            "run",
-            "--status-listen",
-            &format!("127.0.0.1:{status_port}"),
-            config_path.to_str().expect("utf-8 config path"),
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn zero run");
+    let mut child = ports.spawn(
+        Command::new(env!("CARGO_BIN_EXE_zero"))
+            .args([
+                "run",
+                "--status-listen",
+                &format!("127.0.0.1:{status_port}"),
+                config_path.to_str().expect("utf-8 config path"),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    );
 
     wait_for_port(status_port);
     wait_for_port(socks_port);
@@ -181,8 +221,9 @@ fn local_status_listener_exposes_live_runtime_view() {
 #[test]
 fn local_status_listener_can_switch_selector_group() {
     let _lock = acquire_port_lock();
-    let socks_port = free_port();
-    let status_port = free_port();
+    let ports = StatusPorts::reserve();
+    let socks_port = ports.socks.local_addr().unwrap().port();
+    let status_port = ports.status.local_addr().unwrap().port();
     let echo =
         EchoListener::bind_avoiding(&[socks_port, status_port, status_port.saturating_add(1)]);
     let echo_port = echo.port();
@@ -239,19 +280,19 @@ fn local_status_listener_can_switch_selector_group() {
     });
     ready_rx.recv().expect("wait for echo listener");
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_zero"))
-        .args([
-            "run",
-            "--status-listen",
-            &format!("127.0.0.1:{status_port}"),
-            config_path.to_str().expect("utf-8 config path"),
-        ])
-        .stdout(Stdio::from(
-            output.try_clone().expect("share startup capture"),
-        ))
-        .stderr(Stdio::from(output))
-        .spawn()
-        .expect("spawn zero run");
+    let mut child = ports.spawn(
+        Command::new(env!("CARGO_BIN_EXE_zero"))
+            .args([
+                "run",
+                "--status-listen",
+                &format!("127.0.0.1:{status_port}"),
+                config_path.to_str().expect("utf-8 config path"),
+            ])
+            .stdout(Stdio::from(
+                output.try_clone().expect("share startup capture"),
+            ))
+            .stderr(Stdio::from(output)),
+    );
 
     wait_for_child_port(&mut child, status_port, &output_path);
     wait_for_child_port(&mut child, socks_port, &output_path);
@@ -349,8 +390,9 @@ fn local_status_listener_can_switch_selector_group() {
 #[test]
 fn local_status_commands_endpoint_selects_policy() {
     let _lock = acquire_port_lock();
-    let socks_port = free_port();
-    let status_port = free_port();
+    let ports = StatusPorts::reserve();
+    let socks_port = ports.socks.local_addr().unwrap().port();
+    let status_port = ports.status.local_addr().unwrap().port();
 
     let config = format!(
         r#"{{
@@ -393,20 +435,20 @@ fn local_status_commands_endpoint_selects_policy() {
     let output_path = config_path.with_extension("output.txt");
     let output = std::fs::File::create(&output_path).expect("create startup diagnostics");
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_zero"))
-        // This fixture observes the real INFO startup publication. Do not
-        // inherit a caller's warn/off filter and mistake silence for no Source.
-        .env("RUST_LOG", "info")
-        .args([
-            "run",
-            "--status-listen",
-            &format!("127.0.0.1:{status_port}"),
-            config_path.to_str().expect("utf-8 config path"),
-        ])
-        .stdout(output.try_clone().expect("clone startup diagnostics"))
-        .stderr(output)
-        .spawn()
-        .expect("spawn zero run");
+    let mut child = ports.spawn(
+        Command::new(env!("CARGO_BIN_EXE_zero"))
+            // This fixture observes the real INFO startup publication. Do not
+            // inherit a caller's warn/off filter and mistake silence for no Source.
+            .env("RUST_LOG", "info")
+            .args([
+                "run",
+                "--status-listen",
+                &format!("127.0.0.1:{status_port}"),
+                config_path.to_str().expect("utf-8 config path"),
+            ])
+            .stdout(output.try_clone().expect("clone startup diagnostics"))
+            .stderr(output),
+    );
 
     // Wait for the existing actual startup publication before opening any TCP
     // probe. The earlier control bind alone precedes the business Source bind.
@@ -444,8 +486,9 @@ fn local_status_commands_endpoint_selects_policy() {
 #[test]
 fn configured_control_api_requires_api_key() {
     let _lock = acquire_port_lock();
-    let socks_port = free_port();
-    let status_port = free_port();
+    let ports = StatusPorts::reserve();
+    let socks_port = ports.socks.local_addr().unwrap().port();
+    let status_port = ports.status.local_addr().unwrap().port();
 
     let config = format!(
         r#"{{
@@ -473,14 +516,14 @@ fn configured_control_api_requires_api_key() {
     let output_path = config_path.with_extension("output.txt");
     let output = std::fs::File::create(&output_path).expect("create startup diagnostics");
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_zero"))
-        .args(["run", config_path.to_str().expect("utf-8 config path")])
-        .env("ZERO_NODE_API_KEY", "node-secret")
-        .env("RUST_LOG", "info")
-        .stdout(output.try_clone().expect("clone startup diagnostics"))
-        .stderr(output)
-        .spawn()
-        .expect("spawn zero run");
+    let mut child = ports.spawn(
+        Command::new(env!("CARGO_BIN_EXE_zero"))
+            .args(["run", config_path.to_str().expect("utf-8 config path")])
+            .env("ZERO_NODE_API_KEY", "node-secret")
+            .env("RUST_LOG", "info")
+            .stdout(output.try_clone().expect("clone startup diagnostics"))
+            .stderr(output),
+    );
 
     support::wait_for_child_port(&mut child, status_port, &output_path);
     support::wait_for_child_port(&mut child, socks_port, &output_path);

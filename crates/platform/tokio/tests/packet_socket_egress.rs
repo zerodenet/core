@@ -1,3 +1,5 @@
+#[path = "support/host.rs"]
+mod host;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::net::UdpSocket;
 use zero_platform_tokio::{
@@ -51,18 +53,9 @@ async fn packet_sender_preserves_shared_ipv6_port_replies_and_loopback_bypass() 
 }
 
 async fn non_loopback_peer() -> UdpSocket {
-    // No packet is sent by this route probe; only the controller below changes.
-    let probe = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
-    probe.connect("192.0.2.1:9").unwrap();
-    let local = std::env::var("ZERO_TEST_HOST_IPV4")
-        .map(|value| {
-            value
-                .parse::<std::net::IpAddr>()
-                .expect("test host address")
-        })
-        .unwrap_or_else(|_| probe.local_addr().unwrap().ip());
-    assert!(!local.is_loopback() && !local.is_unspecified());
-    UdpSocket::bind((local, 0)).await.unwrap()
+    tokio::net::UdpSocket::bind((host::non_loopback_host_ipv4(), 0))
+        .await
+        .unwrap()
 }
 
 #[tokio::test]

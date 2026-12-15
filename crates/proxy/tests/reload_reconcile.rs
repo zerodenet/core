@@ -407,8 +407,10 @@ async fn config_apply_command_waits_for_proxy_and_application_reconciliation() {
 
 #[tokio::test]
 async fn application_reconcile_failure_restores_proxy_file_and_services() {
-    let old_port = free_port().await;
-    let new_port = free_port().await;
+    let old = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let new = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let old_port = old.local_addr().unwrap().port();
+    let new_port = new.local_addr().unwrap().port();
     let directory = tempfile::tempdir().unwrap();
     let config_path = directory.path().join("config.json");
     std::fs::write(
@@ -426,10 +428,12 @@ async fn application_reconcile_failure_restores_proxy_file_and_services() {
     });
     let handle = ProxyHandle::new(EngineHandle::new(engine.clone()), proxy.clone())
         .with_config_apply_reconciler(reconciler.clone());
+    drop(old);
     let running = proxy.spawn();
     wait_for_connect(old_port).await;
     let before = engine.runtime_snapshot();
 
+    drop(new);
     let error = handle
         .apply_config_and_wait(config(new_port), Duration::from_secs(5))
         .await

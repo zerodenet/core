@@ -8,7 +8,7 @@ use std::sync::Arc;
 use support::interop::{
     init_logs, socks5_tcp_echo, spawn_bound_tcp_echo, ExternalProcess, TempMaterial,
 };
-use support::{free_port, spawn_engine, wait_for_listener};
+use support::{spawn_engine, wait_for_listener};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{timeout, Duration};
@@ -64,12 +64,15 @@ async fn zero_client_reaches_official_shadowtls_v3_server() {
         let tcp_payload = b"zero-client-to-official-shadowtls-v3";
         let (echo_port, echo_task) = spawn_bound_tcp_echo(tcp_payload.len()).await;
 
-        let stls_port = free_port();
-        let socks_port = free_port();
+        let stls_socket = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let stls_port = stls_socket.local_addr().unwrap().port();
+        let socks_socket = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let socks_port = socks_socket.local_addr().unwrap().port();
         let listen = format!("127.0.0.1:{stls_port}");
         let detour = format!("127.0.0.1:{echo_port}");
         let decoy = format!("127.0.0.1:{decoy_port}");
 
+        drop(stls_socket);
         let mut official = ExternalProcess::start(
             binary,
             &[
@@ -111,9 +114,9 @@ async fn zero_client_reaches_official_shadowtls_v3_server() {
             }],
             "route": { "rules": [], "final": { "type": "route", "outbound": "stls" } }
         });
-        let zero = spawn_engine(
-            Proxy::new(RuntimeConfig::parse(&zero_config.to_string()).unwrap()).unwrap(),
-        );
+        let proxy = Proxy::new(RuntimeConfig::parse(&zero_config.to_string()).unwrap()).unwrap();
+        drop(socks_socket);
+        let zero = spawn_engine(proxy);
         wait_for_listener(socks_port).await;
 
         let echoed = socks5_tcp_echo(socks_port, echo_port, tcp_payload).await;
@@ -148,8 +151,10 @@ async fn official_shadowtls_v3_client_reaches_zero_server() {
         let tcp_payload = b"official-shadowtls-client-to-zero-server";
         let (echo_port, echo_task) = spawn_bound_tcp_echo(tcp_payload.len()).await;
 
-        let stls_port = free_port();
-        let client_listen_port = free_port();
+        let stls_socket = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let stls_port = stls_socket.local_addr().unwrap().port();
+        let client_listen_socket = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let client_listen_port = client_listen_socket.local_addr().unwrap().port();
 
         let zero_config = serde_json::json!({
             "inbounds": [{
@@ -170,13 +175,14 @@ async fn official_shadowtls_v3_client_reaches_zero_server() {
             "outbounds": [],
             "route": { "rules": [], "final": { "type": "direct" } }
         });
-        let zero = spawn_engine(
-            Proxy::new(RuntimeConfig::parse(&zero_config.to_string()).unwrap()).unwrap(),
-        );
+        let proxy = Proxy::new(RuntimeConfig::parse(&zero_config.to_string()).unwrap()).unwrap();
+        drop(stls_socket);
+        let zero = spawn_engine(proxy);
         wait_for_listener(stls_port).await;
 
         let listen = format!("127.0.0.1:{client_listen_port}");
         let server = format!("127.0.0.1:{stls_port}");
+        drop(client_listen_socket);
         let mut official = ExternalProcess::start(
             binary,
             &[

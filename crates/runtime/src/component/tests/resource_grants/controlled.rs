@@ -13,6 +13,10 @@ fn udp(destination: Destination, attempts: usize) -> ResourceDeclaration {
 }
 #[tokio::test]
 async fn udp_failures_explicitly_close_originals_then_success_keeps_all_views_fenced_by_host() {
+    #[cfg(target_os = "macos")]
+    if isolated::ran_in_child() {
+        return;
+    }
     tokio::time::timeout_at(deadline(), async {
         let occupied = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let address = occupied.local_addr().unwrap();
@@ -135,6 +139,10 @@ async fn failed_attempt_consumes_exact_udp_budget_without_waiting_for_success() 
 
 #[tokio::test]
 async fn invalid_udp_sender_capacity_is_rejected_cold_and_tcp_failed_attempts_are_also_bounded() {
+    #[cfg(target_os = "macos")]
+    if isolated::ran_in_child() {
+        return;
+    }
     let destination = endpoint("127.0.0.1:0".parse().unwrap());
     let invalid = ResourceDeclaration::DatagramListener {
         accepted: None,

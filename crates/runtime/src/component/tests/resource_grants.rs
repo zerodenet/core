@@ -8,6 +8,9 @@ use zero_platform_tokio::contract::{
 };
 #[path = "resource_grants/controlled.rs"]
 mod controlled;
+#[cfg(target_os = "macos")]
+#[path = "../../../../platform/tokio/tests/support/isolated.rs"]
+mod isolated;
 
 fn endpoint(address: SocketAddr) -> Destination {
     Destination::new(
@@ -161,6 +164,10 @@ async fn real_listener_grants_enforce_start_phase_protocol_endpoint_and_lifetime
 
 #[tokio::test]
 async fn native_bind_failure_keeps_the_real_os_source_and_the_unused_grant() {
+    #[cfg(target_os = "macos")]
+    if isolated::ran_in_child() {
+        return;
+    }
     let original = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = endpoint(original.local_addr().unwrap());
     let grants = HostResources::new(

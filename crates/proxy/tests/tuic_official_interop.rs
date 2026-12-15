@@ -6,7 +6,7 @@ use support::interop::{
     init_logs, socks5_tcp_echo, socks5_udp_echo_sequence, spawn_bound_tcp_echo, ExternalProcess,
     TempMaterial,
 };
-use support::{free_port, free_udp_port, spawn_engine, wait_for_listener};
+use support::{spawn_engine, wait_for_listener};
 use tokio::net::UdpSocket;
 use tokio::time::{sleep, timeout, Duration};
 use zero_config::RuntimeConfig;
@@ -47,8 +47,10 @@ async fn run_zero_client_to_official_server(udp_relay_mode: &str) {
             .expect("TUIC_SERVER_BIN must point to official EAimTY/tuic 1.0.0 tuic-server");
         let material = TempMaterial::new(&format!("zero-tuic-official-server-{udp_relay_mode}"));
         let (cert_path, key_path) = write_self_signed_cert(&material);
-        let tuic_port = free_udp_port();
-        let socks_port = free_port();
+        let tuic_socket = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        let tuic_port = tuic_socket.local_addr().unwrap().port();
+        let socks_socket = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let socks_port = socks_socket.local_addr().unwrap().port();
 
         let official_config = serde_json::json!({
             "server": format!("127.0.0.1:{tuic_port}"),
@@ -61,6 +63,7 @@ async fn run_zero_client_to_official_server(udp_relay_mode: &str) {
         let config_path = material.path("tuic-server.json");
         std::fs::write(&config_path, official_config.to_string()).unwrap();
 
+        drop(tuic_socket);
         let mut official = ExternalProcess::start(
             binary,
             &["-c", config_path.to_str().unwrap()],
@@ -99,9 +102,9 @@ async fn run_zero_client_to_official_server(udp_relay_mode: &str) {
             }],
             "route": { "rules": [], "final": { "type": "route", "outbound": "tuic" } }
         });
-        let zero = spawn_engine(
-            Proxy::new(RuntimeConfig::parse(&zero_config.to_string()).unwrap()).unwrap(),
-        );
+        let proxy = Proxy::new(RuntimeConfig::parse(&zero_config.to_string()).unwrap()).unwrap();
+        drop(socks_socket);
+        let zero = spawn_engine(proxy);
         wait_for_listener(socks_port).await;
 
         let echoed = socks5_tcp_echo(socks_port, tcp_echo_port, tcp_payload).await;
@@ -127,8 +130,10 @@ async fn run_official_client_to_zero_server(udp_relay_mode: &str) {
             .expect("TUIC_CLIENT_BIN must point to official EAimTY/tuic 1.0.0 tuic-client");
         let material = TempMaterial::new(&format!("official-tuic-client-zero-{udp_relay_mode}"));
         let (cert_path, key_path) = write_self_signed_cert(&material);
-        let tuic_port = free_udp_port();
-        let socks_port = free_port();
+        let tuic_socket = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        let tuic_port = tuic_socket.local_addr().unwrap().port();
+        let socks_socket = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let socks_port = socks_socket.local_addr().unwrap().port();
 
         let tcp_payload = b"official-tuic-client-to-zero-server-tcp";
         let (tcp_echo_port, tcp_echo_task) = spawn_bound_tcp_echo(tcp_payload.len()).await;
@@ -154,9 +159,9 @@ async fn run_official_client_to_zero_server(udp_relay_mode: &str) {
             "outbounds": [],
             "route": { "rules": [], "final": { "type": "direct" } }
         });
-        let zero = spawn_engine(
-            Proxy::new(RuntimeConfig::parse(&zero_config.to_string()).unwrap()).unwrap(),
-        );
+        let proxy = Proxy::new(RuntimeConfig::parse(&zero_config.to_string()).unwrap()).unwrap();
+        drop(tuic_socket);
+        let zero = spawn_engine(proxy);
         sleep(Duration::from_millis(200)).await;
 
         let official_config = serde_json::json!({
@@ -175,6 +180,7 @@ async fn run_official_client_to_zero_server(udp_relay_mode: &str) {
         let config_path = material.path("tuic-client.json");
         std::fs::write(&config_path, official_config.to_string()).unwrap();
 
+        drop(socks_socket);
         let mut official = ExternalProcess::start(
             binary,
             &["-c", config_path.to_str().unwrap()],

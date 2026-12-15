@@ -3,6 +3,10 @@ use super::*;
 #[tokio::test]
 async fn actual_bound_peer_recycles_one_native_and_binding_slot_across_network_epochs_before_peer_exit(
 ) {
+    #[cfg(target_os = "macos")]
+    if crate::socket_fixture::isolated::ran_in_child() {
+        return;
+    }
     let live = LiveDirectSource::new().await;
     let one = NonZeroUsize::new(1).unwrap();
     let retirement = live.proxy.retired_datagrams.clone();
