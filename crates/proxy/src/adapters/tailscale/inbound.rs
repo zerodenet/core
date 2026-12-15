@@ -1,9 +1,11 @@
 //! Inbound tailnet connection pump using `UserNetworkStack` when `directions.inbound` is enabled.
 
+mod icmp;
 mod udp;
 
 use std::{
     io,
+    num::NonZeroUsize,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, Weak,
@@ -22,9 +24,10 @@ use zero_core::{
 };
 use zero_platform_tokio::{
     contract::{
+        component::ResourceDeclaration,
         lifecycle::{CloseReport, ResourceLifecycle},
         scope::{TaskClass, TaskJoinWitness, TaskScopeIdentity},
-        CancellationToken, ChannelError, CloseReason, Impact, Reason, Stage,
+        CancellationToken, ChannelError, CloseReason,
     },
     controlled_carrier::CarrierOriginalTotals,
     AcceptedTaskFailures,
@@ -34,7 +37,7 @@ use zero_traits::{IpAddress, SocketAddress, TcpStack};
 
 use super::transport::HostTaskSpawner;
 use crate::{
-    component::background::BackgroundNetwork,
+    component::{background::BackgroundNetwork, instance::HostIcmpProbeOwner},
     runtime::{
         inbound_operation::raw_ip::native_obligations::{ChildKind, NativeObligations},
         inbound_owners::HostPeerBinding,
@@ -46,7 +49,7 @@ use crate::{
 
 const INBOUND_OUTBOUND_QUEUE_CAP: usize = 256;
 const MAX_INBOUND_TCP_CONNS: usize = 64;
-const TAILSCALE_RETAINED_CLIENT_FAILURES: usize = 8;
+const TAILSCALE_RETAINED_CLIENT_FAILURES: usize = 16;
 
 pub(super) struct InboundPumpStart {
     pub(super) tag: String,
@@ -59,15 +62,17 @@ pub(super) struct InboundPumpStart {
     pub(super) mtu: u16,
     pub(super) spawner: Arc<HostTaskSpawner>,
     pub(super) cancel: CancellationToken,
+    pub(super) deadline: tokio::time::Instant,
 }
 
-/// Userspace TCP/UDP responder and router for unsolicited inbound tailnet IP packets.
+/// Userspace TCP/UDP/ICMP responder and router for unsolicited inbound tailnet IP packets.
 ///
 /// Owned by the event-pump task so dropping it on cancellation releases the
 /// `UserTcpStack` / `UserUdpStack` handles and lets their workers exit cleanly.
 pub(super) struct InboundPump {
     tcp: Arc<UserTcpStack>,
     udp: Arc<UserUdpStack>,
+    icmp: icmp::InboundIcmpRelay,
 }
 
 pub(super) type TrackedBindings = Arc<Mutex<Vec<(TaskId, TaskJoinWitness, Arc<HostPeerBinding>)>>>;
@@ -78,13 +83,14 @@ pub(super) struct InboundPumpClose {
     tcp: Weak<UserTcpStack>,
     native: NativeObligations,
     tracked_bindings: TrackedBindings,
-    udp_retained: Arc<Mutex<Option<udp::UdpRetainedClose>>>,
-    // Last: drops after tracked bindings, UDP originals, and native obligations settle.
+    udp_retained: udp::RetainedUdpCloses,
+    icmp_owner: Mutex<Option<HostIcmpProbeOwner>>,
+    // Last: drops after tracked bindings, UDP/ICMP originals, and native obligations settle.
     _client_failures: Option<AcceptedTaskFailures>,
 }
 
 impl InboundPump {
-    pub(super) fn start(params: InboundPumpStart) -> io::Result<(Self, InboundPumpClose)> {
+    pub(super) async fn start(params: InboundPumpStart) -> io::Result<(Self, InboundPumpClose)> {
         let InboundPumpStart {
             tag,
             network,
@@ -96,14 +102,15 @@ impl InboundPump {
             mtu,
             spawner,
             cancel,
+            deadline,
         } = params;
 
-        let native = NativeObligations::new(MAX_INBOUND_TCP_CONNS, 1, 0);
+        let native = NativeObligations::new(MAX_INBOUND_TCP_CONNS, udp::MAX_INBOUND_UDP_SOURCES, 0);
         native.bind_source(scope.clone()).map_err(|err| {
             io::Error::other(format!("bind tailscale inbound obligations: {err}"))
         })?;
 
-        let (client_failures, lookup_root) = match network.as_ref() {
+        let (client_failures, lookup_root, icmp_owner, icmp_grant) = match network.as_ref() {
             Some(net) => {
                 let originals = net
                     .current_services()
@@ -114,24 +121,51 @@ impl InboundPump {
                     AcceptedTaskFailures::prepare_weak(instance, &spawner.registrar(), &memory)
                         .map_err(io::Error::other)?;
                 failures.set_retained_failure_limit(TAILSCALE_RETAINED_CLIENT_FAILURES);
-                (Some(failures), Arc::downgrade(&originals.carrier))
+                let icmp_decl = ResourceDeclaration::NativeIcmp {
+                    max_sockets: NonZeroUsize::new(icmp::MAX_INBOUND_ICMP_PROBES)
+                        .expect("non-zero ICMP probe limit"),
+                };
+                let mut owner = HostIcmpProbeOwner::new_with_metadata(
+                    instance,
+                    &icmp_decl,
+                    cancel.clone(),
+                    &memory,
+                )
+                .map_err(io::Error::other)?;
+                let retirement = spawner
+                    .registrar()
+                    .retirement_observation()
+                    .ok_or_else(|| {
+                        io::Error::other("tailscale task scope retired before ICMP owner bind")
+                    })?;
+                owner
+                    .bind_original_budgets(&originals.carrier, retirement)
+                    .map_err(io::Error::other)?;
+                owner.start(deadline).await.map_err(io::Error::other)?;
+                let grant = owner.grant();
+                (
+                    Some(failures),
+                    Arc::downgrade(&originals.carrier),
+                    Some(owner),
+                    Some(grant),
+                )
             }
-            None => (None, Weak::new()),
+            None => (None, Weak::new(), None, None),
         };
 
         let (outbound_tx, mut outbound_rx) = mpsc::channel::<Vec<u8>>(INBOUND_OUTBOUND_QUEUE_CAP);
         let stack = UserNetworkStack::new_with_packet_output_and_task_owner(
-            outbound_tx.into(),
+            outbound_tx.clone().into(),
             tcp_mss_for_mtu(mtu),
             spawner.clone(),
         );
         let (tcp, udp) = stack.into_parts();
 
         let tracked_bindings = Arc::new(Mutex::new(Vec::new()));
-        let udp_retained = Arc::new(Mutex::new(None));
+        let udp_retained = Arc::new(Mutex::new(Vec::new()));
         let inbound_tag = format!("endpoint/{tag}");
 
-        // Forward stack response packets (SYN-ACK, ACK, FIN, UDP responses) back into TailscaleNode.
+        // Forward stack response packets (SYN-ACK, ACK, FIN, UDP/ICMP responses) back into TailscaleNode.
         let tx_cancel = cancel.clone();
         spawner.spawn(
             "tailscale-inbound-tx",
@@ -154,6 +188,18 @@ impl InboundPump {
             }),
         )?;
 
+        let icmp = icmp::InboundIcmpRelay::new(icmp::InboundIcmpParams {
+            inbound_tag: inbound_tag.clone(),
+            network: network.clone(),
+            inbound_enabled: inbound_enabled.clone(),
+            instance,
+            mtu,
+            outbound_tx,
+            grant: icmp_grant,
+            spawner: spawner.clone(),
+            cancel: cancel.clone(),
+        });
+
         // Accept established inbound tailnet TCP streams and route them through TcpIngressRuntime.
         spawn_inbound_tcp(
             inbound_tag.clone(),
@@ -169,7 +215,7 @@ impl InboundPump {
             lookup_root.clone(),
         )?;
 
-        // Route inbound tailnet UDP datagrams through UdpIngressRuntime and return replies.
+        // Route inbound tailnet UDP datagrams through per-source UdpIngressRuntime workers.
         udp::spawn_inbound_udp(udp::InboundUdpParams {
             inbound_tag,
             network,
@@ -191,9 +237,10 @@ impl InboundPump {
             native,
             tracked_bindings,
             udp_retained,
+            icmp_owner: Mutex::new(icmp_owner),
             _client_failures: client_failures,
         };
-        Ok((Self { tcp, udp }, close))
+        Ok((Self { tcp, udp, icmp }, close))
     }
 
     pub(super) async fn feed(&self, peer: NodePublic, raw_packet: &[u8]) {
@@ -205,6 +252,9 @@ impl InboundPump {
             Some(packet::IPPROTO_UDP) => {
                 self.udp.feed_with_peer(raw_packet, peer_identity).await;
             }
+            Some(packet::IPPROTO_ICMP | packet::IPPROTO_ICMPV6) => {
+                self.icmp.dispatch(raw_packet);
+            }
             _ => {}
         }
     }
@@ -213,6 +263,14 @@ impl InboundPump {
 impl InboundPumpClose {
     pub(super) fn revoke(&self, reason: CloseReason) {
         self.native.revoke(reason);
+        if let Some(owner) = self
+            .icmp_owner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            owner.revoke(reason);
+        }
     }
 
     /// Expires active TCP stack connections so retransmission workers exit
@@ -223,7 +281,7 @@ impl InboundPumpClose {
         }
     }
 
-    /// Settles tracked bindings, UDP direct originals, and native TCP obligations
+    /// Settles tracked bindings, UDP/ICMP originals, and native obligations
     /// after all spawned tasks have joined.
     pub(super) async fn shutdown(
         &self,
@@ -232,32 +290,74 @@ impl InboundPumpClose {
         reap_joined_bindings(&self.tracked_bindings);
         let mut report = CloseReport::default();
 
-        let retained = self
-            .udp_retained
+        let pending_udp = std::mem::take(
+            &mut *self
+                .udp_retained
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        let mut remaining_udp = Vec::new();
+        let mut first_error = None;
+        for mut retained in pending_udp {
+            match retained.shutdown_until(deadline).await {
+                Ok(udp_report) => {
+                    let unfinished = !udp_report.unfinished.is_empty();
+                    report.append(udp_report);
+                    if unfinished {
+                        remaining_udp.push(retained);
+                    }
+                }
+                Err(err) => {
+                    remaining_udp.push(retained);
+                    first_error.get_or_insert(err);
+                }
+            }
+        }
+        if !remaining_udp.is_empty() {
+            self.udp_retained
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(remaining_udp);
+        }
+
+        let icmp_owner = self
+            .icmp_owner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        if let Some(mut retained) = retained {
-            let receipt = retained.responses.shutdown(deadline).await?;
-            if !receipt.matches(&retained.responses) {
-                return Err(ChannelError::new(
-                    Stage::Close,
-                    Reason::StalePlan,
-                    Impact::Component,
-                ));
+        if let Some(mut owner) = icmp_owner {
+            match owner.shutdown(deadline).await {
+                Ok(icmp_report) => {
+                    let unfinished = !icmp_report.unfinished.is_empty();
+                    report.append(icmp_report);
+                    if unfinished {
+                        *self
+                            .icmp_owner
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(owner);
+                    }
+                }
+                Err(err) => {
+                    *self
+                        .icmp_owner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(owner);
+                    first_error.get_or_insert(err);
+                }
             }
-            let udp_report = retained.direct.close_originals_until(deadline).await?;
-            report.append(udp_report);
-            let returns_report = retained
-                .retired
-                .wait_returns(&retained.returns, deadline)
-                .await?;
-            report.append(returns_report);
         }
 
         let mut native = self.native.clone();
-        let native_report = native.shutdown(deadline).await?;
-        report.append(native_report);
+        match native.shutdown(deadline).await {
+            Ok(native_report) => report.append(native_report),
+            Err(err) => {
+                first_error.get_or_insert(err);
+            }
+        }
+
+        if let Some(err) = first_error {
+            return Err(err);
+        }
         Ok(report)
     }
 }

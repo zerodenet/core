@@ -1628,6 +1628,47 @@ async fn tailscale_inbound_routes_ipv4_and_ipv6_tcp_and_udp_via_socks5_outbound(
     .await
     .expect("v6 UDP roundtrip within 8s");
 
+    // 5. Concurrent multi-source IPv4 UDP isolation through Tailscale inbound -> SOCKS5 outbound.
+    // Both distinct tailnet client source ports send to the exact same destination
+    // simultaneously; each must receive its own distinct payload with zero cross-talk.
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let p1 = b"ts-multi-udp-client-one";
+        let p2 = b"ts-multi-udp-client-two";
+        let pkt1 = zero_stack::packet::build_udp(
+            IpAddr::V4(PEER_IP),
+            v4_udp_addr.ip(),
+            42001,
+            v4_udp_addr.port(),
+            p1,
+        );
+        let pkt2 = zero_stack::packet::build_udp(
+            IpAddr::V4(PEER_IP),
+            v4_udp_addr.ip(),
+            42002,
+            v4_udp_addr.port(),
+            p2,
+        );
+        stack_out_tx.send(pkt1).await.expect("send client 1 udp");
+        stack_out_tx.send(pkt2).await.expect("send client 2 udp");
+
+        let mut received = HashMap::new();
+        while received.len() < 2 {
+            let reply_raw = udp_rx_rx
+                .recv()
+                .await
+                .expect("receive concurrent udp reply");
+            let parsed = zero_stack::packet::parse_udp(&reply_raw).expect("parse udp reply");
+            assert_eq!(parsed.src.ip, v4_udp_addr.ip());
+            assert_eq!(parsed.src.port, v4_udp_addr.port());
+            assert_eq!(parsed.dst.ip, IpAddr::V4(PEER_IP));
+            received.insert(parsed.dst.port, parsed.payload.to_vec());
+        }
+        assert_eq!(received.get(&42001).map(Vec::as_slice), Some(p1.as_slice()));
+        assert_eq!(received.get(&42002).map(Vec::as_slice), Some(p2.as_slice()));
+    })
+    .await
+    .expect("concurrent multi-source UDP isolation within 8s");
+
     peer_cancel.cancel();
     echo_cancel.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(3), pump_task).await;
@@ -1645,6 +1686,174 @@ async fn tailscale_inbound_routes_ipv4_and_ipv6_tcp_and_udp_via_socks5_outbound(
         .await
         .expect("socks5 proxy shutdown within 5s")
         .expect("clean socks5 proxy shutdown");
+    control.shutdown().await;
+    derp.shutdown().await;
+}
+
+fn build_ipv4_icmp_echo_request(
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    id: u16,
+    seq: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    fn internet_checksum(data: &[u8]) -> u16 {
+        let mut sum = 0u32;
+        let (chunks, remainder) = data.as_chunks::<2>();
+        for &[hi, lo] in chunks {
+            sum += u32::from(u16::from_be_bytes([hi, lo]));
+        }
+        if let Some(&rem) = remainder.first() {
+            sum += u32::from(rem) << 8;
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
+    let icmp_len = 8 + payload.len();
+    let total_len = (20 + icmp_len) as u16;
+    let mut pkt = vec![0u8; usize::from(total_len)];
+    pkt[0] = 0x45;
+    pkt[2..4].copy_from_slice(&total_len.to_be_bytes());
+    pkt[8] = 64;
+    pkt[9] = zero_stack::packet::IPPROTO_ICMP;
+    pkt[12..16].copy_from_slice(&src.octets());
+    pkt[16..20].copy_from_slice(&dst.octets());
+    let ip_csum = internet_checksum(&pkt[..20]);
+    pkt[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+
+    pkt[20] = 8; // Echo Request
+    pkt[21] = 0;
+    pkt[24..26].copy_from_slice(&id.to_be_bytes());
+    pkt[26..28].copy_from_slice(&seq.to_be_bytes());
+    pkt[28..].copy_from_slice(payload);
+    let icmp_csum = internet_checksum(&pkt[20..]);
+    pkt[22..24].copy_from_slice(&icmp_csum.to_be_bytes());
+    pkt
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tailscale_inbound_routed_icmp_echo_forwards_direct_and_rejects_blocked() {
+    let derp = MockDerpServer::start().await;
+    let peer_priv = NodePrivate::generate();
+    let peer_pub = peer_priv.public();
+    let (control, ts_pub_rx) = DataPlaneControlServer::start(peer_pub, derp.addr.port()).await;
+
+    let config_json = json!({
+        "endpoints": [
+            {
+                "tag": "ts0",
+                "enabled": true,
+                "directions": { "outbound": true, "inbound": true },
+                "protocol": {
+                    "type": "tailscale",
+                    "control_url": control.url(),
+                    "auth_key": "tskey-auth-icmp-test",
+                    "hostname": "zero-ts-icmp-test",
+                    "ephemeral": true,
+                    "advertise_routes": ["127.0.0.1/32", "203.0.113.0/24"],
+                    "accept_dns": true,
+                    "mtu": 1280,
+                    "udp_port": 0
+                }
+            }
+        ],
+        "route": {
+            "rules": [
+                {
+                    "condition": { "type": "ip", "values": ["203.0.113.0/24"] },
+                    "action": { "type": "reject" }
+                }
+            ],
+            "final": { "type": "direct" }
+        }
+    });
+    let config = RuntimeConfig::parse(&config_json.to_string()).expect("parse tailscale config");
+    let ts_proxy = Proxy::new(config).expect("build tailscale proxy");
+    let ts_handle = make_handle(&ts_proxy);
+    let ts_running = spawn_engine(ts_proxy.clone());
+
+    let zero_node_pub = tokio::time::timeout(Duration::from_secs(10), ts_pub_rx)
+        .await
+        .expect("ts0 mapped within 10s")
+        .expect("ts0 node key");
+    wait_for_tailscale_derp_ready(&ts_handle, &derp, &zero_node_pub).await;
+
+    let peer_cancel = CancellationToken::new();
+    let (stack_out_tx, stack_out_rx) = mpsc::channel::<Vec<u8>>(64);
+    let (to_stack_tx, mut to_stack_rx) = mpsc::channel::<Vec<u8>>(64);
+
+    let pump_task = spawn_wg_derp_pump(
+        derp.addr,
+        peer_priv,
+        zero_node_pub,
+        stack_out_rx,
+        to_stack_tx,
+        peer_cancel.clone(),
+    )
+    .await;
+
+    // 1. Routed ICMP Echo to a reject-ruled CIDR must return ICMP Destination Unreachable.
+    let blocked_dst = Ipv4Addr::new(203, 0, 113, 9);
+    let blocked_req = build_ipv4_icmp_echo_request(PEER_IP, blocked_dst, 0x1234, 1, b"blocked");
+    stack_out_tx
+        .send(blocked_req)
+        .await
+        .expect("send blocked icmp echo");
+    let blocked_reply = tokio::time::timeout(Duration::from_secs(8), to_stack_rx.recv())
+        .await
+        .expect("receive blocked icmp error within 8s")
+        .expect("icmp error packet");
+    assert_eq!(
+        zero_stack::packet::ip_protocol(&blocked_reply),
+        Some(zero_stack::packet::IPPROTO_ICMP)
+    );
+    assert!(blocked_reply.len() >= 20 + 8 + 20);
+    assert_eq!(
+        blocked_reply[20], 3,
+        "expected ICMPv4 Destination Unreachable"
+    );
+    assert_eq!(&blocked_reply[16..20], &PEER_IP.octets());
+    assert_eq!(&blocked_reply[28 + 12..28 + 16], &PEER_IP.octets());
+    assert_eq!(&blocked_reply[28 + 16..28 + 20], &blocked_dst.octets());
+
+    // 2. Routed ICMP Echo to 127.0.0.1 (direct route) must return an authentic
+    //    ICMP Echo Reply (or clean ICMP unreachable if host restricts ICMP).
+    let direct_dst = Ipv4Addr::LOCALHOST;
+    let payload = b"ts-exit-node-icmp";
+    let direct_req = build_ipv4_icmp_echo_request(PEER_IP, direct_dst, 0x4321, 7, payload);
+    stack_out_tx
+        .send(direct_req)
+        .await
+        .expect("send direct icmp echo");
+    let direct_reply = tokio::time::timeout(Duration::from_secs(8), to_stack_rx.recv())
+        .await
+        .expect("receive direct icmp response within 8s")
+        .expect("direct icmp response packet");
+    if let Some(echo) = zero_stack::packet::parse_icmp_echo_reply(&direct_reply) {
+        assert_eq!(echo.source, IpAddr::V4(direct_dst));
+        assert_eq!(echo.destination, IpAddr::V4(PEER_IP));
+        assert_eq!(echo.identifier, 0x4321);
+        assert_eq!(u16::from_be_bytes([echo.message[6], echo.message[7]]), 7);
+        assert_eq!(&echo.message[8..], payload);
+    } else {
+        assert_eq!(
+            zero_stack::packet::ip_protocol(&direct_reply),
+            Some(zero_stack::packet::IPPROTO_ICMP)
+        );
+        assert!(direct_reply.len() >= 20 + 8 + 20);
+        assert_eq!(direct_reply[20], 3);
+        assert_eq!(&direct_reply[28 + 16..28 + 20], &direct_dst.octets());
+    }
+
+    peer_cancel.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(3), pump_task).await;
+    tokio::time::timeout(Duration::from_secs(5), ts_running.shutdown())
+        .await
+        .expect("tailscale proxy shutdown within 5s")
+        .expect("clean tailscale proxy shutdown");
     control.shutdown().await;
     derp.shutdown().await;
 }

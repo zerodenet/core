@@ -45,7 +45,7 @@ use crate::{
 
 static NEXT_INCARNATION: AtomicU64 = AtomicU64::new(1);
 
-const TAILSCALE_EXTRA_TASKS: usize = 96;
+const TAILSCALE_EXTRA_TASKS: usize = 176;
 
 pub(crate) struct Factory;
 
@@ -250,7 +250,9 @@ impl ResourceLifecycle for TailscaleLifecycleOwner {
                 mtu: self.options.mtu,
                 spawner: self.spawner.clone(),
                 cancel: self.live.cancel.clone(),
+                deadline,
             })
+            .await
             .map_err(|source| prepare_error(Reason::Capacity, source))?;
             self.inbound_close = Some(close);
             Some(pump)
