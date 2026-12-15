@@ -160,12 +160,19 @@ impl NodeState {
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 let state = Self::generate();
-                let bytes = state.to_json_bytes()?;
-                write_atomic(path, &bytes)?;
+                state.save_atomic(path)?;
                 Ok((state, true))
             }
             Err(err) => Err(StateError::Io(err)),
         }
+    }
+
+    /// Atomically persists this [`NodeState`] to `path`, creating parent
+    /// directories as needed and syncing both the file and (on Unix) its
+    /// parent directory so key rotations survive power loss cleanly.
+    pub fn save_atomic(&self, path: &Path) -> Result<(), StateError> {
+        let bytes = self.to_json_bytes()?;
+        write_atomic(path, &bytes)
     }
 }
 
@@ -187,6 +194,17 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StateError> {
         file.sync_all()?;
         drop(file);
         fs::rename(&tmp_path, path)?;
+        #[cfg(unix)]
+        if let Some(parent) = path.parent() {
+            let dir = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            if let Ok(handle) = fs::File::open(dir) {
+                let _ = handle.sync_all();
+            }
+        }
         Ok(())
     })();
 

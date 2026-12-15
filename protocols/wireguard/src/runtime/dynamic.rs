@@ -7,6 +7,7 @@ use std::{
 };
 
 use crate::engine::{parse_handshake_anon, Packet, TunnResult, WgKind};
+use crate::routing::trie::PrefixTrie;
 use crate::validation::{IpNetwork, Key, MAX_MTU, MIN_IPV4_MTU};
 
 use super::{
@@ -43,6 +44,9 @@ pub struct DynamicDevice {
     identity: DeviceIdentity,
     mtu: u16,
     peers: HashMap<[u8; 32], PeerSlot>,
+    /// Prefix trie indexing all peers' `allowed_ips` (sorted peer keys per prefix).
+    /// Rebuilt on peer membership/route mutations so packet lookups run in O(bits).
+    routes: PrefixTrie<Vec<[u8; 32]>>,
     local_indices: HashMap<u32, [u8; 32]>,
     index_order: VecDeque<u32>,
     unknown_source_handshakes: UnknownSourceHandshakeLimiter,
@@ -55,6 +59,7 @@ impl DynamicDevice {
             identity: DeviceIdentity::new(private_key),
             mtu,
             peers: HashMap::new(),
+            routes: PrefixTrie::new(),
             local_indices: HashMap::new(),
             index_order: VecDeque::new(),
             unknown_source_handshakes: UnknownSourceHandshakeLimiter::new(),
@@ -96,7 +101,11 @@ impl DynamicDevice {
         if let Some(slot) = self.peers.get_mut(&key) {
             if slot.pre_shared_key.as_ref() == peer.pre_shared_key {
                 slot.tunnel.set_persistent_keepalive(peer.keepalive_secs);
+                let routes_changed = slot.allowed_ips != allowed_ips;
                 slot.allowed_ips = allowed_ips;
+                if routes_changed {
+                    self.rebuild_routes();
+                }
                 return Ok(true);
             }
         }
@@ -112,6 +121,7 @@ impl DynamicDevice {
                 allowed_ips,
             },
         );
+        self.rebuild_routes();
         Ok(false)
     }
 
@@ -121,7 +131,22 @@ impl DynamicDevice {
             return false;
         }
         self.purge_peer_indices(public_key);
+        self.rebuild_routes();
         true
+    }
+
+    fn rebuild_routes(&mut self) {
+        self.routes.clear();
+        for (&peer_key, slot) in &self.peers {
+            for &network in &slot.allowed_ips {
+                self.routes.insert_with(network, |entry| {
+                    let peers = entry.get_or_insert_with(Vec::new);
+                    if let Err(pos) = peers.binary_search(&peer_key) {
+                        peers.insert(pos, peer_key);
+                    }
+                });
+            }
+        }
     }
 
     pub fn peer_count(&self) -> usize {
@@ -138,49 +163,17 @@ impl DynamicDevice {
 
     /// Select the peer owning the longest matching prefix for `destination`.
     pub fn peer_for_destination(&self, destination: IpAddr) -> Option<[u8; 32]> {
-        let mut best: Option<(u8, [u8; 32])> = None;
-        for (&peer_key, slot) in &self.peers {
-            for network in &slot.allowed_ips {
-                if !network.contains(destination) {
-                    continue;
-                }
-                let prefix_len = network.prefix_len();
-                let replace = match best {
-                    None => true,
-                    Some((best_len, best_key)) => {
-                        prefix_len > best_len || (prefix_len == best_len && peer_key < best_key)
-                    }
-                };
-                if replace {
-                    best = Some((prefix_len, peer_key));
-                }
-            }
-        }
-        best.map(|(_, peer_key)| peer_key)
+        self.routes
+            .lookup(destination)
+            .and_then(|peers| peers.first().copied())
     }
 
     /// Accept an inbound source IP only when `peer_key` owns a matching prefix
     /// and no other peer owns a strictly longer matching prefix.
     pub fn allows_authenticated_source(&self, peer_key: &[u8; 32], source: IpAddr) -> bool {
-        let Some(slot) = self.peers.get(peer_key) else {
-            return false;
-        };
-        let Some(peer_best) = slot
-            .allowed_ips
-            .iter()
-            .filter(|network| network.contains(source))
-            .map(|network| network.prefix_len())
-            .max()
-        else {
-            return false;
-        };
-        !self.peers.iter().any(|(other_key, other_slot)| {
-            other_key != peer_key
-                && other_slot
-                    .allowed_ips
-                    .iter()
-                    .any(|network| network.contains(source) && network.prefix_len() > peer_best)
-        })
+        self.routes
+            .lookup(source)
+            .is_some_and(|peers| peers.binary_search(peer_key).is_ok())
     }
 
     pub fn initiate_handshake(

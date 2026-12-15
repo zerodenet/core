@@ -232,12 +232,14 @@ async fn run_udp_consumer(
 
     let mut session_routes: HashMap<u64, (SocketAddress, SocketAddress)> = HashMap::new();
     let mut session_order: VecDeque<u64> = VecDeque::new();
+    let mut source_sessions = SourceSessionIds::default();
     dispatch_one(
         &udp_runtime,
         &mut dispatch,
         first_dgram,
         &mut session_routes,
         &mut session_order,
+        &mut source_sessions,
     )
     .await;
 
@@ -259,6 +261,7 @@ async fn run_udp_consumer(
                     dgram,
                     &mut session_routes,
                     &mut session_order,
+                    &mut source_sessions,
                 )
                 .await;
             }
@@ -350,20 +353,48 @@ async fn run_udp_consumer(
     Ok(())
 }
 
+#[derive(Default)]
+struct SourceSessionIds {
+    next_id: u64,
+    by_source: HashMap<SocketAddress, u64>,
+    order: VecDeque<SocketAddress>,
+}
+
+impl SourceSessionIds {
+    fn id_for(&mut self, source: SocketAddress) -> u64 {
+        if let Some(&id) = self.by_source.get(&source) {
+            return id;
+        }
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let id = self.next_id;
+        self.by_source.insert(source, id);
+        self.order.push_back(source);
+        while self.by_source.len() > MAX_UDP_SESSION_ROUTES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.by_source.remove(&oldest);
+        }
+        id
+    }
+}
+
 async fn dispatch_one(
     udp_runtime: &UdpIngressRuntime,
     dispatch: &mut UdpDispatch,
     dgram: UdpStackDatagram,
     session_routes: &mut HashMap<u64, (SocketAddress, SocketAddress)>,
     session_order: &mut VecDeque<u64>,
+    source_sessions: &mut SourceSessionIds,
 ) {
     let source_std = socket_address_to_std(dgram.source);
+    let client_session_id = source_sessions.id_for(dgram.source);
     let inbound_dispatch = InboundUdpDispatch::new_with_packet(
         ProtocolType::UNKNOWN,
         socket_address_to_address(dgram.destination),
         dgram.destination.port,
         dgram.data,
-        None,
+        Some(client_session_id),
     )
     .with_peer_identity(dgram.peer_identity)
     .with_transparent_target();

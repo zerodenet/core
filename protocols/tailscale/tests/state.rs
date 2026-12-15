@@ -86,5 +86,20 @@ fn load_or_create_persists_and_reloads_atomically() {
     );
     assert_eq!(loaded_state.backend_log_id, created_state.backend_log_id);
 
+    // Overwriting an existing state file atomically (e.g. node key rotation) must succeed.
+    let mut rotated = created_state.clone();
+    rotated.node_private = tailscale::key::NodePrivate::generate();
+    rotated.save_atomic(&path).expect("atomic overwrite");
+    let (reloaded, created_third) = NodeState::load_or_create(&path).expect("reload rotated");
+    assert!(!created_third);
+    assert_eq!(
+        reloaded.node_private.to_bytes(),
+        rotated.node_private.to_bytes()
+    );
+    assert_eq!(
+        reloaded.machine_private.to_bytes(),
+        created_state.machine_private.to_bytes()
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }

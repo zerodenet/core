@@ -88,6 +88,48 @@ fn keeps_nested_prefixes_within_one_peer_unambiguous() {
     assert_eq!(routes.peer_for_destination(ip("11.0.0.1")), None);
 }
 
+#[test]
+fn prefix_trie_scales_to_hundreds_of_peers_with_exact_lpm() {
+    let private = key(1);
+    let mut pubkeys = Vec::with_capacity(256);
+    let mut cidrs = Vec::with_capacity(256);
+    for idx in 0..256u16 {
+        let mut raw = [0u8; 32];
+        raw[0] = (idx >> 8) as u8;
+        raw[1] = (idx & 0xff) as u8;
+        raw[2] = 0x55;
+        pubkeys.push(STANDARD.encode(raw));
+        cidrs.push(vec![
+            format!("10.{}.0.0/16", idx),
+            format!("fd7a:115c:a1e0:{idx:x}::/64"),
+        ]);
+    }
+    let cidr_refs: Vec<Vec<&str>> = cidrs
+        .iter()
+        .map(|list| list.iter().map(String::as_str).collect())
+        .collect();
+    let peers: Vec<PeerInput<'_>> = (0..256).map(|i| peer(&pubkeys[i], &cidr_refs[i])).collect();
+    let profile = validate_outbound(OutboundInput {
+        private_key: &private,
+        addresses: &["172.16.0.2/32", "fd00::2/128"],
+        mtu: DEFAULT_MTU,
+        peers: &peers,
+    })
+    .unwrap();
+    let routes = PeerRoutes::from_validated(&profile);
+
+    for idx in [0usize, 1, 42, 127, 255] {
+        let v4 = ip(&format!("10.{idx}.9.8"));
+        let v6 = ip(&format!("fd7a:115c:a1e0:{idx:x}::beef"));
+        assert_eq!(routes.peer_for_destination(v4), Some(idx));
+        assert_eq!(routes.peer_for_destination(v6), Some(idx));
+        assert!(routes.allows_authenticated_source(idx, v4));
+        assert!(routes.allows_authenticated_source(idx, v6));
+        assert!(!routes.allows_authenticated_source((idx + 1) % 256, v4));
+    }
+    assert_eq!(routes.peer_for_destination(ip("192.0.2.1")), None);
+}
+
 fn peer<'a>(public_key: &'a str, allowed_ips: &'a [&'a str]) -> PeerInput<'a> {
     PeerInput {
         public_key,

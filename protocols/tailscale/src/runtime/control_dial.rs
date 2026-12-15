@@ -1,11 +1,9 @@
 //! Control-plane dialing, request builders, and atomic state persistence helpers.
 
-use std::fs;
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::io;
+use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rand::RngCore;
 use zero_platform_tokio::contract::CancellationToken;
 
 use crate::control::fetch_control_key_at;
@@ -300,62 +298,9 @@ pub(crate) fn build_map_request(
 }
 
 pub(crate) fn persist_node_state(path: &Path, state: &NodeState) -> io::Result<()> {
-    let bytes = state
-        .to_json_bytes()
-        .map_err(|err| io::Error::other(err.to_string()))?;
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-
-    let tmp = temp_state_path(path);
-    let write_res = (|| -> io::Result<()> {
-        let mut file = open_restricted_temp(&tmp)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp, path)?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-    Ok(())
-}
-
-fn temp_state_path(path: &Path) -> PathBuf {
-    let mut suffix = [0u8; 8];
-    rand::rng().fill_bytes(&mut suffix);
-    let pid = std::process::id();
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("tailscale-state");
-    let tmp_name = format!(".{name}.{pid}.{}.tmp", hex::encode(suffix));
-    match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
-        _ => PathBuf::from(tmp_name),
-    }
-}
-
-#[cfg(unix)]
-fn open_restricted_temp(path: &Path) -> io::Result<fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-}
-
-#[cfg(not(unix))]
-fn open_restricted_temp(path: &Path) -> io::Result<fs::File> {
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
+    state
+        .save_atomic(path)
+        .map_err(|err| io::Error::other(err.to_string()))
 }
 
 fn utc_now_rfc3339() -> String {
