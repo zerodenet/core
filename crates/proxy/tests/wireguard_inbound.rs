@@ -1014,3 +1014,95 @@ async fn wireguard_inbound_returns_real_direct_icmp_echo_reply() {
 
     server.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn bidirectional_wireguard_shutdown_never_reports_revoked_udp_listener() {
+    let host_ip = non_loopback_host_ipv4();
+    let a_private = STANDARD.encode([121_u8; 32]);
+    let b_private = STANDARD.encode([122_u8; 32]);
+    let a_public = public_key(121);
+    let b_public = public_key(122);
+
+    for round in 0..5 {
+        let a_port = free_udp_port();
+        let b_port = free_udp_port();
+        let a_socks = free_port();
+        let b_socks = free_port();
+        let peer_config = |listen: u16,
+                           socks: u16,
+                           private: &str,
+                           remote_public: &str,
+                           remote_port: u16,
+                           local: &str,
+                           remote: &str| {
+            RuntimeConfig::parse(&format!(
+                r#"{{
+                "inbounds": [
+                    {{"tag":"wg-in","listen":{{"address":"127.0.0.1","port":{listen}}},
+                      "protocol":{{"type":"wireguard","private_key":"{private}",
+                        "peers":[{{"public_key":"{remote_public}",
+                          "allowed_ips":["{remote}/32","{host_ip}/32"],"keepalive_secs":1}}]}}}},
+                    {{"tag":"socks-in","listen":{{"address":"127.0.0.1","port":{socks}}},
+                      "protocol":{{"type":"socks5"}}}}
+                ],
+                "outbounds": [
+                    {{"tag":"direct","protocol":{{"type":"direct"}}}},
+                    {{"tag":"wg-out","protocol":{{"type":"wireguard",
+                        "private_key":"{private}","addresses":["{local}/32"],
+                        "inbound_tag":"wg-in",
+                        "peers":[{{"public_key":"{remote_public}","endpoint":"127.0.0.1:{remote_port}",
+                          "allowed_ips":["{remote}/32","{host_ip}/32"],"keepalive_secs":1}}]}}}}
+                ],
+                "route":{{"rules":[{{"condition":{{"type":"inbound","values":["socks-in"]}},
+                    "action":{{"type":"route","outbound":"wg-out"}}}}],
+                    "final":{{"type":"route","outbound":"direct"}}}}
+            }}"#
+            ))
+            .unwrap()
+        };
+        let b = spawn_engine(
+            Proxy::new(peer_config(
+                b_port, b_socks, &b_private, &a_public, a_port, "10.0.0.2", "10.0.0.1",
+            ))
+            .unwrap(),
+        );
+        wait_for_listener(b_socks).await;
+        let a = spawn_engine(
+            Proxy::new(peer_config(
+                a_port, a_socks, &a_private, &b_public, b_port, "10.0.0.1", "10.0.0.2",
+            ))
+            .unwrap(),
+        );
+        wait_for_listener(a_socks).await;
+
+        let echo = UdpSocket::bind((host_ip, 0)).await.unwrap();
+        let port = echo.local_addr().unwrap().port();
+        let echo_task = tokio::spawn(async move {
+            let mut buffer = [0_u8; 512];
+            for _ in 0..2 {
+                let (size, source) = echo.recv_from(&mut buffer).await.unwrap();
+                echo.send_to(&buffer[..size], source).await.unwrap();
+            }
+        });
+        for socks in [a_socks, b_socks] {
+            let payload = format!("wg-shutdown-round-{round}-{socks}");
+            let reply = timeout(
+                Duration::from_secs(10),
+                socks5_udp_echo_to(
+                    socks,
+                    Address::Ipv4(host_ip.octets()),
+                    port,
+                    payload.as_bytes(),
+                ),
+            )
+            .await
+            .expect("bidirectional WireGuard UDP timed out");
+            assert_eq!(reply, payload.as_bytes());
+        }
+        echo_task.await.unwrap();
+
+        let (a_res, b_res) = tokio::join!(a.shutdown(), b.shutdown());
+        a_res.unwrap_or_else(|err| panic!("round {round} peer A shutdown failed: {err}"));
+        b_res.unwrap_or_else(|err| panic!("round {round} peer B shutdown failed: {err}"));
+    }
+}

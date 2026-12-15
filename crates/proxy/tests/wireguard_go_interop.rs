@@ -18,6 +18,7 @@ use zero_config::RuntimeConfig;
 use zero_core::Address;
 use zero_proxy::Proxy;
 
+use support::host::non_loopback_host_ipv4;
 use support::interop::{require_env, socks5_udp_echo_to, ExternalProcess, TempMaterial};
 use support::{free_port, free_udp_port, spawn_engine, wait_for_listener};
 
@@ -363,15 +364,6 @@ async fn two_wireguard_outbounds_route_overlapping_prefixes_concurrently() {
     for peer in &mut peers {
         peer.kill();
     }
-}
-
-fn non_loopback_host_ipv4() -> Ipv4Addr {
-    let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
-    socket.connect("192.0.2.1:9").unwrap();
-    let IpAddr::V4(address) = socket.local_addr().unwrap().ip() else {
-        panic!("IPv4 required")
-    };
-    address
 }
 
 async fn serve_tcp_count(listener: TcpListener, count: usize) {

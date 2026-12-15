@@ -163,10 +163,11 @@ pub(super) async fn send_network_actions(
     actions: &[RawIpInboundAction],
     traffic: &super::observation::ObservedTraffic,
     shutdown: &mut watch::Receiver<bool>,
+    cancel: &zero_platform_tokio::contract::CancellationToken,
 ) -> bool {
     for action in actions {
         if let RawIpInboundAction::SendNetwork(packet) = action {
-            if *shutdown.borrow() {
+            if *shutdown.borrow() || cancel.is_cancelled() {
                 return false;
             }
             let send = async {
@@ -178,6 +179,7 @@ pub(super) async fn send_network_actions(
             };
             let result = tokio::select! {
                 biased;
+                _ = cancel.cancelled() => return false,
                 () = wait_shutdown(shutdown) => return false,
                 result = send => result,
             };

@@ -2,7 +2,7 @@
 
 mod support;
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::Ipv4Addr;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use tokio::time::{sleep, timeout, Duration};
@@ -15,6 +15,7 @@ use zero_config::RuntimeConfig;
 use zero_core::Address;
 use zero_proxy::Proxy;
 
+use support::host::non_loopback_host_ipv4;
 use support::interop::{init_logs, require_env, socks5_udp_echo_to, TempMaterial, XrayProcess};
 use support::{free_port, free_udp_port, spawn_engine, wait_for_listener};
 
@@ -129,18 +130,6 @@ async fn zero_wireguard_udp_outbound_interops_with_xray_wireguard_inbound() {
     zero.shutdown().await.expect("shutdown Zero");
     xray.kill();
     echo.await.expect("echo task");
-}
-
-fn non_loopback_host_ipv4() -> Ipv4Addr {
-    let socket = std::net::UdpSocket::bind("0.0.0.0:0").expect("route probe socket");
-    socket
-        .connect("192.0.2.1:9")
-        .expect("route to test-net is required for Xray interop");
-    let IpAddr::V4(address) = socket.local_addr().expect("route probe local address").ip() else {
-        panic!("IPv4 route required for Xray interop");
-    };
-    assert!(!address.is_loopback() && !address.is_unspecified());
-    address
 }
 
 #[tokio::test]

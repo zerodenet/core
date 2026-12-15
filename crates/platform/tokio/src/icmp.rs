@@ -40,11 +40,15 @@ impl IcmpSocket {
             ping_datagram,
         })
     }
-    /// Linux ping datagram sockets replace the sent echo identifier with the
-    /// socket's assigned port. Raw sockets preserve the caller's identifier.
+    /// Linux/Android ping datagram sockets replace the sent echo identifier with
+    /// the socket's assigned ephemeral port. macOS/BSD ping datagram sockets and
+    /// raw sockets preserve the caller's identifier (`local_addr().port() == 0`).
     pub fn reply_identifier(&self, sent_identifier: u16) -> io::Result<u16> {
         if self.ping_datagram {
-            Ok(self.socket.local_addr()?.port())
+            Ok(ping_datagram_reply_identifier(
+                self.socket.local_addr()?.port(),
+                sent_identifier,
+            ))
         } else {
             Ok(sent_identifier)
         }
@@ -89,5 +93,39 @@ impl IcmpSocket {
             }
             return Ok((n, peer.ip()));
         }
+    }
+}
+
+pub(crate) fn ping_datagram_reply_identifier(local_port: u16, sent_identifier: u16) -> u16 {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        if local_port != 0 {
+            return local_port;
+        }
+        sent_identifier
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = local_port;
+        sent_identifier
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ping_datagram_reply_identifier;
+
+    #[test]
+    fn ping_datagram_reply_identifier_preserves_sent_when_kernel_port_is_zero() {
+        assert_eq!(ping_datagram_reply_identifier(0, 0x4567), 0x4567);
+    }
+
+    #[test]
+    fn ping_datagram_reply_identifier_follows_platform_kernel_contract() {
+        let actual = ping_datagram_reply_identifier(4242, 0x4567);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        assert_eq!(actual, 4242);
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        assert_eq!(actual, 0x4567);
     }
 }

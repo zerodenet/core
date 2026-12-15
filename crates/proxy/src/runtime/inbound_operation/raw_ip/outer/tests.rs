@@ -260,6 +260,7 @@ async fn send_network_actions_preempts_stalled_carrier_send_on_shutdown() {
     let observed = traffic.peer(Some(0));
     let actions = vec![RawIpInboundAction::SendNetwork(vec![1, 2, 3, 4].into())];
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let cancel = zero_platform_tokio::contract::CancellationToken::new();
 
     let target: SocketAddr = "192.0.2.1:51820".parse().unwrap();
     let sending = send_network_actions(
@@ -269,6 +270,7 @@ async fn send_network_actions_preempts_stalled_carrier_send_on_shutdown() {
         &actions,
         &observed,
         &mut shutdown_rx,
+        &cancel,
     );
     tokio::pin!(sending);
 

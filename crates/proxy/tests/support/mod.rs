@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+pub mod host;
 pub mod interop;
 
 use std::net::TcpListener as StdTcpListener;

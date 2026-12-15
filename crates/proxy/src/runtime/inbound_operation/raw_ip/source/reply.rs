@@ -86,17 +86,41 @@ impl PacketReply for Reply {
                     checkpoint=actual_checkpoint=>checkpoint.map_err(|source|error(Reason::Revoked).with_source(source))?,
                 };
                 if let Some((original, witness)) = software {
-                    wire.prepare_declared_outer(
-                        &outer_resources,
-                        outer_network.as_ref().ok_or_else(||error(Reason::InvalidConfig))?,
-                        original, &witness, outer_tasks, waiting_cancel.clone(),
-                    ).await.map_err(|source|error(Reason::Io).with_source(source))?;
+                    if let Err(source) = wire
+                        .prepare_declared_outer(
+                            &outer_resources,
+                            outer_network
+                                .as_ref()
+                                .ok_or_else(|| error(Reason::InvalidConfig))?,
+                            original,
+                            &witness,
+                            outer_tasks,
+                            waiting_cancel.clone(),
+                        )
+                        .await
+                    {
+                        if waiting_cancel.is_cancelled() || *shutdown.borrow() {
+                            return Ok(());
+                        }
+                        return Err(error(Reason::Io).with_source(source));
+                    }
                 }
                 // Keep the native wire state machine out of this registration
                 // handshake's poll frame, including unoptimized Windows builds.
                 // It still runs inline in this same original Critical task.
                 let result = Box::pin(wire::run(
-                    wire, grant, reads, control, egress, packets, returned, facts, observer, shutdown, checkpoint,
+                    wire,
+                    grant,
+                    reads,
+                    control,
+                    egress,
+                    packets,
+                    returned,
+                    facts,
+                    observer,
+                    shutdown,
+                    waiting_cancel,
+                    checkpoint,
                 ))
                 .await;
                 proxies.request_abort();

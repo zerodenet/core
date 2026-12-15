@@ -37,7 +37,10 @@ impl ControlledIcmpSocket {
     pub fn reply_identifier(&self, sent: u16) -> std_io::Result<u16> {
         self.with_live(|socket| {
             if self.mode() == IcmpMode::PingDatagram {
-                socket.local_addr().map(|address| address.port())
+                Ok(crate::icmp::ping_datagram_reply_identifier(
+                    socket.local_addr()?.port(),
+                    sent,
+                ))
             } else {
                 Ok(sent)
             }

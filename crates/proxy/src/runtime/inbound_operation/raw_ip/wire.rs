@@ -41,6 +41,7 @@ pub(super) async fn run(
     facts: zero_core::packet::PacketFacts,
     observer: Arc<dyn zero_platform_tokio::contract::packet::PacketObserver>,
     mut shutdown: watch::Receiver<bool>,
+    cancel: zero_platform_tokio::contract::CancellationToken,
     checkpoint: zero_platform_tokio::contract::packet::PacketSourceCheckpoint,
 ) -> Result<(), EngineError> {
     let (mut socket, mut wire_sender) = super::socket::RawIpReceive::split(grant, egress);
@@ -213,6 +214,7 @@ pub(super) async fn run(
                                     &actions,
                                     &traffic.peer(Some(peer)),
                                     &mut shutdown,
+                                    &cancel,
                                 )
                                 .await
                                 {
@@ -249,7 +251,7 @@ pub(super) async fn run(
             }
             timer_revision = Some((peer_revision, generation));
         }
-        if *shutdown.borrow() { break Ok(()); }
+        if *shutdown.borrow() || cancel.is_cancelled() { break Ok(()); }
         let mut waiting_memory = None;
         if let Some(request) = pause_request {
             let metrics = PauseMetrics {
@@ -274,6 +276,7 @@ pub(super) async fn run(
                 &mut buffer,
                 &mut decode,
                 &mut shutdown,
+                &cancel,
                 &checkpoint,
             )
             .await
@@ -287,6 +290,8 @@ pub(super) async fn run(
             }
         }
         tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break Ok(()),
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() { break Ok(()); }
             }
@@ -295,13 +300,36 @@ pub(super) async fn run(
                 pause_request=Some(request);
             },
             _=async {tokio::time::sleep_until(checkpoint.request_deadline(pause_request.expect("actual pause request")).unwrap_or_else(tokio::time::Instant::now)).await}, if pause_request.is_some()=>{},
-            returned=async {waiting_memory.as_ref().expect("same outstanding workspace").wait_workspace_returned().await}, if waiting_memory.is_some()=>{ returned.map_err(std::io::Error::other)?; },
-            allocated=read_memory.0[0].buffer(),if buffer.is_none() && waiting_memory.is_none()=>{buffer=Some(allocated.map_err(std::io::Error::other)?);},
+            returned=async {waiting_memory.as_ref().expect("same outstanding workspace").wait_workspace_returned().await}, if waiting_memory.is_some()=>{
+                if let Err(error) = returned {
+                    if *shutdown.borrow() || cancel.is_cancelled() { break Ok(()); }
+                    return Err(std::io::Error::other(error).into());
+                }
+            },
+            allocated=read_memory.0[0].buffer(),if buffer.is_none() && waiting_memory.is_none()=>{
+                match allocated {
+                    Ok(buf) => buffer = Some(buf),
+                    Err(_) if *shutdown.borrow() || cancel.is_cancelled() => break Ok(()),
+                    Err(error) => return Err(std::io::Error::other(error).into()),
+                }
+            },
             changed = peers_changed(&mut peer_changes) => {
                 if changed.is_err() { peer_changes = None; }
             }
-            credit=read_memory.0[1].buffer(), if decode.is_none() && receiving.is_none() && pending_deliveries.is_empty() && waiting_memory.is_none() => { decode=Some(credit.map_err(std::io::Error::other)?); }
-            delivered=async { receiving.as_mut().expect("same original pending native frame").await }, if receiving.is_some()=> { receiving=None; delivered?; }
+            credit=read_memory.0[1].buffer(), if decode.is_none() && receiving.is_none() && pending_deliveries.is_empty() && waiting_memory.is_none() => {
+                match credit {
+                    Ok(buf) => decode = Some(buf),
+                    Err(_) if *shutdown.borrow() || cancel.is_cancelled() => break Ok(()),
+                    Err(error) => return Err(std::io::Error::other(error).into()),
+                }
+            }
+            delivered=async { receiving.as_mut().expect("same original pending native frame").await }, if receiving.is_some()=> {
+                receiving=None;
+                if let Err(error) = delivered {
+                    if *shutdown.borrow() || cancel.is_cancelled() { break Ok(()); }
+                    return Err(error);
+                }
+            }
             received = async {
                 tokio::select! {
                     direct = async { let receive=socket.recv_from(buffer.as_mut().expect("same original read allocation").as_mut_bytes());tokio::pin!(receive);std::future::poll_fn(|cx| { use std::future::Future;let polled=receive.as_mut().poll(cx);if polled.is_pending() || matches!(&polled,std::task::Poll::Ready(Ok(_))) { #[cfg(test)] first_receive_poll.call_once(||eprintln!("actual Packet Source wire first native receive polled: {:?}, pending={}",facts.inbound,polled.is_pending())); observer.ready(); }polled }).await } => direct.map(|(size, source)| (size, Some(source), None, peer_revision,None)),
@@ -320,7 +348,7 @@ pub(super) async fn run(
                 traffic.refresh(operation.device.as_ref());
                 let (size, source, proxied_peer, received_revision, proxied_original) = match received {
                     Ok(received) => received,
-                    Err(_) if *shutdown.borrow() => break Ok(()),
+                    Err(_) if *shutdown.borrow() || cancel.is_cancelled() => break Ok(()),
                     Err(error) if zero_platform_tokio::is_transient_datagram_io_error(&error) => {
                         traffic.aggregate.error(TrafficPlane::Outer, false);
                         tracing::debug!(%error, "raw-IP outer UDP receive transient error ignored");
@@ -395,7 +423,7 @@ pub(super) async fn run(
                 let carrier = proxied_peer.and_then(|peer| peer_carrier(&operation.carriers, peer));
                 let response_target = source.or_else(|| proxied_peer.and_then(|peer| endpoints.get(peer).and_then(|value| *value)));
                 if let Some(response_target) = response_target {
-                    if !send_network_actions(&mut wire_sender, carrier, response_target, &dispatch.actions, &traffic.peer(dispatch.peer_index), &mut shutdown).await {
+                    if !send_network_actions(&mut wire_sender, carrier, response_target, &dispatch.actions, &traffic.peer(dispatch.peer_index), &mut shutdown, &cancel).await {
                         break Ok(());
                     }
                 }
@@ -449,6 +477,7 @@ pub(super) async fn run(
                 let carrier = peer_uses_proxy.get(outgoing.peer).copied().unwrap_or(false).then(|| peer_carrier(&operation.carriers, outgoing.peer)).flatten();
                 let mtu = usize::from(operation.device.mtu());
                 let packets=tokio::select! { biased;
+                    _=cancel.cancelled()=>break Ok(()),
                     _=shutdown.changed()=>break Ok(()),
                     result=async move {packet::fragment_ip_packet_batch(outgoing.packet,mtu,fragment_id)}=>result.map_err(receive::fragment_failure)?,
                 };
@@ -472,7 +501,7 @@ pub(super) async fn run(
                     );
                     traffic.peer(Some(outgoing.peer)).tx(TrafficPlane::Inner, bytes);
                     if let Some(observer) = &outgoing.observer { observer.sent(bytes); }
-                    if !send_network_actions(&mut wire_sender, carrier.clone(), address, &actions, &traffic.peer(Some(outgoing.peer)), &mut shutdown).await {
+                    if !send_network_actions(&mut wire_sender, carrier.clone(), address, &actions, &traffic.peer(Some(outgoing.peer)), &mut shutdown, &cancel).await {
                         break 'wire Ok(());
                     }
                 }
@@ -481,7 +510,7 @@ pub(super) async fn run(
                 if pause_request.is_none() { refresh_endpoint_peers(operation.endpoint.as_mut(), &mut peer_revision, &mut initial_endpoints, &mut endpoints, &mut fragments, &mut endpoint_fragments, &operation.proxies, &mut proxied_tasks, &proxied_tx, &mut proxied_rx, &mut peer_uses_proxy,&mut proxy_generation,&operation.proxy_reads,&operation.carriers).await?; }
                 refresh_device_generation(operation.device.as_ref(), &mut generation, &mut endpoints, &mut fragments, &mut endpoint_fragments, &initial_endpoints);
                 traffic.refresh(operation.device.as_ref());
-                let Some(response) = response else { break if *shutdown.borrow() { Ok(()) } else { Err(EngineError::Io(std::io::Error::other("raw-IP response channel closed"))) }; };
+                let Some(response) = response else { break if *shutdown.borrow() || cancel.is_cancelled() { Ok(()) } else { Err(EngineError::Io(std::io::Error::other("raw-IP response channel closed"))) }; };
                 if response.return_association.endpoint!=facts.endpoint || response.return_association.generation!=facts.inbound.generation {return Err(std::io::Error::other("original Packet response belongs to another source endpoint generation").into());}
                 let response=response.into_payload();
                 tracing::trace!(ip_bytes = response.len(), "raw-IP inbound stack response");
@@ -491,6 +520,7 @@ pub(super) async fn run(
                 let carrier = peer_uses_proxy.get(peer).copied().unwrap_or(false).then(|| peer_carrier(&operation.carriers, peer)).flatten();
                 let mtu = usize::from(operation.device.mtu());
                 let packets=tokio::select! { biased;
+                    _=cancel.cancelled()=>break Ok(()),
                     _=shutdown.changed()=>break Ok(()),
                     result=async move {packet::fragment_ip_packet_batch(response,mtu,fragment_id)}=>result.map_err(receive::fragment_failure)?,
                 };
@@ -503,7 +533,7 @@ pub(super) async fn run(
                         Ok(actions) => {
                             traffic.respond_packet(bytes);
                             traffic.peer(Some(peer)).tx(TrafficPlane::Inner, bytes);
-                            if !send_network_actions(&mut wire_sender, carrier.clone(), endpoint, &actions, &traffic.peer(Some(peer)), &mut shutdown).await {
+                            if !send_network_actions(&mut wire_sender, carrier.clone(), endpoint, &actions, &traffic.peer(Some(peer)), &mut shutdown, &cancel).await {
                                 break 'wire Ok(());
                             }
                         }
@@ -552,7 +582,7 @@ pub(super) async fn run(
                     match result {
                         Ok(actions) => if let Some(endpoint) = endpoints.get(peer).copied().flatten() {
                             let carrier = peer_uses_proxy.get(peer).copied().unwrap_or(false).then(|| peer_carrier(&operation.carriers, peer)).flatten();
-                            if !send_network_actions(&mut wire_sender, carrier, endpoint, &actions, &traffic.peer(Some(peer)), &mut shutdown).await {
+                            if !send_network_actions(&mut wire_sender, carrier, endpoint, &actions, &traffic.peer(Some(peer)), &mut shutdown, &cancel).await {
                                 break Ok(());
                             }
                         } else {

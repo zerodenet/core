@@ -54,8 +54,12 @@ pub(super) async fn evaluate_pause(
     buffer: &mut Option<zero_tun::packet_memory::NativeReadBuffer>,
     decode: &mut Option<zero_tun::packet_memory::NativeReadBuffer>,
     shutdown: &mut watch::Receiver<bool>,
+    cancel: &zero_platform_tokio::contract::CancellationToken,
     checkpoint: &zero_platform_tokio::contract::packet::PacketSourceCheckpoint,
 ) -> PauseStep {
+    if *shutdown.borrow() || cancel.is_cancelled() {
+        return PauseStep::Shutdown;
+    }
     if checkpoint.request_deadline(request).is_none() {
         return PauseStep::Resumed;
     }
@@ -181,6 +185,8 @@ pub(super) async fn evaluate_pause(
         }
         checkpoint.acknowledge(request, idle);
         tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return PauseStep::Shutdown,
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
                     return PauseStep::Shutdown;
