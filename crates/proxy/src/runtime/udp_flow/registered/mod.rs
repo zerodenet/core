@@ -31,6 +31,8 @@ pub(crate) use upstream::{
 #[cfg(feature = "managed-stream-runtime")]
 pub(in crate::runtime::udp_flow) mod logical;
 #[cfg(feature = "managed-stream-runtime")]
+pub(crate) use logical::receiver::is_terminal_revocation;
+#[cfg(feature = "managed-stream-runtime")]
 pub(crate) use logical::LogicalConnection;
 
 #[cfg(all(test, feature = "managed-stream-runtime"))]

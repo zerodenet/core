@@ -134,6 +134,20 @@ impl UdpDispatch {
         }
     }
 
+    /// True when a chain UDP receive error reflects expected upstream/component
+    /// revocation or cancellation rather than an unexpected transport fault.
+    pub(crate) fn is_expected_chain_revocation(error: &zero_engine::EngineError) -> bool {
+        #[cfg(feature = "managed-stream-runtime")]
+        {
+            crate::runtime::udp_flow::registered::is_terminal_revocation(error)
+        }
+        #[cfg(not(feature = "managed-stream-runtime"))]
+        {
+            let _ = error;
+            false
+        }
+    }
+
     /// View of the active upstream association, if established.
     #[cfg(feature = "upstream-association-runtime")]
     pub(crate) fn upstream_association_view(&self) -> Option<UpstreamAssociationView<'_>> {

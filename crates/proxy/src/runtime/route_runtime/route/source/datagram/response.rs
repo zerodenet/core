@@ -165,11 +165,19 @@ pub(super) async fn chain(
         }
         Ok(Err(error)) => {
             let released = dispatch.release_revoked_logical_flows(&error);
-            tracing::warn!(
-                error = %error,
-                released_logical_flows = released,
-                "chain upstream read error"
-            );
+            if UdpDispatch::is_expected_chain_revocation(&error) {
+                tracing::debug!(
+                    error = %error,
+                    released_logical_flows = released,
+                    "chain upstream closed on revocation"
+                );
+            } else {
+                tracing::warn!(
+                    error = %error,
+                    released_logical_flows = released,
+                    "chain upstream read error"
+                );
+            }
         }
         Err(error) => tracing::warn!(error = %error, "chain response task failed"),
     }

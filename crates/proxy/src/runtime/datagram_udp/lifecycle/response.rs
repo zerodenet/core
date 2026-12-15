@@ -79,11 +79,19 @@ pub(super) async fn handle_chain_result<S, R>(
         }
         Ok(Err(error)) => {
             let released = dispatch.release_revoked_logical_flows(&error);
-            tracing::warn!(
-                error = %error,
-                released_logical_flows = released,
-                "datagram udp chain response error"
-            );
+            if UdpDispatch::is_expected_chain_revocation(&error) {
+                tracing::debug!(
+                    error = %error,
+                    released_logical_flows = released,
+                    "datagram udp chain closed on upstream revocation"
+                );
+            } else {
+                tracing::warn!(
+                    error = %error,
+                    released_logical_flows = released,
+                    "datagram udp chain response error"
+                );
+            }
         }
         Err(error) => tracing::warn!(error = %error, "datagram udp chain task panicked"),
     }

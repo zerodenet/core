@@ -485,7 +485,25 @@ pub(super) async fn run(
                 for packet in packets {
                     let bytes = packet.len();
                     let output = operation.device.send_ip_packet_owned(outgoing.peer, packet, control_buffer(&read_memory.1)?, &protocol_memory);
-                    let actions = owned_result(output).inspect_err(|_| { traffic.peer(Some(outgoing.peer)).error(TrafficPlane::Inner, true); traffic.peer(Some(outgoing.peer)).dropped_reason(TrafficPlane::Inner, true, zero_api::TrafficDropReason::IoFailure); })?;
+                    drop(output.unused_control);
+                    let actions = match output.result {
+                        Ok(actions) => actions,
+                        Err(failure) if matches!(
+                            failure.storage,
+                            Some(zero_traits::PacketDeriveError::Busy | zero_traits::PacketDeriveError::Capacity)
+                        ) => {
+                            traffic.peer(Some(outgoing.peer)).dropped_reason(TrafficPlane::Inner, true, zero_api::TrafficDropReason::QueueFull);
+                            if let Some(observer) = &outgoing.observer { observer.dropped_reason(zero_traits::PacketDropReason::QueueFull); }
+                            tracing::debug!(source = ?failure.source, peer = outgoing.peer, "raw-IP inbound outgoing packet dropped: packet transmit capacity");
+                            continue;
+                        }
+                        Err(failure) => {
+                            traffic.peer(Some(outgoing.peer)).error(TrafficPlane::Inner, true);
+                            traffic.peer(Some(outgoing.peer)).dropped_reason(TrafficPlane::Inner, true, zero_api::TrafficDropReason::IoFailure);
+                            if let Some(observer) = &outgoing.observer { observer.dropped_reason(zero_traits::PacketDropReason::IoFailure); }
+                            return Err(failure.source);
+                        }
+                    };
                     timers.update(outgoing.peer, operation.device.timer_schedule(outgoing.peer));
                     let peer_device = operation
                         .endpoint
@@ -529,7 +547,8 @@ pub(super) async fn run(
                 for fragment in packets {
                     let bytes=fragment.len();
                     let output=operation.device.send_ip_packet_owned(peer,fragment,control_buffer(&read_memory.1)?, &protocol_memory);
-                    match owned_result(output) {
+                    drop(output.unused_control);
+                    match output.result {
                         Ok(actions) => {
                             traffic.respond_packet(bytes);
                             traffic.peer(Some(peer)).tx(TrafficPlane::Inner, bytes);
@@ -537,7 +556,18 @@ pub(super) async fn run(
                                 break 'wire Ok(());
                             }
                         }
-                        Err(error) => { traffic.peer(Some(peer)).error(TrafficPlane::Inner, true); traffic.peer(Some(peer)).dropped_reason(TrafficPlane::Inner, true, zero_api::TrafficDropReason::IoFailure); tracing::debug!(%error, "raw-IP inbound response encode failed"); },
+                        Err(failure) if matches!(
+                            failure.storage,
+                            Some(zero_traits::PacketDeriveError::Busy | zero_traits::PacketDeriveError::Capacity)
+                        ) => {
+                            traffic.peer(Some(peer)).dropped_reason(TrafficPlane::Inner, true, zero_api::TrafficDropReason::QueueFull);
+                            tracing::debug!(source = ?failure.source, "raw-IP inbound response dropped: packet transmit capacity");
+                        }
+                        Err(failure) => {
+                            traffic.peer(Some(peer)).error(TrafficPlane::Inner, true);
+                            traffic.peer(Some(peer)).dropped_reason(TrafficPlane::Inner, true, zero_api::TrafficDropReason::IoFailure);
+                            tracing::debug!(error = %failure.source, "raw-IP inbound response encode failed");
+                        }
                     }
                     timers.update(peer, operation.device.timer_schedule(peer));
                     let peer_device = operation

@@ -75,6 +75,7 @@ pub(super) async fn run(
                     &reads,
                     rebind.as_ref().expect("same hosted wire rebind context"),
                     &mut wire_ready,
+                    &mut deadline,
                     request.endpoint,
                     request.network_generation,
                 )
@@ -179,18 +180,50 @@ pub(super) async fn run(
             _ = super::super::super::timer::wait(deadline) => {
                 deadline = None;
                 let output = device.tunnel.tick_owned(control(&reads.control)?, &reads.memory());
-                let actions = owned(output).inspect_err(|_| device.traffic.error(TrafficPlane::Outer, true))?;
-                network(device, actions, wire_ready).await?;
-                device.refresh_handshake_health();
+                match owned_control(output) {
+                    Ok(actions) => {
+                        network(device, actions, wire_ready).await?;
+                        device.refresh_handshake_health();
+                    }
+                    Err(ControlFailure::Capacity(source)) => {
+                        device.traffic.dropped_reason(
+                            TrafficPlane::Outer,
+                            true,
+                            zero_api::TrafficDropReason::QueueFull,
+                        );
+                        tracing::debug!(?source, "wire timer deferred: packet transmit capacity");
+                        deadline = Some(tokio::time::Instant::now() + Duration::from_millis(50));
+                    }
+                    Err(ControlFailure::Fatal(source)) => {
+                        device.traffic.error(TrafficPlane::Outer, true);
+                        return Err(source);
+                    }
+                }
             }
             Ok(()) = device.rehandshake_rx.changed() => {
                 deadline = None;
                 let output = device
                     .tunnel
                     .reinitiate_handshake_owned(control(&reads.control)?, &reads.memory());
-                let actions = owned(output).inspect_err(|_| device.traffic.error(TrafficPlane::Outer, true))?;
-                network(device, actions, wire_ready).await?;
-                device.refresh_handshake_health();
+                match owned_control(output) {
+                    Ok(actions) => {
+                        network(device, actions, wire_ready).await?;
+                        device.refresh_handshake_health();
+                    }
+                    Err(ControlFailure::Capacity(source)) => {
+                        device.traffic.dropped_reason(
+                            TrafficPlane::Outer,
+                            true,
+                            zero_api::TrafficDropReason::QueueFull,
+                        );
+                        tracing::debug!(?source, "wire rehandshake deferred: packet transmit capacity");
+                        deadline = Some(tokio::time::Instant::now() + Duration::from_millis(50));
+                    }
+                    Err(ControlFailure::Fatal(source)) => {
+                        device.traffic.error(TrafficPlane::Outer, true);
+                        return Err(source);
+                    }
+                }
             }
             _ = cleanup.tick() => {
                 let now = Instant::now();
@@ -223,6 +256,7 @@ async fn handle_hosted_rebind(
     reads: &super::super::wire::WireReads,
     ctx: &super::super::wire::HostedWireRebind,
     wire_ready: &mut bool,
+    deadline: &mut Option<tokio::time::Instant>,
     endpoint: SocketAddr,
     network_generation: zero_core::component::NetworkGeneration,
 ) -> Result<(), EngineError> {
@@ -245,10 +279,30 @@ async fn handle_hosted_rebind(
     let output = device
         .tunnel
         .reinitiate_handshake_owned(control(&reads.control)?, &reads.memory());
-    let actions = owned(output).inspect_err(|_| device.traffic.error(TrafficPlane::Outer, true))?;
-    network(device, actions, true).await?;
-    device.refresh_handshake_health();
-    Ok(())
+    match owned_control(output) {
+        Ok(actions) => {
+            network(device, actions, true).await?;
+            device.refresh_handshake_health();
+            Ok(())
+        }
+        Err(ControlFailure::Capacity(source)) => {
+            device.traffic.dropped_reason(
+                TrafficPlane::Outer,
+                true,
+                zero_api::TrafficDropReason::QueueFull,
+            );
+            *deadline = Some(tokio::time::Instant::now() + Duration::from_millis(50));
+            tracing::debug!(
+                ?source,
+                "wire rebind handshake deferred: packet transmit capacity"
+            );
+            Ok(())
+        }
+        Err(ControlFailure::Fatal(source)) => {
+            device.traffic.error(TrafficPlane::Outer, true);
+            Err(source)
+        }
+    }
 }
 
 async fn send_inner(
@@ -263,17 +317,36 @@ async fn send_inner(
         device
             .tunnel
             .send_ip_packet_owned(packet, control(&reads.control)?, &reads.memory());
-    let actions = owned(output).inspect_err(|_| {
-        device.traffic.error(TrafficPlane::Inner, true);
-        device.traffic.dropped_reason(
-            TrafficPlane::Inner,
-            true,
-            zero_api::TrafficDropReason::IoFailure,
-        );
-        if let Some(observer) = observer {
-            observer.dropped_reason(zero_traits::PacketDropReason::IoFailure);
+    let actions = match owned_control(output) {
+        Ok(actions) => actions,
+        Err(ControlFailure::Capacity(source)) => {
+            device.traffic.dropped_reason(
+                TrafficPlane::Inner,
+                true,
+                zero_api::TrafficDropReason::QueueFull,
+            );
+            if let Some(observer) = observer {
+                observer.dropped_reason(zero_traits::PacketDropReason::QueueFull);
+            }
+            tracing::debug!(
+                ?source,
+                "wire outbound packet dropped: packet transmit capacity"
+            );
+            return Ok(());
         }
-    })?;
+        Err(ControlFailure::Fatal(source)) => {
+            device.traffic.error(TrafficPlane::Inner, true);
+            device.traffic.dropped_reason(
+                TrafficPlane::Inner,
+                true,
+                zero_api::TrafficDropReason::IoFailure,
+            );
+            if let Some(observer) = observer {
+                observer.dropped_reason(zero_traits::PacketDropReason::IoFailure);
+            }
+            return Err(source);
+        }
+    };
     device.traffic.tx(TrafficPlane::Inner, length);
     if let Some(observer) = observer {
         observer.sent(length);
@@ -407,8 +480,33 @@ fn control(grant: &NativeReadGrant) -> Result<zero_traits::PacketBuffer, EngineE
         .into_packet(grant.bytes())
         .map_err(|_buffer| std::io::Error::other("actual control workspace length changed").into())
 }
+enum ControlFailure {
+    Capacity(EngineError),
+    Fatal(EngineError),
+}
+
+fn owned_control<T>(
+    output: crate::runtime::raw_ip::OwnedWireResult<T>,
+) -> Result<T, ControlFailure> {
+    drop(output.unused_control);
+    output.result.map_err(|failure| {
+        if matches!(
+            failure.storage,
+            Some(zero_traits::PacketDeriveError::Busy | zero_traits::PacketDeriveError::Capacity)
+        ) {
+            ControlFailure::Capacity(failure.source)
+        } else {
+            ControlFailure::Fatal(failure.source)
+        }
+    })
+}
+
 fn owned<T>(output: crate::runtime::raw_ip::OwnedWireResult<T>) -> Result<T, EngineError> {
     // Operation already returned; no protocol/device lock covers credit wake.
     drop(output.unused_control);
     output.result.map_err(|failure| failure.source)
 }
+
+#[cfg(test)]
+#[path = "native/tests.rs"]
+mod tests;

@@ -164,12 +164,21 @@ where
         }
         Ok(Err(error)) => {
             let released = dispatch.release_revoked_logical_flows(&error);
-            warn!(
-                error = %error,
-                protocol = context.protocol,
-                released_logical_flows = released,
-                "packet session udp chain response failed"
-            );
+            if UdpDispatch::is_expected_chain_revocation(&error) {
+                tracing::debug!(
+                    error = %error,
+                    protocol = context.protocol,
+                    released_logical_flows = released,
+                    "packet session udp chain closed on upstream revocation"
+                );
+            } else {
+                warn!(
+                    error = %error,
+                    protocol = context.protocol,
+                    released_logical_flows = released,
+                    "packet session udp chain response failed"
+                );
+            }
         }
         Err(error) => warn!(
             error = %error,
