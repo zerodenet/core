@@ -29,7 +29,9 @@ impl SystemRouteGuard {
         let selected = select_physical_egress(ipv6, tun_index)?;
         let egress = selected.carrier;
         let gateway = selected.gateway;
-        let desired_exclusions = family_exclusions_for_egress(excluded, ipv6, &selected.family);
+        let connected = connected_networks(ipv6, tun_index)?;
+        let desired_exclusions =
+            desired_host_exclusions(excluded, ipv6, &selected.family, captured, &connected);
         let journal = RouteJournal::new_borrowed(
             lease,
             tun_name,
@@ -41,10 +43,12 @@ impl SystemRouteGuard {
         *original = Some(Self {
             egress,
             family_egress: selected.family,
+            egress_addresses: selected.addresses,
             ipv6,
             gateway,
             tun_gateway: synthetic_tun_gateway(address)?,
             tun_index,
+            captured: captured.to_vec(),
             excluded: desired_exclusions.clone(),
             journal,
             stale: None,
@@ -99,7 +103,9 @@ impl SystemRouteGuard {
         let selected = select_physical_egress(ipv6, tun_index)?;
         let egress = selected.carrier;
         let gateway = selected.gateway;
-        let desired_exclusions = family_exclusions_for_egress(excluded, ipv6, &selected.family);
+        let connected = connected_networks(ipv6, tun_index)?;
+        let desired_exclusions =
+            desired_host_exclusions(excluded, ipv6, &selected.family, captured, &connected);
         let mut journal = RouteJournal::prepare_borrowed(
             lease,
             tun_name,
@@ -113,10 +119,12 @@ impl SystemRouteGuard {
         *original = Some(Self {
             egress,
             family_egress: selected.family,
+            egress_addresses: selected.addresses,
             ipv6,
             gateway,
             tun_gateway,
             tun_index,
+            captured: captured.to_vec(),
             excluded: desired_exclusions.clone(),
             journal,
             stale: None,

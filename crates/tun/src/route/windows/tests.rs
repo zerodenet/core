@@ -1,4 +1,6 @@
-use super::{select_usable_default_route, MIB_IPFORWARD_ROW2};
+use super::{desired_host_exclusions, select_usable_default_route, MIB_IPFORWARD_ROW2};
+use crate::route::{EgressUnavailableReason, FamilyEgressState, RouteInterface};
+use std::net::IpAddr;
 
 #[test]
 fn skips_a_disconnected_lower_metric_default_route() {
@@ -61,4 +63,31 @@ fn default_route(interface_index: u32, metric: u32) -> MIB_IPFORWARD_ROW2 {
         ValidLifetime: u32::MAX,
         ..Default::default()
     }
+}
+
+#[test]
+fn windows_desired_exclusions_skip_on_link_gateway_dns_and_keep_off_link_dns() {
+    let available =
+        FamilyEgressState::Available(RouteInterface::new("Wi-Fi".to_owned(), 10).unwrap());
+    let captured = ["0.0.0.0/1".parse().unwrap(), "128.0.0.0/1".parse().unwrap()];
+    let connected = ["192.168.1.0/24".parse().unwrap()];
+    let excluded: Vec<IpAddr> = vec![
+        "192.168.1.1".parse().unwrap(),
+        "192.168.1.53".parse().unwrap(),
+        "1.1.1.1".parse().unwrap(),
+        "8.8.8.8".parse().unwrap(),
+        "2606:4700:4700::1111".parse().unwrap(),
+    ];
+
+    assert_eq!(
+        desired_host_exclusions(&excluded, false, &available, &captured, &connected),
+        vec![
+            "1.1.1.1".parse::<IpAddr>().unwrap(),
+            "8.8.8.8".parse::<IpAddr>().unwrap(),
+        ]
+    );
+    let unavailable = FamilyEgressState::Unavailable(EgressUnavailableReason::NoDefaultRoute);
+    assert!(
+        desired_host_exclusions(&excluded, false, &unavailable, &captured, &connected).is_empty()
+    );
 }

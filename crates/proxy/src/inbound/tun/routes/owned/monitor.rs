@@ -51,7 +51,14 @@ async fn run_inner(
     };
     publish_ready(original, initial.clone());
     let mut snapshot = initial.map_err(channel)?;
-    publish(original, &snapshot, ReconcileTrigger::Retry);
+    let mut was_healthy = snapshot.healthy;
+    publish(
+        original,
+        &snapshot,
+        ReconcileTrigger::Retry,
+        was_healthy,
+        !snapshot.healthy,
+    );
     let mut retry = (!snapshot.healthy).then_some(0usize);
     let mut recovery_open = true;
     loop {
@@ -69,7 +76,8 @@ async fn run_inner(
                 if let Err(source)=changed {
                     monitor_error=Some(source.to_string());
                     snapshot.error=Some(source.to_string());snapshot.healthy=false;
-                    publish(original,&snapshot,ReconcileTrigger::Retry);
+                    publish(original,&snapshot,ReconcileTrigger::Retry,was_healthy,false);
+                    was_healthy = false;
                     // Another registration is forbidden until this original
                     // has explicitly closed, even after a receive error.
                     original.monitor_io.lock().await.close().map_err(|source| channel(Arc::new(source)))?;
@@ -111,7 +119,13 @@ async fn run_inner(
                     snapshot.error = Some(source.clone());
                     snapshot.healthy = false;
                 }
-                publish(original, &snapshot, trigger);
+                // `native.reconcile()` succeeded and already published the
+                // authoritative per-family egress (and updated strict-route
+                // leak protection). Do not wipe a live egress just because a
+                // transient monitor or host-DNS discovery error is still
+                // retrying.
+                publish(original, &snapshot, trigger, was_healthy, false);
+                was_healthy = snapshot.healthy;
                 acknowledge_recovery(
                     &mut acknowledgement,
                     if snapshot.healthy {
@@ -125,18 +139,27 @@ async fn run_inner(
                 retry = if snapshot.healthy {
                     None
                 } else {
-                    Some(next_retry(retry))
+                    Some(next_retry_for_trigger(trigger, retry))
                 };
             }
             Err(source) => {
+                snapshot.v4 = None;
+                snapshot.v6 = None;
                 snapshot.error = Some(source.to_string());
                 snapshot.healthy = false;
-                publish(original, &snapshot, ReconcileTrigger::Retry);
+                publish(
+                    original,
+                    &snapshot,
+                    ReconcileTrigger::Retry,
+                    was_healthy,
+                    true,
+                );
+                was_healthy = false;
                 acknowledge_recovery(
                     &mut acknowledgement,
                     Err(io::Error::new(source.kind(), source.to_string())),
                 );
-                retry = Some(next_retry(retry));
+                retry = Some(next_retry_for_trigger(trigger, retry));
             }
         }
     }
@@ -199,7 +222,13 @@ fn publish_ready(original: &Shared, result: Result<Snapshot, SourceError>) {
 fn channel(source: SourceError) -> ChannelError {
     error(Reason::Io, "original route monitor failed").with_source(SharedError(source))
 }
-fn publish(original: &Shared, snapshot: &Snapshot, trigger: ReconcileTrigger) {
+fn publish(
+    original: &Shared,
+    snapshot: &Snapshot,
+    trigger: ReconcileTrigger,
+    was_healthy: bool,
+    fail_closed_egress: bool,
+) {
     original
         .observed
         .lock()
@@ -210,14 +239,18 @@ fn publish(original: &Shared, snapshot: &Snapshot, trigger: ReconcileTrigger) {
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let spec = &native.spec;
-    if snapshot.healthy && trigger.invalidates_network(snapshot.outcome) {
+    if trigger.should_invalidate_network(snapshot.outcome, was_healthy, snapshot.healthy) {
         let before = original.egress_interface.generation();
         original.egress_interface.invalidate_network();
         crate::inbound::tun::log_tun_generation_change(
             &original.egress_interface,
             before,
-            "source_route_reconcile",
-            Some(snapshot.outcome.invalidates_network()),
+            if !was_healthy && !trigger.invalidates_network(snapshot.outcome) {
+                "tun_recovered_from_unhealthy"
+            } else {
+                "source_route_reconcile"
+            },
+            Some(snapshot.outcome.invalidates_network() || !was_healthy),
         );
     } else if snapshot.healthy && snapshot.outcome.routes_repaired {
         tracing::info!(
@@ -242,7 +275,7 @@ fn publish(original: &Shared, snapshot: &Snapshot, trigger: ReconcileTrigger) {
     info.route_exclusions = snapshot.exclusions.clone();
     info.healthy = snapshot.healthy;
     info.last_error = snapshot.error.clone();
-    if spec.strict_route && !snapshot.healthy {
+    if spec.strict_route && fail_closed_egress && !snapshot.healthy {
         let (v4, v6) = spec.managed_families();
         if v4 {
             original.egress_interface.mark_unavailable_for(

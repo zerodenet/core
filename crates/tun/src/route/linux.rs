@@ -1,16 +1,17 @@
 mod audit;
 mod owned;
 
+use std::ffi::CStr;
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::process::Command;
 
 use ipnet::IpNet;
 
 use super::reconcile::{reconcile_route_state, RouteReconcileState};
 use super::{
-    command_error, family_exclusions_for_egress, host_prefix, EgressUnavailableReason,
-    FamilyEgressState, RouteInterface, RouteJournal, RouteLease,
+    command_error, family_exclusions_for_egress, host_prefix, requires_host_bypass,
+    EgressUnavailableReason, FamilyEgressState, RouteInterface, RouteJournal, RouteLease,
 };
 
 #[derive(Debug)]
@@ -19,9 +20,12 @@ pub struct SystemRouteGuard {
     egress: RouteInterface,
     /// Native socket reachability for the TUN address family.
     family_egress: FamilyEgressState,
+    /// Usable unicast addresses observed on the selected physical carrier.
+    egress_addresses: Vec<IpAddr>,
     tun_name: String,
     ipv6: bool,
     gateway: Option<String>,
+    captured: Vec<IpNet>,
     excluded: Vec<IpAddr>,
     journal: RouteJournal,
     stale: Option<RouteJournal>,
@@ -39,6 +43,7 @@ struct LinuxEgressSelection {
     carrier: RouteInterface,
     gateway: Option<String>,
     family: FamilyEgressState,
+    addresses: Vec<IpAddr>,
 }
 
 impl SystemRouteGuard {
@@ -103,13 +108,21 @@ impl SystemRouteGuard {
     /// actual OS routes without replacing the TUN device.
     pub fn reconcile(&mut self, excluded: &[IpAddr]) -> io::Result<super::RouteReconcileOutcome> {
         let selected = select_physical_egress(self.ipv6, &self.tun_name)?;
-        let desired_exclusions =
-            family_exclusions_for_egress(excluded, self.ipv6, &selected.family);
+        let connected = connected_networks(&self.tun_name)?;
+        let desired_exclusions = desired_host_exclusions(
+            excluded,
+            self.ipv6,
+            &selected.family,
+            &self.captured,
+            &connected,
+        );
         let family_changed = self.family_egress != selected.family;
+        let addresses_changed = self.egress_addresses != selected.addresses;
         let mut outcome =
             reconcile_route_state(self, selected.carrier, selected.gateway, desired_exclusions)?;
         self.family_egress = selected.family;
-        outcome.egress_or_gateway_changed |= family_changed;
+        self.egress_addresses = selected.addresses;
+        outcome.egress_or_gateway_changed |= family_changed || addresses_changed;
         Ok(outcome)
     }
 
@@ -202,11 +215,15 @@ impl SystemRouteGuard {
 
 fn select_physical_egress(ipv6: bool, tun_name: &str) -> io::Result<LinuxEgressSelection> {
     match default_interface(ipv6, tun_name) {
-        Ok((carrier, gateway)) => Ok(LinuxEgressSelection {
-            family: FamilyEgressState::Available(carrier.clone()),
-            carrier,
-            gateway,
-        }),
+        Ok((carrier, gateway)) => {
+            let addresses = interface_usable_addresses(carrier.name(), ipv6).unwrap_or_default();
+            Ok(LinuxEgressSelection {
+                family: FamilyEgressState::Available(carrier.clone()),
+                carrier,
+                gateway,
+                addresses,
+            })
+        }
         Err(error) => {
             let (carrier, gateway) = default_interface(!ipv6, tun_name).map_err(|fallback| {
                 io::Error::new(
@@ -220,7 +237,140 @@ fn select_physical_egress(ipv6: bool, tun_name: &str) -> io::Result<LinuxEgressS
                 carrier,
                 gateway,
                 family: FamilyEgressState::Unavailable(EgressUnavailableReason::NoDefaultRoute),
+                addresses: Vec::new(),
             })
+        }
+    }
+}
+
+fn desired_host_exclusions(
+    excluded: &[IpAddr],
+    ipv6: bool,
+    family_egress: &FamilyEgressState,
+    captured: &[IpNet],
+    connected: &[IpNet],
+) -> Vec<IpAddr> {
+    family_exclusions_for_egress(excluded, ipv6, family_egress)
+        .into_iter()
+        .filter(|peer| requires_host_bypass(*peer, captured, connected))
+        .collect()
+}
+
+fn interface_usable_addresses(name: &str, ipv6: bool) -> io::Result<Vec<IpAddr>> {
+    let mut head = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut head) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    struct Addresses(*mut libc::ifaddrs);
+    impl Drop for Addresses {
+        fn drop(&mut self) {
+            unsafe { libc::freeifaddrs(self.0) };
+        }
+    }
+    let _addresses = Addresses(head);
+    let mut addresses = Vec::new();
+    let mut current = head;
+    while !current.is_null() {
+        let entry = unsafe { &*current };
+        current = entry.ifa_next;
+        if entry.ifa_name.is_null()
+            || unsafe { CStr::from_ptr(entry.ifa_name) }.to_bytes() != name.as_bytes()
+        {
+            continue;
+        }
+        let required = (libc::IFF_UP | libc::IFF_RUNNING) as u32;
+        if entry.ifa_flags & required != required
+            || entry.ifa_flags & libc::IFF_LOOPBACK as u32 != 0
+        {
+            continue;
+        }
+        if let Some(address) = unsafe { linux_sockaddr_ip(entry.ifa_addr) }
+            .filter(|address| address.is_ipv6() == ipv6 && usable_unicast_address(*address))
+        {
+            addresses.push(address);
+        }
+    }
+    addresses.sort_unstable();
+    addresses.dedup();
+    Ok(addresses)
+}
+
+fn connected_networks(tun_name: &str) -> io::Result<Vec<IpNet>> {
+    let mut head = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut head) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    struct Addresses(*mut libc::ifaddrs);
+    impl Drop for Addresses {
+        fn drop(&mut self) {
+            unsafe { libc::freeifaddrs(self.0) };
+        }
+    }
+    let _addresses = Addresses(head);
+    let mut networks = Vec::new();
+    let mut current = head;
+    while !current.is_null() {
+        let entry = unsafe { &*current };
+        current = entry.ifa_next;
+        let required = (libc::IFF_UP | libc::IFF_RUNNING) as u32;
+        if entry.ifa_flags & required != required
+            || entry.ifa_flags & libc::IFF_POINTOPOINT as u32 != 0
+            || entry.ifa_name.is_null()
+        {
+            continue;
+        }
+        let name = unsafe { CStr::from_ptr(entry.ifa_name) }.to_string_lossy();
+        if name == tun_name {
+            continue;
+        }
+        if let (Some(address), Some(mask)) =
+            (unsafe { linux_sockaddr_ip(entry.ifa_addr) }, unsafe {
+                linux_sockaddr_ip(entry.ifa_netmask)
+            })
+        {
+            if let Ok(network) = IpNet::with_netmask(address, mask) {
+                networks.push(network.trunc());
+            }
+        }
+    }
+    networks.sort_unstable();
+    networks.dedup();
+    Ok(networks)
+}
+
+unsafe fn linux_sockaddr_ip(address: *const libc::sockaddr) -> Option<IpAddr> {
+    if address.is_null() {
+        return None;
+    }
+    match (*address).sa_family as i32 {
+        libc::AF_INET => {
+            let sin = &*address.cast::<libc::sockaddr_in>();
+            Some(IpAddr::V4(Ipv4Addr::from(
+                sin.sin_addr.s_addr.to_ne_bytes(),
+            )))
+        }
+        libc::AF_INET6 => {
+            let sin6 = &*address.cast::<libc::sockaddr_in6>();
+            Some(IpAddr::V6(Ipv6Addr::from(sin6.sin6_addr.s6_addr)))
+        }
+        _ => None,
+    }
+}
+
+fn usable_unicast_address(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => {
+            !address.is_unspecified()
+                && !address.is_loopback()
+                && !address.is_link_local()
+                && !address.is_multicast()
+                && !address.is_broadcast()
+        }
+        IpAddr::V6(address) => {
+            !address.is_unspecified()
+                && !address.is_loopback()
+                && !address.is_unicast_link_local()
+                && !address.is_multicast()
         }
     }
 }

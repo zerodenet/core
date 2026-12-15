@@ -36,6 +36,15 @@ impl ReconcileTrigger {
         outcome.invalidates_network() || matches!(self, Self::Manual)
     }
 
+    fn should_invalidate_network(
+        self,
+        outcome: zero_tun::RouteReconcileOutcome,
+        was_healthy: bool,
+        healthy: bool,
+    ) -> bool {
+        healthy && (self.invalidates_network(outcome) || !was_healthy)
+    }
+
     fn should_debounce(self) -> bool {
         matches!(self, Self::PlatformEvent)
     }
@@ -167,6 +176,21 @@ fn next_retry(current: Option<usize>) -> usize {
         .map(|index| index.saturating_add(1))
         .unwrap_or(0)
         .min(ROUTE_RETRY_DELAYS.len() - 1)
+}
+
+fn next_retry_for_trigger(trigger: ReconcileTrigger, current: Option<usize>) -> usize {
+    match trigger {
+        // A fresh OS topology event or manual recovery means the network is
+        // actively transitioning (for example, DHCP assigning address, route,
+        // and DNS across a few hundred milliseconds); restart fast backoff
+        // instead of waiting up to 10s from a prior offline streak.
+        ReconcileTrigger::PlatformEvent | ReconcileTrigger::Manual => 0,
+        ReconcileTrigger::Retry | ReconcileTrigger::Watchdog => next_retry(current),
+    }
+}
+
+fn reconcile_prepare_failure_is_fatal(strict_route: bool, dns_hijack: bool) -> bool {
+    strict_route || dns_hijack
 }
 
 #[cfg(test)]

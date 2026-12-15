@@ -2,7 +2,8 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use super::{
     capture_route_prefixes, capture_route_prefixes_with_exclusions, family_exclusions_for_egress,
-    EgressUnavailableReason, FamilyEgressState, RouteInterface, RouteJournal, RouteLease,
+    requires_host_bypass, EgressUnavailableReason, FamilyEgressState, RouteInterface, RouteJournal,
+    RouteLease,
 };
 
 #[test]
@@ -316,4 +317,29 @@ fn route_journal_retains_capture_next_hop_and_loads_legacy_records_without_inven
     let legacy: RouteJournal = serde_json::from_value(value).unwrap();
     assert!(legacy.capture_gateway.is_none());
     assert_eq!(legacy.tun_index, 0);
+}
+
+#[test]
+fn host_bypass_skips_on_link_router_dns_covered_by_connected_subnet() {
+    let capture = ["0.0.0.0/1".parse().unwrap(), "128.0.0.0/1".parse().unwrap()];
+    let connected = ["192.168.1.0/24".parse().unwrap()];
+    // Router / LAN DNS is already more specific than split-default capture.
+    assert!(!requires_host_bypass(
+        "192.168.1.1".parse().unwrap(),
+        &capture,
+        &connected
+    ));
+    // Public off-link DNS still requires a /32 host bypass route.
+    assert!(requires_host_bypass(
+        "1.1.1.1".parse().unwrap(),
+        &capture,
+        &connected
+    ));
+    // Explicitly narrower capture overrides the connected subnet and needs bypass.
+    let narrow_capture = ["192.168.1.0/25".parse().unwrap()];
+    assert!(requires_host_bypass(
+        "192.168.1.1".parse().unwrap(),
+        &narrow_capture,
+        &connected
+    ));
 }

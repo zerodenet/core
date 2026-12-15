@@ -27,6 +27,8 @@ pub struct SystemRouteGuard {
     egress: RouteInterface,
     /// Native socket reachability for the TUN address family.
     family_egress: FamilyEgressState,
+    /// Usable unicast addresses observed on the selected physical carrier.
+    egress_addresses: Vec<IpAddr>,
     tun_name: String,
     ipv6: bool,
     gateway: Option<String>,
@@ -43,6 +45,7 @@ struct MacosEgressSelection {
     carrier: RouteInterface,
     gateway: Option<String>,
     family: FamilyEgressState,
+    addresses: Vec<IpAddr>,
 }
 
 impl SystemRouteGuard {
@@ -119,10 +122,12 @@ impl SystemRouteGuard {
                 })
                 .collect::<Vec<_>>();
         let family_changed = self.family_egress != selected.family;
+        let addresses_changed = self.egress_addresses != selected.addresses;
         let mut outcome =
             reconcile_route_state(self, selected.carrier, selected.gateway, desired_exclusions)?;
         self.family_egress = selected.family;
-        outcome.egress_or_gateway_changed |= family_changed;
+        self.egress_addresses = selected.addresses;
+        outcome.egress_or_gateway_changed |= family_changed || addresses_changed;
         Ok(outcome)
     }
 
@@ -218,13 +223,14 @@ impl SystemRouteGuard {
 
 fn select_physical_egress(ipv6: bool, tun_name: &str) -> io::Result<MacosEgressSelection> {
     match usable_default_interface(ipv6, tun_name) {
-        Ok((carrier, gateway)) => Ok(MacosEgressSelection {
+        Ok((carrier, gateway, addresses)) => Ok(MacosEgressSelection {
             family: FamilyEgressState::Available(carrier.clone()),
             carrier,
             gateway,
+            addresses,
         }),
         Err((reason, error)) => {
-            let (carrier, gateway) = usable_default_interface(!ipv6, tun_name).map_err(|(_, fallback)| {
+            let (carrier, gateway, _) = usable_default_interface(!ipv6, tun_name).map_err(|(_, fallback)| {
                 io::Error::new(
                     fallback.kind(),
                     format!(
@@ -236,6 +242,7 @@ fn select_physical_egress(ipv6: bool, tun_name: &str) -> io::Result<MacosEgressS
                 carrier,
                 gateway,
                 family: FamilyEgressState::Unavailable(reason),
+                addresses: Vec::new(),
             })
         }
     }
@@ -407,15 +414,16 @@ impl Drop for SystemRouteGuard {
 }
 
 type NativeEgressResult =
-    Result<(RouteInterface, Option<String>), (EgressUnavailableReason, io::Error)>;
+    Result<(RouteInterface, Option<String>, Vec<IpAddr>), (EgressUnavailableReason, io::Error)>;
 
 fn usable_default_interface(ipv6: bool, tun_name: &str) -> NativeEgressResult {
     let (interface, gateway) = default_interface(ipv6, tun_name)
         .map_err(|error| (EgressUnavailableReason::NoDefaultRoute, error))?;
-    if let Some(reason) = interfaces::unavailable_reason(interface.name(), ipv6)
+    match interfaces::usable_addresses(interface.name(), ipv6)
         .map_err(|error| (EgressUnavailableReason::RouteLookupFailed, error))?
     {
-        return Err((
+        Ok(addresses) => Ok((interface, gateway, addresses)),
+        Err(reason) => Err((
             reason,
             io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -426,9 +434,8 @@ fn usable_default_interface(ipv6: bool, tun_name: &str) -> NativeEgressResult {
                     reason.as_str()
                 ),
             ),
-        ));
+        )),
     }
-    Ok((interface, gateway))
 }
 
 fn default_interface(ipv6: bool, tun_name: &str) -> io::Result<(RouteInterface, Option<String>)> {

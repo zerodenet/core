@@ -323,5 +323,24 @@ fn family_exclusions_for_egress(
     }
 }
 
+/// Host bypasses must not override an existing connected on-link subnet route
+/// that is already more specific than every TUN capture prefix containing
+/// `peer` (for example, a router gateway DNS server `192.168.1.1` covered by
+/// `192.168.1.0/24` when TUN captures `0.0.0.0/1` and `128.0.0.0/1`).
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
+pub(crate) fn requires_host_bypass(peer: IpAddr, captured: &[IpNet], connected: &[IpNet]) -> bool {
+    let Some(capture_length) = captured
+        .iter()
+        .filter(|prefix| prefix.contains(&peer))
+        .map(IpNet::prefix_len)
+        .max()
+    else {
+        return false;
+    };
+    !connected
+        .iter()
+        .any(|prefix| prefix.contains(&peer) && prefix.prefix_len() > capture_length)
+}
+
 #[cfg(test)]
 mod tests;

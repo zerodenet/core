@@ -20,8 +20,8 @@ use windows_sys::Win32::Networking::WinSock::{
 
 use super::reconcile::{reconcile_route_state, RouteReconcileState};
 use super::{
-    family_exclusions_for_egress, host_prefix, EgressUnavailableReason, FamilyEgressState,
-    RouteInterface, RouteJournal, RouteLease,
+    family_exclusions_for_egress, host_prefix, requires_host_bypass, EgressUnavailableReason,
+    FamilyEgressState, RouteInterface, RouteJournal, RouteLease,
 };
 
 #[derive(Debug)]
@@ -30,10 +30,15 @@ pub struct SystemRouteGuard {
     egress: RouteInterface,
     /// Native socket reachability for the TUN address family.
     family_egress: FamilyEgressState,
+    /// Usable unicast addresses observed on the selected physical carrier.
+    /// Tracking these ensures same-interface/same-gateway DHCP IP changes
+    /// still advance the network generation and rebuild source-bound sockets.
+    egress_addresses: Vec<IpAddr>,
     ipv6: bool,
     gateway: IpAddr,
     tun_gateway: IpAddr,
     tun_index: u32,
+    captured: Vec<IpNet>,
     excluded: Vec<IpAddr>,
     journal: RouteJournal,
     stale: Option<RouteJournal>,
@@ -50,6 +55,7 @@ struct WindowsEgressSelection {
     carrier: RouteInterface,
     gateway: IpAddr,
     family: FamilyEgressState,
+    addresses: Vec<IpAddr>,
 }
 
 impl SystemRouteGuard {
@@ -122,13 +128,22 @@ impl SystemRouteGuard {
             }
         }
         let selected = select_physical_egress(self.ipv6, self.tun_index)?;
-        let desired_exclusions =
-            family_exclusions_for_egress(excluded, self.ipv6, &selected.family);
+        let connected = connected_networks(self.ipv6, self.tun_index)?;
+        let desired_exclusions = desired_host_exclusions(
+            excluded,
+            self.ipv6,
+            &selected.family,
+            &self.captured,
+            &connected,
+        );
         let family_changed = self.family_egress != selected.family;
+        let addresses_changed = self.egress_addresses != selected.addresses;
         let mut outcome =
             reconcile_route_state(self, selected.carrier, selected.gateway, desired_exclusions)?;
         self.family_egress = selected.family;
-        outcome.egress_or_gateway_changed |= family_changed || tun_index_changed;
+        self.egress_addresses = selected.addresses;
+        outcome.egress_or_gateway_changed |=
+            family_changed || tun_index_changed || addresses_changed;
         Ok(outcome)
     }
 
@@ -321,9 +336,12 @@ fn select_physical_egress(ipv6: bool, tun_index: u32) -> io::Result<WindowsEgres
         Ok(physical) => {
             let carrier =
                 RouteInterface::new(physical.interface_alias.clone(), physical.interface_index)?;
-            let family = match native_family_unavailable_reason(ipv6, physical.interface_index) {
-                Ok(None) => FamilyEgressState::Available(carrier.clone()),
-                Ok(Some(reason)) => {
+            let (family, addresses) = match native_family_egress_state(
+                ipv6,
+                physical.interface_index,
+            ) {
+                Ok(Ok(addresses)) => (FamilyEgressState::Available(carrier.clone()), addresses),
+                Ok(Err(reason)) => {
                     tracing::warn!(
                         family = if ipv6 { "ipv6" } else { "ipv4" },
                         route_install_carrier = %physical.interface_alias,
@@ -332,7 +350,7 @@ fn select_physical_egress(ipv6: bool, tun_index: u32) -> io::Result<WindowsEgres
                         native_egress_reason = reason.as_str(),
                         "TUN route carrier does not provide usable native family egress"
                     );
-                    FamilyEgressState::Unavailable(reason)
+                    (FamilyEgressState::Unavailable(reason), Vec::new())
                 }
                 Err(error) => {
                     tracing::warn!(
@@ -344,13 +362,17 @@ fn select_physical_egress(ipv6: bool, tun_index: u32) -> io::Result<WindowsEgres
                         error = %error,
                         "failed to verify native family egress for the TUN route carrier"
                     );
-                    FamilyEgressState::Unavailable(EgressUnavailableReason::RouteLookupFailed)
+                    (
+                        FamilyEgressState::Unavailable(EgressUnavailableReason::RouteLookupFailed),
+                        Vec::new(),
+                    )
                 }
             };
             Ok(WindowsEgressSelection {
                 carrier,
                 gateway: physical.next_hop,
                 family,
+                addresses,
             })
         }
         Err(native_error) => {
@@ -378,15 +400,29 @@ fn select_physical_egress(ipv6: bool, tun_index: u32) -> io::Result<WindowsEgres
                 carrier,
                 gateway: physical.next_hop,
                 family: FamilyEgressState::Unavailable(EgressUnavailableReason::NoDefaultRoute),
+                addresses: Vec::new(),
             })
         }
     }
 }
 
-fn native_family_unavailable_reason(
+fn desired_host_exclusions(
+    excluded: &[IpAddr],
+    ipv6: bool,
+    family_egress: &FamilyEgressState,
+    captured: &[IpNet],
+    connected: &[IpNet],
+) -> Vec<IpAddr> {
+    family_exclusions_for_egress(excluded, ipv6, family_egress)
+        .into_iter()
+        .filter(|peer| requires_host_bypass(*peer, captured, connected))
+        .collect()
+}
+
+fn native_family_egress_state(
     ipv6: bool,
     interface_index: u32,
-) -> io::Result<Option<EgressUnavailableReason>> {
+) -> io::Result<Result<Vec<IpAddr>, EgressUnavailableReason>> {
     let family = if ipv6 { AF_INET6 } else { AF_INET };
     let mut interface = MIB_IPINTERFACE_ROW::default();
     unsafe {
@@ -398,15 +434,23 @@ fn native_family_unavailable_reason(
         GetIpInterfaceEntry(&mut interface)
     })?;
     if !interface.Connected {
-        return Ok(Some(EgressUnavailableReason::InterfaceDown));
+        return Ok(Err(EgressUnavailableReason::InterfaceDown));
     }
-    if !interface_has_usable_address(family, interface_index)? {
-        return Ok(Some(EgressUnavailableReason::NoUsableAddress));
+    let addresses = interface_usable_addresses(family, interface_index)?;
+    if addresses.is_empty() {
+        return Ok(Err(EgressUnavailableReason::NoUsableAddress));
     }
-    Ok(None)
+    Ok(Ok(addresses))
 }
 
-fn interface_has_usable_address(family: u16, interface_index: u32) -> io::Result<bool> {
+fn native_family_unavailable_reason(
+    ipv6: bool,
+    interface_index: u32,
+) -> io::Result<Option<EgressUnavailableReason>> {
+    native_family_egress_state(ipv6, interface_index).map(Result::err)
+}
+
+fn interface_usable_addresses(family: u16, interface_index: u32) -> io::Result<Vec<IpAddr>> {
     let mut table = std::ptr::null_mut();
     win32_result("query physical interface addresses", unsafe {
         GetUnicastIpAddressTable(family, &mut table)
@@ -419,13 +463,55 @@ fn interface_has_usable_address(family: u16, interface_index: u32) -> io::Result
     let rows = unsafe {
         std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize)
     };
-    let found = rows.iter().any(|row| {
-        row.InterfaceIndex == interface_index
-            && row.DadState == IpDadStatePreferred
-            && socket_ip(&row.Address).is_ok_and(usable_unicast_address)
-    });
+    let mut addresses = rows
+        .iter()
+        .filter(|row| row.InterfaceIndex == interface_index && row.DadState == IpDadStatePreferred)
+        .filter_map(|row| socket_ip(&row.Address).ok())
+        .filter(|address| usable_unicast_address(*address))
+        .collect::<Vec<_>>();
     unsafe { FreeMibTable(table.cast()) };
-    Ok(found)
+    addresses.sort_unstable();
+    addresses.dedup();
+    Ok(addresses)
+}
+
+fn connected_networks(ipv6: bool, tun_index: u32) -> io::Result<Vec<IpNet>> {
+    let family = if ipv6 { AF_INET6 } else { AF_INET };
+    let max_prefix = if ipv6 { 128 } else { 32 };
+    let mut table = std::ptr::null_mut();
+    win32_result("query Windows connected networks", unsafe {
+        GetUnicastIpAddressTable(family, &mut table)
+    })?;
+    if table.is_null() {
+        return Err(io::Error::other(
+            "Windows unicast address table pointer is null",
+        ));
+    }
+    let rows = unsafe {
+        std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize)
+    };
+    let mut networks = rows
+        .iter()
+        .filter(|row| {
+            row.InterfaceIndex != tun_index
+                && row.DadState == IpDadStatePreferred
+                && row.OnLinkPrefixLength > 0
+                && row.OnLinkPrefixLength <= max_prefix
+        })
+        .filter_map(|row| {
+            let ip = socket_ip(&row.Address).ok()?;
+            if !usable_unicast_address(ip) {
+                return None;
+            }
+            IpNet::new(ip, row.OnLinkPrefixLength)
+                .ok()
+                .map(|net| net.trunc())
+        })
+        .collect::<Vec<_>>();
+    unsafe { FreeMibTable(table.cast()) };
+    networks.sort_unstable();
+    networks.dedup();
+    Ok(networks)
 }
 
 fn usable_unicast_address(address: IpAddr) -> bool {
@@ -570,6 +656,18 @@ fn create_route(index: u32, prefix: &str, next_hop: IpAddr) -> io::Result<()> {
                 .all(|row| row.ValidLifetime != 0 && !row.Loopback)
         {
             return Ok(());
+        }
+        if !existing.is_empty()
+            && existing
+                .iter()
+                .all(|row| row.ValidLifetime == 0 && !row.Loopback)
+        {
+            delete_routes(existing)?;
+            let retry = unsafe { CreateIpForwardEntry2(&row) };
+            if retry == 0 {
+                return Ok(());
+            }
+            return win32_result(&format!("recreate expired Windows route `{prefix}`"), retry);
         }
     }
     win32_result(&format!("create Windows route `{prefix}`"), status)

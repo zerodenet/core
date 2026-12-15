@@ -1,5 +1,6 @@
 use super::{
-    next_retry, ReconcileTrigger, RouteRuntimeSpec, ROUTE_RETRY_DELAYS, ROUTE_WATCHDOG_INTERVAL,
+    next_retry, next_retry_for_trigger, reconcile_prepare_failure_is_fatal, ReconcileTrigger,
+    RouteRuntimeSpec, ROUTE_RETRY_DELAYS, ROUTE_WATCHDOG_INTERVAL,
 };
 
 #[test]
@@ -79,4 +80,45 @@ fn runtime_spec_tracks_only_managed_address_families() {
         ..ipv4
     };
     assert_eq!(dual_stack.managed_families(), (true, true));
+}
+
+#[test]
+fn recovering_from_unhealthy_invalidates_network_even_when_interface_is_unchanged() {
+    let unchanged = zero_tun::RouteReconcileOutcome::default();
+    let local_repair = zero_tun::RouteReconcileOutcome {
+        egress_or_gateway_changed: false,
+        exclusions_changed: false,
+        routes_repaired: true,
+    };
+
+    // Steady-state healthy audits preserve network generation.
+    assert!(!ReconcileTrigger::PlatformEvent.should_invalidate_network(unchanged, true, true));
+    assert!(!ReconcileTrigger::Watchdog.should_invalidate_network(local_repair, true, true));
+    // Transitioning from unhealthy/offline back to healthy MUST invalidate the
+    // network generation even if the host reconnected to the same interface & gateway.
+    assert!(ReconcileTrigger::PlatformEvent.should_invalidate_network(unchanged, false, true));
+    assert!(ReconcileTrigger::Retry.should_invalidate_network(unchanged, false, true));
+    assert!(ReconcileTrigger::Watchdog.should_invalidate_network(local_repair, false, true));
+    // Remaining unhealthy never claims a healthy network invalidation.
+    assert!(!ReconcileTrigger::Retry.should_invalidate_network(unchanged, false, false));
+}
+
+#[test]
+fn platform_event_and_manual_recovery_reset_retry_backoff_for_fast_dhcp_recovery() {
+    let maxed = Some(ROUTE_RETRY_DELAYS.len() - 1);
+    assert_eq!(
+        next_retry_for_trigger(ReconcileTrigger::PlatformEvent, maxed),
+        0
+    );
+    assert_eq!(next_retry_for_trigger(ReconcileTrigger::Manual, maxed), 0);
+    assert_eq!(next_retry_for_trigger(ReconcileTrigger::Retry, Some(1)), 2);
+    assert_eq!(next_retry_for_trigger(ReconcileTrigger::Watchdog, None), 0);
+}
+
+#[test]
+fn reconcile_dns_discovery_failure_matches_startup_strict_and_hijack_policy() {
+    assert!(!reconcile_prepare_failure_is_fatal(false, false));
+    assert!(reconcile_prepare_failure_is_fatal(true, false));
+    assert!(reconcile_prepare_failure_is_fatal(false, true));
+    assert!(reconcile_prepare_failure_is_fatal(true, true));
 }

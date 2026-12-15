@@ -29,8 +29,11 @@ impl RouteChangeMonitor {
         let address = unsafe {
             let address = address.as_mut_ptr();
             (*address).nl_family = libc::AF_NETLINK as libc::sa_family_t;
-            (*address).nl_groups =
-                (libc::RTMGRP_LINK | libc::RTMGRP_IPV4_ROUTE | libc::RTMGRP_IPV6_ROUTE) as u32;
+            (*address).nl_groups = (libc::RTMGRP_LINK
+                | libc::RTMGRP_IPV4_IFADDR
+                | libc::RTMGRP_IPV6_IFADDR
+                | libc::RTMGRP_IPV4_ROUTE
+                | libc::RTMGRP_IPV6_ROUTE) as u32;
             address.read()
         };
         let result = unsafe {

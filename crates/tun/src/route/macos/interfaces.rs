@@ -4,10 +4,10 @@ use std::net::IpAddr;
 
 use crate::route::EgressUnavailableReason;
 
-pub(super) fn unavailable_reason(
+pub(super) fn usable_addresses(
     name: &str,
     ipv6: bool,
-) -> io::Result<Option<EgressUnavailableReason>> {
+) -> io::Result<Result<Vec<IpAddr>, EgressUnavailableReason>> {
     let mut head = std::ptr::null_mut();
     if unsafe { libc::getifaddrs(&mut head) } != 0 {
         return Err(io::Error::last_os_error());
@@ -20,7 +20,7 @@ pub(super) fn unavailable_reason(
     }
     let _addresses = Addresses(head);
     let mut active = false;
-    let mut usable = false;
+    let mut addresses = Vec::new();
     let mut current = head;
     while !current.is_null() {
         // SAFETY: current and address storage belong to the guarded list.
@@ -38,10 +38,18 @@ pub(super) fn unavailable_reason(
             continue;
         }
         active = true;
-        usable |= unsafe { super::exclusions::socket_address(entry.ifa_addr) }
-            .is_some_and(|address| address.is_ipv6() == ipv6 && usable_address(address));
+        if let Some(address) = unsafe { super::exclusions::socket_address(entry.ifa_addr) }
+            .filter(|address| address.is_ipv6() == ipv6 && usable_address(*address))
+        {
+            addresses.push(address);
+        }
     }
-    Ok(classify(active, usable))
+    addresses.sort_unstable();
+    addresses.dedup();
+    Ok(match classify(active, !addresses.is_empty()) {
+        None => Ok(addresses),
+        Some(reason) => Err(reason),
+    })
 }
 
 fn classify(active: bool, usable: bool) -> Option<EgressUnavailableReason> {

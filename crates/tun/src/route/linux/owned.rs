@@ -36,13 +36,17 @@ impl SystemRouteGuard {
             &egress,
             gateway.as_deref().map(crate::route::journal::Gateway::Text),
         )?;
-        let desired_exclusions = family_exclusions_for_egress(excluded, ipv6, &selected.family);
+        let connected = connected_networks(tun_name)?;
+        let desired_exclusions =
+            desired_host_exclusions(excluded, ipv6, &selected.family, captured, &connected);
         *original = Some(Self {
             egress,
             family_egress: selected.family,
+            egress_addresses: selected.addresses,
             tun_name: tun_name.to_owned(),
             ipv6,
             gateway,
+            captured: captured.to_vec(),
             excluded: desired_exclusions.clone(),
             journal,
             stale: None,
@@ -104,14 +108,18 @@ impl SystemRouteGuard {
             &egress,
             gateway.as_deref().map(crate::route::journal::Gateway::Text),
         )?;
-        let desired_exclusions = family_exclusions_for_egress(excluded, ipv6, &selected.family);
+        let connected = connected_networks(tun_name)?;
+        let desired_exclusions =
+            desired_host_exclusions(excluded, ipv6, &selected.family, captured, &connected);
         journal._lease = files.pending.take();
         *original = Some(Self {
             egress,
             family_egress: selected.family,
+            egress_addresses: selected.addresses,
             tun_name: tun_name.to_owned(),
             ipv6,
             gateway,
+            captured: captured.to_vec(),
             excluded: desired_exclusions.clone(),
             journal,
             stale: None,

@@ -118,16 +118,24 @@ pub(super) fn run(original: PacketMetadataArc<Shared>) -> Result<(), ChannelErro
                     let _ = completed.send(result);
                 }
                 Job::Reconcile(config, completed) => {
-                    let hijack = original
-                        .native
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .spec
-                        .dns_hijack;
+                    let (hijack, strict) = {
+                        let native = original
+                            .native
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        (native.spec.dns_hijack, native.spec.strict_route)
+                    };
                     let (exclusions, prepare_error) = match prepare(&config, hijack, &original) {
                         Ok(prepared) => {
                             last_exclusions = Some(prepared.route_exclusions.clone());
                             (prepared.route_exclusions, None)
+                        }
+                        Err(source) if !reconcile_prepare_failure_is_fatal(strict, hijack) => {
+                            tracing::warn!(
+                                %source,
+                                "TUN DNS discovery failed during route reconciliation without strict_route or dns_hijack; continuing with explicit DNS exclusions"
+                            );
+                            (fallback_explicit_exclusions(&config, &original), None)
                         }
                         Err(source) => {
                             tracing::warn!(

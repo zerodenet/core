@@ -86,17 +86,7 @@ fn sockaddr_ip(family: i32, bytes: &[u8]) -> Option<IpAddr> {
 }
 
 pub(super) fn requires_host_bypass(peer: IpAddr, captured: &[IpNet], connected: &[IpNet]) -> bool {
-    let Some(capture_length) = captured
-        .iter()
-        .filter(|prefix| prefix.contains(&peer))
-        .map(IpNet::prefix_len)
-        .max()
-    else {
-        return false;
-    };
-    !connected
-        .iter()
-        .any(|prefix| prefix.contains(&peer) && prefix.prefix_len() > capture_length)
+    crate::route::requires_host_bypass(peer, captured, connected)
 }
 
 pub(super) fn has_native_route(peer: IpAddr, captured: &[IpNet], tun_name: &str) -> bool {

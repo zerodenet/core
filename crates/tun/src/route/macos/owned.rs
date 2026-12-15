@@ -54,6 +54,7 @@ impl SystemRouteGuard {
         *original = Some(Self {
             egress,
             family_egress: selected.family,
+            egress_addresses: selected.addresses,
             tun_name: tun_name.to_owned(),
             ipv6,
             gateway,
@@ -137,6 +138,7 @@ impl SystemRouteGuard {
         *original = Some(Self {
             egress,
             family_egress: selected.family,
+            egress_addresses: selected.addresses,
             tun_name: tun_name.to_owned(),
             ipv6,
             gateway,
