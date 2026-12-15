@@ -192,6 +192,8 @@ pub enum RuleConditionConfig {
     Protocol { values: Vec<String> },
     #[serde(rename = "process_name")]
     ProcessName { values: Vec<String> },
+    #[serde(rename = "clash_process_name")]
+    ClashProcessName { values: Vec<String> },
     #[serde(rename = "process_path")]
     ProcessPath { values: Vec<String> },
     #[serde(rename = "user")]

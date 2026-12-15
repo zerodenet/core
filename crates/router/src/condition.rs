@@ -141,6 +141,7 @@ pub enum RuleCondition {
     Network(Vec<String>),
     Protocol(Vec<String>),
     ProcessName(Vec<String>),
+    ClashProcessName(Vec<String>),
     ProcessPath(Vec<String>),
     User(Vec<String>),
     Not(Box<RuleCondition>),
@@ -187,6 +188,7 @@ pub fn condition_describe(condition: &RuleCondition) -> String {
         RuleCondition::SourcePort(values) => format!("source_port: {}", join_ports(values)),
         RuleCondition::Network(values) => format!("network: {}", join(values)),
         RuleCondition::Protocol(values) => format!("protocol: {}", join(values)),
+        RuleCondition::ClashProcessName(values) => format!("clash_process_name: {}", join(values)),
         RuleCondition::ProcessName(values) => format!("process_name: {}", join(values)),
         RuleCondition::ProcessPath(values) => format!("process_path: {}", join(values)),
         RuleCondition::User(values) => format!("user: {}", join(values)),
@@ -222,6 +224,19 @@ pub(crate) fn condition_matches(
     let address = |known_only: bool| {
         destination_ip(context.address, resolved).or(context.retained_ip.filter(|_| known_only))
     };
+    let process = || {
+        context
+            .process_name
+            .or_else(|| context.process_path.and_then(path_basename))
+    };
+    let clash = || match context.clash_owner {
+        crate::ClashOwner::Process => process(),
+        crate::ClashOwner::AndroidPackage(package) => package,
+        crate::ClashOwner::PendingAndroid(demand) => {
+            demand.store(true, std::sync::atomic::Ordering::Relaxed);
+            None
+        }
+    };
     let mut matches = |item: &RuleCondition| {
         condition_matches(item, context, geoip_db, rule_query, resolved_ip, visible)
     };
@@ -252,9 +267,13 @@ pub(crate) fn condition_matches(
             address(matches!(condition, RuleCondition::KnownIp(_)))
                 .is_some_and(|address| networks.iter().any(|network| network.contains(&address)))
         }
-        RuleCondition::RuleSet(rule_set) => rule_query
-            .map(|query| rule_set.matches(query))
-            .unwrap_or(false),
+        RuleCondition::RuleSet(rule_set) => {
+            rule_query.is_some_and(|query| rule_set.matches(query))
+                || (rule_set.requires_process_name()
+                    && process().is_some_and(|name| rule_set.matches_process_name(name)))
+                || (rule_set.requires_clash_process_name()
+                    && clash().is_some_and(|name| rule_set.matches_clash_process_name(name)))
+        }
         RuleCondition::GeoIp(codes) | RuleCondition::KnownGeoIp(codes) => geoip_db
             .map(|database| {
                 address(matches!(condition, RuleCondition::KnownGeoIp(_))).is_some_and(|address| {
@@ -304,10 +323,18 @@ pub(crate) fn condition_matches(
                     .any(|candidate| candidate.eq_ignore_ascii_case(protocol))
             })
             .unwrap_or(false),
+        RuleCondition::ClashProcessName(values) => clash().is_some_and(|name| {
+            values.iter().any(|value| {
+                let value = value.trim();
+                if name.is_ascii() && value.is_ascii() {
+                    name.eq_ignore_ascii_case(value)
+                } else {
+                    zero_rule::clash_name_key(name) == zero_rule::clash_name_key(value)
+                }
+            })
+        }),
         RuleCondition::ProcessName(values) => {
-            let observed = context
-                .process_name
-                .or_else(|| context.process_path.and_then(path_basename));
+            let observed = process();
             observed
                 .map(|name| {
                     values
@@ -545,6 +572,7 @@ pub(crate) fn requires_resolved_ip(condition: &RuleCondition) -> bool {
         | RuleCondition::SourcePort(_)
         | RuleCondition::Network(_)
         | RuleCondition::Protocol(_)
+        | RuleCondition::ClashProcessName(_)
         | RuleCondition::ProcessName(_)
         | RuleCondition::ProcessPath(_)
         | RuleCondition::User(_) => false,

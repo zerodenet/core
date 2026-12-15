@@ -55,6 +55,8 @@ enum WireRule {
     DomainExact(String),
     DomainSuffix(String),
     DomainKeyword(String),
+    ProcessName(String),
+    ClashProcessName(String),
     Ipv4Cidr(String),
     Ipv6Cidr(String),
 }
@@ -67,6 +69,13 @@ pub fn decode_json(input: &[u8]) -> Result<RuleSet, RuleProtocolError> {
         });
     }
     let document: RuleDocument = serde_json::from_slice(input)?;
+    // Serde also accepts positional structs like [1,null,[]]. Only an object
+    // can explicitly declare `rules: []`. Preserve nonempty decoding behavior.
+    if document.rules.is_empty() && !input.trim_ascii_start().starts_with(b"{") {
+        return Err(RuleProtocolError::Json(serde::de::Error::custom(
+            "empty Zero Rule IR requires an explicit rules field",
+        )));
+    }
     if document.version != ZERO_RULE_IR_VERSION {
         return Err(RuleProtocolError::UnsupportedVersion {
             actual: document.version,
@@ -138,6 +147,8 @@ impl WireRule {
             Self::DomainExact(value)
             | Self::DomainSuffix(value)
             | Self::DomainKeyword(value)
+            | Self::ClashProcessName(value)
+            | Self::ProcessName(value)
             | Self::Ipv4Cidr(value)
             | Self::Ipv6Cidr(value) => value,
         }
@@ -147,6 +158,8 @@ impl WireRule {
         match self {
             Self::DomainExact(value) => Ok(Rule::DomainExact(value)),
             Self::DomainSuffix(value) => Ok(Rule::DomainSuffix(value)),
+            Self::ClashProcessName(value) => Ok(Rule::ClashProcessName(value)),
+            Self::ProcessName(value) => Ok(Rule::ProcessName(value)),
             Self::DomainKeyword(value) => Ok(Rule::DomainKeyword(value)),
             Self::Ipv4Cidr(value) => {
                 value
@@ -177,6 +190,8 @@ impl From<&Rule> for WireRule {
         match rule {
             Rule::DomainExact(value) => Self::DomainExact(value.clone()),
             Rule::DomainSuffix(value) => Self::DomainSuffix(value.clone()),
+            Rule::ClashProcessName(value) => Self::ClashProcessName(value.clone()),
+            Rule::ProcessName(value) => Self::ProcessName(value.clone()),
             Rule::DomainKeyword(value) => Self::DomainKeyword(value.clone()),
             Rule::Ipv4Cidr(value) => Self::Ipv4Cidr(value.to_string()),
             Rule::Ipv6Cidr(value) => Self::Ipv6Cidr(value.to_string()),

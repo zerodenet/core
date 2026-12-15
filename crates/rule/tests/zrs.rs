@@ -24,6 +24,115 @@ fn compiled() -> zero_rule::CompiledRuleSet {
 }
 
 #[test]
+fn explicit_empty_ir_round_trips_as_a_verified_empty_index() {
+    use zero_rule::protocol::{decode_json, encode_json};
+    let ir = decode_json(br#"{"version":1,"name":"empty","rules":[]}"#).unwrap();
+    assert_eq!(decode_json(&encode_json(&ir).unwrap()).unwrap(), ir);
+    let (index, report) = RuleSetCompiler.compile(ir).unwrap();
+    assert!(index.is_empty());
+    assert_eq!(report, zero_rule::CompileReport::default());
+    let bytes = encode(&index).unwrap();
+    let view = VerifiedRuleSet::from_bytes(&bytes, VerifyMode::FullChecksum).unwrap();
+    assert_eq!(view.metadata().minor_version, 1);
+    assert_eq!(view.metadata().display_name.as_deref(), Some("empty"));
+    assert!(view.metadata().counts.is_empty());
+    assert_eq!(view.metadata().entry_count(), 0);
+    for set in [&index as &dyn RuleMatcher, &view] {
+        assert!(!set.requires_destination_ip());
+        assert!(!set.requires_process_name());
+        assert!(!set.requires_clash_process_name());
+        assert!(!set.matches_process_name("tool"));
+        assert!(!set.matches_clash_process_name("tool"));
+        for ip in ["192.0.2.1", "2001:db8::1"] {
+            let query =
+                PreparedRuleQuery::new(Some("test.invalid"), Some(ip.parse().unwrap())).unwrap();
+            assert_eq!(set.lookup(&query), None);
+        }
+    }
+    assert!(verify(&bytes[..bytes.len() - 1], VerifyMode::FullChecksum).is_err());
+}
+
+#[test]
+fn clash_process_name_set_preserves_ir_and_folds_only_whole_names() {
+    let rules = RuleSet::new(vec![Rule::ClashProcessName("com.Kit.ſ".into())]);
+    let ir = zero_rule::protocol::encode_json(&rules).unwrap();
+    assert!(std::str::from_utf8(&ir)
+        .unwrap()
+        .contains("clash_process_name"));
+    assert_eq!(zero_rule::protocol::decode_json(&ir).unwrap(), rules);
+    let (index, _) = RuleSetCompiler.compile(rules).unwrap();
+    let mut bytes = encode(&index).unwrap();
+    let view = VerifiedRuleSet::from_bytes(&bytes, VerifyMode::FullChecksum).unwrap();
+    for set in [&index as &dyn RuleMatcher, &view] {
+        assert!(!set.requires_destination_ip());
+        assert!(!set.requires_process_name());
+        assert!(set.requires_clash_process_name());
+        assert!(set.matches_clash_process_name("COM.kIT.s"));
+        assert!(!set.matches_process_name("com.kit.s"));
+        assert!(!set.matches_clash_process_name("com.kit.ss"));
+        assert!(!set.matches_clash_process_name("com.kıt.s"));
+    }
+    bytes[10..12].copy_from_slice(&6u16.to_le_bytes());
+    assert!(matches!(
+        verify(&bytes, VerifyMode::Structure),
+        Err(ZrsError::MissingSection(7))
+    ));
+}
+
+#[test]
+fn process_name_is_required_only_in_extended_sets() {
+    let old = encode(&compiled()).unwrap();
+    let legacy = VerifiedRuleSet::from_bytes(&old, VerifyMode::FullChecksum).unwrap();
+    assert_eq!(legacy.metadata().minor_version, 1);
+    assert!(!legacy.requires_process_name());
+    assert!(!legacy.matches_process_name("keyword"));
+    let rules = RuleSet::new(vec![
+        Rule::ProcessName("Tool.Exe".into()),
+        Rule::ProcessName("tool.exe".into()),
+        Rule::DomainExact("other.example".into()),
+        Rule::Ipv4Cidr("192.0.2.0/24".parse().unwrap()),
+    ]);
+    let ir = zero_rule::protocol::encode_json(&rules).unwrap();
+    assert!(std::str::from_utf8(&ir).unwrap().contains("process_name"));
+    assert_eq!(zero_rule::protocol::decode_json(&ir).unwrap(), rules);
+    let (index, report) = RuleSetCompiler.compile(rules).unwrap();
+    assert_eq!(report.duplicates_removed, 1);
+    let mut bytes = encode(&index).unwrap();
+    let view = VerifiedRuleSet::from_bytes(&bytes, VerifyMode::FullChecksum).unwrap();
+    assert_eq!(view.metadata().minor_version, 2);
+    assert_eq!(view.metadata().counts.process_name, 1);
+    assert_eq!(view.metadata().entry_count(), 3);
+    assert!(view.metadata().section_bytes.process_name > 0);
+    let path = std::env::temp_dir().join(format!("zero-process-{}.zrs", std::process::id()));
+    fs::write(&path, &bytes).unwrap();
+    let mapped = MappedRuleSet::open(&path, VerifyMode::FullChecksum).unwrap();
+    for set in [&index as &dyn RuleMatcher, &view, &mapped] {
+        assert!(set.requires_process_name());
+        assert!(set.requires_destination_ip());
+        assert!(set.matches_process_name("TOOL.exe"));
+        assert!(!set.matches_process_name("other.example"));
+        assert!(!set.matches_process_name("tool"));
+        assert!(!set.matches(&PreparedRuleQuery::new(Some("tool.exe"), None).unwrap()));
+        assert!(set.matches(&PreparedRuleQuery::new(Some("other.example"), None).unwrap()));
+        assert!(
+            set.matches(&PreparedRuleQuery::new(None, Some("192.0.2.8".parse().unwrap())).unwrap())
+        );
+    }
+    drop(mapped);
+    fs::remove_file(path).unwrap();
+    bytes[10..12].copy_from_slice(&5u16.to_le_bytes());
+    assert!(matches!(
+        verify(&bytes, VerifyMode::Structure),
+        Err(ZrsError::MissingSection(6))
+    ));
+    for bad in [" ", "a\0b"] {
+        assert!(RuleSetCompiler
+            .compile(RuleSet::new(vec![Rule::ProcessName(bad.into())]))
+            .is_err());
+    }
+}
+
+#[test]
 fn encoded_zrs_round_trips_through_verified_view() {
     let bytes = encode(&compiled()).expect("encode");
     assert_eq!(bytes.len(), 416);

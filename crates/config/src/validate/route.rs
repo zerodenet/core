@@ -152,6 +152,7 @@ impl RuleConditionConfig {
                 Ok(())
             }
             Self::Protocol { values } => validate_values("protocol", values),
+            Self::ClashProcessName { values } => validate_values("clash_process_name", values),
             Self::ProcessName { values } => validate_values("process_name", values),
             Self::ProcessPath { values } => validate_values("process_path", values),
             Self::User { values } => validate_values("user", values),

@@ -177,7 +177,7 @@ pub(crate) async fn run_with_owned_tasks(
     scratch: UdpScratch,
 ) -> Result<(), EngineError> {
     run_inner(
-        runtime,
+        runtime.with_device_tun(),
         stack,
         inbound_tag,
         false,

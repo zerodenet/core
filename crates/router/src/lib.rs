@@ -248,6 +248,14 @@ pub struct RouteDecision {
 }
 
 #[derive(Debug, Clone, Copy)]
+pub enum ClashOwner<'a> {
+    Process,
+    AndroidPackage(Option<&'a str>),
+    /// Records demand only when normal ordered evaluation reaches the leaf.
+    PendingAndroid(&'a std::sync::atomic::AtomicBool),
+}
+
+#[derive(Debug, Clone, Copy)]
 pub struct RouteContext<'a> {
     pub address: &'a Address,
     /// Dial IP retained alongside a sniffed routing domain. Only no_resolve
@@ -260,6 +268,7 @@ pub struct RouteContext<'a> {
     pub source_port: Option<u16>,
     pub network: Option<&'a str>,
     pub protocol: Option<&'a str>,
+    pub clash_owner: ClashOwner<'a>,
     pub process_name: Option<&'a str>,
     pub process_path: Option<&'a str>,
     pub user: Option<&'a str>,
@@ -277,6 +286,11 @@ impl<'a> RouteContext<'a> {
             source_port: None,
             network: None,
             protocol: None,
+            clash_owner: if cfg!(target_os = "android") {
+                ClashOwner::AndroidPackage(None)
+            } else {
+                ClashOwner::Process
+            },
             process_name: None,
             process_path: None,
             user: None,
@@ -315,6 +329,16 @@ impl<'a> RouteContext<'a> {
 
     pub const fn with_protocol(mut self, protocol: Option<&'a str>) -> Self {
         self.protocol = protocol;
+        self
+    }
+
+    pub fn with_android_package(mut self, package: Option<&'a str>) -> Self {
+        self.clash_owner = ClashOwner::AndroidPackage(package);
+        self
+    }
+
+    pub fn probe_android_package(mut self, demand: &'a std::sync::atomic::AtomicBool) -> Self {
+        self.clash_owner = ClashOwner::PendingAndroid(demand);
         self
     }
 

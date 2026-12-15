@@ -16,6 +16,9 @@ pub enum CompileError {
         value: String,
         reason: String,
     },
+    /// Retained for API compatibility; explicit empty sets now compile.
     #[error("rule set does not contain any rules")]
     EmptyRuleSet,
+    #[error("rule {index} contains an invalid process name")]
+    InvalidProcessName { index: usize },
 }

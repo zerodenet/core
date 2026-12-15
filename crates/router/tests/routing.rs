@@ -8,6 +8,178 @@ use zero_router::{
 use zero_rule::{Rule as MatcherRule, RuleSet as MatcherRuleSet, RuleSetCompiler};
 
 #[test]
+fn empty_mapped_set_preserves_later_rules_and_final_action() {
+    use zero_rule::zrs::{encode, MappedRuleSet, PrewarmPolicy, VerifyMode};
+    let ir = zero_rule::protocol::decode_json(br#"{"version":1,"rules":[]}"#).unwrap();
+    let (index, _) = RuleSetCompiler.compile(ir).unwrap();
+    let path = std::env::temp_dir().join(format!("zero-routing-empty-{}.zrs", std::process::id()));
+    std::fs::write(&path, encode(&index).unwrap()).unwrap();
+    let mapped = MappedRuleSet::open(&path, VerifyMode::FullChecksum).unwrap();
+    mapped.prewarm(PrewarmPolicy::Roots);
+    assert_eq!(mapped.metadata().entry_count(), 0);
+    let router = RuleSet::new(
+        vec![
+            Rule {
+                condition: RuleCondition::RuleSet(RuleSetMatcher::new("empty", Arc::new(mapped))),
+                action: RouteAction::Direct,
+                mode: RouteMode::Flow,
+            },
+            Rule {
+                condition: RuleCondition::Domain(vec!["blocked.invalid".into()]),
+                action: RouteAction::Reject,
+                mode: RouteMode::Flow,
+            },
+        ],
+        RouteAction::Route("original".into()),
+    );
+    assert_eq!(
+        router.decide(&Address::Domain("blocked.invalid".into()), None),
+        RouteAction::Reject
+    );
+    assert_eq!(
+        router.decide(&Address::Ipv4([192, 0, 2, 1]), None),
+        RouteAction::Route("original".into())
+    );
+    drop(router);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn clash_process_name_uses_only_android_package_and_falls_through_on_unknown() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (index, _) = RuleSetCompiler
+        .compile(MatcherRuleSet::new(vec![
+            MatcherRule::ClashProcessName("com.Tool".into()),
+            MatcherRule::DomainExact("other.invalid".into()),
+            MatcherRule::Ipv4Cidr("192.0.2.0/24".parse().unwrap()),
+        ]))
+        .unwrap();
+    let path = std::env::temp_dir().join(format!("zero-routing-clash-{}.zrs", std::process::id()));
+    std::fs::write(&path, zero_rule::zrs::encode(&index).unwrap()).unwrap();
+    let mapped =
+        zero_rule::zrs::MappedRuleSet::open(&path, zero_rule::zrs::VerifyMode::FullChecksum)
+            .unwrap();
+    assert_eq!(mapped.metadata().counts.clash_process_name, 1);
+    assert_eq!(mapped.metadata().counts.process_name, 0);
+    assert_eq!(mapped.metadata().entry_count(), 3);
+    for condition in [
+        RuleCondition::ClashProcessName(vec!["com.Tool".into()]),
+        RuleCondition::RuleSet(RuleSetMatcher::new("mixed", Arc::new(mapped))),
+    ] {
+        let mixed = matches!(condition, RuleCondition::RuleSet(_));
+        let router = RuleSet::new(
+            vec![
+                Rule {
+                    condition,
+                    action: RouteAction::Reject,
+                    mode: RouteMode::Flow,
+                },
+                Rule {
+                    condition: RuleCondition::ProcessName(vec!["com.Tool".into()]),
+                    action: RouteAction::Direct,
+                    mode: RouteMode::Flow,
+                },
+            ],
+            RouteAction::Route("original".into()),
+        );
+        let target = Address::Domain("com.tool".into());
+        let context = RouteContext::new(&target);
+        let demand = AtomicBool::new(false);
+        assert_eq!(
+            router.decide_with_context(context.probe_android_package(&demand)),
+            router.final_action
+        );
+        assert!(demand.load(Ordering::Relaxed));
+        assert_eq!(
+            router.decide_with_context(context.with_android_package(Some("COM.TOOL"))),
+            RouteAction::Reject
+        );
+        let process = context.with_process_name(Some("com.Tool"));
+        if !cfg!(target_os = "android") {
+            assert_eq!(router.decide_with_context(process), RouteAction::Reject);
+        }
+        for name in [None, Some(""), Some("com"), Some("com.tool.extra")] {
+            assert_eq!(
+                router.decide_with_context(context.with_android_package(name)),
+                router.final_action
+            );
+            assert_eq!(
+                router.decide_with_context(process.with_android_package(name)),
+                RouteAction::Direct
+            );
+        }
+        if mixed {
+            for address in [
+                Address::Domain("other.invalid".into()),
+                Address::Ipv4([192, 0, 2, 5]),
+            ] {
+                demand.store(false, Ordering::Relaxed);
+                assert_eq!(
+                    router.decide_with_context(
+                        RouteContext::new(&address).probe_android_package(&demand)
+                    ),
+                    RouteAction::Reject
+                );
+                assert!(!demand.load(Ordering::Relaxed));
+            }
+        }
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn process_name_and_mixed_zrs_preserve_route_order_and_final() {
+    let (index, _) = RuleSetCompiler
+        .compile(MatcherRuleSet::new(vec![
+            MatcherRule::ProcessName("Tool.exe".into()),
+            MatcherRule::DomainSuffix("other.invalid".into()),
+            MatcherRule::Ipv4Cidr("192.0.2.0/24".parse().unwrap()),
+        ]))
+        .unwrap();
+    let bytes = zero_rule::zrs::encode(&index).unwrap();
+    let path =
+        std::env::temp_dir().join(format!("zero-routing-process-{}.zrs", std::process::id()));
+    std::fs::write(&path, bytes).unwrap();
+    let mapped =
+        zero_rule::zrs::MappedRuleSet::open(&path, zero_rule::zrs::VerifyMode::FullChecksum)
+            .unwrap();
+    for condition in [
+        RuleCondition::ProcessName(vec!["Tool.exe".into()]),
+        RuleCondition::RuleSet(RuleSetMatcher::new("mixed", Arc::new(mapped))),
+    ] {
+        let router = RuleSet::new(
+            vec![Rule {
+                condition: RuleCondition::And(vec![
+                    condition,
+                    RuleCondition::Port(vec![zero_router::PortRange::single(443).unwrap()]),
+                ]),
+                action: RouteAction::Reject,
+                mode: RouteMode::Flow,
+            }],
+            RouteAction::Route("original".into()),
+        );
+        let target = Address::Domain("tool.exe".into());
+        let context = RouteContext::new(&target).with_port(Some(443));
+        for name in [None, Some("other"), Some("tool.exe.old")] {
+            let trace = router.decide_trace_with_context(context.with_process_name(name));
+            assert_eq!(trace.action, router.final_action);
+            assert_eq!(trace.matched_rule, None);
+        }
+        let known = context.with_process_name(Some("TOOL.EXE"));
+        assert_eq!(router.decide_with_context(known), RouteAction::Reject);
+        assert_eq!(
+            router.decide_with_context(known.with_port(Some(80))),
+            router.final_action
+        );
+        assert_eq!(
+            router.decide_with_context(context.with_process_path(Some("/usr/bin/tool.exe"))),
+            RouteAction::Reject
+        );
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 #[ignore = "manual route replay timing; run with --ignored --nocapture"]
 fn nested_replay_timing() {
     use std::{hint::black_box, time::Instant};

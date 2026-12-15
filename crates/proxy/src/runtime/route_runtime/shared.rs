@@ -202,6 +202,22 @@ pub(crate) async fn route_trace_for_session(
             .as_ip_literal()
             .filter(|ip| !services.resolver().fake_ip_contains(*ip));
     }
+    if let Some(remote) = session.android_tun_remote {
+        let local = source_ip
+            .zip(session.source_port)
+            .map(|(ip, port)| SocketAddr::new(ip, port));
+        let protocol = match session.network {
+            zero_core::Network::Tcp => 6,
+            zero_core::Network::Udp => 17,
+        };
+        return route_with_owner(
+            services,
+            context,
+            |domain| services.resolver().resolve_real(domain),
+            local.map(|local| (protocol, local, remote)),
+        )
+        .await;
+    }
     route_trace_for_context(services, context).await
 }
 
@@ -240,21 +256,79 @@ async fn route_with_lookup<'a, F>(
 where
     F: std::future::Future<Output = std::io::Result<Vec<IpAddress>>>,
 {
+    route_with_owner(services, context, lookup, None).await
+}
+
+// Evaluate on demand, then replay the same pure table with the verified owner.
+// No DNS, outbound selection or session effects occur in the speculative pass.
+async fn route_with_owner<'a, F>(
+    services: &TcpRuntimeServices,
+    context: zero_engine::RouteContext<'a>,
+    lookup: impl FnOnce(&'a str) -> F,
+    flow: Option<(u8, SocketAddr, SocketAddr)>,
+) -> RouteTrace
+where
+    F: std::future::Future<Output = std::io::Result<Vec<IpAddress>>>,
+{
+    use std::sync::atomic::{AtomicBool, Ordering};
     let engine = services.engine();
     let snapshot = services.snapshot();
-    let evaluation = engine.evaluate_route_context_in_snapshot(snapshot, context, &[]);
+    let demand = AtomicBool::new(false);
+    let mut facts = if flow.is_some() {
+        context.probe_android_package(&demand)
+    } else {
+        context
+    };
+    let mut evaluation = engine.evaluate_route_context_in_snapshot(snapshot, facts, &[]);
+    let package;
+    if demand.load(Ordering::Relaxed) {
+        package = lookup_package(services, flow).await;
+        facts = context.with_android_package(package.as_deref());
+        evaluation = engine.evaluate_route_context_in_snapshot(snapshot, facts, &[]);
+    }
     let mut trace = evaluation.trace;
     if evaluation.needs_resolution {
         if let Address::Domain(domain) = context.address {
             if let Ok(resolved) = lookup(domain).await {
                 let resolved_ips = resolved_route_ips(resolved);
                 if !resolved_ips.is_empty() {
-                    trace = engine.route_after_lookup_in_snapshot(snapshot, context, &resolved_ips);
+                    let attempted = demand.load(Ordering::Relaxed);
+                    trace = engine.route_after_lookup_in_snapshot(snapshot, facts, &resolved_ips);
+                    if !attempted && demand.load(Ordering::Relaxed) {
+                        let package = lookup_package(services, flow).await;
+                        trace = engine.route_after_lookup_in_snapshot(
+                            snapshot,
+                            context.with_android_package(package.as_deref()),
+                            &resolved_ips,
+                        );
+                    }
                 }
             }
         }
     }
     trace
+}
+
+async fn lookup_package(
+    services: &TcpRuntimeServices,
+    flow: Option<(u8, SocketAddr, SocketAddr)>,
+) -> Option<String> {
+    let (protocol, local, remote) = flow?;
+    let protector = services.upstream().egress_control().socket_protector()?;
+    tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        protector.tun_package_name(protocol, local, remote),
+    )
+    .await
+    .ok()
+    .flatten()
+    .filter(|name| {
+        !name.is_empty()
+            && name.len() <= 4096
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))
+    })
 }
 
 fn resolved_route_ips(addresses: impl IntoIterator<Item = IpAddress>) -> Vec<IpAddr> {

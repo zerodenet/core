@@ -94,8 +94,8 @@ fn rejects_empty_or_invalid_domains() {
     ));
 
     assert_eq!(
-        RuleSetCompiler.compile(RuleSet::new(Vec::new())),
-        Err(CompileError::EmptyRuleSet)
+        RuleSetCompiler.compile(RuleSet::new(Vec::new()).with_display_name("")),
+        Err(CompileError::EmptyDisplayName)
     );
 
     for keyword in ["含有中文", "has\0nul"] {

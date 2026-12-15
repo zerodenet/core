@@ -87,10 +87,16 @@ impl UdpDispatch {
         ingress_key: UdpFlowKey,
     ) -> Result<u64, EngineError> {
         let runtime = self.runtime.with_current_snapshot();
+        #[cfg(feature = "raw-ip-runtime")]
+        let tun_remote = runtime.tun_remote(&input);
         let mut session = PreparedUdpSession::new(
             Session::new(0, input.target, input.port, Network::Udp, input.protocol),
             input.domain_memory.take(),
         )?;
+        #[cfg(feature = "raw-ip-runtime")]
+        if cfg!(target_os = "android") {
+            session.android_tun_remote = tun_remote;
+        }
         session.inbound_peer_identity = input.peer_identity.clone();
         session.route_target = input.route_target;
         session.skip_fake_ip_restore = input.skip_fake_ip_restore;

@@ -353,6 +353,7 @@ fn validate_dns_condition(
         | RuleConditionConfig::SourcePort { .. }
         | RuleConditionConfig::Network { .. }
         | RuleConditionConfig::Protocol { .. }
+        | RuleConditionConfig::ClashProcessName { .. }
         | RuleConditionConfig::ProcessName { .. }
         | RuleConditionConfig::ProcessPath { .. }
         | RuleConditionConfig::User { .. } => {

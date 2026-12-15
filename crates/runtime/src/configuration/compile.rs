@@ -368,6 +368,10 @@ impl ConditionCompilation for RuleConditionConfig {
                         .collect(),
                 ))
             }
+            Self::ClashProcessName { values } => {
+                validate_non_empty_values("clash_process_name", values)?;
+                Ok(RuleCondition::ClashProcessName(values.clone()))
+            }
             Self::ProcessName { values } => {
                 validate_non_empty_values("process_name", values)?;
                 Ok(RuleCondition::ProcessName(values.clone()))

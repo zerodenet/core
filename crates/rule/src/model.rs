@@ -36,6 +36,8 @@ pub enum Rule {
     DomainExact(String),
     DomainSuffix(String),
     DomainKeyword(String),
+    ProcessName(String),
+    ClashProcessName(String),
     Ipv4Cidr(Ipv4Net),
     Ipv6Cidr(Ipv6Net),
 }
@@ -57,6 +59,8 @@ pub struct CompiledRuleSet {
     pub(crate) display_name: Option<String>,
     pub(crate) domain_exact: Vec<String>,
     pub(crate) domain_suffix: Vec<String>,
+    pub(crate) clash_process_name: Vec<String>,
+    pub(crate) process_name: Vec<String>,
     pub(crate) domain_keyword: Vec<String>,
     pub(crate) ipv4_ranges: Vec<Ipv4Range>,
     pub(crate) ipv6_ranges: Vec<Ipv6Range>,
@@ -66,6 +70,8 @@ impl CompiledRuleSet {
     pub fn is_empty(&self) -> bool {
         self.domain_exact.is_empty()
             && self.domain_suffix.is_empty()
+            && self.clash_process_name.is_empty()
+            && self.process_name.is_empty()
             && self.domain_keyword.is_empty()
             && self.ipv4_ranges.is_empty()
             && self.ipv6_ranges.is_empty()
@@ -74,6 +80,8 @@ impl CompiledRuleSet {
     pub fn entry_count(&self) -> usize {
         self.domain_exact.len()
             + self.domain_suffix.len()
+            + self.clash_process_name.len()
+            + self.process_name.len()
             + self.domain_keyword.len()
             + self.ipv4_ranges.len()
             + self.ipv6_ranges.len()
@@ -89,6 +97,14 @@ impl CompiledRuleSet {
 
     pub fn domain_suffix(&self) -> &[String] {
         &self.domain_suffix
+    }
+
+    pub fn clash_process_name(&self) -> &[String] {
+        &self.clash_process_name
+    }
+
+    pub fn process_name(&self) -> &[String] {
+        &self.process_name
     }
 
     pub fn domain_keyword(&self) -> &[String] {

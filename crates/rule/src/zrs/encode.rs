@@ -7,7 +7,7 @@ use super::ZrsError;
 
 pub fn encode(rule_set: &CompiledRuleSet) -> Result<Vec<u8>, ZrsError> {
     validate_entry_counts(rule_set)?;
-    let sections = [
+    let mut sections = vec![
         (
             KIND_DOMAIN_EXACT,
             ENCODING_FST_SET_V1,
@@ -34,9 +34,26 @@ pub fn encode(rule_set: &CompiledRuleSet) -> Result<Vec<u8>, ZrsError> {
             encode_ipv6(rule_set),
         ),
     ];
-    let directory_end = HEADER_SIZE + SECTION_COUNT * SECTION_ENTRY_SIZE;
+    // Preserve the original 0.1 layout byte-for-byte when no new kind is needed.
+    let minor = if rule_set.process_name().is_empty() && rule_set.clash_process_name().is_empty() {
+        1
+    } else {
+        sections.push((
+            KIND_PROCESS_NAME,
+            ENCODING_FST_SET_V1,
+            encode_fst(rule_set.process_name())?,
+        ));
+        sections.push((
+            KIND_CLASH_PROCESS_NAME,
+            ENCODING_FST_SET_V1,
+            encode_fst(rule_set.clash_process_name())?,
+        ));
+        MINOR_VERSION
+    };
+    let section_count = sections.len();
+    let directory_end = HEADER_SIZE + section_count * SECTION_ENTRY_SIZE;
     let mut output = vec![0_u8; align_8(directory_end)];
-    let mut entries = Vec::with_capacity(SECTION_COUNT);
+    let mut entries = Vec::with_capacity(section_count);
     for (kind, encoding, body) in sections {
         if body.len() as u64 > MAX_SECTION_SIZE {
             return Err(ZrsError::ResourceLimit {
@@ -53,9 +70,9 @@ pub fn encode(rule_set: &CompiledRuleSet) -> Result<Vec<u8>, ZrsError> {
 
     output[0..4].copy_from_slice(&MAGIC);
     output[4..6].copy_from_slice(&MAJOR_VERSION.to_le_bytes());
-    output[6..8].copy_from_slice(&MINOR_VERSION.to_le_bytes());
+    output[6..8].copy_from_slice(&minor.to_le_bytes());
     output[8..10].copy_from_slice(&(HEADER_SIZE as u16).to_le_bytes());
-    output[10..12].copy_from_slice(&(SECTION_COUNT as u16).to_le_bytes());
+    output[10..12].copy_from_slice(&(section_count as u16).to_le_bytes());
     let file_length = output.len() as u64;
     output[16..24].copy_from_slice(&file_length.to_le_bytes());
     if let Some(name) = rule_set.display_name() {
@@ -85,6 +102,11 @@ fn validate_entry_counts(rule_set: &CompiledRuleSet) -> Result<(), ZrsError> {
     for (resource, count) in [
         ("domain exact entries", rule_set.domain_exact().len()),
         ("domain suffix entries", rule_set.domain_suffix().len()),
+        (
+            "Clash process name entries",
+            rule_set.clash_process_name().len(),
+        ),
+        ("process name entries", rule_set.process_name().len()),
         ("domain keyword entries", rule_set.domain_keyword().len()),
         ("IPv4 range entries", rule_set.ipv4_ranges().len()),
         ("IPv6 range entries", rule_set.ipv6_ranges().len()),
@@ -97,6 +119,11 @@ fn validate_entry_counts(rule_set: &CompiledRuleSet) -> Result<(), ZrsError> {
             });
         }
     }
+    limit_source_bytes(
+        "Clash process name source bytes",
+        rule_set.clash_process_name(),
+    )?;
+    limit_source_bytes("process name source bytes", rule_set.process_name())?;
     limit_source_bytes("domain exact source bytes", rule_set.domain_exact())?;
     limit_source_bytes("domain suffix source bytes", rule_set.domain_suffix())?;
     let keyword_bytes = rule_set

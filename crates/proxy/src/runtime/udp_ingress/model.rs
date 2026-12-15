@@ -9,6 +9,8 @@ pub(crate) struct UdpIngressRuntime {
     accepted_caller: Option<zero_platform_tokio::AcceptedCaller>,
     pub(super) services: UdpRuntimeServices,
     pub(super) local_addr: Option<std::net::SocketAddr>,
+    #[cfg(feature = "raw-ip-runtime")]
+    device_tun: bool,
     pub(super) source_addr: Option<std::net::SocketAddr>,
     listener_stop: Option<crate::runtime::route_runtime::ListenerStop>,
     #[cfg(feature = "raw-ip-runtime")]
@@ -108,6 +110,8 @@ impl UdpIngressRuntime {
             tcp_services,
             accepted_caller: None,
             services,
+            #[cfg(feature = "raw-ip-runtime")]
+            device_tun: false,
             source_addr: None,
             local_addr: None,
             listener_stop: None,
@@ -160,6 +164,8 @@ impl UdpIngressRuntime {
             listener_stop: self.listener_stop.clone(),
             #[cfg(feature = "raw-ip-runtime")]
             native: self.native.clone(),
+            #[cfg(feature = "raw-ip-runtime")]
+            device_tun: self.device_tun,
             source_addr: self.source_addr,
             #[cfg(feature = "managed-datagram-runtime")]
             peer_resources: self.peer_resources.clone(),
@@ -176,11 +182,36 @@ impl UdpIngressRuntime {
         }
     }
 
+    #[cfg(feature = "raw-ip-runtime")]
+    pub(crate) fn with_device_tun(mut self) -> Self {
+        self.device_tun = true;
+        self
+    }
+
+    #[cfg(feature = "raw-ip-runtime")]
+    pub(crate) fn tun_remote(
+        &self,
+        input: &crate::runtime::pipe::UdpPipeInput<'_>,
+    ) -> Option<std::net::SocketAddr> {
+        if !self.device_tun {
+            return None;
+        }
+        let ip = input
+            .transparent_original_target
+            .as_ref()
+            .or(input.sniffed_original_target.as_ref())
+            .unwrap_or(&input.target)
+            .as_ip_literal()?;
+        Some(std::net::SocketAddr::new(ip, input.port))
+    }
+
     pub(crate) fn with_source_addr(&self, source_addr: Option<std::net::SocketAddr>) -> Self {
         Self {
             tcp_services: self.tcp_services.clone(),
             accepted_caller: self.accepted_caller.clone(),
             services: self.services.clone(),
+            #[cfg(feature = "raw-ip-runtime")]
+            device_tun: self.device_tun,
             source_addr,
             local_addr: self.local_addr,
             listener_stop: self.listener_stop.clone(),
