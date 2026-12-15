@@ -1,5 +1,7 @@
 #![cfg(all(feature = "wireguard", feature = "socks5"))]
 
+#[path = "support/host.rs"]
+mod host;
 mod support;
 
 use std::net::Ipv4Addr;
@@ -15,7 +17,7 @@ use zero_config::RuntimeConfig;
 use zero_core::Address;
 use zero_proxy::Proxy;
 
-use support::host::non_loopback_host_ipv4;
+use host::non_loopback_host_ipv4;
 use support::interop::{init_logs, require_env, socks5_udp_echo_to, TempMaterial, XrayProcess};
 use support::{free_port, free_udp_port, spawn_engine, wait_for_listener};
 
