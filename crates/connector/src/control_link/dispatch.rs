@@ -5,10 +5,14 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use zero_api::{
     ApiError, ApiErrorCode, ApiResponse, CommandRequest, CommandService, ControlRequest,
-    EventFilter, EventSource, EventStream, EventStreamReceive, QueryService,
+    EventFilter, EventSource, EventStream, EventStreamReceive, MaintenanceNotifyCommand,
+    MaintenanceStatusQuery, QueryRequest, QueryResponse, QueryService,
+    MAINTENANCE_NOTIFY_CAPABILITY,
 };
 use zero_runtime::configuration::{ControlBudget, ControlBudgetPermit, ControlCharge};
 
+use super::maintenance::frame::{classify_maintenance_frame, MaintenanceFrameClassification};
+use super::maintenance::SessionMaintenanceContext;
 use super::status::ControlLinkStatusTracker;
 
 /// Outbound frame queued for the active connection writer.
@@ -30,6 +34,20 @@ pub(crate) enum DispatchOutcome {
         request_permit: ControlBudgetPermit,
         command_permit: ControlBudgetPermit,
     },
+    /// Async `maintenance.notify` command authorized for this reverse WSS session.
+    SpawnMaintenanceNotify {
+        id: Option<serde_json::Value>,
+        command: MaintenanceNotifyCommand,
+        request_permit: ControlBudgetPermit,
+        command_permit: ControlBudgetPermit,
+    },
+    /// Async `maintenance.status` query authorized for this reverse WSS session.
+    SpawnMaintenanceStatus {
+        id: Option<serde_json::Value>,
+        query: MaintenanceStatusQuery,
+        request_permit: ControlBudgetPermit,
+        command_permit: ControlBudgetPermit,
+    },
     /// Subscribe request validated; caller installs the live event forwarder.
     Subscribe {
         id: Option<serde_json::Value>,
@@ -42,6 +60,7 @@ pub(crate) fn classify_frame<H>(
     raw: &str,
     handle: &H,
     budget: &Arc<ControlBudget>,
+    maintenance: &SessionMaintenanceContext,
 ) -> DispatchOutcome
 where
     H: CommandService + QueryService + EventSource,
@@ -57,6 +76,54 @@ where
             ));
         }
     };
+
+    match classify_maintenance_frame(raw, maintenance) {
+        MaintenanceFrameClassification::NotMaintenance => {}
+        MaintenanceFrameClassification::Error { id, error } => {
+            drop(request_permit);
+            return DispatchOutcome::Immediate(encode_api_error(id, &error, budget));
+        }
+        MaintenanceFrameClassification::Notify { id, command } => {
+            let command_permit = match budget.reserve(ControlCharge::PendingCommand) {
+                Ok(permit) => permit,
+                Err(error) => {
+                    drop(request_permit);
+                    return DispatchOutcome::Immediate(encode_error(
+                        Some(id),
+                        "resource_exhausted",
+                        format!("control command concurrency budget exceeded: {error}"),
+                        budget,
+                    ));
+                }
+            };
+            return DispatchOutcome::SpawnMaintenanceNotify {
+                id: Some(id),
+                command,
+                request_permit,
+                command_permit,
+            };
+        }
+        MaintenanceFrameClassification::Status { id, query } => {
+            let command_permit = match budget.reserve(ControlCharge::PendingCommand) {
+                Ok(permit) => permit,
+                Err(error) => {
+                    drop(request_permit);
+                    return DispatchOutcome::Immediate(encode_error(
+                        Some(id),
+                        "resource_exhausted",
+                        format!("control command concurrency budget exceeded: {error}"),
+                        budget,
+                    ));
+                }
+            };
+            return DispatchOutcome::SpawnMaintenanceStatus {
+                id: Some(id),
+                query,
+                request_permit,
+                command_permit,
+            };
+        }
+    }
 
     let request: ControlRequest = match serde_json::from_str(raw) {
         Ok(request) => request,
@@ -78,7 +145,21 @@ where
             DispatchOutcome::Immediate(encode_ok(id, "pong", budget))
         }
         ControlRequest::Query { id, request } => {
+            let is_capabilities = matches!(request, QueryRequest::Capabilities(_));
             let response = match handle.query(request) {
+                Ok(QueryResponse::Capabilities(mut capabilities)) if is_capabilities => {
+                    capabilities
+                        .features
+                        .retain(|feature| feature != MAINTENANCE_NOTIFY_CAPABILITY);
+                    if maintenance.is_session_authorized_for_capability() {
+                        capabilities
+                            .features
+                            .push(MAINTENANCE_NOTIFY_CAPABILITY.to_owned());
+                        capabilities.features.sort_unstable();
+                        capabilities.features.dedup();
+                    }
+                    encode_ok(id, QueryResponse::Capabilities(capabilities), budget)
+                }
                 Ok(result) => encode_ok(id, result, budget),
                 Err(error) => encode_api_error(id, &error, budget),
             };
@@ -163,6 +244,38 @@ pub(crate) async fn execute_command<H>(
     H: CommandService + Send + Sync + 'static,
 {
     let message = match handle.execute_acknowledged(command).await {
+        Ok(response) => encode_ok(id, response, &budget),
+        Err(error) => encode_api_error(id, &error, &budget),
+    };
+    let _ = outbound.send(message).await;
+}
+
+pub(crate) async fn execute_maintenance_notify(
+    maintenance: SessionMaintenanceContext,
+    id: Option<serde_json::Value>,
+    command: MaintenanceNotifyCommand,
+    budget: Arc<ControlBudget>,
+    outbound: mpsc::Sender<OutboundMessage>,
+    _request_permit: ControlBudgetPermit,
+    _command_permit: ControlBudgetPermit,
+) {
+    let message = match maintenance.execute_notify(command).await {
+        Ok(response) => encode_ok(id, response, &budget),
+        Err(error) => encode_api_error(id, &error, &budget),
+    };
+    let _ = outbound.send(message).await;
+}
+
+pub(crate) async fn execute_maintenance_status(
+    maintenance: SessionMaintenanceContext,
+    id: Option<serde_json::Value>,
+    query: MaintenanceStatusQuery,
+    budget: Arc<ControlBudget>,
+    outbound: mpsc::Sender<OutboundMessage>,
+    _request_permit: ControlBudgetPermit,
+    _command_permit: ControlBudgetPermit,
+) {
+    let message = match maintenance.execute_status(query).await {
         Ok(response) => encode_ok(id, response, &budget),
         Err(error) => encode_api_error(id, &error, &budget),
     };

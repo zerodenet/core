@@ -15,6 +15,7 @@ use zero_runtime::configuration::ControlBudget;
 
 use super::dial::{build_client_tls_config, ControlLinkDialer};
 use super::dispatch::join_error_to_io;
+use super::maintenance::MaintenanceAuthority;
 use super::session::{run_supervisor, PreparedControlLinkSpec, SessionRuntime};
 use super::status::{ControlLinkStatus, ControlLinkStatusTracker};
 use super::transport::{ControlConnectMetadata, ControlLinkTransports};
@@ -24,6 +25,7 @@ use super::transport::{ControlConnectMetadata, ControlLinkTransports};
 pub struct ControlLinkOptions {
     pub core_instance_id: String,
     pub source_dir: Option<PathBuf>,
+    pub maintenance_dir: Option<PathBuf>,
     pub transports: ControlLinkTransports,
 }
 
@@ -32,12 +34,21 @@ impl ControlLinkOptions {
         Self {
             core_instance_id: core_instance_id.into(),
             source_dir: None,
+            maintenance_dir: None,
             transports,
         }
     }
 
     pub fn with_source_dir(mut self, source_dir: Option<PathBuf>) -> Self {
         self.source_dir = source_dir;
+        self
+    }
+
+    /// Enable host-authorized `maintenance.notify.v1` handoff from the CLI
+    /// `--maintenance-dir` startup flag. Immutable for the lifetime of the
+    /// process and never configurable from runtime config or `config.apply`.
+    pub fn with_maintenance_dir(mut self, maintenance_dir: Option<PathBuf>) -> Self {
+        self.maintenance_dir = maintenance_dir;
         self
     }
 }
@@ -56,6 +67,7 @@ pub struct ControlLinkHandle {
     transports: ControlLinkTransports,
     dialer: Arc<dyn ControlLinkDialer>,
     budget: Arc<ControlBudget>,
+    maintenance: Option<Arc<MaintenanceAuthority>>,
     stop: CancellationToken,
     started: AtomicBool,
     retired: AtomicBool,
@@ -79,6 +91,10 @@ pub fn prepare_control_link(
     dialer: Arc<dyn ControlLinkDialer>,
     budget: Arc<ControlBudget>,
 ) -> io::Result<Arc<ControlLinkHandle>> {
+    let maintenance = match options.maintenance_dir {
+        Some(dir) => Some(Arc::new(MaintenanceAuthority::new(dir)?)),
+        None => None,
+    };
     let prepared = prepare_spec(
         initial,
         &options.core_instance_id,
@@ -94,6 +110,7 @@ pub fn prepare_control_link(
         transports: options.transports,
         dialer,
         budget,
+        maintenance,
         stop: CancellationToken::new(),
         started: AtomicBool::new(false),
         retired: AtomicBool::new(false),
@@ -136,6 +153,7 @@ impl ControlLinkHandle {
             transports: self.transports.clone(),
             dialer: self.dialer.clone(),
             budget: self.budget.clone(),
+            maintenance: self.maintenance.clone(),
             stop: self.stop.clone(),
             status: self.status.clone(),
         };

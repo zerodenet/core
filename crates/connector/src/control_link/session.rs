@@ -12,9 +12,10 @@ use zero_runtime::configuration::{ControlBudget, ControlCharge};
 
 use super::dial::{build_client_tls_config, ControlLinkDialer};
 use super::dispatch::{
-    classify_frame, encode_api_error, encode_ok, execute_command, forward_subscription,
-    DispatchOutcome, OutboundMessage,
+    classify_frame, encode_api_error, encode_ok, execute_command, execute_maintenance_notify,
+    execute_maintenance_status, forward_subscription, DispatchOutcome, OutboundMessage,
 };
+use super::maintenance::{MaintenanceAuthority, SessionMaintenanceContext};
 use super::status::ControlLinkStatusTracker;
 use super::transport::{
     ControlConnectMetadata, ControlLinkConnection, ControlLinkFrame, ControlLinkTransports,
@@ -47,6 +48,7 @@ pub(crate) struct SessionRuntime {
     pub(crate) transports: ControlLinkTransports,
     pub(crate) dialer: Arc<dyn ControlLinkDialer>,
     pub(crate) budget: Arc<ControlBudget>,
+    pub(crate) maintenance: Option<Arc<MaintenanceAuthority>>,
     pub(crate) stop: CancellationToken,
     pub(crate) status: ControlLinkStatusTracker,
 }
@@ -248,10 +250,22 @@ where
                     .mark_connected(endpoint.raw_url.clone(), endpoint.scheme.as_str());
                 let connected_at = tokio::time::Instant::now();
 
+                let maintenance_ctx = SessionMaintenanceContext::new(
+                    runtime.maintenance.clone(),
+                    endpoint.scheme,
+                    endpoint.raw_url.clone(),
+                    spec.metadata.source_id.clone(),
+                    spec.metadata
+                        .bearer_token
+                        .as_deref()
+                        .is_some_and(|token| !token.trim().is_empty()),
+                );
+
                 let session_outcome = run_connected_session(
                     &handle,
                     connection,
                     &spec,
+                    &maintenance_ctx,
                     &mut runtime.spec_rx,
                     &mut runtime.reconnect_rx,
                     &runtime.budget,
@@ -389,6 +403,7 @@ async fn run_connected_session<H>(
     handle: &H,
     connection: ControlLinkConnection,
     spec: &PreparedControlLinkSpec,
+    maintenance_ctx: &SessionMaintenanceContext,
     spec_rx: &mut watch::Receiver<Option<Arc<PreparedControlLinkSpec>>>,
     reconnect_rx: &mut watch::Receiver<u64>,
     budget: &Arc<ControlBudget>,
@@ -501,7 +516,7 @@ where
                 match frame {
                     Ok(ControlLinkFrame::Text(raw)) => {
                         awaiting_pong_since = None;
-                        match classify_frame(&raw, handle, budget) {
+                        match classify_frame(&raw, handle, budget, maintenance_ctx) {
                             DispatchOutcome::Immediate(msg) => {
                                 if out_tx.try_send(msg).is_err() {
                                     break SessionExit::Disconnected(
@@ -531,6 +546,46 @@ where
                                     cmd_handle,
                                     id,
                                     *command,
+                                    cmd_budget,
+                                    cmd_tx,
+                                    request_permit,
+                                    command_permit,
+                                ));
+                            }
+                            DispatchOutcome::SpawnMaintenanceNotify {
+                                id,
+                                command,
+                                request_permit,
+                                command_permit,
+                            } => {
+                                status.record_command();
+                                let ctx = maintenance_ctx.clone();
+                                let cmd_budget = budget.clone();
+                                let cmd_tx = out_tx.clone();
+                                commands.spawn(execute_maintenance_notify(
+                                    ctx,
+                                    id,
+                                    command,
+                                    cmd_budget,
+                                    cmd_tx,
+                                    request_permit,
+                                    command_permit,
+                                ));
+                            }
+                            DispatchOutcome::SpawnMaintenanceStatus {
+                                id,
+                                query,
+                                request_permit,
+                                command_permit,
+                            } => {
+                                status.record_query();
+                                let ctx = maintenance_ctx.clone();
+                                let cmd_budget = budget.clone();
+                                let cmd_tx = out_tx.clone();
+                                commands.spawn(execute_maintenance_status(
+                                    ctx,
+                                    id,
+                                    query,
                                     cmd_budget,
                                     cmd_tx,
                                     request_permit,

@@ -815,162 +815,155 @@ async fn wss_control_link_reloads_rotated_mtls_client_cert_on_trigger_reconnect_
 }
 
 #[tokio::test]
-async fn reverse_control_link_routes_maintenance_notify_and_recovers_status_after_reconnect() {
-    use zero_api::{
-        MaintenanceNotifyAck, MaintenanceOperationState, MaintenanceOperationStatus,
-        MaintenanceStatusSnapshot,
-    };
+async fn reverse_wss_maintenance_handoff_recovers_after_reconnect_and_rejects_plaintext_ws() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
 
-    #[derive(Clone)]
-    struct MaintenanceMockService {
-        state: Arc<Mutex<Option<MaintenanceOperationStatus>>>,
+    // 1. Plaintext ws:// must NEVER authorize maintenance even with --maintenance-dir.
+    let tmp = tempfile::tempdir().unwrap();
+    let maint_dir = tmp.path().join("maint");
+    std::fs::create_dir_all(&maint_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&maint_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
-    impl QueryService for MaintenanceMockService {
-        fn query(&self, request: QueryRequest) -> ApiResult<QueryResponse> {
-            match request {
-                QueryRequest::MaintenanceStatus(q) => {
-                    let guard = self.state.lock().unwrap();
-                    let op = match (&q.operation_id, &*guard) {
-                        (Some(id), Some(cur)) if &cur.operation_id == id => Some(cur.clone()),
-                        (Some(id), _) => {
-                            return Err(ApiError::new(
-                                ApiErrorCode::NotFound,
-                                format!("maintenance operation `{id}` not found"),
-                            ));
-                        }
-                        (None, cur) => cur.clone(),
-                    };
-                    Ok(QueryResponse::MaintenanceStatus(
-                        MaintenanceStatusSnapshot {
-                            enabled: true,
-                            operation: op,
-                            recent_operations: Vec::new(),
-                        },
-                    ))
-                }
-                _ => Err(ApiError::new(
-                    ApiErrorCode::Unsupported,
-                    "unsupported mock query",
-                )),
-            }
-        }
-    }
-
-    impl CommandService for MaintenanceMockService {
-        fn execute(&self, request: CommandRequest) -> ApiResult<CommandResponse> {
-            match request {
-                CommandRequest::MaintenanceNotify(cmd) => {
-                    let mut guard = self.state.lock().unwrap();
-                    let deduplicated = guard
-                        .as_ref()
-                        .is_some_and(|cur| cur.operation_id == cmd.operation_id);
-                    let current_state = if deduplicated {
-                        guard.as_ref().unwrap().state
-                    } else {
-                        *guard = Some(MaintenanceOperationStatus {
-                            operation_id: cmd.operation_id.clone(),
-                            kind: cmd.kind,
-                            state: MaintenanceOperationState::Accepted,
-                            accepted_at_unix_ms: Some(1_765_773_600_000),
-                            updated_at_unix_ms: Some(1_765_773_600_000),
-                            message: None,
-                            target_version: None,
-                            current_version: Some("0.0.3".to_owned()),
-                        });
-                        MaintenanceOperationState::Accepted
-                    };
-                    let ack = MaintenanceNotifyAck {
-                        operation_id: cmd.operation_id,
-                        kind: cmd.kind,
-                        state: current_state,
-                        deduplicated,
-                        accepted_at_unix_ms: Some(1_765_773_600_000),
-                        updated_at_unix_ms: Some(1_765_773_600_000),
-                        message: None,
-                    };
-                    Ok(CommandResponse {
-                        accepted: true,
-                        result: Some(serde_json::to_value(ack).unwrap()),
-                    })
-                }
-                _ => Err(ApiError::new(
-                    ApiErrorCode::Unsupported,
-                    "unsupported command",
-                )),
-            }
-        }
-    }
-
-    impl EventSource for MaintenanceMockService {
-        type Stream = MockEventStream;
-
-        fn subscribe(&self, _filter: EventFilter) -> ApiResult<Self::Stream> {
-            let (_tx, rx) = std_mpsc::channel();
-            Ok(MockEventStream { rx: Mutex::new(rx) })
-        }
-
-        fn latest(&self, _limit: usize, _filter: EventFilter) -> ApiResult<Vec<RawApiEvent>> {
-            Ok(Vec::new())
-        }
-
-        fn since(
-            &self,
-            sequence: u64,
-            _limit: usize,
-            _filter: EventFilter,
-        ) -> ApiResult<EventReplay> {
-            Ok(EventReplay {
-                core_instance_id: "core-maint-link".to_owned(),
-                requested_after: sequence,
-                actual_from: sequence,
-                has_gap: false,
-                events: Vec::new(),
-            })
-        }
-    }
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let cfg = base_connect_config(vec![format!("ws://127.0.0.1:{}/ctrl", addr.port())]);
-    let state = Arc::new(Mutex::new(None));
-    let svc = MaintenanceMockService {
-        state: Arc::clone(&state),
-    };
+    let plain_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let plain_addr = plain_listener.local_addr().unwrap();
+    let plain_url = format!("ws://127.0.0.1:{}/ctrl", plain_addr.port());
+    let mut plain_cfg = base_connect_config(vec![plain_url.clone()]);
+    plain_cfg.api_key = Some("node-secret".to_owned());
+    plain_cfg.source_id = Some("node-7".to_owned());
 
     let budget = test_budget();
     let transports = ControlLinkTransports::new().with_transport(Arc::new(WsControlLinkTransport));
-    let link = prepare_control_link(
-        Some(&cfg),
-        ControlLinkOptions::new("core-maint-link", transports),
+    let plain_link = prepare_control_link(
+        Some(&plain_cfg),
+        ControlLinkOptions::new("core-maint-plain", transports)
+            .with_maintenance_dir(Some(maint_dir.clone())),
         Arc::new(SystemControlLinkDialer),
         budget.clone(),
     )
     .unwrap();
-    link.start(svc).await.unwrap();
+    plain_link.start(MockControlService::new()).await.unwrap();
 
-    // Session 1: send maintenance.notify over reverse control link and verify ACK = accepted.
+    let (plain_tcp, _) = tokio::time::timeout(Duration::from_secs(3), plain_listener.accept())
+        .await
+        .expect("accept plain ws")
+        .unwrap();
+    let mut plain_ws = tokio_tungstenite::accept_async(plain_tcp).await.unwrap();
+    plain_ws
+        .send(Message::Text(
+            serde_json::json!({
+                "type": "command",
+                "id": 1,
+                "method": "maintenance.notify",
+                "params": {"operation_id": "42", "kind": "kernel_update"}
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+    let plain_resp_raw = match tokio::time::timeout(Duration::from_secs(3), plain_ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    {
+        Message::Text(t) => t,
+        other => panic!("expected text frame, got {other:?}"),
+    };
+    let plain_resp: RawResponse = serde_json::from_str(&plain_resp_raw).unwrap();
+    assert!(!plain_resp.ok);
+    assert_eq!(plain_resp.id, Some(serde_json::json!(1)));
+    assert_eq!(plain_resp.error.unwrap().code, "permission_denied");
+    drop(plain_ws);
+    plain_link.shutdown().await.unwrap();
+
+    // 2. Verified wss:// with matching binding.json succeeds and recovers across reconnect.
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let mut ca_params = rcgen::CertificateParams::new(vec!["zero-maint-ca".to_owned()]).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let ca_issuer = rcgen::Issuer::new(ca_params, ca_key);
+
+    let srv_key = rcgen::KeyPair::generate().unwrap();
+    let srv_params = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+    let srv_cert = srv_params.signed_by(&srv_key, &ca_issuer).unwrap();
+
+    let ca_pem_path = tmp.path().join("ca.pem");
+    std::fs::write(&ca_pem_path, ca_cert.pem()).unwrap();
+
+    let server_tls = tokio_rustls::TlsAcceptor::from(Arc::new(
+        rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![srv_cert.der().clone()],
+                rustls::pki_types::PrivateKeyDer::try_from(srv_key.serialize_der()).unwrap(),
+            )
+            .unwrap(),
+    ));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let wss_url = format!("wss://127.0.0.1:{}/api/zero/control/ws", addr.port());
+
+    let binding_path = maint_dir.join("binding.json");
+    std::fs::write(
+        &binding_path,
+        serde_json::json!({"url": wss_url, "source_id": "node-7"}).to_string(),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&binding_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let mut cfg = base_connect_config(vec![wss_url]);
+    cfg.api_key = Some("node-secret".to_owned());
+    cfg.source_id = Some("node-7".to_owned());
+    cfg.tls = Some(ControlConnectTlsConfig {
+        ca_cert_path: Some("ca.pem".to_owned()),
+        client_cert_path: None,
+        client_key_path: None,
+        server_name: Some("localhost".to_owned()),
+    });
+
+    let transports = ControlLinkTransports::new().with_transport(Arc::new(WsControlLinkTransport));
+    let link = prepare_control_link(
+        Some(&cfg),
+        ControlLinkOptions::new("core-maint-wss", transports)
+            .with_source_dir(Some(tmp.path().to_path_buf()))
+            .with_maintenance_dir(Some(maint_dir.clone())),
+        Arc::new(SystemControlLinkDialer),
+        budget.clone(),
+    )
+    .unwrap();
+    link.start(MockControlService::new()).await.unwrap();
+
+    // Session 1: notify 42 -> accepted, duplicate=false.
     let (tcp1, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
         .await
-        .expect("accept conn 1")
+        .expect("accept wss 1")
         .unwrap();
-    let mut ws1 = tokio_tungstenite::accept_async(tcp1).await.unwrap();
+    let tls1 = server_tls.accept(tcp1).await.unwrap();
+    let mut ws1 = tokio_tungstenite::accept_async(tls1).await.unwrap();
 
-    let notify_frame = serde_json::json!({
-        "type": "command",
-        "id": "n-1",
-        "method": "maintenance.notify",
-        "params": {
-            "operation_id": "10042",
-            "kind": "kernel_update"
-        }
-    });
-    ws1.send(Message::Text(notify_frame.to_string()))
-        .await
-        .unwrap();
+    ws1.send(Message::Text(
+        serde_json::json!({
+            "type": "command",
+            "id": 2,
+            "method": "maintenance.notify",
+            "params": {"operation_id": "42", "kind": "kernel_update"}
+        })
+        .to_string(),
+    ))
+    .await
+    .unwrap();
     let raw_ack = match tokio::time::timeout(Duration::from_secs(3), ws1.next())
         .await
-        .expect("receive notify ack")
+        .unwrap()
         .unwrap()
         .unwrap()
     {
@@ -979,46 +972,60 @@ async fn reverse_control_link_routes_maintenance_notify_and_recovers_status_afte
     };
     let parsed: RawResponse = serde_json::from_str(&raw_ack).unwrap();
     assert!(parsed.ok);
-    assert_eq!(parsed.id, Some(serde_json::json!("n-1")));
+    assert_eq!(parsed.id, Some(serde_json::json!(2)));
+    assert_eq!(parsed.version.as_deref(), Some(zero_api::KERNEL_VERSION));
     let result = parsed.result.unwrap();
     assert_eq!(result["accepted"], true);
-    assert_eq!(result["result"]["operation_id"], "10042");
+    assert_eq!(result["result"]["operation_id"], "42");
     assert_eq!(result["result"]["kind"], "kernel_update");
     assert_eq!(result["result"]["state"], "accepted");
-    assert_eq!(result["result"]["deduplicated"], false);
+    assert_eq!(result["result"]["duplicate"], false);
 
-    // Simulate external host executor progressing to succeeded while the reverse link drops.
+    // Verify exact request.json contents on disk.
+    let req_on_disk: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(maint_dir.join("request.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        req_on_disk,
+        serde_json::json!({"operation_id": "42", "kind": "kernel_update"})
+    );
+
+    // Simulate executor writing receipt.json while the reverse WSS link drops.
+    let receipt_path = maint_dir.join("receipt.json");
+    std::fs::write(
+        &receipt_path,
+        serde_json::json!({"operation_id": "42", "kind": "kernel_update", "state": "succeeded"})
+            .to_string(),
+    )
+    .unwrap();
+    #[cfg(unix)]
     {
-        let mut guard = state.lock().unwrap();
-        let op = guard.as_mut().unwrap();
-        op.state = MaintenanceOperationState::Succeeded;
-        op.target_version = Some("0.1.0".to_owned());
-        op.message = Some("kernel updated and verified".to_owned());
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&receipt_path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
     drop(ws1);
 
-    // Session 2: link reconnects automatically; controller queries maintenance.status.
+    // Session 2: reconnects automatically; query maintenance.status -> flat contract snapshot.
     let (tcp2, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
         .await
-        .expect("accept conn 2 after reconnect")
+        .expect("accept wss 2")
         .unwrap();
-    let mut ws2 = tokio_tungstenite::accept_async(tcp2).await.unwrap();
+    let tls2 = server_tls.accept(tcp2).await.unwrap();
+    let mut ws2 = tokio_tungstenite::accept_async(tls2).await.unwrap();
 
-    let status_frame = serde_json::json!({
-        "type": "query",
-        "id": "s-1",
-        "request": {
-            "maintenance.status": {
-                "operation_id": "10042"
-            }
-        }
-    });
-    ws2.send(Message::Text(status_frame.to_string()))
-        .await
-        .unwrap();
+    ws2.send(Message::Text(
+        serde_json::json!({
+            "type": "query",
+            "id": 3,
+            "request": {"maintenance.status": {"operation_id": "42"}}
+        })
+        .to_string(),
+    ))
+    .await
+    .unwrap();
     let raw_status = match tokio::time::timeout(Duration::from_secs(3), ws2.next())
         .await
-        .expect("receive status response")
+        .unwrap()
         .unwrap()
         .unwrap()
     {
@@ -1027,20 +1034,16 @@ async fn reverse_control_link_routes_maintenance_notify_and_recovers_status_afte
     };
     let parsed: RawResponse = serde_json::from_str(&raw_status).unwrap();
     assert!(parsed.ok);
-    assert_eq!(parsed.id, Some(serde_json::json!("s-1")));
-    let result = parsed.result.unwrap();
-    assert_eq!(result["maintenance.status"]["enabled"], true);
+    assert_eq!(parsed.id, Some(serde_json::json!(3)));
     assert_eq!(
-        result["maintenance.status"]["operation"]["operation_id"],
-        "10042"
-    );
-    assert_eq!(
-        result["maintenance.status"]["operation"]["state"],
-        "succeeded"
-    );
-    assert_eq!(
-        result["maintenance.status"]["operation"]["target_version"],
-        "0.1.0"
+        parsed.result.unwrap(),
+        serde_json::json!({
+            "maintenance.status": {
+                "operation_id": "42",
+                "kind": "kernel_update",
+                "state": "succeeded"
+            }
+        })
     );
 
     drop(ws2);

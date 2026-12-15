@@ -29,6 +29,7 @@ pub async fn execute_with_logging(
         status_listen,
         control_socket,
         ipc_hook_socket,
+        maintenance_dir,
         parent_lifetime_stdin,
     } = command
     else {
@@ -39,6 +40,7 @@ pub async fn execute_with_logging(
         status_listen.as_deref(),
         control_socket.as_deref(),
         ipc_hook_socket.as_deref(),
+        maintenance_dir.as_deref(),
         parent_lifetime_stdin,
         logging,
     ))
@@ -58,6 +60,7 @@ async fn run(
         status_listen,
         control_socket,
         ipc_hook_socket,
+        None,
         parent_lifetime_stdin,
         None,
     )
@@ -68,6 +71,7 @@ async fn run_with_logging(
     status_listen: Option<&str>,
     control_socket: Option<&str>,
     ipc_hook_socket: Option<&str>,
+    maintenance_dir: Option<&str>,
     parent_lifetime_stdin: bool,
     logging: Option<zero_logging::LoggingHandle>,
 ) -> Result<(), Box<dyn Error>> {
@@ -85,6 +89,7 @@ async fn run_with_logging(
             status_listen,
             control_socket,
             ipc_hook_socket,
+            maintenance_dir,
             parent_lifetime_stdin,
             logging,
         ))
@@ -118,6 +123,7 @@ async fn run_with_source(
     status_listen: Option<&str>,
     control_socket: Option<&str>,
     ipc_hook_socket: Option<&str>,
+    maintenance_dir: Option<&str>,
     parent_lifetime_stdin: bool,
     logging: Option<zero_logging::LoggingHandle>,
 ) -> Result<(), Box<dyn Error>> {
@@ -194,10 +200,10 @@ async fn run_with_source(
                 .await?;
         }
         #[cfg(not(feature = "connector"))]
-        if engine.config().api.control.connect.is_some() {
+        if engine.config().api.control.connect.is_some() || maintenance_dir.is_some() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
-                "`api.control.connect` requires Cargo feature `connector`",
+                "`api.control.connect` and `--maintenance-dir` require Cargo feature `connector`",
             )
             .into());
         }
@@ -212,7 +218,8 @@ async fn run_with_source(
                 config_snapshot
                     .source_dir()
                     .map(std::path::Path::to_path_buf),
-            );
+            )
+            .with_maintenance_dir(maintenance_dir.map(std::path::PathBuf::from));
             let dialer = std::sync::Arc::new(
                 super::services::control_link::ProxyControlLinkDialer::new(ipc_handle.clone()),
             );

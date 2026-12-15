@@ -9,6 +9,7 @@
 mod dial;
 mod dispatch;
 mod handle;
+mod maintenance;
 mod session;
 mod status;
 mod transport;
@@ -22,6 +23,7 @@ pub use dial::{
 pub use handle::{
     prepare_control_link, ControlLinkHandle, ControlLinkOptions, PreparedControlLinkConfig,
 };
+pub use maintenance::MaintenanceAuthority;
 pub use status::{ControlLinkPhase, ControlLinkStatus};
 pub use transport::{
     ControlConnectMetadata, ControlLinkConnection, ControlLinkFrame, ControlLinkReader,

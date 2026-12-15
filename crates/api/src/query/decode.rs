@@ -7,6 +7,12 @@ impl<'de> Deserialize<'de> for QueryRequest {
         let Some(obj) = value.as_object_mut() else {
             return Err(D::Error::custom("expected JSON object for QueryRequest"));
         };
+        let obj_len = obj.len();
+        if obj_len != 1 && obj.contains_key("maintenance.status") {
+            return Err(D::Error::custom(
+                "`maintenance.status` must not include additional sibling keys",
+            ));
+        }
         let Some((key, inner)) = obj.iter_mut().next() else {
             return Err(D::Error::custom(
                 "expected non-empty object for QueryRequest",
@@ -70,9 +76,16 @@ impl<'de> Deserialize<'de> for QueryRequest {
             "endpoint_details" => serde_json::from_value(std::mem::take(inner))
                 .map(Self::EndpointDetails)
                 .map_err(D::Error::custom),
-            "maintenance.status" => serde_json::from_value(std::mem::take(inner))
-                .map(Self::MaintenanceStatus)
-                .map_err(D::Error::custom),
+            "maintenance.status" => {
+                if obj_len != 1 {
+                    return Err(D::Error::custom(
+                        "`maintenance.status` must not include additional sibling keys",
+                    ));
+                }
+                serde_json::from_value(std::mem::take(inner))
+                    .map(Self::MaintenanceStatus)
+                    .map_err(D::Error::custom)
+            }
             _ => Ok(Self::Unknown(value)),
         }
     }
@@ -84,6 +97,12 @@ impl<'de> Deserialize<'de> for QueryResponse {
         let Some(obj) = value.as_object_mut() else {
             return Err(D::Error::custom("expected JSON object for QueryResponse"));
         };
+        let obj_len = obj.len();
+        if obj_len != 1 && obj.contains_key("maintenance.status") {
+            return Err(D::Error::custom(
+                "`maintenance.status` must not include additional sibling keys",
+            ));
+        }
         let Some((key, inner)) = obj.iter_mut().next() else {
             return Err(D::Error::custom(
                 "expected non-empty object for QueryResponse",
@@ -162,9 +181,16 @@ impl<'de> Deserialize<'de> for QueryResponse {
             "endpoint_details" => serde_json::from_value(std::mem::take(inner))
                 .map(Self::EndpointDetails)
                 .map_err(D::Error::custom),
-            "maintenance.status" => serde_json::from_value(std::mem::take(inner))
-                .map(Self::MaintenanceStatus)
-                .map_err(D::Error::custom),
+            "maintenance.status" => {
+                if obj_len != 1 {
+                    return Err(D::Error::custom(
+                        "`maintenance.status` must not include additional sibling keys",
+                    ));
+                }
+                serde_json::from_value(std::mem::take(inner))
+                    .map(Self::MaintenanceStatus)
+                    .map_err(D::Error::custom)
+            }
             _ => Ok(Self::Unknown(value)),
         }
     }

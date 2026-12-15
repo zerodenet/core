@@ -90,8 +90,8 @@ fn query_engine(engine: &Engine, request: QueryRequest) -> zero_api::ApiResult<Q
             "endpoint details require a registered runtime observer",
         )),
         QueryRequest::MaintenanceStatus(_) => Err(ApiError::new(
-            ApiErrorCode::Unsupported,
-            "maintenance status is handled by the proxy runtime, not the engine",
+            ApiErrorCode::PermissionDenied,
+            "maintenance.status requires an authorized reverse WSS control session",
         )),
         QueryRequest::Capabilities(_) => Ok(QueryResponse::Capabilities(capabilities())),
         QueryRequest::Health(_) => Ok(QueryResponse::Health(zero_api::HealthSnapshot {
@@ -410,8 +410,8 @@ fn execute_engine_command(
             "fakeip.clear is handled by the proxy runtime, not the engine",
         )),
         CommandRequest::MaintenanceNotify(_) => Err(ApiError::new(
-            ApiErrorCode::Unsupported,
-            "maintenance.notify is handled by the proxy runtime, not the engine",
+            ApiErrorCode::PermissionDenied,
+            "maintenance.notify requires an authorized reverse WSS control session",
         )),
     }
 }
@@ -421,12 +421,6 @@ fn apply_config_command(
     command: ConfigApplyCommand,
 ) -> zero_api::ApiResult<CommandResponse> {
     let new_config = parse_config_apply(engine, command)?;
-    if new_config.api.maintenance != engine.config().api.maintenance {
-        return Err(ApiError::new(
-            ApiErrorCode::PermissionDenied,
-            "api.maintenance is host-managed and cannot be modified via control API",
-        ));
-    }
     engine
         .reload_config(new_config)
         .map_err(engine_error_to_api)?;
@@ -445,12 +439,6 @@ fn apply_runtime_config_command(
     command: ConfigApplyCommand,
 ) -> zero_api::ApiResult<CommandResponse> {
     let new_config = parse_config_apply(engine, command)?;
-    if new_config.api.maintenance != engine.config().api.maintenance {
-        return Err(ApiError::new(
-            ApiErrorCode::PermissionDenied,
-            "api.maintenance is host-managed and cannot be modified via control API",
-        ));
-    }
     engine
         .reload_runtime_config(new_config)
         .map_err(engine_error_to_api)?;

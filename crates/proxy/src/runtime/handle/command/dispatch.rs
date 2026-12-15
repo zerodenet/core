@@ -53,9 +53,10 @@ impl zero_api::CommandService for ProxyHandle {
                 execute_diagnostics_trace_route(self, cmd)
             }
             zero_api::CommandRequest::EndpointDiagnose(cmd) => execute_endpoint_diagnose(self, cmd),
-            zero_api::CommandRequest::MaintenanceNotify(cmd) => {
-                super::super::maintenance::execute_maintenance_notify(self, cmd)
-            }
+            zero_api::CommandRequest::MaintenanceNotify(_) => Err(zero_api::ApiError::new(
+                zero_api::ApiErrorCode::PermissionDenied,
+                "maintenance.notify requires an authorized reverse WSS control session",
+            )),
             _ => self.inner.execute(command),
         }
     }
@@ -115,12 +116,6 @@ impl zero_api::CommandService for ProxyHandle {
                 // The actual parsed candidate owns its fields. This temporary
                 // canonical document is no longer borrowed by any parser.
                 drop(raw);
-                if config.api.maintenance != self.proxy.engine.config().api.maintenance {
-                    return Err(zero_api::ApiError::new(
-                        zero_api::ApiErrorCode::PermissionDenied,
-                        "api.maintenance is host-managed and cannot be modified via control API",
-                    ));
-                }
                 if let Some(reconciler) = &self.config_reconciler {
                     reconciler
                         .validate(self.proxy.engine.config().as_ref(), &config)

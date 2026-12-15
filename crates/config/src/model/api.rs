@@ -31,37 +31,6 @@ pub struct ApiConfig {
     /// in the outbox and are paged into memory as slots become free.
     #[serde(default)]
     pub dispatcher: EventDispatcherConfig,
-    /// Host-managed maintenance handoff configuration (`maintenance.notify.v1`).
-    /// Disabled by default and immutable over remote control API config applies.
-    #[serde(default)]
-    pub maintenance: MaintenanceConfig,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-pub struct MaintenanceConfig {
-    /// Disabled by default; must be explicitly enabled by the server host.
-    #[serde(default)]
-    pub enabled: bool,
-    /// Host-owned directory for external executor handoff (`requests/` and `status/`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub handoff_dir: Option<String>,
-    /// Explicitly allowlisted maintenance operation kinds. Defaults to
-    /// `["kernel_update"]` when `enabled == true` and omitted.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub allowed_kinds: Vec<zero_api::MaintenanceKind>,
-}
-
-impl MaintenanceConfig {
-    pub fn effective_allowed_kinds(&self) -> Vec<zero_api::MaintenanceKind> {
-        if !self.enabled {
-            return Vec::new();
-        }
-        if self.allowed_kinds.is_empty() {
-            return vec![zero_api::MaintenanceKind::KernelUpdate];
-        }
-        self.allowed_kinds.clone()
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

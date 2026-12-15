@@ -25,6 +25,7 @@ pub fn config_path_from_args(args: &[String]) -> Option<&str> {
                     "--status-listen"
                         | "--control-socket"
                         | "--ipc-hook-socket"
+                        | "--maintenance-dir"
                         | "--socket"
                         | "--control-client-max-frame-bytes"
                         | "--control-client-total-max-bytes"
@@ -94,6 +95,7 @@ pub enum Command {
         status_listen: Option<String>,
         control_socket: Option<String>,
         ipc_hook_socket: Option<String>,
+        maintenance_dir: Option<String>,
         parent_lifetime_stdin: bool,
     },
     Status {
@@ -310,7 +312,7 @@ fn parse_macos_tun_create_helper(args: Vec<String>) -> Result<Command, CliError>
 
 pub fn usage() -> &'static str {
     "Usage:
-  zero run [--status-listen HOST:PORT] [--control-socket PATH] [--parent-lifetime-stdin] CONFIG
+  zero run [--status-listen HOST:PORT] [--control-socket PATH] [--maintenance-dir PATH] [--parent-lifetime-stdin] CONFIG
   zero status [--json] [--socket PATH] [CONFIG]
   zero select <group> <target> [--socket PATH]
   zero flows [--socket PATH]
@@ -347,6 +349,7 @@ fn parse_run(args: Vec<String>) -> Result<Command, CliError> {
     let mut status_listen = None;
     let mut control_socket = None;
     let mut ipc_hook_socket = None;
+    let mut maintenance_dir = None;
     let mut parent_lifetime_stdin = false;
     let mut config_path = None;
     let mut iter = args.into_iter();
@@ -380,6 +383,43 @@ fn parse_run(args: Vec<String>) -> Result<Command, CliError> {
                 })?;
                 ipc_hook_socket = Some(path);
             }
+            "--maintenance-dir" => {
+                if maintenance_dir.is_some() {
+                    return Err(CliError::new(format!(
+                        "`run --maintenance-dir` may only be specified once\n\n{}",
+                        usage()
+                    )));
+                }
+                let path = iter.next().ok_or_else(|| {
+                    CliError::new(format!(
+                        "`run --maintenance-dir` requires a directory path\n\n{}",
+                        usage()
+                    ))
+                })?;
+                if path.trim().is_empty() || path.contains('\0') {
+                    return Err(CliError::new(
+                        "`run --maintenance-dir` must be a non-empty path without NUL bytes"
+                            .to_owned(),
+                    ));
+                }
+                maintenance_dir = Some(path);
+            }
+            _ if arg.starts_with("--maintenance-dir=") => {
+                if maintenance_dir.is_some() {
+                    return Err(CliError::new(format!(
+                        "`run --maintenance-dir` may only be specified once\n\n{}",
+                        usage()
+                    )));
+                }
+                let path = arg["--maintenance-dir=".len()..].to_owned();
+                if path.trim().is_empty() || path.contains('\0') {
+                    return Err(CliError::new(
+                        "`run --maintenance-dir` must be a non-empty path without NUL bytes"
+                            .to_owned(),
+                    ));
+                }
+                maintenance_dir = Some(path);
+            }
             "--parent-lifetime-stdin" => parent_lifetime_stdin = true,
             _ if arg.starts_with('-') => {
                 return Err(CliError::new(format!(
@@ -407,6 +447,7 @@ fn parse_run(args: Vec<String>) -> Result<Command, CliError> {
         status_listen,
         control_socket,
         ipc_hook_socket,
+        maintenance_dir,
         parent_lifetime_stdin,
     })
 }

@@ -14,6 +14,8 @@ mod config_errors;
 mod connector_state;
 #[path = "../live_status.rs"]
 mod live_status;
+#[path = "../maintenance_contract.rs"]
+mod maintenance_contract;
 #[path = "../management_lifecycle.rs"]
 mod management_lifecycle;
 #[path = "../management_reload.rs"]

@@ -49,9 +49,61 @@ fn run_parses_managed_parent_lifetime_flag() {
             status_listen: None,
             control_socket: Some("/tmp/managed.sock".to_owned()),
             ipc_hook_socket: None,
+            maintenance_dir: None,
             parent_lifetime_stdin: true,
         }
     );
+}
+
+#[test]
+fn run_parses_maintenance_dir_flag_and_extracts_config_path() {
+    let args = vec![
+        "zero".to_owned(),
+        "run".to_owned(),
+        "--maintenance-dir".to_owned(),
+        "/var/lib/zerodenet/maintenance/v1".to_owned(),
+        "config.json".to_owned(),
+    ];
+    assert_eq!(config_path_from_args(&args), Some("config.json"));
+    assert_eq!(
+        parse_args(args).expect("run with --maintenance-dir should parse"),
+        Command::Run {
+            config_path: "config.json".to_owned(),
+            status_listen: None,
+            control_socket: None,
+            ipc_hook_socket: None,
+            maintenance_dir: Some("/var/lib/zerodenet/maintenance/v1".to_owned()),
+            parent_lifetime_stdin: false,
+        }
+    );
+
+    let eq_args = vec![
+        "zero".to_owned(),
+        "run".to_owned(),
+        "--maintenance-dir=/var/lib/zerodenet/maintenance/v1".to_owned(),
+        "config.json".to_owned(),
+    ];
+    assert_eq!(config_path_from_args(&eq_args), Some("config.json"));
+    assert_eq!(
+        parse_args(eq_args).expect("run with --maintenance-dir=PATH should parse"),
+        Command::Run {
+            config_path: "config.json".to_owned(),
+            status_listen: None,
+            control_socket: None,
+            ipc_hook_socket: None,
+            maintenance_dir: Some("/var/lib/zerodenet/maintenance/v1".to_owned()),
+            parent_lifetime_stdin: false,
+        }
+    );
+
+    assert!(parse_args([
+        "zero".to_owned(),
+        "run".to_owned(),
+        "--maintenance-dir".to_owned(),
+        "   ".to_owned(),
+        "config.json".to_owned(),
+    ])
+    .is_err());
 }
 
 #[test]
