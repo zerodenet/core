@@ -300,27 +300,35 @@ impl ConditionCompilation for RuleConditionConfig {
                     ))),
                 }
             }
-            Self::Ip { values } => {
+            Self::Ip { values, no_resolve } => {
                 if values.is_empty() {
                     return Err(ConfigError::InvalidRuleCondition(
                         "`ip` condition requires at least one CIDR".to_owned(),
                     ));
                 }
 
-                Ok(RuleCondition::Ip(values.clone()))
+                Ok(if *no_resolve {
+                    RuleCondition::KnownIp(values.clone())
+                } else {
+                    RuleCondition::Ip(values.clone())
+                })
             }
             Self::RuleSet { tag } => compiled_rule_sets
                 .get(tag)
                 .cloned()
                 .map(RuleCondition::RuleSet)
                 .ok_or_else(|| ConfigError::UndefinedRuleSetTag { tag: tag.clone() }),
-            Self::GeoIp { values } => {
+            Self::GeoIp { values, no_resolve } => {
                 if values.is_empty() {
                     return Err(ConfigError::InvalidRuleCondition(
                         "`geoip` condition requires at least one country code".to_owned(),
                     ));
                 }
-                Ok(RuleCondition::GeoIp(values.clone()))
+                Ok(if *no_resolve {
+                    RuleCondition::KnownGeoIp(values.clone())
+                } else {
+                    RuleCondition::GeoIp(values.clone())
+                })
             }
             Self::Sni { values } => {
                 validate_domain_values(values)?;

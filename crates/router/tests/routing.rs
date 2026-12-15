@@ -8,6 +8,476 @@ use zero_router::{
 use zero_rule::{Rule as MatcherRule, RuleSet as MatcherRuleSet, RuleSetCompiler};
 
 #[test]
+#[ignore = "manual route replay timing; run with --ignored --nocapture"]
+fn nested_replay_timing() {
+    use std::{hint::black_box, time::Instant};
+    let domain = Address::Domain("probe.invalid".into());
+    let mut context = RouteContext::new(&domain);
+    context.retained_ip = Some("192.0.2.80".parse().unwrap());
+    let answers: Vec<_> = (1..=8)
+        .map(|i| IpAddr::V4(Ipv4Addr::new(10, 1, 2, i)))
+        .collect();
+    let n = RuleCondition::KnownIp(vec!["192.0.2.80/32".parse().unwrap()]);
+    let miss = RuleCondition::Ip(vec!["203.0.113.7/32".parse().unwrap()]);
+    let not = |item| RuleCondition::Not(Box::new(item));
+    for (name, condition) in [
+        ("ordinary", miss.clone()),
+        ("and", RuleCondition::And(vec![n.clone(), miss.clone()])),
+        ("nested", not(RuleCondition::Or(vec![not(n), not(miss)]))),
+    ] {
+        let router = RuleSet::new(
+            vec![Rule {
+                condition,
+                action: RouteAction::Direct,
+                mode: RouteMode::Flow,
+            }],
+            RouteAction::Reject,
+        );
+        let mut samples = [0; 7];
+        for sample in &mut samples {
+            let start = Instant::now();
+            for _ in 0..20_000 {
+                let trace = router.decide_trace_with_visibility(
+                    black_box(context),
+                    black_box(&answers),
+                    &mut false,
+                );
+                assert_eq!(black_box(trace.action), RouteAction::Reject);
+            }
+            *sample = start.elapsed().as_nanos() / 20_000;
+        }
+        samples.sort_unstable();
+        println!("{name}: {} ns/route {samples:?}", samples[3]);
+    }
+}
+
+#[test]
+fn nested_de_morgan_requires_one_candidate() {
+    let not = |item| RuleCondition::Not(Box::new(item));
+    let a = "192.0.2.80".parse().unwrap();
+    let b = "10.1.2.3".parse().unwrap();
+    let domain = Address::Domain("probe.invalid".into());
+    let mut context = RouteContext::new(&domain);
+    context.retained_ip = Some(a);
+    for (cidr, expected) in [
+        ("10.1.2.3/32", RouteAction::Reject),
+        ("192.0.2.80/32", RouteAction::Direct),
+    ] {
+        let n = RuleCondition::KnownIp(vec!["192.0.2.80/32".parse().unwrap()]);
+        let r = RuleCondition::Ip(vec![cidr.parse().unwrap()]);
+        for condition in [
+            RuleCondition::And(vec![n.clone(), r.clone()]),
+            not(RuleCondition::Or(vec![not(n.clone()), not(r.clone())])),
+            not(not(RuleCondition::And(vec![n, r]))),
+        ] {
+            let router = RuleSet::new(
+                vec![Rule {
+                    condition,
+                    action: RouteAction::Direct,
+                    mode: RouteMode::Flow,
+                }],
+                RouteAction::Reject,
+            );
+            for answers in [&[b][..], &[a, b], &[b, a], &[a]] {
+                let mut visible = false;
+                let trace = router.decide_trace_with_visibility(context, answers, &mut visible);
+                assert!(visible);
+                assert_eq!(
+                    trace.action,
+                    if answers.contains(&a) {
+                        expected.clone()
+                    } else {
+                        RouteAction::Reject
+                    },
+                    "{answers:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn nested_visibility_and_negative_evidence_are_candidate_local() {
+    use RuleCondition::{And, Or};
+    let not = |item| RuleCondition::Not(Box::new(item));
+    let known = |cidr: &str| RuleCondition::KnownIp(vec![cidr.parse().unwrap()]);
+    let a = known("192.0.2.80/32");
+    let b = known("10.1.2.3/32");
+    let r = RuleCondition::Ip(vec!["10.1.2.3/32".parse().unwrap()]);
+    let miss = RuleCondition::Ip(vec!["203.0.113.7/32".parse().unwrap()]);
+    let domain = Address::Domain("probe.invalid".into());
+    let mut context = RouteContext::new(&domain);
+    let retained = Some("192.0.2.80".parse().unwrap());
+    let answers = ["10.1.2.3".parse().unwrap()];
+    let negative = And(vec![not(b.clone()), r.clone()]);
+    let cross = And(vec![a.clone(), r.clone()]);
+    for (condition, ip, entry, opened, direct) in [
+        (negative.clone(), retained, false, true, false),
+        (negative.clone(), retained, true, true, false),
+        (negative, None, false, true, true),
+        (
+            not(Or(vec![a.clone(), not(r.clone())])),
+            retained,
+            false,
+            false,
+            false,
+        ),
+        (
+            not(Or(vec![a.clone(), not(r.clone())])),
+            retained,
+            true,
+            true,
+            true,
+        ),
+        (
+            Or(vec![cross.clone(), b.clone()]),
+            retained,
+            false,
+            true,
+            true,
+        ),
+        (
+            Or(vec![cross.clone(), miss.clone()]),
+            retained,
+            false,
+            true,
+            false,
+        ),
+        (
+            not(And(vec![not(cross), not(b)])),
+            retained,
+            false,
+            true,
+            true,
+        ),
+        (
+            And(vec![Or(vec![a.clone(), miss]), r]),
+            retained,
+            false,
+            true,
+            false,
+        ),
+    ] {
+        context.retained_ip = ip;
+        let router = RuleSet::new(
+            vec![Rule {
+                condition,
+                action: RouteAction::Direct,
+                mode: RouteMode::Flow,
+            }],
+            RouteAction::Reject,
+        );
+        let mut visible = entry;
+        let trace = router.decide_trace_with_visibility(context, &answers, &mut visible);
+        assert_eq!(
+            (visible, trace.action == RouteAction::Direct),
+            (opened, direct)
+        );
+    }
+}
+
+#[test]
+fn no_resolve_double_negation_keeps_the_same_address_constraint() {
+    let retained = RuleCondition::KnownIp(vec!["192.0.2.80/32".parse().unwrap()]);
+    let ordinary = RuleCondition::Ip(vec!["10.1.2.3/32".parse().unwrap()]);
+    let not = |item| RuleCondition::Not(Box::new(item));
+    let router = RuleSet::new(
+        vec![Rule {
+            condition: RuleCondition::And(vec![not(not(retained)), ordinary]),
+            action: RouteAction::Direct,
+            mode: RouteMode::Flow,
+        }],
+        RouteAction::Reject,
+    );
+    let domain = Address::Domain("probe.invalid".into());
+    let mut context = RouteContext::new(&domain);
+    context.retained_ip = Some("192.0.2.80".parse().unwrap());
+    let mut visible = false;
+    let trace =
+        router.decide_trace_with_visibility(context, &["10.1.2.3".parse().unwrap()], &mut visible);
+    assert!(visible);
+    assert_eq!(trace.action, RouteAction::Reject);
+}
+
+#[test]
+fn no_resolve_geoip_matches_existing_addresses_with_a_country_database() {
+    let reader = country_db();
+    let router = RuleSet::with_geoip(
+        vec![Rule {
+            condition: RuleCondition::KnownGeoIp(vec!["US".into()]),
+            action: RouteAction::Reject,
+            mode: RouteMode::Auto,
+        }],
+        RouteAction::Direct,
+        reader,
+    );
+    assert!(!router.requires_resolved_ip());
+    let domain = Address::Domain("probe.invalid".into());
+    let context = RouteContext::new(&domain);
+    let ips = ["192.0.2.1".parse().unwrap(), "10.1.2.3".parse().unwrap()];
+    assert_eq!(router.decide(&domain, None), RouteAction::Direct);
+    let trace = router.decide_trace_with_context_and_resolved_ips(context, &ips);
+    assert_eq!(trace.action, RouteAction::Reject);
+    assert_eq!(
+        trace.matched_rule.unwrap().condition,
+        "geoip(no_resolve): US"
+    );
+    let replay = router.decide_trace_with_visibility(context, &ips, &mut false);
+    assert_eq!(replay.action, RouteAction::Direct);
+}
+
+fn country_db() -> Arc<maxminddb::Reader<Vec<u8>>> {
+    // Minimal MMDB: one 24-bit node. The low IPv4 half points at the first
+    // country record (node_count + 16); the high half has no record.
+    let mut data = vec![0, 0, 17, 0, 0, 1];
+    data.extend([0; 16]);
+    data.extend(b"\xe1\x47country\xe1\x48iso_code\x42US");
+    data.extend(b"\xab\xcd\xefMaxMind.com\xe9");
+    data.extend(b"\x5bbinary_format_major_version\xa1\x02");
+    data.extend(b"\x5bbinary_format_minor_version\xa0");
+    data.extend(b"\x4bbuild_epoch\x00\x02");
+    data.extend(b"\x4ddatabase_type\x47Country");
+    data.extend(b"\x4bdescription\xe0\x4aip_version\xa1\x04");
+    data.extend(b"\x49languages\x00\x04\x4anode_count\xc1\x01");
+    data.extend(b"\x4brecord_size\xa1\x18");
+    Arc::new(maxminddb::Reader::from_source(data).unwrap())
+}
+
+#[test]
+fn mixed_candidate_paths_match_single_address_short_circuit_traces() {
+    use RuleCondition::{And, Ip, KnownIp, Not, Or};
+    let not = |item| Not(Box::new(item));
+    let net = |cidr: &str| vec![cidr.parse().unwrap()];
+    let a = KnownIp(net("192.0.2.80/32"));
+    let b = KnownIp(net("10.1.2.3/32"));
+    let r = Ip(net("10.1.2.3/32"));
+    let leaves = [
+        a.clone(),
+        b.clone(),
+        not(b),
+        r.clone(),
+        not(r),
+        Ip(net("203.0.113.7/32")),
+        KnownIp(net("203.0.113.7/32")),
+    ];
+    let target = Address::Domain("probe.invalid".into());
+    let dns = RouteContext::new(&target);
+    let mut retained = dns;
+    retained.retained_ip = Some("192.0.2.80".parse().unwrap());
+    let answers = ["10.1.2.3".parse().unwrap()];
+    for x in &leaves {
+        for y in &leaves {
+            for z in &leaves {
+                let terms = vec![x.clone(), y.clone(), z.clone()];
+                let inverse: Vec<_> = terms.iter().cloned().map(not).collect();
+                for pair in [
+                    [not(And(terms.clone())), Or(inverse.clone())],
+                    [not(Or(terms)), And(inverse)],
+                ] {
+                    let mut previous = None;
+                    for guard in pair {
+                        let condition = And(vec![guard, a.clone()]);
+                        let router = RuleSet::new(
+                            vec![Rule {
+                                condition: condition.clone(),
+                                action: RouteAction::Direct,
+                                mode: RouteMode::Flow,
+                            }],
+                            RouteAction::Reject,
+                        );
+                        // Separate single-address oracles: a DNS answer can
+                        // evaluate the complete rule. A retained-only path
+                        // must finish before demanding a destination lookup.
+                        let mut demanded = false;
+                        let first =
+                            router.decide_trace_with_visibility(retained, &[], &mut demanded);
+                        let expected = router.decide_with_context_and_resolved_ips(dns, &answers)
+                            == RouteAction::Direct
+                            || (!demanded && first.action == RouteAction::Direct);
+                        let actual = router
+                            .decide_with_context_and_resolved_ips(retained, &answers)
+                            == RouteAction::Direct;
+                        assert_eq!(actual, expected, "{condition:?}");
+                        if let Some(last) = previous.replace((actual, demanded)) {
+                            assert_eq!(last, (actual, demanded));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn ordinary_tautology_needs_an_eligible_address_even_when_dns_already_ran() {
+    use RuleCondition::{And, Ip, KnownIp, Not, Or};
+    let net = "192.0.2.80/32".parse().unwrap();
+    let a = KnownIp(vec![net]);
+    let q = Ip(vec![net]);
+    let target = Address::Domain("probe.invalid".into());
+    let mut ctx = RouteContext::new(&target);
+    let retained = "192.0.2.80".parse().unwrap();
+    ctx.retained_ip = Some(retained);
+    for (condition, needs_address) in [
+        (a.clone(), false),
+        (And(vec![a, Or(vec![q.clone(), Not(Box::new(q))])]), true),
+    ] {
+        let router = RuleSet::new(
+            vec![Rule {
+                condition,
+                action: RouteAction::Direct,
+                mode: RouteMode::Flow,
+            }],
+            RouteAction::Reject,
+        );
+        let mut demanded = false;
+        router.decide_trace_with_visibility(ctx, &[], &mut demanded);
+        assert_eq!(demanded, needs_address);
+        for answer in [retained, "10.1.2.3".parse().unwrap()] {
+            let direct =
+                router.decide_with_context_and_resolved_ips(ctx, &[answer]) == RouteAction::Direct;
+            assert_eq!(direct, !needs_address || answer == retained);
+        }
+    }
+}
+
+#[test]
+fn retained_only_candidate_has_no_ordinary_positive_or_negative_evidence() {
+    use RuleCondition::{And, Domain, KnownIp, Not, Or};
+    let (compiled, _) = RuleSetCompiler
+        .compile(MatcherRuleSet::new(vec![MatcherRule::Ipv4Cidr(
+            "10.0.0.0/8".parse().unwrap(),
+        )]))
+        .unwrap();
+    let domain = Address::Domain("probe.invalid".into());
+    let mut context = RouteContext::new(&domain);
+    context.retained_ip = Some("192.0.2.80".parse().unwrap());
+    let ips = ["10.1.2.3".parse().unwrap()];
+    let known = KnownIp(vec!["192.0.2.80/32".parse().unwrap()]);
+    let dead = And(vec![Domain(vec!["other.invalid".into()]), known.clone()]);
+    for ordinary in [
+        RuleCondition::Ip(vec!["10.0.0.0/8".parse().unwrap()]),
+        RuleCondition::GeoIp(vec!["US".into()]),
+        RuleCondition::RuleSet(RuleSetMatcher::new("private", Arc::new(compiled))),
+    ] {
+        let negative = Not(Box::new(ordinary.clone()));
+        let skipped = KnownIp(vec!["203.0.113.7/32".parse().unwrap()]);
+        let impossible = And(vec![ordinary.clone(), negative.clone(), skipped]);
+        let unreachable = And(vec![Domain(vec!["other.invalid".into()]), ordinary.clone()]);
+        for (condition, opened) in [(unreachable, false), (ordinary.clone(), true)] {
+            let router = RuleSet::with_geoip(
+                vec![Rule {
+                    condition,
+                    action: RouteAction::Direct,
+                    mode: RouteMode::Flow,
+                }],
+                RouteAction::Reject,
+                country_db(),
+            );
+            let mut visible = false;
+            router.decide_trace_with_visibility(context, &[], &mut visible);
+            assert_eq!(visible, opened);
+        }
+        for (condition, expected, opens) in [
+            (
+                And(vec![Not(Box::new(impossible)), known.clone()]),
+                RouteAction::Reject,
+                true,
+            ),
+            (
+                Or(vec![negative.clone(), dead.clone()]),
+                RouteAction::Reject,
+                true,
+            ),
+            (
+                And(vec![known.clone(), negative.clone()]),
+                RouteAction::Reject,
+                true,
+            ),
+            (
+                Or(vec![negative.clone(), known.clone()]),
+                RouteAction::Reject,
+                true,
+            ),
+            (
+                Not(Box::new(And(vec![
+                    ordinary.clone(),
+                    Not(Box::new(known.clone())),
+                ]))),
+                RouteAction::Reject,
+                true,
+            ),
+            // An independent alternative is still reachable on the same
+            // answer, or on the retained IP before any lookup is required.
+            (
+                Or(vec![
+                    negative.clone(),
+                    KnownIp(vec!["10.1.2.3/32".parse().unwrap()]),
+                ]),
+                RouteAction::Direct,
+                true,
+            ),
+            (
+                Or(vec![known.clone(), ordinary]),
+                RouteAction::Direct,
+                false,
+            ),
+        ] {
+            let router = RuleSet::with_geoip(
+                vec![Rule {
+                    condition,
+                    action: RouteAction::Direct,
+                    mode: RouteMode::Flow,
+                }],
+                RouteAction::Reject,
+                country_db(),
+            );
+            assert_eq!(
+                router.decide_with_context_and_resolved_ips(context, &ips),
+                expected
+            );
+            for entry in [false, true] {
+                let mut visible = entry;
+                assert_eq!(
+                    router
+                        .decide_trace_with_visibility(context, &ips, &mut visible)
+                        .action,
+                    expected
+                );
+                assert_eq!(visible, entry || opens);
+            }
+        }
+    }
+}
+
+#[test]
+fn ip_rule_set_opens_visibility_only_for_later_no_resolve_conditions() {
+    let (compiled, _) = RuleSetCompiler
+        .compile(MatcherRuleSet::new(vec![MatcherRule::Ipv4Cidr(
+            "192.0.2.0/24".parse().unwrap(),
+        )]))
+        .unwrap();
+    let known = Rule {
+        condition: RuleCondition::KnownIp(vec!["10.0.0.0/8".parse().unwrap()]),
+        action: RouteAction::Reject,
+        mode: RouteMode::Flow,
+    };
+    let ordinary = Rule {
+        condition: RuleCondition::RuleSet(RuleSetMatcher::new("private", Arc::new(compiled))),
+        action: RouteAction::Direct,
+        mode: RouteMode::Auto,
+    };
+    let router = RuleSet::new(vec![known.clone(), ordinary, known], RouteAction::Direct);
+    assert!(router.requires_resolved_ip());
+    let domain = Address::Domain("probe.invalid".into());
+    let context = RouteContext::new(&domain);
+    let ips = ["203.0.113.1".parse().unwrap(), "10.1.2.3".parse().unwrap()];
+    let trace = router.decide_trace_with_visibility(context, &ips, &mut false);
+    assert_eq!(trace.action, RouteAction::Reject);
+    assert_eq!(trace.matched_rule.unwrap().index, 2);
+}
+
+#[test]
 fn routes_domain_suffix_to_reject() {
     let rules = vec![Rule {
         condition: RuleCondition::Domain(vec!["blocked.example".to_owned()]),

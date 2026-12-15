@@ -163,11 +163,21 @@ pub enum RuleConditionConfig {
     #[serde(rename = "domain_regex")]
     DomainRegex { values: Vec<String> },
     #[serde(rename = "ip")]
-    Ip { values: Vec<IpNet> },
+    Ip {
+        values: Vec<IpNet>,
+        /// Match only destination addresses already available at this condition.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        no_resolve: bool,
+    },
     #[serde(rename = "rule_set")]
     RuleSet { tag: String },
     #[serde(rename = "geoip")]
-    GeoIp { values: Vec<String> },
+    GeoIp {
+        values: Vec<String>,
+        /// Match only destination addresses already available at this condition.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        no_resolve: bool,
+    },
     #[serde(rename = "sni")]
     Sni { values: Vec<String> },
     #[serde(rename = "port")]

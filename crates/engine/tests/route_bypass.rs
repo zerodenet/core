@@ -4,6 +4,127 @@ use zero_core::Address;
 use zero_engine::{Engine, RouteDecision};
 use zero_runtime::configuration::RuntimeConfigPreparation;
 
+#[test]
+fn production_lookup_permission_equals_the_intersection_over_marker_subsets() {
+    let domain = Address::Domain("probe.invalid".into());
+    let mut context = zero_router::RouteContext::new(&domain);
+    context.retained_ip = Some("192.0.2.80".parse().unwrap());
+    for bypass in [false, true] {
+        for op in ["and", "or"] {
+            for signs in 0..4 {
+                let mut permitted = [false; 4];
+                for mask in 0..4 {
+                    let leaf = |bit| {
+                        let ip = json!({"type":"ip","values":["192.0.2.80/32"],"no_resolve":mask & bit != 0});
+                        if signs & bit != 0 {
+                            json!({"type":"not","item":ip})
+                        } else {
+                            ip
+                        }
+                    };
+                    let condition = json!({"type":op,"items":[leaf(1),leaf(2)]});
+                    let miss = json!({"type":"ip","values":["203.0.113.7/32"]});
+                    let mut cfg = config(if bypass {
+                        json!([condition, miss])
+                    } else {
+                        json!([])
+                    });
+                    if !bypass {
+                        cfg.route.rules = serde_json::from_value(json!([
+                            {"condition":condition,"action":{"type":"direct"}},
+                            {"condition":miss,"action":{"type":"direct"}}
+                        ]))
+                        .unwrap();
+                    }
+                    let engine = Engine::new(cfg).unwrap();
+                    let snapshot = engine.runtime_snapshot();
+                    let evaluate =
+                        || engine.evaluate_route_context_in_snapshot(&snapshot, context, &[]);
+                    let actual = evaluate();
+                    // This table always has an ordinary miss. Its legacy
+                    // permission is exactly the actual first-pass miss.
+                    permitted[mask as usize] = actual.trace.decision == RouteDecision::Reject;
+                    let expected = (0..=mask)
+                        .filter(|subset| subset & !mask == 0)
+                        .all(|subset| permitted[subset as usize]);
+                    assert_eq!(
+                        actual.needs_resolution, expected,
+                        "{op} {signs} {mask} bypass={bypass}"
+                    );
+                    engine.set_mode(ModeConfig::Global {
+                        outbound: "proxy".into(),
+                    });
+                    assert_eq!(evaluate().needs_resolution, bypass && expected);
+                    engine.set_mode(ModeConfig::Direct);
+                    assert!(!evaluate().needs_resolution);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn no_resolve_reload_keeps_old_snapshot_and_invalidates_cached_rule_descriptions() {
+    let policy = |known| {
+        RuntimeConfig::parse(
+            &json!({"route":{
+                "rules":[{"condition":{"type":"ip","values":["10.0.0.0/8"],"no_resolve":known},
+                          "action":{"type":"reject"}}],
+                "final":{"type":"direct"}
+            }})
+            .to_string(),
+        )
+        .unwrap()
+    };
+    let engine = Engine::new(policy(false)).unwrap();
+    let old = engine.runtime_snapshot();
+    let mut cache = zero_engine::IpRouteCache::default();
+    let mut description = |snapshot| {
+        let result = engine.evaluate_ip_route_cached_in_snapshot(
+            snapshot,
+            "10.1.2.3".parse().unwrap(),
+            None,
+            &mut cache,
+        );
+        assert!(!result.needs_resolution);
+        assert_eq!(result.trace.decision, RouteDecision::Reject);
+        result.trace.matched_rule.unwrap().condition
+    };
+    assert_eq!(description(&old), "ip: 10.0.0.0/8");
+    engine.reload_runtime_config(policy(true)).unwrap();
+    let new = engine.runtime_snapshot();
+    assert!(engine.route_requires_resolved_ip_in_snapshot(&old));
+    assert!(!engine.route_requires_resolved_ip_in_snapshot(&new));
+    assert_eq!(description(&new), "ip(no_resolve): 10.0.0.0/8");
+    assert_eq!(description(&old), "ip: 10.0.0.0/8");
+}
+
+#[test]
+fn no_resolve_bypass_uses_known_ips_without_requesting_dns_in_global_mode() {
+    let engine = Engine::new(config(json!([
+        {"type":"ip","values":["10.0.0.0/8"],"no_resolve":true},
+        {"type":"geoip","values":["US"],"no_resolve":true}
+    ])))
+    .unwrap();
+    let target = Address::Domain("probe.invalid".into());
+    let snapshot = engine.runtime_snapshot();
+    engine.set_mode(ModeConfig::Global {
+        outbound: "proxy".into(),
+    });
+    let evaluate = |ips: &[std::net::IpAddr]| {
+        let result = engine.evaluate_route_in_snapshot(&snapshot, &target, None, None, ips);
+        assert!(!result.needs_resolution);
+        result.trace.decision
+    };
+    assert_eq!(evaluate(&[]), RouteDecision::Route("proxy".into()));
+    assert_eq!(
+        evaluate(&["10.1.2.3".parse().unwrap()]),
+        RouteDecision::Direct
+    );
+    engine.set_mode(ModeConfig::Direct);
+    assert_eq!(evaluate(&[]), RouteDecision::Direct);
+}
+
 fn config(bypass: Value) -> RuntimeConfig {
     RuntimeConfig::parse(
         &json!({

@@ -130,8 +130,10 @@ pub enum RuleCondition {
     DomainKeyword(Vec<String>),
     DomainRegex(Vec<CompiledRegex>),
     Ip(Vec<IpNet>),
+    KnownIp(Vec<IpNet>),
     RuleSet(RuleSetMatcher),
     GeoIp(Vec<String>),
+    KnownGeoIp(Vec<String>),
     Sni(Vec<String>),
     Port(Vec<PortRange>),
     SourceIp(Vec<IpNet>),
@@ -164,12 +166,18 @@ pub fn condition_describe(condition: &RuleCondition) -> String {
             let patterns: Vec<&str> = values.iter().map(CompiledRegex::pattern).collect();
             format!("domain_regex: {}", patterns.join(", "))
         }
-        RuleCondition::Ip(values) => {
+        RuleCondition::Ip(values) | RuleCondition::KnownIp(values) => {
             let networks: Vec<String> = values.iter().map(ToString::to_string).collect();
-            format!("ip: {}", networks.join(", "))
+            let kind = if matches!(condition, RuleCondition::KnownIp(_)) {
+                "ip(no_resolve)"
+            } else {
+                "ip"
+            };
+            format!("{kind}: {}", networks.join(", "))
         }
         RuleCondition::RuleSet(rule_set) => format!("rule_set: {}", rule_set.tag()),
         RuleCondition::GeoIp(values) => format!("geoip: {}", join(values)),
+        RuleCondition::KnownGeoIp(values) => format!("geoip(no_resolve): {}", join(values)),
         RuleCondition::Sni(values) => format!("sni: {}", join(values)),
         RuleCondition::Port(values) => format!("port: {}", join_ports(values)),
         RuleCondition::SourceIp(values) => {
@@ -200,7 +208,23 @@ pub(crate) fn condition_matches(
     geoip_db: Option<&maxminddb::Reader<Vec<u8>>>,
     rule_query: Option<&PreparedRuleQuery>,
     resolved_ip: Option<IpAddr>,
+    visible: &mut bool,
 ) -> bool {
+    // Replay a routing lookup in condition order, including short-circuit groups.
+    if !*visible {
+        match condition {
+            RuleCondition::Ip(_) | RuleCondition::GeoIp(_) => *visible = true,
+            RuleCondition::RuleSet(set) => *visible = set.requires_destination_ip(),
+            _ => {}
+        }
+    }
+    let resolved = if *visible { resolved_ip } else { None };
+    let address = |known_only: bool| {
+        destination_ip(context.address, resolved).or(context.retained_ip.filter(|_| known_only))
+    };
+    let mut matches = |item: &RuleCondition| {
+        condition_matches(item, context, geoip_db, rule_query, resolved_ip, visible)
+    };
     match condition {
         RuleCondition::Inbound(tags) => context
             .inbound_tag
@@ -224,29 +248,28 @@ pub(crate) fn condition_matches(
             Address::Domain(domain) => patterns.iter().any(|regex| regex.re.is_match(domain)),
             _ => false,
         },
-        RuleCondition::Ip(networks) => destination_ip(context.address, resolved_ip)
-            .map(|address| networks.iter().any(|network| network.contains(&address)))
-            .unwrap_or(false),
+        RuleCondition::Ip(networks) | RuleCondition::KnownIp(networks) => {
+            address(matches!(condition, RuleCondition::KnownIp(_)))
+                .is_some_and(|address| networks.iter().any(|network| network.contains(&address)))
+        }
         RuleCondition::RuleSet(rule_set) => rule_query
             .map(|query| rule_set.matches(query))
             .unwrap_or(false),
-        RuleCondition::GeoIp(codes) => geoip_db
+        RuleCondition::GeoIp(codes) | RuleCondition::KnownGeoIp(codes) => geoip_db
             .map(|database| {
-                destination_ip(context.address, resolved_ip)
-                    .map(|address| {
-                        database
-                            .lookup::<maxminddb::geoip2::Country>(address)
-                            .ok()
-                            .and_then(|country| country.country)
-                            .and_then(|country| country.iso_code)
-                            .map(|code| {
-                                codes
-                                    .iter()
-                                    .any(|candidate| candidate.eq_ignore_ascii_case(code))
-                            })
-                            .unwrap_or(false)
-                    })
-                    .unwrap_or(false)
+                address(matches!(condition, RuleCondition::KnownGeoIp(_))).is_some_and(|address| {
+                    database
+                        .lookup::<maxminddb::geoip2::Country>(address)
+                        .ok()
+                        .and_then(|country| country.country)
+                        .and_then(|country| country.iso_code)
+                        .map(|code| {
+                            codes
+                                .iter()
+                                .any(|candidate| candidate.eq_ignore_ascii_case(code))
+                        })
+                        .unwrap_or(false)
+                })
             })
             .unwrap_or(false),
         RuleCondition::Sni(patterns) => context
@@ -306,15 +329,9 @@ pub(crate) fn condition_matches(
             .user
             .map(|user| values.iter().any(|candidate| candidate == user))
             .unwrap_or(false),
-        RuleCondition::Not(inner) => {
-            !condition_matches(inner, context, geoip_db, rule_query, resolved_ip)
-        }
-        RuleCondition::And(conditions) => conditions
-            .iter()
-            .all(|item| condition_matches(item, context, geoip_db, rule_query, resolved_ip)),
-        RuleCondition::Or(conditions) => conditions
-            .iter()
-            .any(|item| condition_matches(item, context, geoip_db, rule_query, resolved_ip)),
+        RuleCondition::Not(inner) => !matches(inner),
+        RuleCondition::And(conditions) => conditions.iter().all(matches),
+        RuleCondition::Or(conditions) => conditions.iter().any(matches),
     }
 }
 
@@ -349,9 +366,170 @@ fn prepare_ip_route_query(address: IpAddr) -> Vec<PreparedRouteQuery> {
         .collect()
 }
 
+pub(crate) fn uses_retained_ip(condition: &RuleCondition) -> bool {
+    match condition {
+        RuleCondition::KnownIp(_) | RuleCondition::KnownGeoIp(_) => true,
+        RuleCondition::Not(inner) => uses_retained_ip(inner),
+        RuleCondition::And(items) | RuleCondition::Or(items) => items.iter().any(uses_retained_ip),
+        _ => false,
+    }
+}
+
+// An unresolved ordinary IP leaf is false. Each marked position can keep
+// its actual value or become false independently. Propagating the desired
+// truth value through NOT/AND/OR finds a witness in one traversal, without
+// enumerating subsets or changing any real route/visibility state.
+pub(crate) fn can_match_with_fewer_markers(
+    condition: &RuleCondition,
+    wanted: bool,
+    context: RouteContext<'_>,
+    geoip_db: Option<&maxminddb::Reader<Vec<u8>>>,
+    query: Option<&PreparedRuleQuery>,
+) -> bool {
+    let can = |item, value| can_match_with_fewer_markers(item, value, context, geoip_db, query);
+    match condition {
+        RuleCondition::Not(inner) => can(inner, !wanted),
+        RuleCondition::And(items) | RuleCondition::Or(items) => {
+            if matches!(condition, RuleCondition::And(_)) == wanted {
+                items.iter().all(|item| can(item, wanted))
+            } else {
+                items.iter().any(|item| can(item, wanted))
+            }
+        }
+        RuleCondition::KnownIp(_) | RuleCondition::KnownGeoIp(_) if !wanted => true,
+        _ => condition_matches(condition, context, geoip_db, query, None, &mut true) == wanted,
+    }
+}
+
+// Before lookup a retained prefix determines reachability. Once a different
+// answer opens, the prefix cannot prove a result on that answer.
+struct Evidence {
+    matched: bool,
+    local: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Candidate<'a> {
+    Answer(&'a PreparedRouteQuery),
+    // Only destination-independent rule sets can consume this query.
+    Retained(Option<&'a PreparedRuleQuery>),
+}
+
+// None means this candidate cannot execute the next leaf. It is neither a
+// boolean nor a branch miss: no enclosing NOT, AND or OR can resume it.
+fn candidate_evidence(
+    condition: &RuleCondition,
+    context: RouteContext<'_>,
+    geoip_db: Option<&maxminddb::Reader<Vec<u8>>>,
+    candidate: Candidate<'_>,
+    visible: &mut bool,
+) -> Option<Evidence> {
+    if !*visible {
+        match condition {
+            RuleCondition::Not(inner) => {
+                let mut result = candidate_evidence(inner, context, geoip_db, candidate, visible)?;
+                result.matched = !result.matched;
+                return Some(result);
+            }
+            RuleCondition::Or(items) | RuleCondition::And(items) => {
+                let and = matches!(condition, RuleCondition::And(_));
+                let mut local = true;
+                for item in items {
+                    let part = candidate_evidence(item, context, geoip_db, candidate, visible)?;
+                    // On the DNS projection an obsolete prefix cannot decide
+                    // later alternatives once the answer becomes visible.
+                    if part.matched != and && (!*visible || part.local) {
+                        return Some(part);
+                    }
+                    local &= part.local;
+                }
+                return Some(Evidence {
+                    matched: and,
+                    local,
+                });
+            }
+            _ => {}
+        }
+    }
+    let marked = matches!(
+        condition,
+        RuleCondition::KnownIp(_) | RuleCondition::KnownGeoIp(_)
+    );
+    let (rule_query, ip) = match candidate {
+        Candidate::Answer(query) => (query.rule_query(), query.resolved_ip()),
+        Candidate::Retained(_) if requires_resolved_ip(condition) => return None,
+        Candidate::Retained(query) => (query, None),
+    };
+    let matched = condition_matches(condition, context, geoip_db, rule_query, ip, visible);
+    let local = matches!(candidate, Candidate::Retained(_)) || *visible || !marked;
+    Some(Evidence { matched, local })
+}
+
+/// A candidate owns the entire condition tree, including its short circuits.
+pub(crate) fn matches_candidates(
+    condition: &RuleCondition,
+    context: RouteContext<'_>,
+    geoip_db: Option<&maxminddb::Reader<Vec<u8>>>,
+    queries: &[PreparedRouteQuery],
+    retained: bool,
+    visible: &mut bool,
+) -> bool {
+    let at_entry = *visible;
+    let uses_known = context.retained_ip.is_some() && uses_retained_ip(condition);
+    let matched = queries.iter().any(|query| {
+        let mut opened = at_entry;
+        let matched = if !at_entry
+            && uses_known
+            && query.resolved_ip().is_some()
+            && query.resolved_ip() != context.retained_ip
+        {
+            candidate_evidence(
+                condition,
+                context,
+                geoip_db,
+                Candidate::Answer(query),
+                &mut opened,
+            )
+            .is_some_and(|result| result.matched && result.local)
+        } else {
+            condition_matches(
+                condition,
+                context,
+                geoip_db,
+                query.rule_query(),
+                query.resolved_ip(),
+                &mut opened,
+            )
+        };
+        // Never let a later answer see or undo a lookup in the same rule.
+        *visible |= opened;
+        matched
+    });
+    // A retained-only address is one independent candidate, not a projection
+    // per answer. It never sees a DNS IP, even to decide short-circuit order.
+    matched
+        || (retained
+            && uses_known
+            && candidate_evidence(
+                condition,
+                context,
+                geoip_db,
+                Candidate::Retained(queries.first().and_then(PreparedRouteQuery::rule_query)),
+                &mut false,
+            )
+            .is_some_and(|result| result.matched))
+}
+
+pub(crate) fn has_retained_candidate(context: RouteContext<'_>, answers: &[IpAddr]) -> bool {
+    !answers.is_empty()
+        && matches!(context.address, Address::Domain(_))
+        && context.retained_ip.is_some_and(|ip| !answers.contains(&ip))
+}
+
 pub(crate) fn requires_resolved_ip(condition: &RuleCondition) -> bool {
     match condition {
         RuleCondition::Ip(_) | RuleCondition::GeoIp(_) => true,
+        RuleCondition::KnownIp(_) | RuleCondition::KnownGeoIp(_) => false,
         RuleCondition::RuleSet(rule_set) => rule_set.requires_destination_ip(),
         RuleCondition::Not(inner) => requires_resolved_ip(inner),
         RuleCondition::And(conditions) | RuleCondition::Or(conditions) => {

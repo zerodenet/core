@@ -86,7 +86,7 @@ impl RuleConditionConfig {
                 Ok(())
             }
             Self::Domain { values } => validate_values("domain", values),
-            Self::Ip { values } => {
+            Self::Ip { values, .. } => {
                 if values.is_empty() {
                     return Err(ConfigError::InvalidRuleCondition(
                         "`ip` condition requires at least one CIDR".to_owned(),
@@ -120,7 +120,7 @@ impl RuleConditionConfig {
                 }
                 Ok(())
             }
-            Self::GeoIp { values } => {
+            Self::GeoIp { values, .. } => {
                 if values.is_empty() {
                     return Err(ConfigError::InvalidRuleCondition(
                         "`geoip` condition requires at least one country code".to_owned(),

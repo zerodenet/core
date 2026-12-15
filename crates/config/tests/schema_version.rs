@@ -1,6 +1,38 @@
 use zero_api::CONFIG_SCHEMA_VERSION;
 use zero_config::{ConfigError, RuntimeConfig};
 
+#[test]
+fn no_resolve_is_a_strict_destination_leaf_flag() {
+    use serde_json::json;
+    use zero_config::RuleConditionConfig;
+
+    for (kind, value) in [("ip", "2001:db8::/32"), ("geoip", "US")] {
+        let legacy = json!({"type":kind,"values":[value]});
+        let parse = |v| serde_json::from_value::<RuleConditionConfig>(v);
+        let mut input = legacy.clone();
+        input["no_resolve"] = json!(false);
+        let ordinary = parse(input.clone()).unwrap();
+        assert_eq!(ordinary, parse(legacy.clone()).unwrap());
+        assert_eq!(serde_json::to_value(&ordinary).unwrap(), legacy);
+        input["no_resolve"] = json!(true);
+        let known = parse(input.clone()).unwrap();
+        assert_ne!(known, ordinary);
+        assert_eq!(serde_json::to_value(known).unwrap(), input);
+        input["no_resolve"] = json!("true");
+        assert!(parse(input).is_err());
+    }
+    for condition in [
+        json!({"type":"ip","values":["10.0.0.0/8"],"no-resolve":true}),
+        json!({"type":"domain","values":["probe.invalid"],"no_resolve":true}),
+        json!({"type":"source_ip","values":["10.0.0.0/8"],"no_resolve":true}),
+        json!({"type":"ip","values":["bad"],"no_resolve":true}),
+        json!({"type":"geoip","values":[],"no_resolve":true}),
+    ] {
+        let raw = json!({"route":{"bypass":[condition],"final":{"type":"direct"}}});
+        assert!(RuntimeConfig::parse(&raw.to_string()).is_err());
+    }
+}
+
 const MINIMAL_CONFIG: &str = r#"{
     "route": {
         "rules": [],

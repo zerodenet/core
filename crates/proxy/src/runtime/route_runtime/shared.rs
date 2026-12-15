@@ -175,7 +175,7 @@ pub(crate) async fn route_trace_for_session(
     let protocol = session.sniffed_protocol.or_else(|| {
         (session.protocol != zero_core::ProtocolType::UNKNOWN).then_some(session.protocol.as_str())
     });
-    let context = zero_engine::RouteContext::new(session.effective_route_target())
+    let mut context = zero_engine::RouteContext::new(session.effective_route_target())
         .with_sni(session.sni.as_deref())
         .with_inbound_tag(session.inbound_tag.as_deref())
         .with_port((session.port != 0).then_some(session.port))
@@ -191,6 +191,17 @@ pub(crate) async fn route_trace_for_session(
                 .as_ref()
                 .and_then(|auth| auth.principal_key.as_deref()),
         );
+    // Route-only sniffing and transparent real-IP reverse mapping retain a
+    // dial address. Never use original_target: it may be a restored Fake-IP.
+    if matches!(context.address, Address::Domain(_))
+        && (session.route_target.is_some() || session.direct_target.is_some())
+        && context.address.as_ip_literal().is_none()
+    {
+        context.retained_ip = session
+            .effective_direct_target()
+            .as_ip_literal()
+            .filter(|ip| !services.resolver().fake_ip_contains(*ip));
+    }
     route_trace_for_context(services, context).await
 }
 
@@ -215,17 +226,31 @@ async fn route_trace_for_context(
     services: &TcpRuntimeServices,
     context: zero_engine::RouteContext<'_>,
 ) -> RouteTrace {
+    route_with_lookup(services, context, |domain| {
+        services.resolver().resolve_real(domain)
+    })
+    .await
+}
+
+async fn route_with_lookup<'a, F>(
+    services: &TcpRuntimeServices,
+    context: zero_engine::RouteContext<'a>,
+    lookup: impl FnOnce(&'a str) -> F,
+) -> RouteTrace
+where
+    F: std::future::Future<Output = std::io::Result<Vec<IpAddress>>>,
+{
     let engine = services.engine();
     let snapshot = services.snapshot();
     let evaluation = engine.evaluate_route_context_in_snapshot(snapshot, context, &[]);
     let mut trace = evaluation.trace;
     if evaluation.needs_resolution {
         if let Address::Domain(domain) = context.address {
-            if let Ok(resolved) = services.resolver().resolve_real(domain).await {
+            if let Ok(resolved) = lookup(domain).await {
                 let resolved_ips = resolved_route_ips(resolved);
-                trace = engine
-                    .evaluate_route_context_in_snapshot(snapshot, context, &resolved_ips)
-                    .trace;
+                if !resolved_ips.is_empty() {
+                    trace = engine.route_after_lookup_in_snapshot(snapshot, context, &resolved_ips);
+                }
             }
         }
     }
