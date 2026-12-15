@@ -38,7 +38,7 @@ tracing.workspace = true
 zero-platform-tokio = { path = "../platform/tokio", features = ["test-support"] }
 zero-proxy = { path = "../proxy", default-features = false }
 zero-transport = { path = "../transport", features = ["quic_h3"] }
-zero-dns = { path = "../dns", features = ["test-support", "udp", "doh"] }
+zero-dns = { path = "../dns", features = ["test-support", "udp", "doh", "doq"] }
 socks5 = { path = "../../protocols/socks5", features = ["runtime"] }
 http = { path = "../../protocols/http", features = ["runtime"] }
 vless = { path = "../../protocols/vless", features = ["reality"] }
