@@ -20,10 +20,14 @@ use zero_core::{
     component::{ComponentInstanceId, TaskId},
     Address, Network, ProtocolType, Session,
 };
-use zero_platform_tokio::contract::{
-    lifecycle::{CloseReport, ResourceLifecycle},
-    scope::{TaskClass, TaskJoinWitness, TaskScopeIdentity},
-    CancellationToken, ChannelError, CloseReason, Impact, Reason, Stage,
+use zero_platform_tokio::{
+    contract::{
+        lifecycle::{CloseReport, ResourceLifecycle},
+        scope::{TaskClass, TaskJoinWitness, TaskScopeIdentity},
+        CancellationToken, ChannelError, CloseReason, Impact, Reason, Stage,
+    },
+    controlled_carrier::CarrierOriginalTotals,
+    AcceptedTaskFailures,
 };
 use zero_stack::{packet, tcp_mss_for_mtu, UserNetworkStack, UserTcpStack, UserUdpStack};
 use zero_traits::{IpAddress, SocketAddress, TcpStack};
@@ -42,6 +46,7 @@ use crate::{
 
 const INBOUND_OUTBOUND_QUEUE_CAP: usize = 256;
 const MAX_INBOUND_TCP_CONNS: usize = 64;
+const TAILSCALE_RETAINED_CLIENT_FAILURES: usize = 8;
 
 pub(super) struct InboundPumpStart {
     pub(super) tag: String,
@@ -74,6 +79,8 @@ pub(super) struct InboundPumpClose {
     native: NativeObligations,
     tracked_bindings: TrackedBindings,
     udp_retained: Arc<Mutex<Option<udp::UdpRetainedClose>>>,
+    // Last: drops after tracked bindings, UDP originals, and native obligations settle.
+    _client_failures: Option<AcceptedTaskFailures>,
 }
 
 impl InboundPump {
@@ -95,6 +102,22 @@ impl InboundPump {
         native.bind_source(scope.clone()).map_err(|err| {
             io::Error::other(format!("bind tailscale inbound obligations: {err}"))
         })?;
+
+        let (client_failures, lookup_root) = match network.as_ref() {
+            Some(net) => {
+                let originals = net
+                    .current_services()
+                    .and_then(|src| src.protocols().map_err(io::Error::other))
+                    .map(|protocols| protocols.runtime_host().original_budgets().clone())?;
+                let memory = originals.packet.driver_metadata_view();
+                let failures =
+                    AcceptedTaskFailures::prepare_weak(instance, &spawner.registrar(), &memory)
+                        .map_err(io::Error::other)?;
+                failures.set_retained_failure_limit(TAILSCALE_RETAINED_CLIENT_FAILURES);
+                (Some(failures), Arc::downgrade(&originals.carrier))
+            }
+            None => (None, Weak::new()),
+        };
 
         let (outbound_tx, mut outbound_rx) = mpsc::channel::<Vec<u8>>(INBOUND_OUTBOUND_QUEUE_CAP);
         let stack = UserNetworkStack::new_with_packet_output_and_task_owner(
@@ -142,6 +165,8 @@ impl InboundPump {
             spawner.clone(),
             cancel.clone(),
             tracked_bindings.clone(),
+            client_failures.clone(),
+            lookup_root.clone(),
         )?;
 
         // Route inbound tailnet UDP datagrams through UdpIngressRuntime and return replies.
@@ -152,10 +177,13 @@ impl InboundPump {
             instance,
             _scope: scope,
             udp: udp.clone(),
+            native: native.clone(),
             spawner,
             cancel,
             retained: udp_retained.clone(),
             tracked_bindings: tracked_bindings.clone(),
+            client_failures: client_failures.clone(),
+            lookup_root,
         })?;
 
         let close = InboundPumpClose {
@@ -163,6 +191,7 @@ impl InboundPump {
             native,
             tracked_bindings,
             udp_retained,
+            _client_failures: client_failures,
         };
         Ok((Self { tcp, udp }, close))
     }
@@ -219,6 +248,11 @@ impl InboundPumpClose {
             }
             let udp_report = retained.direct.close_originals_until(deadline).await?;
             report.append(udp_report);
+            let returns_report = retained
+                .retired
+                .wait_returns(&retained.returns, deadline)
+                .await?;
+            report.append(returns_report);
         }
 
         let mut native = self.native.clone();
@@ -239,6 +273,8 @@ fn spawn_inbound_tcp(
     spawner: Arc<HostTaskSpawner>,
     cancel: CancellationToken,
     tracked_bindings: TrackedBindings,
+    client_failures: Option<AcceptedTaskFailures>,
+    lookup_root: Weak<CarrierOriginalTotals>,
 ) -> io::Result<()> {
     let conn_spawner = spawner.clone();
     spawner.spawn(
@@ -268,10 +304,28 @@ fn spawn_inbound_tcp(
                             drop(stream);
                             continue;
                         };
+                        let services = services
+                            .for_inbound(inbound_tag.clone())
+                            .with_inbound_instance(instance);
                         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
                         let Ok(mut permit) = native.reserve_reclaimed(ChildKind::Tcp, deadline).await else {
                             drop(stream);
                             continue;
+                        };
+                        let mut task_failure = match client_failures.as_ref() {
+                            Some(book) => {
+                                let Ok(mut reserved) = book.reserve() else {
+                                    tracing::debug!(
+                                        tag = %inbound_tag,
+                                        "dropping tailscale inbound TCP: task failure book capacity"
+                                    );
+                                    drop(stream);
+                                    continue;
+                                };
+                                reserved.begin_registration();
+                                Some(reserved)
+                            }
+                            None => None,
                         };
 
                         let mut session = Session::new(
@@ -291,7 +345,7 @@ fn spawn_inbound_tcp(
                             instance,
                             conn_cancel.clone(),
                             conn_spawner.registrar(),
-                            Weak::new(),
+                            lookup_root.clone(),
                         ));
                         let conn_binding = binding.clone();
                         let registration = permit.registration();
@@ -328,6 +382,18 @@ fn spawn_inbound_tcp(
                         );
                         match spawn_res {
                             Ok((task_id, witness)) => {
+                                if let Some(reserved) = task_failure.take() {
+                                    match reserved.registered(&witness) {
+                                        Ok(registered) => binding.install_task_failure(registered),
+                                        Err(err) => {
+                                            tracing::debug!(
+                                                tag = %inbound_tag,
+                                                %err,
+                                                "failed to bind tailscale inbound TCP task failure"
+                                            );
+                                        }
+                                    }
+                                }
                                 binding.bind_tracked_task(task_id, witness.clone());
                                 tracked_bindings
                                     .lock()
@@ -335,6 +401,9 @@ fn spawn_inbound_tcp(
                                     .push((task_id, witness, binding));
                             }
                             Err(err) => {
+                                if let Some(reserved) = task_failure.take() {
+                                    reserved.known_not_registered();
+                                }
                                 tracing::debug!(tag = %inbound_tag, %err, "failed to spawn tailscale inbound TCP worker");
                             }
                         }
@@ -351,6 +420,7 @@ fn reap_joined_bindings(tracked: &Mutex<Vec<(TaskId, TaskJoinWitness, Arc<HostPe
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     guard.retain(|(task_id, witness, binding)| {
         if witness.try_joined().is_some() {
+            let _ = binding.receive_primary_joined(*task_id);
             binding.mark_tracked_joined(*task_id, TaskClass::Auxiliary);
             false
         } else {

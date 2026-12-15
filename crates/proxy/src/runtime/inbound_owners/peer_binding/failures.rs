@@ -1,7 +1,7 @@
 //! The same real primary's prepaid record survives its accepted callee.
 use super::*;
 impl HostPeerBinding {
-    pub(in crate::runtime::inbound_owners) fn install_task_failure(
+    pub(crate) fn install_task_failure(
         &self,
         original: zero_platform_tokio::AcceptedTaskFailureRegistration,
     ) {
@@ -10,7 +10,7 @@ impl HostPeerBinding {
             .set(original)
             .unwrap_or_else(|_| panic!("one actual prepaid peer task registration"));
     }
-    pub(in crate::runtime::inbound_owners) fn receive_primary_joined(
+    pub(crate) fn receive_primary_joined(
         &self,
         task: TaskId,
     ) -> Option<zero_platform_tokio::contract::scope::TaskJoined> {

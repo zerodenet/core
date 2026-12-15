@@ -1,8 +1,9 @@
 //! Inbound tailnet UDP dispatch loop backed by `UdpIngressRuntime` and inline direct driver.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     num::NonZeroUsize,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -14,14 +15,24 @@ use zero_core::{
     component::{ComponentInstanceId, InboundId, RoleId, RoleInstanceId},
     Address, InboundUdpDispatch, ProtocolType,
 };
-use zero_platform_tokio::contract::{scope::TaskScopeIdentity, CancellationToken};
+use zero_platform_tokio::{
+    contract::{scope::TaskScopeIdentity, CancellationToken},
+    controlled_carrier::CarrierOriginalTotals,
+    AcceptedTaskFailures,
+};
 use zero_stack::{udp::UdpStackDatagram, UserUdpStack};
 use zero_traits::{IpAddress, SocketAddress, UdpStack};
 
 use super::super::transport::HostTaskSpawner;
 use crate::{
-    component::background::BackgroundNetwork,
+    component::{
+        background::BackgroundNetwork,
+        datagram_retirement::{DatagramReturns, RetiredDatagrams},
+    },
     runtime::{
+        inbound_operation::raw_ip::native_obligations::{
+            ChildKind, NativeObligations, NativeRegistration,
+        },
         inbound_owners::{HostPeerBinding, InboundPeerTasks},
         udp_delivery::{
             log_completed_udp_flow, record_chain_udp_response_parts,
@@ -35,9 +46,13 @@ use crate::{
     },
 };
 
+const MAX_UDP_SESSION_ROUTES: usize = 4096;
+
 pub(super) struct UdpRetainedClose {
     pub(super) direct: DispatchDirectSockets,
     pub(super) responses: Arc<ResponseSetOwner>,
+    pub(super) returns: Arc<DatagramReturns>,
+    pub(super) retired: Arc<RetiredDatagrams>,
 }
 
 pub(super) struct InboundUdpParams {
@@ -47,10 +62,13 @@ pub(super) struct InboundUdpParams {
     pub(super) instance: ComponentInstanceId,
     pub(super) _scope: TaskScopeIdentity,
     pub(super) udp: Arc<UserUdpStack>,
+    pub(super) native: NativeObligations,
     pub(super) spawner: Arc<HostTaskSpawner>,
     pub(super) cancel: CancellationToken,
     pub(super) retained: Arc<Mutex<Option<UdpRetainedClose>>>,
     pub(super) tracked_bindings: super::TrackedBindings,
+    pub(super) client_failures: Option<AcceptedTaskFailures>,
+    pub(super) lookup_root: Weak<CarrierOriginalTotals>,
 }
 
 pub(super) fn spawn_inbound_udp(params: InboundUdpParams) -> io::Result<()> {
@@ -60,27 +78,47 @@ pub(super) fn spawn_inbound_udp(params: InboundUdpParams) -> io::Result<()> {
         inbound_enabled,
         instance,
         udp,
+        native,
         spawner,
         cancel,
         retained,
         tracked_bindings,
+        client_failures,
+        lookup_root,
         ..
     } = params;
+
+    let mut udp_permit = native
+        .reserve(ChildKind::Udp)
+        .map_err(|err| io::Error::other(format!("reserve tailscale inbound UDP permit: {err}")))?;
+    let mut task_failure = match client_failures.as_ref() {
+        Some(book) => {
+            let mut reserved = book.reserve().map_err(io::Error::other)?;
+            reserved.begin_registration();
+            Some(reserved)
+        }
+        None => None,
+    };
 
     let binding = Arc::new(HostPeerBinding::for_tracked_task(
         instance,
         cancel.clone(),
         spawner.registrar(),
-        Weak::new(),
+        lookup_root,
     ));
     let task_binding = binding.clone();
 
-    let (task_id, witness) = spawner.spawn_tracked(
+    let spawn_res = spawner.spawn_tracked(
         "tailscale-inbound-udp",
         Box::pin(async move {
             if task_binding.wait_bound().await.is_err() {
                 return;
             }
+            if udp_permit.bind_caller(task_binding.clone()).is_err() || udp_permit.enter().is_err()
+            {
+                return;
+            }
+            let registration = udp_permit.registration();
             let (driver_slot, driver_job) = DirectPeerDriverSlot::channel();
             let consumer = run_udp_consumer(
                 inbound_tag,
@@ -90,13 +128,33 @@ pub(super) fn spawn_inbound_udp(params: InboundUdpParams) -> io::Result<()> {
                 udp,
                 cancel,
                 task_binding,
+                registration.clone(),
                 driver_slot,
                 retained,
             );
-            let _ = run_peer_preserving(consumer, driver_job).await;
+            let outcome = run_peer_preserving(consumer, driver_job).await;
+            registration.note_no_gateway_opened();
+            let _ = udp_permit.consume_business_result(outcome);
         }),
-    )?;
+    );
+    let (task_id, witness) = match spawn_res {
+        Ok(spawned) => spawned,
+        Err(err) => {
+            if let Some(reserved) = task_failure.take() {
+                reserved.known_not_registered();
+            }
+            return Err(err);
+        }
+    };
 
+    if let Some(reserved) = task_failure.take() {
+        match reserved.registered(&witness) {
+            Ok(registered) => binding.install_task_failure(registered),
+            Err(err) => {
+                tracing::debug!(%err, "failed to bind tailscale inbound UDP task failure");
+            }
+        }
+    }
     binding.bind_tracked_task(task_id, witness.clone());
     tracked_bindings
         .lock()
@@ -114,11 +172,12 @@ async fn run_udp_consumer(
     udp_stack: Arc<UserUdpStack>,
     cancel: CancellationToken,
     binding: Arc<HostPeerBinding>,
+    native_registration: NativeRegistration,
     driver_slot: DirectPeerDriverSlot,
     retained: Arc<Mutex<Option<UdpRetainedClose>>>,
 ) -> Result<(), zero_engine::EngineError> {
-    let (udp_runtime, mut dispatch, first_dgram) = loop {
-        let maybe_dgram = tokio::select! {
+    let (udp_runtime, mut dispatch, first_dgram, returns, retired) = loop {
+        let maybe_dgram = tokio::select! { biased;
             _ = cancel.cancelled() => return Ok(()),
             received = udp_stack.recv_datagram_with_peer() => received,
         };
@@ -140,6 +199,8 @@ async fn run_udp_consumer(
         let Ok(services) = source.runtime_services() else {
             continue;
         };
+        let retired = services.execution().retired_datagrams();
+        let returns = Arc::new(DatagramReturns::default());
         let services = services
             .for_inbound(inbound_tag.clone())
             .with_inbound_instance(instance);
@@ -156,10 +217,12 @@ async fn run_udp_consumer(
         ));
         let peer_ctx = group.resource_context(binding.clone(), ingress);
         let runtime = UdpIngressRuntime::new(services)
+            .with_datagram_returns(returns.clone())
             .with_peer_resources(peer_ctx)
+            .with_native(Some(native_registration.clone()))
             .with_inline_direct_driver(driver_slot.clone(), cancel.clone());
         match runtime.new_dispatch(&inbound_tag).await {
-            Ok(dispatch) => break (runtime, dispatch, dgram),
+            Ok(dispatch) => break (runtime, dispatch, dgram, returns, retired),
             Err(err) => {
                 tracing::debug!(tag = %inbound_tag, %err, "tailscale inbound UDP dispatch init failed");
                 return Ok(());
@@ -168,11 +231,13 @@ async fn run_udp_consumer(
     };
 
     let mut session_routes: HashMap<u64, (SocketAddress, SocketAddress)> = HashMap::new();
+    let mut session_order: VecDeque<u64> = VecDeque::new();
     dispatch_one(
         &udp_runtime,
         &mut dispatch,
         first_dgram,
         &mut session_routes,
+        &mut session_order,
     )
     .await;
 
@@ -181,14 +246,21 @@ async fn run_udp_consumer(
 
     loop {
         let (direct, upstream, idle, chains, cancellations) = dispatch.poll_refs();
-        tokio::select! {
+        tokio::select! { biased;
             _ = cancel.cancelled() => break,
             maybe_dgram = udp_stack.recv_datagram_with_peer() => {
                 let Some(dgram) = maybe_dgram else { break };
                 if !inbound_enabled.load(Ordering::Acquire) {
                     continue;
                 }
-                dispatch_one(&udp_runtime, &mut dispatch, dgram, &mut session_routes).await;
+                dispatch_one(
+                    &udp_runtime,
+                    &mut dispatch,
+                    dgram,
+                    &mut session_routes,
+                    &mut session_order,
+                )
+                .await;
             }
             incoming = direct.recv_from_addr(&mut direct_buf) => {
                 match incoming {
@@ -272,6 +344,8 @@ async fn run_udp_consumer(
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(UdpRetainedClose {
         direct: direct_socket,
         responses,
+        returns,
+        retired,
     });
     Ok(())
 }
@@ -281,7 +355,9 @@ async fn dispatch_one(
     dispatch: &mut UdpDispatch,
     dgram: UdpStackDatagram,
     session_routes: &mut HashMap<u64, (SocketAddress, SocketAddress)>,
+    session_order: &mut VecDeque<u64>,
 ) {
+    let source_std = socket_address_to_std(dgram.source);
     let inbound_dispatch = InboundUdpDispatch::new_with_packet(
         ProtocolType::UNKNOWN,
         socket_address_to_address(dgram.destination),
@@ -292,11 +368,22 @@ async fn dispatch_one(
     .with_peer_identity(dgram.peer_identity)
     .with_transparent_target();
     match udp_runtime
-        .dispatch_inbound_packet(dispatch, &inbound_dispatch, None, None)
+        .dispatch_inbound_packet(dispatch, &inbound_dispatch, None, Some(source_std))
         .await
     {
         Ok(session_id) => {
-            session_routes.insert(session_id, (dgram.source, dgram.destination));
+            if session_routes
+                .insert(session_id, (dgram.source, dgram.destination))
+                .is_none()
+            {
+                session_order.push_back(session_id);
+                while session_routes.len() > MAX_UDP_SESSION_ROUTES {
+                    let Some(oldest) = session_order.pop_front() else {
+                        break;
+                    };
+                    session_routes.remove(&oldest);
+                }
+            }
         }
         Err(err) => {
             tracing::debug!(%err, "tailscale inbound UDP packet dispatch failed");
@@ -308,5 +395,12 @@ fn socket_address_to_address(address: SocketAddress) -> Address {
     match address.ip {
         IpAddress::V4(ip) => Address::Ipv4(ip),
         IpAddress::V6(ip) => Address::Ipv6(ip),
+    }
+}
+
+fn socket_address_to_std(address: SocketAddress) -> SocketAddr {
+    match address.ip {
+        IpAddress::V4(ip) => SocketAddr::new(IpAddr::V4(Ipv4Addr::from(ip)), address.port),
+        IpAddress::V6(ip) => SocketAddr::new(IpAddr::V6(Ipv6Addr::from(ip)), address.port),
     }
 }

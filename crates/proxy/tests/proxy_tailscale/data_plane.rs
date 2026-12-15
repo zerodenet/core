@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
     io,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -58,6 +58,8 @@ use crate::support::spawn_engine;
 use crate::support::{free_port, wait_for_listener};
 
 const PEER_IP: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 20);
+#[cfg(feature = "socks5")]
+const PEER_IPV6: Ipv6Addr = Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0x20);
 
 struct MockDerpServer {
     addr: SocketAddr,
@@ -460,8 +462,11 @@ async fn handle_dp_h2_stream(
                     id: 1,
                     name: "zero-test.example.ts.net.".into(),
                     key: parsed.node_key,
-                    addresses: vec!["100.64.0.10/32".into()],
-                    allowed_ips: Some(vec!["100.64.0.10/32".into()]),
+                    addresses: vec!["100.64.0.10/32".into(), "fd7a:115c:a1e0::10/128".into()],
+                    allowed_ips: Some(vec![
+                        "100.64.0.10/32".into(),
+                        "fd7a:115c:a1e0::10/128".into(),
+                    ]),
                     home_derp: 1,
                     ..Default::default()
                 }),
@@ -469,8 +474,11 @@ async fn handle_dp_h2_stream(
                     id: 2,
                     name: "peer-echo.example.ts.net.".into(),
                     key: peer_pub,
-                    addresses: vec![format!("{PEER_IP}/32")],
-                    allowed_ips: Some(vec![format!("{PEER_IP}/32")]),
+                    addresses: vec![format!("{PEER_IP}/32"), "fd7a:115c:a1e0::20/128".into()],
+                    allowed_ips: Some(vec![
+                        format!("{PEER_IP}/32"),
+                        "fd7a:115c:a1e0::20/128".into(),
+                    ]),
                     home_derp: 1,
                     ..Default::default()
                 }]),
@@ -550,7 +558,10 @@ async fn spawn_wg_derp_pump(
             pre_shared_key: None,
             keepalive_secs: 0,
         },
-        vec![IpNetwork::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0).expect("default v4 cidr")],
+        vec![
+            IpNetwork::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0).expect("default v4 cidr"),
+            IpNetwork::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0).expect("default v6 cidr"),
+        ],
     )
     .expect("peer wg upsert ts0");
 
@@ -1334,6 +1345,306 @@ async fn dynamically_applied_tailscale_endpoint_accounts_inner_and_outer_traffic
         .await
         .expect("proxy shutdown within 5s")
         .expect("clean proxy shutdown");
+    control.shutdown().await;
+    derp.shutdown().await;
+}
+
+#[cfg(feature = "socks5")]
+#[tokio::test]
+async fn tailscale_inbound_routes_ipv4_and_ipv6_tcp_and_udp_via_socks5_outbound() {
+    use tokio::net::UdpSocket;
+
+    let peer_priv = NodePrivate::generate();
+    let peer_pub = peer_priv.public();
+
+    // Start IPv4 + IPv6 TCP and UDP echo servers.
+    let v4_tcp_listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind v4 TCP echo");
+    let v4_tcp_addr = v4_tcp_listener.local_addr().unwrap();
+    let v6_tcp_listener = TcpListener::bind((Ipv6Addr::LOCALHOST, 0))
+        .await
+        .expect("bind v6 TCP echo");
+    let v6_tcp_addr = v6_tcp_listener.local_addr().unwrap();
+
+    let v4_udp_sock = Arc::new(
+        UdpSocket::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind v4 UDP echo"),
+    );
+    let v4_udp_addr = v4_udp_sock.local_addr().unwrap();
+    let v6_udp_sock = Arc::new(
+        UdpSocket::bind((Ipv6Addr::LOCALHOST, 0))
+            .await
+            .expect("bind v6 UDP echo"),
+    );
+    let v6_udp_addr = v6_udp_sock.local_addr().unwrap();
+
+    let echo_cancel = CancellationToken::new();
+    let spawn_tcp_echo = |listener: TcpListener, cancel: CancellationToken| {
+        tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    res = listener.accept() => res,
+                };
+                let Ok((mut stream, _)) = accepted else { break };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if stream.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                                let _ = stream.flush().await;
+                            }
+                        }
+                    }
+                });
+            }
+        })
+    };
+    let spawn_udp_echo = |sock: Arc<UdpSocket>, cancel: CancellationToken| {
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            loop {
+                let received = tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    res = sock.recv_from(&mut buf) => res,
+                };
+                let Ok((n, from)) = received else { break };
+                let _ = sock.send_to(&buf[..n], from).await;
+            }
+        })
+    };
+    let v4_tcp_task = spawn_tcp_echo(v4_tcp_listener, echo_cancel.clone());
+    let v6_tcp_task = spawn_tcp_echo(v6_tcp_listener, echo_cancel.clone());
+    let v4_udp_task = spawn_udp_echo(v4_udp_sock, echo_cancel.clone());
+    let v6_udp_task = spawn_udp_echo(v6_udp_sock, echo_cancel.clone());
+
+    // Upstream SOCKS5 server (Zero proxy with SOCKS5 inbound + UDP enabled -> direct).
+    let socks_port = free_port();
+    let socks_cfg_raw = json!({
+        "inbounds": [
+            {
+                "tag": "socks-in",
+                "listen": { "address": "127.0.0.1", "port": socks_port },
+                "udp": { "enabled": true },
+                "protocol": { "type": "socks5" }
+            }
+        ],
+        "route": {
+            "rules": [],
+            "final": { "type": "direct" }
+        }
+    });
+    let socks_proxy = Proxy::new(
+        RuntimeConfig::parse(&socks_cfg_raw.to_string()).expect("valid socks5 server config"),
+    )
+    .expect("socks5 proxy builds");
+    let socks_running = spawn_engine(socks_proxy.clone());
+    wait_for_listener(socks_port).await;
+
+    // Edge Zero proxy: Tailscale inbound -> SOCKS5 outbound.
+    let derp = MockDerpServer::start().await;
+    let (control, ts_pub_rx) = DataPlaneControlServer::start(peer_pub, derp.addr.port()).await;
+    let ts_cfg_raw = json!({
+        "endpoints": [
+            {
+                "tag": "ts0",
+                "enabled": true,
+                "directions": { "inbound": true, "outbound": true },
+                "protocol": {
+                    "type": "tailscale",
+                    "control_url": control.url(),
+                    "auth_key": "tskey-auth-inbound-socks5",
+                    "hostname": "zero-ts-socks5",
+                    "ephemeral": true,
+                    "advertise_routes": ["127.0.0.1/32", "::1/128"],
+                    "accept_dns": true,
+                    "mtu": 1280,
+                    "udp_port": 0
+                }
+            }
+        ],
+        "outbounds": [
+            {
+                "tag": "socks-out",
+                "protocol": {
+                    "type": "socks5",
+                    "server": "127.0.0.1",
+                    "port": socks_port
+                }
+            }
+        ],
+        "route": {
+            "rules": [],
+            "final": { "type": "route", "outbound": "socks-out" }
+        }
+    });
+    let ts_proxy = Proxy::new(
+        RuntimeConfig::parse(&ts_cfg_raw.to_string()).expect("valid tailscale->socks5 config"),
+    )
+    .expect("tailscale proxy builds");
+    let ts_handle = make_handle(&ts_proxy);
+    let ts_running = spawn_engine(ts_proxy.clone());
+
+    let ts_pub = tokio::time::timeout(Duration::from_secs(5), ts_pub_rx)
+        .await
+        .expect("ts0 mapped within 5s")
+        .expect("ts0 node key");
+    wait_for_tailscale_derp_ready(&ts_handle, &derp, &ts_pub).await;
+
+    // Peer stack: dual-stack ClientTcpStack + raw UDP channel sharing the WireGuard-over-DERP pump.
+    let peer_cancel = CancellationToken::new();
+    let (stack_out_tx, stack_out_rx) = mpsc::channel::<Vec<u8>>(128);
+    let (to_stack_tx, mut to_stack_rx) = mpsc::channel::<Vec<u8>>(128);
+    let (udp_rx_tx, mut udp_rx_rx) = mpsc::channel::<Vec<u8>>(64);
+    let client_stack = Arc::new(
+        ClientTcpStack::new(
+            vec![IpAddr::V4(PEER_IP), IpAddr::V6(PEER_IPV6)],
+            stack_out_tx.clone(),
+            1280,
+        )
+        .expect("dual-stack peer ClientTcpStack"),
+    );
+
+    let pump_task = spawn_wg_derp_pump(
+        derp.addr,
+        peer_priv,
+        ts_pub,
+        stack_out_rx,
+        to_stack_tx,
+        peer_cancel.clone(),
+    )
+    .await;
+
+    let feed_stack = client_stack.clone();
+    let feed_cancel = peer_cancel.clone();
+    let feed_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = feed_cancel.cancelled() => break,
+                maybe = to_stack_rx.recv() => {
+                    let Some(pkt) = maybe else { break };
+                    match zero_stack::packet::ip_protocol(&pkt) {
+                        Some(zero_stack::packet::IPPROTO_UDP) => {
+                            let _ = udp_rx_tx.send(pkt).await;
+                        }
+                        _ => {
+                            feed_stack.feed(&pkt).await;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    // 1. IPv4 TCP through Tailscale inbound -> SOCKS5 outbound.
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let mut stream = client_stack
+            .connect(IpAddr::V4(PEER_IP), v4_tcp_addr)
+            .await
+            .expect("v4 TCP connect through tailscale -> socks5");
+        let payload = b"ts-v4-tcp-via-socks5";
+        stream.write_all(payload).await.expect("write v4 tcp");
+        stream.flush().await.expect("flush v4 tcp");
+        let mut echoed = vec![0u8; payload.len()];
+        stream.read_exact(&mut echoed).await.unwrap_or_else(|err| {
+            panic!(
+                "v4 TCP echo failed: {err:?}; completed={:?}",
+                ts_proxy.engine().completed_sessions()
+            )
+        });
+        assert_eq!(echoed, payload);
+    })
+    .await
+    .expect("v4 TCP roundtrip within 8s");
+
+    // 2. IPv6 TCP through Tailscale inbound -> SOCKS5 outbound.
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let mut stream = client_stack
+            .connect(IpAddr::V6(PEER_IPV6), v6_tcp_addr)
+            .await
+            .expect("v6 TCP connect through tailscale -> socks5");
+        let payload = b"ts-v6-tcp-via-socks5";
+        stream.write_all(payload).await.expect("write v6 tcp");
+        stream.flush().await.expect("flush v6 tcp");
+        let mut echoed = vec![0u8; payload.len()];
+        stream.read_exact(&mut echoed).await.unwrap_or_else(|err| {
+            panic!(
+                "v6 TCP echo failed: {err:?}; completed={:?}",
+                ts_proxy.engine().completed_sessions()
+            )
+        });
+        assert_eq!(echoed, payload);
+    })
+    .await
+    .expect("v6 TCP roundtrip within 8s");
+
+    // 3. IPv4 UDP through Tailscale inbound -> SOCKS5 outbound.
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let payload = b"ts-v4-udp-via-socks5";
+        let req_pkt = zero_stack::packet::build_udp(
+            IpAddr::V4(PEER_IP),
+            v4_udp_addr.ip(),
+            41004,
+            v4_udp_addr.port(),
+            payload,
+        );
+        stack_out_tx.send(req_pkt).await.expect("send v4 udp");
+        let reply_raw = udp_rx_rx.recv().await.expect("receive v4 udp reply");
+        let parsed = zero_stack::packet::parse_udp(&reply_raw).expect("parse v4 udp reply");
+        assert_eq!(parsed.src.ip, v4_udp_addr.ip());
+        assert_eq!(parsed.src.port, v4_udp_addr.port());
+        assert_eq!(parsed.dst.ip, IpAddr::V4(PEER_IP));
+        assert_eq!(parsed.dst.port, 41004);
+        assert_eq!(parsed.payload, payload);
+    })
+    .await
+    .expect("v4 UDP roundtrip within 8s");
+
+    // 4. IPv6 UDP through Tailscale inbound -> SOCKS5 outbound.
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let payload = b"ts-v6-udp-via-socks5";
+        let req_pkt = zero_stack::packet::build_udp(
+            IpAddr::V6(PEER_IPV6),
+            v6_udp_addr.ip(),
+            41006,
+            v6_udp_addr.port(),
+            payload,
+        );
+        stack_out_tx.send(req_pkt).await.expect("send v6 udp");
+        let reply_raw = udp_rx_rx.recv().await.expect("receive v6 udp reply");
+        let parsed = zero_stack::packet::parse_udp(&reply_raw).expect("parse v6 udp reply");
+        assert_eq!(parsed.src.ip, v6_udp_addr.ip());
+        assert_eq!(parsed.src.port, v6_udp_addr.port());
+        assert_eq!(parsed.dst.ip, IpAddr::V6(PEER_IPV6));
+        assert_eq!(parsed.dst.port, 41006);
+        assert_eq!(parsed.payload, payload);
+    })
+    .await
+    .expect("v6 UDP roundtrip within 8s");
+
+    peer_cancel.cancel();
+    echo_cancel.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(3), pump_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), feed_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), v4_tcp_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), v6_tcp_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), v4_udp_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), v6_udp_task).await;
+
+    tokio::time::timeout(Duration::from_secs(5), ts_running.shutdown())
+        .await
+        .expect("tailscale proxy shutdown within 5s")
+        .expect("clean tailscale proxy shutdown");
+    tokio::time::timeout(Duration::from_secs(5), socks_running.shutdown())
+        .await
+        .expect("socks5 proxy shutdown within 5s")
+        .expect("clean socks5 proxy shutdown");
     control.shutdown().await;
     derp.shutdown().await;
 }
