@@ -237,9 +237,9 @@ impl WssTestHarness {
     }
 }
 
-async fn ws_call_raw(ws: &mut ServerWs, raw: &str) -> Value {
+async fn ws_call_raw_with_timeout(ws: &mut ServerWs, raw: &str, wait: Duration) -> Value {
     ws.send(Message::Text(raw.to_owned())).await.unwrap();
-    let frame = tokio::time::timeout(Duration::from_secs(5), ws.next())
+    let frame = tokio::time::timeout(wait, ws.next())
         .await
         .expect("timed out waiting for WSS response")
         .expect("ws stream ended")
@@ -248,6 +248,10 @@ async fn ws_call_raw(ws: &mut ServerWs, raw: &str) -> Value {
         Message::Text(text) => serde_json::from_str(&text).expect("valid JSON response"),
         other => panic!("expected text response frame, got {other:?}"),
     }
+}
+
+async fn ws_call_raw(ws: &mut ServerWs, raw: &str) -> Value {
+    ws_call_raw_with_timeout(ws, raw, Duration::from_secs(5)).await
 }
 
 async fn ws_call(ws: &mut ServerWs, req: Value) -> Value {
@@ -334,6 +338,13 @@ async fn maintenance_v1_frozen_contract_22_cases_real_process_wss() {
             .iter()
             .any(|f| f.as_str() == Some("maintenance.notify.v1")),
         "authorized reverse WSS must advertise maintenance.notify.v1: {features:?}"
+    );
+    let perms = caps["result"]["capabilities"]["permissions"]
+        .as_array()
+        .expect("permissions array");
+    assert!(
+        perms.iter().any(|p| p.as_str() == Some("admin")),
+        "authorized reverse WSS management session must declare admin permission: {perms:?}"
     );
 
     // Local IPC on the SAME running process must NOT advertise maintenance.notify.v1
@@ -1044,4 +1055,212 @@ async fn maintenance_v1_extra_security_concurrency_restart_and_write_failure() {
 
     drop(ws3);
     zero2.shutdown();
+}
+
+#[tokio::test]
+async fn maintenance_contract_lock_contention_lifecycle_identity_and_build_info() {
+    // 1. Verify `zero build-info --json` exposes complete immutable artifact identity.
+    let build_out = Command::new(env!("CARGO_BIN_EXE_zero"))
+        .args(["build-info", "--json"])
+        .output()
+        .expect("run zero build-info --json");
+    assert!(
+        build_out.status.success(),
+        "build-info --json failed: {}",
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+    let build_info: Value =
+        serde_json::from_slice(&build_out.stdout).expect("valid build-info JSON");
+    assert_eq!(build_info["product"], "zero");
+    assert_eq!(build_info["version"], zero_api::KERNEL_VERSION);
+    assert_eq!(build_info["build_id"], zero_api::KERNEL_VERSION);
+    assert_eq!(build_info["os"], zero_api::KERNEL_TARGET_OS);
+    assert_eq!(build_info["arch"], zero_api::KERNEL_TARGET_ARCH);
+    assert_eq!(build_info["abi"], zero_api::KERNEL_TARGET_ABI);
+    let bin_sha = build_info["binary_sha256"]
+        .as_str()
+        .expect("binary_sha256 string");
+    assert_eq!(bin_sha.len(), 64);
+    assert!(bin_sha
+        .bytes()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+    if let Some(commit) = build_info["git_commit"].as_str() {
+        assert_eq!(commit.len(), 40);
+        assert!(commit
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+    }
+
+    // 2. Start real `zero` process with `--maintenance-dir` and verify lifecycle identity
+    //    disambiguation (reconnect vs config hot-reload vs process restart).
+    let harness = WssTestHarness::new().await;
+    harness.write_binding(&harness.wss_url, "node-lock-e2e");
+    let cfg = harness.write_config(
+        "lock-e2e.json",
+        Some("node-lock-e2e"),
+        Some("bearer-token-lock"),
+    );
+    let zero1 = harness.spawn_zero(&cfg, true);
+    let mut ws1 = harness.accept_wss().await;
+
+    let h1 = ws_call(
+        &mut ws1,
+        json!({"type": "query", "id": 10, "request": {"health": {}}}),
+    )
+    .await;
+    assert_eq!(h1["ok"], true, "{h1}");
+    let cid1 = h1["result"]["health"]["core_instance_id"]
+        .as_str()
+        .expect("core_instance_id")
+        .to_owned();
+    assert!(!cid1.is_empty());
+    assert_eq!(
+        h1["result"]["health"]["engine_build_id"],
+        zero_api::KERNEL_VERSION
+    );
+    assert_eq!(h1["result"]["health"]["config_generation"], 1);
+    if let Some(expected_commit) = zero_api::KERNEL_GIT_COMMIT {
+        assert_eq!(h1["result"]["health"]["git_commit"], expected_commit);
+    }
+
+    // Reconnect on SAME process: core_instance_id and config_generation remain unchanged.
+    drop(ws1);
+    let mut ws1_reconn = harness.accept_wss().await;
+    let h1_reconn = ws_call(
+        &mut ws1_reconn,
+        json!({"type": "query", "id": 11, "request": {"health": {}}}),
+    )
+    .await;
+    assert_eq!(h1_reconn["result"]["health"]["core_instance_id"], cid1);
+    assert_eq!(h1_reconn["result"]["health"]["config_generation"], 1);
+
+    // Config hot-reload: core_instance_id stays identical while config_generation increments.
+    let mut reloaded_cfg: Value = serde_json::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
+    reloaded_cfg["route"]["final"] = json!({"type": "reject"});
+    let apply = ws_call(
+        &mut ws1_reconn,
+        json!({
+            "type": "command",
+            "id": 12,
+            "method": "config.apply_runtime",
+            "params": {"config": reloaded_cfg}
+        }),
+    )
+    .await;
+    assert_eq!(apply["ok"], true, "{apply}");
+
+    drop(ws1_reconn);
+    let mut ws1_reloaded = harness.accept_wss().await;
+    let h1_reloaded = ws_call(
+        &mut ws1_reloaded,
+        json!({"type": "query", "id": 13, "request": {"health": {}}}),
+    )
+    .await;
+    assert_eq!(h1_reloaded["result"]["health"]["core_instance_id"], cid1);
+    assert_eq!(h1_reloaded["result"]["health"]["config_generation"], 2);
+
+    // 3. Real-process handoff.lock contention: 10s timeout returns `internal`, and releasing
+    //    the lock afterward MUST NOT cause a late write to request.json!
+    let lock_path = harness.maint_dir.join("handoff.lock");
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    set_file_mode_0600(&lock_path);
+    held.lock().unwrap();
+
+    let timed_out = ws_call_raw_with_timeout(
+        &mut ws1_reloaded,
+        &json!({
+            "type": "command",
+            "id": 20,
+            "method": "maintenance.notify",
+            "params": {"operation_id": "42", "kind": "kernel_update"}
+        })
+        .to_string(),
+        Duration::from_secs(15),
+    )
+    .await;
+    assert_error_response(&timed_out, 20, "internal");
+
+    held.unlock().unwrap();
+    drop(held);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !harness.maint_dir.join("request.json").exists(),
+        "real zero process must NEVER late-write request.json after handoff.lock timeout"
+    );
+
+    // 4. Disconnect mid-lock-wait cancels without late write.
+    let held2 = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    held2.lock().unwrap();
+    ws1_reloaded
+        .send(Message::Text(
+            json!({
+                "type": "command",
+                "id": 21,
+                "method": "maintenance.notify",
+                "params": {"operation_id": "42", "kind": "kernel_update"}
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    drop(ws1_reloaded);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    held2.unlock().unwrap();
+    drop(held2);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !harness.maint_dir.join("request.json").exists(),
+        "disconnected maintenance.notify must NEVER late-write request.json"
+    );
+
+    // 5. After lock release, reconnected session cleanly commits operation_id 42.
+    let mut ws1_after = harness.accept_wss().await;
+    let committed = ws_call(
+        &mut ws1_after,
+        json!({
+            "type": "command",
+            "id": 22,
+            "method": "maintenance.notify",
+            "params": {"operation_id": "42", "kind": "kernel_update"}
+        }),
+    )
+    .await;
+    assert_eq!(committed["ok"], true, "{committed}");
+    assert_eq!(committed["result"]["result"]["operation_id"], "42");
+    assert_eq!(committed["result"]["result"]["state"], "accepted");
+    assert_eq!(committed["result"]["result"]["duplicate"], false);
+
+    zero1.shutdown();
+    drop(ws1_after);
+
+    // 6. Process restart: new core_instance_id and config_generation reset to 1.
+    let zero2 = harness.spawn_zero(&cfg, true);
+    let mut ws2 = harness.accept_wss().await;
+    let h2 = ws_call(
+        &mut ws2,
+        json!({"type": "query", "id": 30, "request": {"health": {}}}),
+    )
+    .await;
+    let cid2 = h2["result"]["health"]["core_instance_id"]
+        .as_str()
+        .expect("restarted core_instance_id");
+    assert_ne!(
+        cid2, cid1,
+        "process restart must generate a new core_instance_id"
+    );
+    assert_eq!(h2["result"]["health"]["config_generation"], 1);
+
+    zero2.shutdown();
+    drop(ws2);
 }

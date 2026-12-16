@@ -211,14 +211,19 @@ struct Body<'a>(&'a ProxyHealthQuery<'a>);
 impl Serialize for Body<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let view = self.0;
-        let field_count = 7
+        let field_count = 8
+            + usize::from(zero_api::KERNEL_GIT_COMMIT.is_some())
             + usize::from(!view.degraded_reasons.is_empty())
             + usize::from(!view.inbound_listeners.is_empty())
             + usize::from(!view.rows.is_empty())
             + usize::from(view.control_link.is_some());
         let mut out = s.serialize_struct("HealthSnapshot", field_count)?;
         out.serialize_field("engine_build_id", env!("CARGO_PKG_VERSION"))?;
+        if let Some(git_commit) = zero_api::KERNEL_GIT_COMMIT {
+            out.serialize_field("git_commit", git_commit)?;
+        }
         out.serialize_field("core_instance_id", view.engine.core_instance_id())?;
+        out.serialize_field("config_generation", &view.engine.config_generation())?;
         out.serialize_field("started_at_unix_ms", &view.engine.started_at_unix_ms())?;
         out.serialize_field("healthy", &view.forwarding_ready)?;
         out.serialize_field("process_alive", &true)?;

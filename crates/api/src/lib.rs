@@ -91,6 +91,16 @@ pub const API_ID: &str = "zero.api.v2";
 pub const EVENT_SCHEMA_ID: &str = "zero.event.v2";
 /// Product version of the running Zero kernel binary.
 pub const KERNEL_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Full 40-character lowercase Git commit SHA embedded at build time, if available.
+pub const KERNEL_GIT_COMMIT: Option<&str> = option_env!("ZERO_GIT_COMMIT");
+/// Rust compilation target triple of the running Zero kernel binary.
+pub const KERNEL_TARGET: &str = env!("ZERO_BUILD_TARGET");
+/// Normalized target OS (`linux`, `darwin`, `windows`, ...).
+pub const KERNEL_TARGET_OS: &str = env!("ZERO_TARGET_OS");
+/// Normalized target architecture (`amd64`, `arm64`, ...).
+pub const KERNEL_TARGET_ARCH: &str = env!("ZERO_TARGET_ARCH");
+/// Normalized target ABI (`gnu`, `musl`, `msvc`, `darwin`, ...).
+pub const KERNEL_TARGET_ABI: &str = env!("ZERO_TARGET_ABI");
 /// HTTP response header carrying the running kernel version on streaming endpoints (SSE).
 pub const VERSION_HTTP_HEADER: &str = "X-Zero-Version";
 /// HTTP header carrying the negotiated control API contract identifier.

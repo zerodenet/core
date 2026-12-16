@@ -9,16 +9,22 @@
 
 pub(crate) mod frame;
 pub(crate) mod handoff;
+#[cfg(test)]
+mod tests;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use zero_api::{
-    ApiError, ApiErrorCode, ApiResult, CommandResponse, MaintenanceNotifyCommand,
-    MaintenanceStatusQuery, QueryResponse, MAINTENANCE_REQUEST_TIMEOUT_SECS,
+    ApiError, ApiErrorCode, ApiResult, AuthContext, CommandResponse, MaintenanceNotifyCommand,
+    MaintenanceStatusQuery, Permission, QueryResponse, MAINTENANCE_REQUEST_TIMEOUT_SECS,
 };
 use zero_config::ControlConnectScheme;
+use zero_platform_tokio::contract::CancellationToken;
+
+use self::handoff::TransactionControl;
 
 /// Process-immutable maintenance handoff authority configured exclusively from
 /// the host CLI switch `--maintenance-dir`.
@@ -52,6 +58,7 @@ pub(crate) struct SessionMaintenanceContext {
     endpoint_url: String,
     source_id: Option<String>,
     authenticated: bool,
+    auth: AuthContext,
 }
 
 impl SessionMaintenanceContext {
@@ -62,13 +69,33 @@ impl SessionMaintenanceContext {
         source_id: Option<String>,
         authenticated: bool,
     ) -> Self {
+        let permissions = if authenticated {
+            vec![
+                Permission::Read,
+                Permission::Control,
+                Permission::Config,
+                Permission::Admin,
+            ]
+        } else {
+            vec![Permission::Read, Permission::Control, Permission::Config]
+        };
+        let auth = AuthContext {
+            subject: source_id.clone(),
+            permissions,
+        };
         Self {
             authority,
             scheme,
             endpoint_url,
             source_id,
             authenticated,
+            auth,
         }
+    }
+
+    /// Effective RBAC permissions granted to this reverse control session.
+    pub(crate) fn session_auth(&self) -> &AuthContext {
+        &self.auth
     }
 
     /// True when the host process started with `--maintenance-dir`.
@@ -83,7 +110,7 @@ impl SessionMaintenanceContext {
     }
 
     /// Verify that maintenance is enabled and this connected reverse session is
-    /// strictly authorized against `<maintenance-dir>/binding.json`.
+    /// strictly authorized (Admin + verified wss:// + authenticated + binding match).
     pub(crate) fn verify_session_access(&self) -> ApiResult<(&Path, &str, &str)> {
         let Some(authority) = self.authority.as_deref() else {
             return Err(ApiError::new(
@@ -91,16 +118,16 @@ impl SessionMaintenanceContext {
                 "maintenance capability is disabled",
             ));
         };
+        if !self.auth.allows(Permission::Admin) || !self.authenticated {
+            return Err(ApiError::new(
+                ApiErrorCode::PermissionDenied,
+                "maintenance operations require an authenticated Admin reverse control session",
+            ));
+        }
         if self.scheme != ControlConnectScheme::Wss {
             return Err(ApiError::new(
                 ApiErrorCode::PermissionDenied,
                 "maintenance operations require a verified wss:// reverse control session",
-            ));
-        }
-        if !self.authenticated {
-            return Err(ApiError::new(
-                ApiErrorCode::PermissionDenied,
-                "maintenance operations require an authenticated reverse control session",
             ));
         }
         let Some(source_id) = self.source_id.as_deref().filter(|s| !s.trim().is_empty()) else {
@@ -114,19 +141,31 @@ impl SessionMaintenanceContext {
         Ok((authority.dir(), &self.endpoint_url, source_id))
     }
 
-    /// Execute `maintenance.notify` on a blocking thread with the frozen 10-second timeout.
+    /// Execute `maintenance.notify` on a blocking thread with the frozen 10-second timeout
+    /// and cooperative lock-wait cancellation on timeout or session disconnect.
     pub(crate) async fn execute_notify(
         &self,
         command: MaintenanceNotifyCommand,
+        session_cancel: CancellationToken,
+    ) -> ApiResult<CommandResponse> {
+        let timeout = Duration::from_secs(MAINTENANCE_REQUEST_TIMEOUT_SECS);
+        self.execute_notify_with_timeout(command, timeout, session_cancel)
+            .await
+    }
+
+    pub(crate) async fn execute_notify_with_timeout(
+        &self,
+        command: MaintenanceNotifyCommand,
+        timeout: Duration,
+        session_cancel: CancellationToken,
     ) -> ApiResult<CommandResponse> {
         let (dir, url, source_id) = self.verify_session_access()?;
         let dir = dir.to_path_buf();
         let url = url.to_owned();
         let source_id = source_id.to_owned();
 
-        let timeout = Duration::from_secs(MAINTENANCE_REQUEST_TIMEOUT_SECS);
-        let ack = run_blocking_with_timeout(timeout, move || {
-            handoff::execute_notify(&dir, &url, &source_id, command)
+        let ack = run_blocking_with_timeout(timeout, session_cancel, move |control| {
+            handoff::execute_notify(&dir, &url, &source_id, command, &control)
         })
         .await?;
 
@@ -142,19 +181,31 @@ impl SessionMaintenanceContext {
         })
     }
 
-    /// Execute `maintenance.status` on a blocking thread with the frozen 10-second timeout.
+    /// Execute `maintenance.status` on a blocking thread with the frozen 10-second timeout
+    /// and cooperative lock-wait cancellation on timeout or session disconnect.
     pub(crate) async fn execute_status(
         &self,
         query: MaintenanceStatusQuery,
+        session_cancel: CancellationToken,
+    ) -> ApiResult<QueryResponse> {
+        let timeout = Duration::from_secs(MAINTENANCE_REQUEST_TIMEOUT_SECS);
+        self.execute_status_with_timeout(query, timeout, session_cancel)
+            .await
+    }
+
+    pub(crate) async fn execute_status_with_timeout(
+        &self,
+        query: MaintenanceStatusQuery,
+        timeout: Duration,
+        session_cancel: CancellationToken,
     ) -> ApiResult<QueryResponse> {
         let (dir, url, source_id) = self.verify_session_access()?;
         let dir = dir.to_path_buf();
         let url = url.to_owned();
         let source_id = source_id.to_owned();
 
-        let timeout = Duration::from_secs(MAINTENANCE_REQUEST_TIMEOUT_SECS);
-        let snapshot = run_blocking_with_timeout(timeout, move || {
-            handoff::execute_status(&dir, &url, &source_id, query)
+        let snapshot = run_blocking_with_timeout(timeout, session_cancel, move |control| {
+            handoff::execute_status(&dir, &url, &source_id, query, &control)
         })
         .await?;
 
@@ -162,20 +213,56 @@ impl SessionMaintenanceContext {
     }
 }
 
-async fn run_blocking_with_timeout<T, F>(timeout: Duration, task: F) -> ApiResult<T>
+/// Ensures the blocking handoff worker observes cancellation immediately if the
+/// owning future is dropped, timed out, or disconnected before commit.
+struct DropCancelGuard(Arc<AtomicBool>);
+
+impl Drop for DropCancelGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+async fn run_blocking_with_timeout<T, F>(
+    timeout: Duration,
+    session_cancel: CancellationToken,
+    task: F,
+) -> ApiResult<T>
 where
     T: Send + 'static,
-    F: FnOnce() -> ApiResult<T> + Send + 'static,
+    F: FnOnce(TransactionControl) -> ApiResult<T> + Send + 'static,
 {
-    match tokio::time::timeout(timeout, tokio::task::spawn_blocking(task)).await {
-        Ok(Ok(result)) => result,
-        Ok(Err(join_error)) => Err(ApiError::new(
-            ApiErrorCode::Internal,
-            format!("maintenance handoff worker failed: {join_error}"),
-        )),
-        Err(_) => Err(ApiError::new(
-            ApiErrorCode::Internal,
-            "maintenance handoff timed out",
-        )),
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let _drop_guard = DropCancelGuard(Arc::clone(&cancelled));
+    let deadline = Instant::now() + timeout;
+    let control = TransactionControl::new(deadline, Arc::clone(&cancelled));
+    let join = tokio::task::spawn_blocking(move || task(control));
+
+    tokio::select! {
+        biased;
+        _ = session_cancel.cancelled() => {
+            cancelled.store(true, Ordering::Release);
+            Err(ApiError::new(
+                ApiErrorCode::Internal,
+                "maintenance handoff cancelled by session disconnect",
+            ))
+        }
+        timed = tokio::time::timeout(timeout, join) => match timed {
+            Ok(Ok(result)) => result,
+            Ok(Err(join_error)) => {
+                cancelled.store(true, Ordering::Release);
+                Err(ApiError::new(
+                    ApiErrorCode::Internal,
+                    format!("maintenance handoff worker failed: {join_error}"),
+                ))
+            }
+            Err(_) => {
+                cancelled.store(true, Ordering::Release);
+                Err(ApiError::new(
+                    ApiErrorCode::Internal,
+                    "maintenance handoff timed out",
+                ))
+            }
+        }
     }
 }

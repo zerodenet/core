@@ -34,6 +34,8 @@ pub struct ConfigSnapshot {
 pub struct RuntimeSnapshot {
     #[serde(default)]
     pub core_instance_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_generation: Option<u64>,
     #[serde(default)]
     pub stats: StatsSnapshot,
     #[serde(default)]

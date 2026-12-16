@@ -44,7 +44,10 @@ pub enum QueryRequest {
 
 impl QueryRequest {
     pub fn required_permission(&self) -> Permission {
-        Permission::Read
+        match self {
+            Self::MaintenanceStatus(_) => Permission::Admin,
+            _ => Permission::Read,
+        }
     }
 }
 
@@ -149,8 +152,12 @@ pub struct PolicyGetQuery {
 pub struct HealthSnapshot {
     #[serde(default)]
     pub engine_build_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_commit: Option<String>,
     #[serde(default)]
     pub core_instance_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_generation: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at_unix_ms: Option<u64>,
     #[serde(default)]

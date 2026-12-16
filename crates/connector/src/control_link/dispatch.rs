@@ -145,9 +145,16 @@ where
             DispatchOutcome::Immediate(encode_ok(id, "pong", budget))
         }
         ControlRequest::Query { id, request } => {
+            let required = request.required_permission();
+            if !maintenance.session_auth().allows(required) {
+                drop(request_permit);
+                let error = ApiError::permission_denied(required);
+                return DispatchOutcome::Immediate(encode_api_error(id, &error, budget));
+            }
             let is_capabilities = matches!(request, QueryRequest::Capabilities(_));
             let response = match handle.query(request) {
                 Ok(QueryResponse::Capabilities(mut capabilities)) if is_capabilities => {
+                    capabilities.permissions = maintenance.session_auth().permissions.clone();
                     capabilities
                         .features
                         .retain(|feature| feature != MAINTENANCE_NOTIFY_CAPABILITY);
@@ -183,6 +190,12 @@ where
                     ));
                 }
             };
+            let required = command.required_permission();
+            if !maintenance.session_auth().allows(required) {
+                drop(request_permit);
+                let error = ApiError::permission_denied(required);
+                return DispatchOutcome::Immediate(encode_api_error(id, &error, budget));
+            }
             let command_permit = match budget.reserve(ControlCharge::PendingCommand) {
                 Ok(permit) => permit,
                 Err(error) => {
@@ -250,36 +263,45 @@ pub(crate) async fn execute_command<H>(
     let _ = outbound.send(message).await;
 }
 
+pub(crate) struct MaintenanceDispatchContext {
+    pub(crate) maintenance: SessionMaintenanceContext,
+    pub(crate) budget: Arc<ControlBudget>,
+    pub(crate) outbound: mpsc::Sender<OutboundMessage>,
+    pub(crate) session_cancel: zero_platform_tokio::contract::CancellationToken,
+    pub(crate) _request_permit: ControlBudgetPermit,
+    pub(crate) _command_permit: ControlBudgetPermit,
+}
+
 pub(crate) async fn execute_maintenance_notify(
-    maintenance: SessionMaintenanceContext,
+    ctx: MaintenanceDispatchContext,
     id: Option<serde_json::Value>,
     command: MaintenanceNotifyCommand,
-    budget: Arc<ControlBudget>,
-    outbound: mpsc::Sender<OutboundMessage>,
-    _request_permit: ControlBudgetPermit,
-    _command_permit: ControlBudgetPermit,
 ) {
-    let message = match maintenance.execute_notify(command).await {
-        Ok(response) => encode_ok(id, response, &budget),
-        Err(error) => encode_api_error(id, &error, &budget),
+    let message = match ctx
+        .maintenance
+        .execute_notify(command, ctx.session_cancel)
+        .await
+    {
+        Ok(response) => encode_ok(id, response, &ctx.budget),
+        Err(error) => encode_api_error(id, &error, &ctx.budget),
     };
-    let _ = outbound.send(message).await;
+    let _ = ctx.outbound.send(message).await;
 }
 
 pub(crate) async fn execute_maintenance_status(
-    maintenance: SessionMaintenanceContext,
+    ctx: MaintenanceDispatchContext,
     id: Option<serde_json::Value>,
     query: MaintenanceStatusQuery,
-    budget: Arc<ControlBudget>,
-    outbound: mpsc::Sender<OutboundMessage>,
-    _request_permit: ControlBudgetPermit,
-    _command_permit: ControlBudgetPermit,
 ) {
-    let message = match maintenance.execute_status(query).await {
-        Ok(response) => encode_ok(id, response, &budget),
-        Err(error) => encode_api_error(id, &error, &budget),
+    let message = match ctx
+        .maintenance
+        .execute_status(query, ctx.session_cancel)
+        .await
+    {
+        Ok(response) => encode_ok(id, response, &ctx.budget),
+        Err(error) => encode_api_error(id, &error, &ctx.budget),
     };
-    let _ = outbound.send(message).await;
+    let _ = ctx.outbound.send(message).await;
 }
 
 pub(crate) async fn forward_subscription<S>(

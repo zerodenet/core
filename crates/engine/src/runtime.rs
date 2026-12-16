@@ -84,6 +84,9 @@ pub struct Engine {
     config_source: Arc<zero_runtime::configuration::ConfigurationSource>,
     /// Process start time (UNIX epoch milliseconds), captured on Engine::new.
     pub(crate) started_at_unix_ms: u64,
+    /// Monotonic per-process committed configuration generation (starts at 1,
+    /// incremented on each committed reload or mode change).
+    config_generation: Arc<AtomicU64>,
     /// ID of the OS process hosting this engine.
     pub(crate) pid: u32,
     /// External sink status injected by the event dispatcher.
@@ -257,6 +260,7 @@ impl Engine {
             reload_changes: Default::default(),
             config_source: source,
             started_at_unix_ms: started_at_unix_ms(),
+            config_generation: Arc::new(AtomicU64::new(1)),
             pid: std::process::id(),
             sink_status: Arc::new(std::sync::Mutex::new(Vec::new())),
             control_link_status: Arc::new(std::sync::Mutex::new(None)),
@@ -307,6 +311,18 @@ impl Engine {
     /// The config file path used to start or reload this engine.
     pub fn config_path(&self) -> Option<&std::path::Path> {
         self.config_source.path()
+    }
+
+    /// Monotonic committed configuration generation for this process instance.
+    pub fn config_generation(&self) -> u64 {
+        self.config_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn advance_config_generation(&self) -> u64 {
+        self.config_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1
     }
 
     /// The runtime-owned deployment source used by accepted configuration work.

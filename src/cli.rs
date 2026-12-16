@@ -162,7 +162,9 @@ pub enum Command {
         name: Option<String>,
         owned: bool,
     },
-    BuildInfo,
+    BuildInfo {
+        json: bool,
+    },
     Help,
 }
 
@@ -259,7 +261,8 @@ fn parse_original_args(args: impl IntoIterator<Item = String>) -> Result<Command
             }
         }
         "__macos-tun-create-helper" => parse_macos_tun_create_helper(args.collect()),
-        "build_info" | "build-info" | "version" | "--version" | "-V" => Ok(Command::BuildInfo),
+        "build_info" | "build-info" => parse_build_info(args.collect()),
+        "version" | "--version" | "-V" => Ok(Command::BuildInfo { json: false }),
         "help" | "--help" | "-h" => Ok(Command::Help),
         _ if first.starts_with('-') => Err(CliError::new(format!(
             "unknown option `{first}`\n\n{}",
@@ -270,6 +273,19 @@ fn parse_original_args(args: impl IntoIterator<Item = String>) -> Result<Command
             usage()
         ))),
     }
+}
+
+fn parse_build_info(args: Vec<String>) -> Result<Command, CliError> {
+    let mut json = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            _ => {
+                return Err(CliError::new(format!("unknown build-info option `{arg}`")));
+            }
+        }
+    }
+    Ok(Command::BuildInfo { json })
 }
 
 fn parse_macos_tun_create_helper(args: Vec<String>) -> Result<Command, CliError> {

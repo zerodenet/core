@@ -112,6 +112,14 @@ where
                     frames::write_response_until(&writer, &resp, &budget, &stop).await?;
                 }
                 IpcRequest::Query { id, request } => {
+                    let required = request.required_permission();
+                    if !auth_ctx.allows(required) {
+                        let error = zero_api::ApiError::permission_denied(required);
+                        let resp =
+                            super::super::owner::BorrowedErrorResponse::new(id.as_ref(), &error);
+                        frames::write_response_until(&writer, &resp, &budget, &stop).await?;
+                        continue;
+                    }
                     if query::handles(&request) {
                         let response = query::prepare(&handle, &request, id, &budget)?;
                         tokio::select! {biased;_=stop.cancelled()=>{},result=async {

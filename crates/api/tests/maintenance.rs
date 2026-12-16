@@ -146,7 +146,7 @@ fn maintenance_status_and_ack_match_frozen_wire_structure() {
     let req = QueryRequest::MaintenanceStatus(MaintenanceStatusQuery {
         operation_id: "42".to_owned(),
     });
-    assert_eq!(req.required_permission(), Permission::Read);
+    assert_eq!(req.required_permission(), Permission::Admin);
     let wire_req = serde_json::to_value(&req).unwrap();
     assert_eq!(
         wire_req,

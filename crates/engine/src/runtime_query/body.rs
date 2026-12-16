@@ -154,6 +154,7 @@ impl Serialize for Runtime<'_> {
         let config = v.guard.snapshot.config();
         let mut m = s.serialize_map(None)?;
         m.serialize_entry("core_instance_id", engine.core_instance_id())?;
+        m.serialize_entry("config_generation", &engine.config_generation())?;
         m.serialize_entry("stats", &v.stats)?;
         m.serialize_entry(
             "udp_upstream_idle_timeout_seconds",

@@ -96,7 +96,9 @@ fn query_engine(engine: &Engine, request: QueryRequest) -> zero_api::ApiResult<Q
         QueryRequest::Capabilities(_) => Ok(QueryResponse::Capabilities(capabilities())),
         QueryRequest::Health(_) => Ok(QueryResponse::Health(zero_api::HealthSnapshot {
             engine_build_id: env!("CARGO_PKG_VERSION").to_owned(),
+            git_commit: zero_api::KERNEL_GIT_COMMIT.map(str::to_owned),
             core_instance_id: engine.core_instance_id().to_owned(),
+            config_generation: Some(engine.config_generation()),
             started_at_unix_ms: Some(engine.started_at_unix_ms()),
             healthy: true,
             process_alive: Some(true),

@@ -347,6 +347,7 @@ impl Engine {
                 .expect("runtime snapshot lock poisoned");
             current.set_baseline(Arc::new(super::snapshot::CommittedBaseline));
         }
+        self.advance_config_generation();
         self.stats.reconcile_outbounds(&self.config());
         self.traffic.reconcile(&self.config());
         self.notify_packet_route_policy_changed();
@@ -375,6 +376,7 @@ impl Engine {
                 outbound_group_state: current.outbound_group_state.clone(),
             });
         }
+        self.advance_config_generation();
         self.stats.reconcile_outbounds(&self.config());
         self.traffic.reconcile(&self.config());
         self.notify_packet_route_policy_changed();

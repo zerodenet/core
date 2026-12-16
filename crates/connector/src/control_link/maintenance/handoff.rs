@@ -9,7 +9,9 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use fs2::FileExt;
 use serde::de::DeserializeOwned;
@@ -27,7 +29,47 @@ const LOCK_FILE: &str = "handoff.lock";
 const REQUEST_FILE: &str = "request.json";
 const RECEIPT_FILE: &str = "receipt.json";
 
+const LOCK_POLL_INITIAL: Duration = Duration::from_millis(5);
+const LOCK_POLL_MAX: Duration = Duration::from_millis(25);
+
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Cooperative deadline and cancellation fence shared between the async
+/// control-link caller and the blocking handoff file transaction worker.
+///
+/// Any timeout or session disconnect sets `cancelled` BEFORE the worker
+/// acquires `handoff.lock` or enters `atomic_write_request`, guaranteeing that
+/// an expired/cancelled request never produces a late write to `request.json`.
+#[derive(Debug, Clone)]
+pub(crate) struct TransactionControl {
+    deadline: Instant,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl TransactionControl {
+    pub(crate) fn new(deadline: Instant, cancelled: Arc<AtomicBool>) -> Self {
+        Self {
+            deadline,
+            cancelled,
+        }
+    }
+
+    fn check_before_commit(&self) -> ApiResult<()> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(ApiError::new(
+                ApiErrorCode::Internal,
+                "maintenance handoff cancelled before commit",
+            ));
+        }
+        if Instant::now() >= self.deadline {
+            return Err(ApiError::new(
+                ApiErrorCode::Internal,
+                "maintenance handoff timed out waiting for handoff.lock",
+            ));
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -92,15 +134,19 @@ pub(crate) fn execute_notify(
     expected_url: &str,
     expected_source_id: &str,
     command: MaintenanceNotifyCommand,
+    control: &TransactionControl,
 ) -> ApiResult<MaintenanceNotifyAck> {
     let incoming_id = parse_maintenance_operation_id(&command.operation_id)
         .map_err(|reason| ApiError::new(ApiErrorCode::InvalidArgument, reason))?;
+
+    control.check_before_commit()?;
 
     // Check directory & binding BEFORE touching handoff.lock so unauthorized
     // sessions never create or touch files in the directory.
     verify_binding(dir, expected_url, expected_source_id)?;
 
-    let _lock = acquire_handoff_lock(dir)?;
+    let _lock = acquire_handoff_lock(dir, control)?;
+    control.check_before_commit()?;
 
     // Re-verify binding under lock so concurrent rebind cannot race.
     verify_binding(dir, expected_url, expected_source_id)?;
@@ -108,6 +154,7 @@ pub(crate) fn execute_notify(
     let current = derive_current_state(dir)?;
     match current {
         DerivedState::Empty => {
+            control.check_before_commit()?;
             let record = RequestRecord {
                 operation_id: command.operation_id.clone(),
                 kind: command.kind,
@@ -153,6 +200,7 @@ pub(crate) fn execute_notify(
                     "current maintenance operation has not reached a replaceable terminal state",
                 ));
             }
+            control.check_before_commit()?;
             let record = RequestRecord {
                 operation_id: command.operation_id.clone(),
                 kind: command.kind,
@@ -174,13 +222,16 @@ pub(crate) fn execute_status(
     expected_url: &str,
     expected_source_id: &str,
     query: MaintenanceStatusQuery,
+    control: &TransactionControl,
 ) -> ApiResult<MaintenanceStatusSnapshot> {
     let queried_id = parse_maintenance_operation_id(&query.operation_id)
         .map_err(|reason| ApiError::new(ApiErrorCode::InvalidArgument, reason))?;
 
+    control.check_before_commit()?;
     verify_binding(dir, expected_url, expected_source_id)?;
 
-    let _lock = acquire_handoff_lock(dir)?;
+    let _lock = acquire_handoff_lock(dir, control)?;
+    control.check_before_commit()?;
     verify_binding(dir, expected_url, expected_source_id)?;
 
     match derive_current_state(dir)? {
@@ -321,17 +372,85 @@ impl Drop for HandoffLockGuard {
     }
 }
 
-fn acquire_handoff_lock(dir: &Path) -> ApiResult<HandoffLockGuard> {
+fn acquire_handoff_lock(dir: &Path, control: &TransactionControl) -> ApiResult<HandoffLockGuard> {
     let lock_path = dir.join(LOCK_FILE);
-    let file = open_or_create_secure_rw(&lock_path)?;
-    verify_open_file_security(&file, &lock_path)?;
-    file.lock_exclusive().map_err(|error| {
+    let mut backoff = LOCK_POLL_INITIAL;
+
+    loop {
+        control.check_before_commit()?;
+
+        let file = open_or_create_secure_rw(&lock_path)?;
+        verify_open_file_security(&file, &lock_path)?;
+
+        match file.try_lock_exclusive() {
+            Ok(()) => {
+                let guard = HandoffLockGuard { file };
+                if !verify_lock_identity_matches_path(&guard.file, &lock_path)? {
+                    drop(guard);
+                    continue;
+                }
+                control.check_before_commit()?;
+                return Ok(guard);
+            }
+            Err(error) if is_lock_contended(&error) => {
+                drop(file);
+                let remaining = control.deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() || control.cancelled.load(Ordering::Acquire) {
+                    control.check_before_commit()?;
+                }
+                std::thread::sleep(backoff.min(remaining));
+                backoff = (backoff * 2).min(LOCK_POLL_MAX);
+            }
+            Err(error) => {
+                return Err(ApiError::new(
+                    ApiErrorCode::Internal,
+                    format!("acquire maintenance handoff.lock failed: {error}"),
+                ));
+            }
+        }
+    }
+}
+
+fn is_lock_contended(error: &io::Error) -> bool {
+    if error.kind() == io::ErrorKind::WouldBlock {
+        return true;
+    }
+    let contended = fs2::lock_contended_error();
+    error.kind() == contended.kind() && error.raw_os_error() == contended.raw_os_error()
+}
+
+#[cfg(unix)]
+fn verify_lock_identity_matches_path(file: &File, lock_path: &Path) -> ApiResult<bool> {
+    use std::os::unix::fs::MetadataExt;
+
+    let fd_meta = file.metadata().map_err(|error| {
         ApiError::new(
             ApiErrorCode::Internal,
-            format!("acquire maintenance handoff.lock failed: {error}"),
+            format!("stat locked handoff.lock failed: {error}"),
         )
     })?;
-    Ok(HandoffLockGuard { file })
+    let path_meta = match fs::symlink_metadata(lock_path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(ApiError::new(
+                ApiErrorCode::Internal,
+                format!("stat handoff.lock path failed: {error}"),
+            ));
+        }
+    };
+    if path_meta.file_type().is_symlink() || !path_meta.is_file() {
+        return Err(ApiError::new(
+            ApiErrorCode::Internal,
+            "handoff.lock must be a regular file, not a symlink",
+        ));
+    }
+    Ok(fd_meta.dev() == path_meta.dev() && fd_meta.ino() == path_meta.ino())
+}
+
+#[cfg(not(unix))]
+fn verify_lock_identity_matches_path(_file: &File, _lock_path: &Path) -> ApiResult<bool> {
+    Ok(true)
 }
 
 fn atomic_write_request(dir: &Path, record: &RequestRecord) -> ApiResult<()> {

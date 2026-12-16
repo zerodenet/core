@@ -284,6 +284,54 @@ async fn principal_http_query_and_percent_encoded_revoke_enforce_permissions() {
     assert_eq!(empty_body["result"]["result"]["block_reconnect"], false);
 }
 
+#[tokio::test]
+async fn maintenance_status_http_query_enforces_admin_and_never_succeeds_over_http() {
+    let handle = handle();
+    let body = serde_json::to_vec(&json!({"maintenance.status": {"operation_id": "42"}})).unwrap();
+
+    let (status_read, denied_read) = route(
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            headers: vec![],
+            body: body.clone(),
+        },
+        &handle,
+        &AuthContext {
+            subject: None,
+            permissions: vec![Permission::Read],
+        },
+    )
+    .await
+    .into_respond();
+    assert!(
+        status_read.contains("403"),
+        "expected 403 for Read token, got {status_read}"
+    );
+    assert_eq!(denied_read["error"]["code"], "permission_denied");
+
+    let (status_admin, denied_admin) = route(
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            headers: vec![],
+            body,
+        },
+        &handle,
+        &AuthContext {
+            subject: None,
+            permissions: vec![Permission::Admin],
+        },
+    )
+    .await
+    .into_respond();
+    assert!(
+        status_admin.contains("403"),
+        "HTTP must never grant host maintenance authority: {status_admin}"
+    );
+    assert_eq!(denied_admin["error"]["code"], "permission_denied");
+}
+
 impl RouteResult {
     fn into_respond(self) -> (String, Value) {
         let RouteResult::Respond(status, body) = self else {

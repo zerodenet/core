@@ -23,7 +23,16 @@ fn main() {
         println!("cargo:rustc-env=ZERO_BUILD_PROFILE={profile}");
     }
 
-    // Embed git commit hash if available.
+    // Embed git commit hash (short & full 40-char SHA) if available.
+    println!("cargo:rerun-if-env-changed=ZERO_GIT_COMMIT");
+    if let Some(commit) = std::env::var("ZERO_GIT_COMMIT")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| v.len() == 40 && v.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .or_else(|| git_output(&["rev-parse", "HEAD"]))
+    {
+        println!("cargo:rustc-env=ZERO_GIT_COMMIT={commit}");
+    }
     if let Some(hash) = git_output(&["rev-parse", "--short", "HEAD"]) {
         println!("cargo:rustc-env=ZERO_GIT_HASH={hash}");
     }

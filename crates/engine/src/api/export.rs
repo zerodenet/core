@@ -58,6 +58,7 @@ impl Engine {
         let config = snapshot.config();
         RuntimeSnapshot {
             core_instance_id: self.core_instance_id().to_owned(),
+            config_generation: Some(self.config_generation()),
             stats: self.stats_snapshot(),
             udp_upstream_idle_timeout_seconds: self
                 .udp_upstream_idle_timeout_in_snapshot(snapshot)

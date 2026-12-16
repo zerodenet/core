@@ -13,7 +13,8 @@ use zero_runtime::configuration::{ControlBudget, ControlCharge};
 use super::dial::{build_client_tls_config, ControlLinkDialer};
 use super::dispatch::{
     classify_frame, encode_api_error, encode_ok, execute_command, execute_maintenance_notify,
-    execute_maintenance_status, forward_subscription, DispatchOutcome, OutboundMessage,
+    execute_maintenance_status, forward_subscription, DispatchOutcome, MaintenanceDispatchContext,
+    OutboundMessage,
 };
 use super::maintenance::{MaintenanceAuthority, SessionMaintenanceContext};
 use super::status::ControlLinkStatusTracker;
@@ -421,6 +422,7 @@ where
 
     let (out_tx, mut out_rx) = mpsc::channel::<OutboundMessage>(OUTBOUND_CHANNEL_CAPACITY);
     let mut commands: JoinSet<()> = JoinSet::new();
+    let session_cancel = CancellationToken::new();
     let mut sub_stop: Option<CancellationToken> = None;
     let mut sub_task: Option<tokio::task::JoinHandle<()>> = None;
 
@@ -559,18 +561,15 @@ where
                                 command_permit,
                             } => {
                                 status.record_command();
-                                let ctx = maintenance_ctx.clone();
-                                let cmd_budget = budget.clone();
-                                let cmd_tx = out_tx.clone();
-                                commands.spawn(execute_maintenance_notify(
-                                    ctx,
-                                    id,
-                                    command,
-                                    cmd_budget,
-                                    cmd_tx,
-                                    request_permit,
-                                    command_permit,
-                                ));
+                                let ctx = MaintenanceDispatchContext {
+                                    maintenance: maintenance_ctx.clone(),
+                                    budget: budget.clone(),
+                                    outbound: out_tx.clone(),
+                                    session_cancel: session_cancel.clone(),
+                                    _request_permit: request_permit,
+                                    _command_permit: command_permit,
+                                };
+                                commands.spawn(execute_maintenance_notify(ctx, id, command));
                             }
                             DispatchOutcome::SpawnMaintenanceStatus {
                                 id,
@@ -579,18 +578,15 @@ where
                                 command_permit,
                             } => {
                                 status.record_query();
-                                let ctx = maintenance_ctx.clone();
-                                let cmd_budget = budget.clone();
-                                let cmd_tx = out_tx.clone();
-                                commands.spawn(execute_maintenance_status(
-                                    ctx,
-                                    id,
-                                    query,
-                                    cmd_budget,
-                                    cmd_tx,
-                                    request_permit,
-                                    command_permit,
-                                ));
+                                let ctx = MaintenanceDispatchContext {
+                                    maintenance: maintenance_ctx.clone(),
+                                    budget: budget.clone(),
+                                    outbound: out_tx.clone(),
+                                    session_cancel: session_cancel.clone(),
+                                    _request_permit: request_permit,
+                                    _command_permit: command_permit,
+                                };
+                                commands.spawn(execute_maintenance_status(ctx, id, query));
                             }
                             DispatchOutcome::Subscribe {
                                 id,
@@ -676,6 +672,12 @@ where
         }
     };
 
+    if matches!(
+        exit_reason,
+        SessionExit::Stopped | SessionExit::Disconnected(_)
+    ) {
+        session_cancel.cancel();
+    }
     if let Some(cancel) = sub_stop.take() {
         cancel.cancel();
     }

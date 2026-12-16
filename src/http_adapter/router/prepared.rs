@@ -65,16 +65,40 @@ pub(super) fn route(
     if let Some(denied) = require_permission(auth, Permission::Read) {
         return Some(denied);
     }
-    Some(match prepare(handle, selected, budget) {
-        Ok(body) => read_json(Ok(body), auth),
+    Some(match prepare_authorized(handle, selected, auth, budget) {
+        Ok(PreparedOutcome::Body(body)) => read_json(Ok(body), auth),
+        Ok(PreparedOutcome::Denied(result)) => result,
         Err(error) => RouteResult::Reject(super::super::input::capacity(error)),
     })
 }
+
+enum PreparedOutcome {
+    Body(HttpBody),
+    Denied(RouteResult),
+}
+
+#[cfg(test)]
 fn prepare(
     handle: &ProxyHandle,
     selected: Selected<'_>,
     budget: &Arc<ControlBudget>,
 ) -> io::Result<HttpBody> {
+    let admin = AuthContext {
+        subject: Some("test-admin".to_owned()),
+        permissions: vec![Permission::Admin],
+    };
+    match prepare_authorized(handle, selected, &admin, budget)? {
+        PreparedOutcome::Body(body) => Ok(body),
+        PreparedOutcome::Denied(_) => unreachable!("admin test auth always allows queries"),
+    }
+}
+
+fn prepare_authorized(
+    handle: &ProxyHandle,
+    selected: Selected<'_>,
+    auth: &AuthContext,
+    budget: &Arc<ControlBudget>,
+) -> io::Result<PreparedOutcome> {
     // This original extra parsed request/tag copy has independent credit.
     // Declare before query so its real strings disappear before refund/wake.
     let _request_storage = match &selected {
@@ -90,7 +114,7 @@ fn prepare(
     };
     let mut _typed_storage = None;
     let request = match selected {
-        Selected::Events => return history::prepare(handle, budget),
+        Selected::Events => return history::prepare(handle, budget).map(PreparedOutcome::Body),
         Selected::Config => QueryRequest::Config(Default::default()),
         Selected::Runtime => QueryRequest::Runtime(Default::default()),
         Selected::Stats => QueryRequest::Stats(Default::default()),
@@ -103,12 +127,14 @@ fn prepare(
             Ok(request) => request,
             Err(error) => {
                 return encode_failure(&error, zero_api::ApiErrorCode::InvalidArgument, budget)
+                    .map(PreparedOutcome::Body)
             }
         },
         Selected::Endpoint(id, details) => match handlers::endpoint_get_request(id, details) {
             Ok(request) => request,
             Err(error) => {
                 return encode_failure(&error, zero_api::ApiErrorCode::InvalidArgument, budget)
+                    .map(PreparedOutcome::Body)
             }
         },
         Selected::Capabilities => QueryRequest::Capabilities(Default::default()),
@@ -140,13 +166,17 @@ fn prepare(
                         &source,
                         zero_api::ApiErrorCode::InvalidArgument,
                         budget,
-                    );
+                    )
+                    .map(PreparedOutcome::Body);
                 }
             }
         }
     };
+    if let Some(denied) = require_permission(auth, request.required_permission()) {
+        return Ok(PreparedOutcome::Denied(denied));
+    }
     if endpoint::handles(&request) {
-        return endpoint::prepare(handle, &request, budget);
+        return endpoint::prepare(handle, &request, budget).map(PreparedOutcome::Body);
     }
     if matches!(
         &request,
@@ -155,16 +185,16 @@ fn prepare(
             | QueryRequest::Diagnostics(_)
             | QueryRequest::Capabilities(_)
     ) {
-        return proxy::prepare(handle, &request, budget);
+        return proxy::prepare(handle, &request, budget).map(PreparedOutcome::Body);
     }
     if matches!(
         &request,
         QueryRequest::TrafficStat(_) | QueryRequest::TrafficStats(_)
     ) {
-        return traffic::prepare(handle, &request, budget);
+        return traffic::prepare(handle, &request, budget).map(PreparedOutcome::Body);
     }
     if runtime::handles(&request) {
-        return runtime::prepare(handle, &request, budget);
+        return runtime::prepare(handle, &request, budget).map(PreparedOutcome::Body);
     }
     if !matches!(
         &request,
@@ -172,7 +202,16 @@ fn prepare(
     ) {
         // This request is another real producer, parsed only once. Config and
         // policy requests never re-query a different/current generation here.
-        return handlers::serialize_query(handle.query(request));
+        return match handle.query(request) {
+            Err(error) if error.code == zero_api::ApiErrorCode::PermissionDenied => {
+                let status = api_error_status(&error);
+                Ok(PreparedOutcome::Denied(RouteResult::Respond(
+                    status.to_owned(),
+                    HttpBody::Error(error),
+                )))
+            }
+            other => handlers::serialize_query(other).map(PreparedOutcome::Body),
+        };
     }
     let mut storage = None;
     let bytes = {
@@ -204,9 +243,11 @@ fn prepare(
             }
         }
     }?;
-    Ok(HttpBody::Prepared(crate::ipc::owner::EncodedResponse::new(
-        bytes,
-        storage.take().expect("same original response storage"),
+    Ok(PreparedOutcome::Body(HttpBody::Prepared(
+        crate::ipc::owner::EncodedResponse::new(
+            bytes,
+            storage.take().expect("same original response storage"),
+        ),
     )))
 }
 

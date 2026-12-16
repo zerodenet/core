@@ -34,25 +34,59 @@ pub async fn execute(
             Ok(())
         }
         Command::ConnectorState { config_path, json } => connector_state(&config_path, json),
-        Command::BuildInfo => {
+        Command::BuildInfo { json } => {
+            let features = crate::collect_build_features();
+            let protocol_capabilities =
+                zero_proxy::ProtocolInventory::default().protocol_capabilities();
+            let binary_sha256 = crate::artifact::current_executable_sha256()?;
+            let git_commit = option_env!("ZERO_GIT_COMMIT").or(zero_api::KERNEL_GIT_COMMIT);
+            let git_describe = option_env!("ZERO_GIT_DESCRIBE").or(option_env!("ZERO_GIT_HASH"));
+            let git_hash = option_env!("ZERO_GIT_HASH");
+
+            if json {
+                let payload = serde_json::json!({
+                    "product": "zero",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "build_id": env!("CARGO_PKG_VERSION"),
+                    "build_time": env!("ZERO_BUILD_TIME"),
+                    "build_profile": env!("ZERO_BUILD_PROFILE"),
+                    "git_commit": git_commit,
+                    "git_hash": git_hash,
+                    "git": git_describe,
+                    "target": zero_api::KERNEL_TARGET,
+                    "os": zero_api::KERNEL_TARGET_OS,
+                    "arch": zero_api::KERNEL_TARGET_ARCH,
+                    "abi": zero_api::KERNEL_TARGET_ABI,
+                    "features": features,
+                    "protocol_capabilities": protocol_capabilities,
+                    "binary_sha256": binary_sha256,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+                return Ok(());
+            }
+
+            println!("product: zero");
+            println!("version: {}", env!("CARGO_PKG_VERSION"));
             println!("build_id: {}", env!("CARGO_PKG_VERSION"));
             println!("build_time: {}", env!("ZERO_BUILD_TIME"));
             println!("build_profile: {}", env!("ZERO_BUILD_PROFILE"));
-            println!("features: {}", crate::collect_build_features().join(","));
+            println!("target: {}", zero_api::KERNEL_TARGET);
+            println!("os: {}", zero_api::KERNEL_TARGET_OS);
+            println!("arch: {}", zero_api::KERNEL_TARGET_ARCH);
+            println!("abi: {}", zero_api::KERNEL_TARGET_ABI);
+            println!("features: {}", features.join(","));
             println!(
                 "protocol_capabilities: {}",
-                serde_json::to_string(
-                    &zero_proxy::ProtocolInventory::default().protocol_capabilities()
-                )?
+                serde_json::to_string(&protocol_capabilities)?
             );
-            println!(
-                "binary_sha256: {}",
-                crate::artifact::current_executable_sha256()?
-            );
-            if let Some(hash) = option_env!("ZERO_GIT_DESCRIBE").or(option_env!("ZERO_GIT_HASH")) {
+            println!("binary_sha256: {binary_sha256}");
+            if let Some(commit) = git_commit {
+                println!("git_commit: {commit}");
+            }
+            if let Some(hash) = git_describe {
                 println!("git: {hash}");
             }
-            if let Some(hash) = option_env!("ZERO_GIT_HASH") {
+            if let Some(hash) = git_hash {
                 println!("git_hash: {hash}");
             }
             Ok(())
