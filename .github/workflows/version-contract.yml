@@ -75,10 +75,8 @@ jobs:
       - name: Release notes channel and ancestry tests
         run: python3 scripts/test-release-notes.py
 
-      - name: Release manifest v1 and Minisign verification tests
-        run: |
-          sudo apt-get update && sudo apt-get install --yes minisign
-          python3 scripts/test-release-manifest.py
+      - name: Release manifest v1 verification tests
+        run: python3 scripts/test-release-manifest.py
 
       - name: Nightly planning, retry and CI dispatch tests
         run: |

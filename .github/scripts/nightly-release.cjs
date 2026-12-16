@@ -1,7 +1,10 @@
 // Control-plane helpers: no tag is created until the exact commit passes CI.
 const archives = ['linux-x86_64.tar.gz', 'linux-x86_64-musl.tar.gz',
   'darwin-x86_64.tar.gz', 'darwin-aarch64.tar.gz', 'windows-x86_64.zip'];
-const expectedAssets = archives.flatMap(name => [`zero-${name}`, `zero-${name}.sha256`]);
+const expectedAssets = [
+  ...archives.flatMap(name => [`zero-${name}`, `zero-${name}.sha256`]),
+  'release-manifest.json',
+];
 
 function completeRelease(release) {
   const assets = new Map(release.assets.map(asset => [asset.name, asset.size]));

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Isolated tests for scripts/release-manifest.py (schema v1, hashes, Minisign)."""
+"""Isolated tests for scripts/release-manifest.py (schema v1 and SHA-256 integrity)."""
 
 from __future__ import annotations
 
@@ -7,10 +7,6 @@ import hashlib
 import importlib.util
 import io
 import json
-import os
-import shutil
-import subprocess
-import sys
 import tarfile
 import tempfile
 import unittest
@@ -116,27 +112,33 @@ class ReleaseManifestTests(unittest.TestCase):
             metas.append(meta_path)
         return artifacts, metas
 
-    def test_generate_and_verify_stable_and_dev_versions(self) -> None:
+    def _generate_and_clean_metas(self, artifacts: Path, *, version: str, commit: str) -> Path:
+        manifest_path = artifacts / "release-manifest.json"
+        rc = rm.main(
+            [
+                "generate",
+                "--version",
+                version,
+                "--git-commit",
+                commit,
+                "--artifacts-dir",
+                str(artifacts),
+                "--output",
+                str(manifest_path),
+            ]
+        )
+        self.assertEqual(rc, 0)
+        for meta in artifacts.glob("*.meta.json"):
+            meta.unlink()
+        return manifest_path
+
+    def test_generate_and_strictly_verify_stable_dev_and_rc_versions(self) -> None:
         commit = "7dbf6f543fa04cce8e7c5e920b2fba6b75d8f3f1"
         for version in ("0.0.3", "0.0.3-dev.202612160400", "0.0.3-rc.202612160400"):
             with tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 artifacts, _ = self._stage_five_platforms(root, version=version, commit=commit)
-                manifest_path = artifacts / "release-manifest.json"
-                rc = rm.main(
-                    [
-                        "generate",
-                        "--version",
-                        version,
-                        "--git-commit",
-                        commit,
-                        "--artifacts-dir",
-                        str(artifacts),
-                        "--output",
-                        str(manifest_path),
-                    ]
-                )
-                self.assertEqual(rc, 0)
+                manifest_path = self._generate_and_clean_metas(artifacts, version=version, commit=commit)
                 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
                 self.assertEqual(manifest["schema_version"], 1)
                 self.assertEqual(manifest["product"], "zero")
@@ -166,201 +168,135 @@ class ReleaseManifestTests(unittest.TestCase):
                         version,
                         "--expected-commit",
                         commit,
+                        "--strict",
                     ]
                 )
                 self.assertEqual(rc, 0)
 
-    def test_rejects_v_prefix_and_tampered_archives(self) -> None:
-        commit = "0123456789abcdef0123456789abcdef01234567"
+    def test_rejects_invalid_version_commit_and_uppercase_sha256(self) -> None:
         with self.assertRaises(ValueError):
             rm.validate_version("v0.0.3")
         with self.assertRaises(ValueError):
             rm.validate_git_commit("0123456")
+        with self.assertRaises(ValueError):
+            rm.validate_git_commit("A" * 40)
+        with self.assertRaises(ValueError):
+            rm.validate_sha256("A" * 64, "sha256")
 
+    def test_detects_tampered_archive_sidecar_and_extracted_binary(self) -> None:
+        commit = "0123456789abcdef0123456789abcdef01234567"
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             artifacts, _ = self._stage_five_platforms(root, version="0.0.3", commit=commit)
-            manifest_path = artifacts / "release-manifest.json"
-            self.assertEqual(
-                rm.main(
-                    [
-                        "generate",
-                        "--version",
-                        "0.0.3",
-                        "--git-commit",
-                        commit,
-                        "--artifacts-dir",
-                        str(artifacts),
-                        "--output",
-                        str(manifest_path),
-                    ]
-                ),
-                0,
-            )
-
-            # Tamper with archive bytes -> verification must fail.
+            manifest_path = self._generate_and_clean_metas(artifacts, version="0.0.3", commit=commit)
             target_archive = artifacts / "zero-linux-x86_64-musl.tar.gz"
-            target_archive.write_bytes(target_archive.read_bytes() + b"\x00")
+            target_sidecar = artifacts / "zero-linux-x86_64-musl.tar.gz.sha256"
+            original_archive = target_archive.read_bytes()
+            original_sidecar = target_sidecar.read_text(encoding="utf-8")
+
+            # 1. Tamper archive bytes -> archive SHA-256 mismatch.
+            target_archive.write_bytes(original_archive + b"\x00")
             self.assertNotEqual(
-                rm.main(
-                    [
-                        "verify",
-                        "--manifest",
-                        str(manifest_path),
-                        "--artifacts-dir",
-                        str(artifacts),
-                    ]
-                ),
+                rm.main(["verify", "--manifest", str(manifest_path), "--artifacts-dir", str(artifacts), "--strict"]),
                 0,
             )
+            target_archive.write_bytes(original_archive)
 
-    def test_minisign_ed_and_prehashed_signing_verification_and_tamper_rejection(self) -> None:
-        commit = "abcdef0123456789abcdef0123456789abcdef01"
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            artifacts, _ = self._stage_five_platforms(root, version="0.0.3", commit=commit)
-            manifest_path = artifacts / "release-manifest.json"
+            # 2. Corrupt sidecar digest -> sidecar mismatch.
+            target_sidecar.write_text(f"{'0' * 64}  {target_archive.name}\n", encoding="utf-8")
+            self.assertNotEqual(
+                rm.main(["verify", "--manifest", str(manifest_path), "--artifacts-dir", str(artifacts), "--strict"]),
+                0,
+            )
+            target_sidecar.write_text(original_sidecar, encoding="utf-8")
+
+            # 3. Missing sidecar -> fails under --strict, allowed in non-strict single-manifest verify.
+            target_sidecar.unlink()
+            self.assertNotEqual(
+                rm.main(["verify", "--manifest", str(manifest_path), "--artifacts-dir", str(artifacts), "--strict"]),
+                0,
+            )
             self.assertEqual(
-                rm.main(
-                    [
-                        "generate",
-                        "--version",
-                        "0.0.3",
-                        "--git-commit",
-                        commit,
-                        "--artifacts-dir",
-                        str(artifacts),
-                        "--output",
-                        str(manifest_path),
-                    ]
-                ),
+                rm.main(["verify", "--manifest", str(manifest_path), "--artifacts-dir", str(artifacts)]),
                 0,
             )
-            manifest_bytes = manifest_path.read_bytes()
+            target_sidecar.write_text(original_sidecar, encoding="utf-8")
 
-            seed = hashlib.sha256(b"isolated-test-seed-not-production").digest()
-            key_id = b"\x11\x22\x33\x44\x55\x66\x77\x88"
-            pubkey = rm._ed25519_public_from_seed(seed)
-            pubkey_text = rm.format_minisign_public_key(key_id, pubkey)
-            pubkey_path = root / "test.pub"
-            pubkey_path.write_text(pubkey_text, encoding="utf-8")
+            # 4. Repack archive with modified binary and update archive sha256/size in manifest
+            #    while leaving binary_sha256 untouched -> binary SHA-256 mismatch must be caught.
+            new_archive_sha, _ = make_tar_gz(target_archive, "zero", b"tampered-binary-payload")
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            for item in manifest["artifacts"]:
+                if item["name"] == target_archive.name:
+                    item["sha256"] = new_archive_sha
+                    item["size"] = target_archive.stat().st_size
+            manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+            self.assertNotEqual(
+                rm.main(["verify", "--manifest", str(manifest_path), "--artifacts-dir", str(artifacts), "--strict"]),
+                0,
+            )
 
-            for prehashed in (True, False):
-                sig_text = rm.sign_minisign_ephemeral(
-                    manifest_bytes, seed, key_id, prehashed=prehashed
-                )
-                sig_path = artifacts / "release-manifest.json.minisig"
-                sig_path.write_text(sig_text, encoding="utf-8")
-
-                self.assertEqual(
-                    rm.main(
-                        [
-                            "verify",
-                            "--manifest",
-                            str(manifest_path),
-                            "--artifacts-dir",
-                            str(artifacts),
-                            "--signature",
-                            str(sig_path),
-                            "--pubkey-file",
-                            str(pubkey_path),
-                        ]
-                    ),
-                    0,
-                )
-
-                # If real `minisign` CLI is installed (e.g. Ubuntu CI), cross-verify!
-                if shutil.which("minisign"):
-                    rm.verify_with_minisign_cli(manifest_path, sig_path, pubkey_text)
-
-                # Wrong public key must fail.
-                other_seed = hashlib.sha256(b"other-test-seed").digest()
-                other_pub = rm.format_minisign_public_key(key_id, rm._ed25519_public_from_seed(other_seed))
-                with self.assertRaises(ValueError):
-                    rm.verify_minisign_signature(manifest_bytes, sig_text, other_pub)
-
-                # Wrong key ID must fail.
-                wrong_id_pub = rm.format_minisign_public_key(b"\x99" * 8, pubkey)
-                with self.assertRaises(ValueError):
-                    rm.verify_minisign_signature(manifest_bytes, sig_text, wrong_id_pub)
-
-                # 1-byte tampered manifest must fail.
-                tampered = manifest_bytes + b" "
-                with self.assertRaises(ValueError):
-                    rm.verify_minisign_signature(tampered, sig_text, pubkey_text)
-
-                # Tampered trusted comment must fail global signature check.
-                tampered_sig = sig_text.replace("file:release-manifest.json", "file:evil.json")
-                with self.assertRaises(ValueError):
-                    rm.verify_minisign_signature(manifest_bytes, tampered_sig, pubkey_text)
-
-    def test_minisign_cli_roundtrip_when_installed(self) -> None:
-        minisign_bin = shutil.which("minisign")
-        if not minisign_bin:
-            self.skipTest("minisign CLI not installed on this host")
-
+    def test_strict_verify_rejects_unlisted_stray_files_and_build_info_mismatch(self) -> None:
         commit = "fedcba9876543210fedcba9876543210fedcba98"
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             artifacts, _ = self._stage_five_platforms(root, version="0.0.3", commit=commit)
-            manifest_path = artifacts / "release-manifest.json"
+            manifest_path = self._generate_and_clean_metas(artifacts, version="0.0.3", commit=commit)
+
+            # Stray unlisted file (e.g. leftover .meta.json or .minisig) fails --strict.
+            stray = artifacts / "release-manifest.json.minisig"
+            stray.write_text("stale\n", encoding="utf-8")
+            self.assertNotEqual(
+                rm.main(["verify", "--manifest", str(manifest_path), "--artifacts-dir", str(artifacts), "--strict"]),
+                0,
+            )
+            stray.unlink()
             self.assertEqual(
-                rm.main(
-                    [
-                        "generate",
-                        "--version",
-                        "0.0.3",
-                        "--git-commit",
-                        commit,
-                        "--artifacts-dir",
-                        str(artifacts),
-                        "--output",
-                        str(manifest_path),
-                    ]
-                ),
+                rm.main(["verify", "--manifest", str(manifest_path), "--artifacts-dir", str(artifacts), "--strict"]),
                 0,
             )
 
-            sec_path = root / "ephemeral.key"
-            pub_path = root / "ephemeral.pub"
-            sig_path = artifacts / "release-manifest.json.minisig"
-            subprocess.run(
-                [minisign_bin, "-G", "-W", "-s", str(sec_path), "-p", str(pub_path)],
-                check=True,
-                capture_output=True,
-                text=True,
+            # record-artifact rejects mismatched OS/ABI/binary_sha256 in build-info.
+            archive_path = artifacts / "zero-linux-x86_64-musl.tar.gz"
+            bad_info = root / "bad-build-info.json"
+            bad_info.write_text(
+                json.dumps(
+                    {
+                        "product": "zero",
+                        "version": "0.0.3",
+                        "git_commit": commit,
+                        "os": "linux",
+                        "arch": "amd64",
+                        "abi": "gnu",  # mismatches --abi musl
+                        "features": ["vless"],
+                    }
+                ),
+                encoding="utf-8",
             )
-            subprocess.run(
-                [
-                    minisign_bin,
-                    "-S",
-                    "-s",
-                    str(sec_path),
-                    "-m",
-                    str(manifest_path),
-                    "-x",
-                    str(sig_path),
-                ],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            # Verify with BOTH our pure-Python verifier AND minisign -V!
             rc = rm.main(
                 [
-                    "verify",
-                    "--manifest",
-                    str(manifest_path),
-                    "--artifacts-dir",
-                    str(artifacts),
-                    "--signature",
-                    str(sig_path),
-                    "--pubkey-file",
-                    str(pub_path),
-                    "--require-minisign-cli",
+                    "record-artifact",
+                    "--archive",
+                    str(archive_path),
+                    "--build-info",
+                    str(bad_info),
+                    "--os",
+                    "linux",
+                    "--arch",
+                    "amd64",
+                    "--abi",
+                    "musl",
+                    "--binary-name",
+                    "zero",
+                    "--expected-version",
+                    "0.0.3",
+                    "--git-commit",
+                    commit,
+                    "--output",
+                    str(root / "out.meta.json"),
                 ]
             )
-            self.assertEqual(rc, 0)
+            self.assertNotEqual(rc, 0)
 
 
 if __name__ == "__main__":

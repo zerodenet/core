@@ -72,15 +72,20 @@ test('nightly workflow only builds main and excludes develop', () => {
   assert.doesNotMatch(workflow, /\bdevelop\b/);
 });
 
-const assets = ['linux-x86_64.tar.gz', 'linux-x86_64-musl.tar.gz', 'darwin-x86_64.tar.gz',
-  'darwin-aarch64.tar.gz', 'windows-x86_64.zip'].flatMap(name =>
-  [{name: `zero-${name}`, size: 100}, {name: `zero-${name}.sha256`, size: 64}]);
+const assets = [
+  ...['linux-x86_64.tar.gz', 'linux-x86_64-musl.tar.gz', 'darwin-x86_64.tar.gz',
+    'darwin-aarch64.tar.gz', 'windows-x86_64.zip'].flatMap(name =>
+    [{name: `zero-${name}`, size: 100}, {name: `zero-${name}.sha256`, size: 64}]),
+  {name: 'release-manifest.json', size: 512},
+];
 
-test('skip only published prerelease with all archives and checksums', async () => {
+test('skip only published prerelease with all archives, checksums, and manifest', async () => {
   const complete = {draft: false, prerelease: true, assets};
   assert.equal(completeRelease(complete), true);
   for (const incomplete of [{...complete, draft: true}, {...complete, prerelease: false},
-    {...complete, assets: assets.slice(1)}, {...complete, assets: [{...assets[0], size: 0}, ...assets.slice(1)]}]) {
+    {...complete, assets: assets.slice(1)},
+    {...complete, assets: assets.slice(0, -1)},
+    {...complete, assets: [{...assets[0], size: 0}, ...assets.slice(1)]}]) {
     assert.equal(completeRelease(incomplete), false);
   }
   const api = {context: {repo: {}}, core: {info() {}}, github: {rest: {repos: {
