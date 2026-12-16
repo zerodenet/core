@@ -57,7 +57,7 @@ pub(crate) struct SessionMaintenanceContext {
     scheme: ControlConnectScheme,
     endpoint_url: String,
     source_id: Option<String>,
-    authenticated: bool,
+    bearer_authenticated: bool,
     auth: AuthContext,
 }
 
@@ -67,17 +67,31 @@ impl SessionMaintenanceContext {
         scheme: ControlConnectScheme,
         endpoint_url: String,
         source_id: Option<String>,
-        authenticated: bool,
+        bearer_authenticated: bool,
+        mtls_authenticated: bool,
+        configured_permissions: Option<&[Permission]>,
     ) -> Self {
-        let permissions = if authenticated {
-            vec![
+        let session_authenticated = bearer_authenticated || mtls_authenticated;
+        let permissions = match configured_permissions {
+            Some(configured) => {
+                let mut effective = Vec::with_capacity(configured.len());
+                for perm in configured {
+                    if *perm == Permission::Admin && !session_authenticated {
+                        continue;
+                    }
+                    if !effective.contains(perm) {
+                        effective.push(*perm);
+                    }
+                }
+                effective
+            }
+            None if session_authenticated => vec![
                 Permission::Read,
                 Permission::Control,
                 Permission::Config,
                 Permission::Admin,
-            ]
-        } else {
-            vec![Permission::Read, Permission::Control, Permission::Config]
+            ],
+            None => vec![Permission::Read],
         };
         let auth = AuthContext {
             subject: source_id.clone(),
@@ -88,7 +102,7 @@ impl SessionMaintenanceContext {
             scheme,
             endpoint_url,
             source_id,
-            authenticated,
+            bearer_authenticated,
             auth,
         }
     }
@@ -110,7 +124,7 @@ impl SessionMaintenanceContext {
     }
 
     /// Verify that maintenance is enabled and this connected reverse session is
-    /// strictly authorized (Admin + verified wss:// + authenticated + binding match).
+    /// strictly authorized (Admin + verified wss:// + bearer auth + binding match).
     pub(crate) fn verify_session_access(&self) -> ApiResult<(&Path, &str, &str)> {
         let Some(authority) = self.authority.as_deref() else {
             return Err(ApiError::new(
@@ -118,7 +132,7 @@ impl SessionMaintenanceContext {
                 "maintenance capability is disabled",
             ));
         };
-        if !self.auth.allows(Permission::Admin) || !self.authenticated {
+        if !self.auth.allows(Permission::Admin) || !self.bearer_authenticated {
             return Err(ApiError::new(
                 ApiErrorCode::PermissionDenied,
                 "maintenance operations require an authenticated Admin reverse control session",

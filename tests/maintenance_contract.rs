@@ -1119,9 +1119,26 @@ async fn maintenance_contract_lock_contention_lifecycle_identity_and_build_info(
         zero_api::KERNEL_VERSION
     );
     assert_eq!(h1["result"]["health"]["config_generation"], 1);
+    assert_eq!(h1["result"]["health"]["binary_sha256"], bin_sha);
+    assert_eq!(h1["result"]["health"]["target"], zero_api::KERNEL_TARGET);
     if let Some(expected_commit) = zero_api::KERNEL_GIT_COMMIT {
         assert_eq!(h1["result"]["health"]["git_commit"], expected_commit);
     }
+
+    // IPC borrowed health query on the SAME running process must expose the exact
+    // same binary_sha256, target, core_instance_id, and config_generation.
+    let ipc_health = ipc_call(
+        &harness.ipc_socket,
+        json!({"type": "query", "id": 100, "request": {"health": {}}}),
+    );
+    assert_eq!(ipc_health["ok"], true, "{ipc_health}");
+    assert_eq!(ipc_health["result"]["health"]["core_instance_id"], cid1);
+    assert_eq!(ipc_health["result"]["health"]["binary_sha256"], bin_sha);
+    assert_eq!(
+        ipc_health["result"]["health"]["target"],
+        zero_api::KERNEL_TARGET
+    );
+    assert_eq!(ipc_health["result"]["health"]["config_generation"], 1);
 
     // Reconnect on SAME process: core_instance_id and config_generation remain unchanged.
     drop(ws1);
@@ -1260,7 +1277,74 @@ async fn maintenance_contract_lock_contention_lifecycle_identity_and_build_info(
         "process restart must generate a new core_instance_id"
     );
     assert_eq!(h2["result"]["health"]["config_generation"], 1);
+    assert_eq!(h2["result"]["health"]["binary_sha256"], bin_sha);
+    assert_eq!(h2["result"]["health"]["target"], zero_api::KERNEL_TARGET);
 
     zero2.shutdown();
     drop(ws2);
+
+    // 7. Scoped reverse control-link permissions (`["read", "control", "config"]`,
+    //    omitting `admin`) with `--maintenance-dir` and valid binding.json:
+    //    must allow read/config queries, omit `maintenance.notify.v1`, and reject
+    //    Admin commands and maintenance operations with `permission_denied`.
+    let mut scoped_cfg: Value = serde_json::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
+    scoped_cfg["api"]["control"]["connect"]["permissions"] = json!(["read", "control", "config"]);
+    let scoped_cfg_path = harness.work_dir.join("scoped-perms.json");
+    fs::write(&scoped_cfg_path, scoped_cfg.to_string()).unwrap();
+
+    let zero3 = harness.spawn_zero(&scoped_cfg_path, true);
+    let mut ws3 = harness.accept_wss().await;
+
+    let scoped_caps = ws_call(
+        &mut ws3,
+        json!({"type": "query", "id": 40, "request": {"capabilities": {}}}),
+    )
+    .await;
+    assert_eq!(scoped_caps["ok"], true, "{scoped_caps}");
+    let scoped_features = scoped_caps["result"]["capabilities"]["features"]
+        .as_array()
+        .expect("features");
+    assert!(
+        !scoped_features
+            .iter()
+            .any(|f| f.as_str() == Some("maintenance.notify.v1")),
+        "non-admin scoped reverse session must not advertise maintenance.notify.v1"
+    );
+    assert_eq!(
+        scoped_caps["result"]["capabilities"]["permissions"],
+        json!(["read", "control", "config"])
+    );
+
+    let scoped_mode_err = ws_call(
+        &mut ws3,
+        json!({"type": "command", "id": 41, "method": "mode.set", "params": {"mode": "rule"}}),
+    )
+    .await;
+    assert_error_response(&scoped_mode_err, 41, "permission_denied");
+
+    let scoped_notify_err = ws_call(
+        &mut ws3,
+        json!({
+            "type": "command",
+            "id": 42,
+            "method": "maintenance.notify",
+            "params": {"operation_id": "99", "kind": "kernel_update"}
+        }),
+    )
+    .await;
+    assert_error_response(&scoped_notify_err, 42, "permission_denied");
+
+    let scoped_status_err = ws_call(
+        &mut ws3,
+        json!({
+            "type": "query",
+            "id": 43,
+            "request": {"maintenance.status": {"operation_id": "42"}}
+        }),
+    )
+    .await;
+    assert_error_response(&scoped_status_err, 43, "permission_denied");
+
+    zero3.shutdown();
+    drop(ws3);
 }

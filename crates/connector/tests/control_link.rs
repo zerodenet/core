@@ -166,6 +166,7 @@ fn base_connect_config(urls: Vec<String>) -> ControlConnectConfig {
         reconnect_max_delay_ms: 100,
         auto_subscribe_events: None,
         announce_health_on_connect: false,
+        permissions: None,
     }
 }
 

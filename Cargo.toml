@@ -148,6 +148,9 @@ license = "MPL-2.0"
 repository = "https://github.com/zerodenet/zero"
 homepage = "https://zerodenet.org"
 
+[profile.dev.package.sha2]
+opt-level = 3
+
 # Keep hot data-plane and dependency crates at opt-level = 3 with unwind-based
 # hook isolation, while applying parallel ThinLTO and size-aware inlining across
 # orchestration/control workspace crates to prevent monomorphization bloat

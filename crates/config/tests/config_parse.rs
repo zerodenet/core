@@ -4285,10 +4285,38 @@ fn api_control_connect_supports_multi_url_detour_mtls_and_validation() {
         r#"{"api":{"control":{"connect":{"urls":["wss://a.example.com"],"auto_subscribe_events":[""]}}},"route":{"final":{"type":"direct"}}}"#,
         r#"{"api":{"control":{"connect":{"urls":["wss://a.example.com"],"auto_subscribe_events":["unknown.event"]}}},"route":{"final":{"type":"direct"}}}"#,
         r#"{"api":{"control":{"connect":{"urls":["wss://a.example.com"],"auto_subscribe_events":["config.changed","config.changed"]}}},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"api":{"control":{"connect":{"urls":["wss://a.example.com"],"permissions":[]}}},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"api":{"control":{"connect":{"urls":["wss://a.example.com"],"permissions":["read","read"]}}},"route":{"final":{"type":"direct"}}}"#,
+        r#"{"api":{"control":{"connect":{"urls":["wss://a.example.com"],"permissions":["read","admin"]}}},"route":{"final":{"type":"direct"}}}"#,
     ] {
         assert!(
             RuntimeConfig::parse(invalid).is_err(),
             "expected invalid api.control.connect config to be rejected: {invalid}"
         );
     }
+
+    let scoped = RuntimeConfig::parse(
+        r#"{
+            "api": {
+                "control": {
+                    "connect": {
+                        "urls": ["wss://a.example.com"],
+                        "api_key": "tok",
+                        "permissions": ["read", "control"]
+                    }
+                }
+            },
+            "route": { "final": { "type": "direct" } }
+        }"#,
+    )
+    .expect("explicit api.control.connect.permissions subset should parse");
+    assert_eq!(
+        scoped
+            .api
+            .control
+            .connect
+            .as_ref()
+            .and_then(|c| c.permissions.as_deref()),
+        Some(&[zero_api::Permission::Read, zero_api::Permission::Control][..])
+    );
 }

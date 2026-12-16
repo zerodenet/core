@@ -193,6 +193,7 @@ async fn grpc_reverse_control_link_exchanges_frames_metadata_and_retires_cleanly
         reconnect_max_delay_ms: 100,
         auto_subscribe_events: None,
         announce_health_on_connect: false,
+        permissions: None,
     };
 
     let budget = ControlBudget::new(ControlBudgetLimits::from_runtime(

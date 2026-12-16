@@ -144,6 +144,33 @@ pub(super) fn validate_control_connect(
         }
     }
 
+    if let Some(permissions) = &connect.permissions {
+        if permissions.is_empty() {
+            return Err(ConfigError::InvalidApi(
+                "`api.control.connect.permissions` must not be empty when specified".to_owned(),
+            ));
+        }
+        let mut seen_perms = HashSet::with_capacity(permissions.len());
+        for perm in permissions {
+            if !seen_perms.insert(*perm) {
+                return Err(ConfigError::InvalidApi(format!(
+                    "`api.control.connect.permissions` contains duplicate permission `{perm:?}`"
+                )));
+            }
+        }
+        let has_bearer = connect.api_key.is_some() || connect.api_key_env.is_some();
+        let has_mtls = connect
+            .tls
+            .as_ref()
+            .is_some_and(|t| t.client_cert_path.is_some() && t.client_key_path.is_some());
+        if permissions.contains(&zero_api::Permission::Admin) && !has_bearer && !has_mtls {
+            return Err(ConfigError::InvalidApi(
+                "`api.control.connect.permissions` cannot grant `admin` without bearer (`api_key`/`api_key_env`) or mTLS client authentication"
+                    .to_owned(),
+            ));
+        }
+    }
+
     Ok(())
 }
 

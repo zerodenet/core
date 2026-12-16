@@ -56,6 +56,8 @@ fn setup_bound_dir() -> (tempfile::TempDir, SessionMaintenanceContext) {
         TEST_URL.to_owned(),
         Some(TEST_SOURCE_ID.to_owned()),
         true,
+        false,
+        None,
     );
     (dir, ctx)
 }
@@ -324,7 +326,7 @@ async fn rollback_failed_manual_recovery_and_executor_crash_semantics() {
 }
 
 #[tokio::test]
-async fn unauthenticated_reverse_session_lacks_admin_and_cannot_access_maintenance() {
+async fn unauthenticated_reverse_session_is_read_only_and_cannot_access_maintenance() {
     let (dir, _) = setup_bound_dir();
     let authority = Arc::new(MaintenanceAuthority::new(dir.path().to_path_buf()).unwrap());
     let unauth = SessionMaintenanceContext::new(
@@ -333,8 +335,13 @@ async fn unauthenticated_reverse_session_lacks_admin_and_cannot_access_maintenan
         TEST_URL.to_owned(),
         Some(TEST_SOURCE_ID.to_owned()),
         false,
+        false,
+        None,
     );
 
+    assert!(unauth.session_auth().allows(Permission::Read));
+    assert!(!unauth.session_auth().allows(Permission::Control));
+    assert!(!unauth.session_auth().allows(Permission::Config));
     assert!(!unauth.session_auth().allows(Permission::Admin));
     assert!(!unauth.is_session_authorized_for_capability());
 
@@ -362,4 +369,67 @@ async fn unauthenticated_reverse_session_lacks_admin_and_cannot_access_maintenan
         .await
         .expect_err("unauthenticated session must be denied maintenance.status");
     assert_eq!(status_err.code, ApiErrorCode::PermissionDenied);
+}
+
+#[tokio::test]
+async fn scoped_permissions_and_mtls_without_bearer_enforce_least_privilege() {
+    let (dir, _) = setup_bound_dir();
+    let authority = Arc::new(MaintenanceAuthority::new(dir.path().to_path_buf()).unwrap());
+
+    // 1. Authenticated bearer session explicitly capped to Read + Control + Config (no Admin):
+    //    cannot advertise or call maintenance even with --maintenance-dir and valid binding.json.
+    let scoped = SessionMaintenanceContext::new(
+        Some(authority.clone()),
+        ControlConnectScheme::Wss,
+        TEST_URL.to_owned(),
+        Some(TEST_SOURCE_ID.to_owned()),
+        true,
+        false,
+        Some(&[Permission::Read, Permission::Control, Permission::Config]),
+    );
+    assert!(scoped.session_auth().allows(Permission::Read));
+    assert!(scoped.session_auth().allows(Permission::Control));
+    assert!(scoped.session_auth().allows(Permission::Config));
+    assert!(!scoped.session_auth().allows(Permission::Admin));
+    assert!(!scoped.is_session_authorized_for_capability());
+
+    let err = scoped
+        .execute_notify_with_timeout(
+            MaintenanceNotifyCommand {
+                operation_id: "42".to_owned(),
+                kind: MaintenanceKind::KernelUpdate,
+            },
+            Duration::from_secs(10),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("non-admin scoped session must be denied maintenance.notify");
+    assert_eq!(err.code, ApiErrorCode::PermissionDenied);
+
+    // 2. mTLS-only session (no bearer token): receives full control permissions by default,
+    //    but maintenance.notify.v1 still requires Connector Bearer auth per frozen v1 contract.
+    let mtls_only = SessionMaintenanceContext::new(
+        Some(authority.clone()),
+        ControlConnectScheme::Wss,
+        TEST_URL.to_owned(),
+        Some(TEST_SOURCE_ID.to_owned()),
+        false,
+        true,
+        None,
+    );
+    assert!(mtls_only.session_auth().allows(Permission::Admin));
+    assert!(!mtls_only.is_session_authorized_for_capability());
+
+    // 3. Unauthenticated session defensively strips Admin even if passed explicitly.
+    let unauth_forced = SessionMaintenanceContext::new(
+        Some(authority),
+        ControlConnectScheme::Wss,
+        TEST_URL.to_owned(),
+        Some(TEST_SOURCE_ID.to_owned()),
+        false,
+        false,
+        Some(&[Permission::Read, Permission::Admin]),
+    );
+    assert!(unauth_forced.session_auth().allows(Permission::Read));
+    assert!(!unauth_forced.session_auth().allows(Permission::Admin));
 }

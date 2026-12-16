@@ -62,6 +62,16 @@ pub struct ControlConnectConfig {
     /// controllers learn node identity and revision without polling.
     #[serde(default)]
     pub announce_health_on_connect: bool,
+    /// Optional explicit RBAC permission allowlist granted to this reverse
+    /// control-link session (`read`, `control`, `config`, `admin`).
+    ///
+    /// When omitted (`None`), authenticated sessions (bearer token or mTLS)
+    /// receive `[read, control, config, admin]` for backward-compatible full
+    /// management, while unauthenticated sessions receive `[read]` only.
+    /// When specified, the remote controller is strictly restricted to the
+    /// listed permissions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<Vec<zero_api::Permission>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]

@@ -154,6 +154,15 @@ pub struct HealthSnapshot {
     pub engine_build_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_commit: Option<String>,
+    /// Lowercase hex SHA-256 of the running executable image, captured once at
+    /// daemon startup (matches `release-manifest.json`'s `binary_sha256` and
+    /// `zero build-info --json`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_sha256: Option<String>,
+    /// Compilation target triple of the running kernel binary (e.g.
+    /// `x86_64-unknown-linux-musl`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
     #[serde(default)]
     pub core_instance_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

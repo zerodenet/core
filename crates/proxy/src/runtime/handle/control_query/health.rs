@@ -211,8 +211,10 @@ struct Body<'a>(&'a ProxyHealthQuery<'a>);
 impl Serialize for Body<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let view = self.0;
-        let field_count = 8
+        let binary_sha256 = view.engine.binary_sha256();
+        let field_count = 9
             + usize::from(zero_api::KERNEL_GIT_COMMIT.is_some())
+            + usize::from(binary_sha256.is_some())
             + usize::from(!view.degraded_reasons.is_empty())
             + usize::from(!view.inbound_listeners.is_empty())
             + usize::from(!view.rows.is_empty())
@@ -222,6 +224,10 @@ impl Serialize for Body<'_> {
         if let Some(git_commit) = zero_api::KERNEL_GIT_COMMIT {
             out.serialize_field("git_commit", git_commit)?;
         }
+        if let Some(sha256) = binary_sha256 {
+            out.serialize_field("binary_sha256", sha256)?;
+        }
+        out.serialize_field("target", zero_api::KERNEL_TARGET)?;
         out.serialize_field("core_instance_id", view.engine.core_instance_id())?;
         out.serialize_field("config_generation", &view.engine.config_generation())?;
         out.serialize_field("started_at_unix_ms", &view.engine.started_at_unix_ms())?;

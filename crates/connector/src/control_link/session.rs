@@ -41,6 +41,7 @@ pub(crate) struct PreparedControlLinkSpec {
     pub(crate) reconnect_max: Duration,
     pub(crate) auto_subscribe: Option<EventFilter>,
     pub(crate) announce_health_on_connect: bool,
+    pub(crate) permissions: Option<Vec<zero_api::Permission>>,
 }
 
 pub(crate) struct SessionRuntime {
@@ -251,15 +252,23 @@ where
                     .mark_connected(endpoint.raw_url.clone(), endpoint.scheme.as_str());
                 let connected_at = tokio::time::Instant::now();
 
+                let bearer_authenticated = spec
+                    .metadata
+                    .bearer_token
+                    .as_deref()
+                    .is_some_and(|token| !token.trim().is_empty());
+                let mtls_authenticated = endpoint.scheme.is_tls()
+                    && spec.tls.as_ref().is_some_and(|tls| {
+                        tls.client_cert_path.is_some() && tls.client_key_path.is_some()
+                    });
                 let maintenance_ctx = SessionMaintenanceContext::new(
                     runtime.maintenance.clone(),
                     endpoint.scheme,
                     endpoint.raw_url.clone(),
                     spec.metadata.source_id.clone(),
-                    spec.metadata
-                        .bearer_token
-                        .as_deref()
-                        .is_some_and(|token| !token.trim().is_empty()),
+                    bearer_authenticated,
+                    mtls_authenticated,
+                    spec.permissions.as_deref(),
                 );
 
                 let session_outcome = run_connected_session(
@@ -426,7 +435,11 @@ where
     let mut sub_stop: Option<CancellationToken> = None;
     let mut sub_task: Option<tokio::task::JoinHandle<()>> = None;
 
-    if spec.announce_health_on_connect {
+    if spec.announce_health_on_connect
+        && maintenance_ctx
+            .session_auth()
+            .allows(zero_api::Permission::Read)
+    {
         let msg = match handle.query(QueryRequest::Health(Default::default())) {
             Ok(result) => encode_ok(None, result, budget),
             Err(error) => encode_api_error(None, &error, budget),
@@ -434,7 +447,11 @@ where
         let _ = out_tx.try_send(msg);
     }
 
-    if let Some(filter) = &spec.auto_subscribe {
+    if let Some(filter) = spec.auto_subscribe.as_ref().filter(|_| {
+        maintenance_ctx
+            .session_auth()
+            .allows(zero_api::Permission::Read)
+    }) {
         match budget.reserve(ControlCharge::Subscription) {
             Ok(subscription_permit) => match handle.subscribe(filter.clone()) {
                 Ok(stream) => {

@@ -216,6 +216,14 @@ where
             }
         }
         ControlRequest::Subscribe { id, events } => {
+            if !maintenance
+                .session_auth()
+                .allows(zero_api::Permission::Read)
+            {
+                drop(request_permit);
+                let error = ApiError::permission_denied(zero_api::Permission::Read);
+                return DispatchOutcome::Immediate(encode_api_error(id, &error, budget));
+            }
             let filter = match parse_event_filter(events) {
                 Ok(filter) => filter,
                 Err(error) => {

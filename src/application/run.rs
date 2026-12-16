@@ -138,6 +138,12 @@ async fn run_with_source(
     source.complete_recovered_boot()?;
     let proxy = Proxy::from_preparation(engine, preparation)?;
     let engine = proxy.engine().clone();
+    match crate::artifact::current_executable_sha256() {
+        Ok(digest) => engine.set_binary_sha256(digest),
+        Err(error) => {
+            tracing::warn!(%error, "failed to compute running executable SHA-256 at startup");
+        }
+    }
 
     let engine_handle = EngineHandle::new(engine.clone());
     let base_handle = ProxyHandle::new(engine_handle.clone(), proxy.clone());

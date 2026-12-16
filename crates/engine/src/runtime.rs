@@ -94,6 +94,9 @@ pub struct Engine {
     sink_status: Arc<std::sync::Mutex<Vec<zero_api::SinkStatus>>>,
     /// Weak-friendly live status provider for the outbound reverse control link.
     control_link_status: Arc<std::sync::Mutex<Option<ControlLinkStatusProvider>>>,
+    /// Process-immutable lowercase hex SHA-256 of the running executable image,
+    /// captured once at startup before any external replacement.
+    binary_sha256: Arc<std::sync::OnceLock<String>>,
 }
 
 #[derive(Clone)]
@@ -264,6 +267,7 @@ impl Engine {
             pid: std::process::id(),
             sink_status: Arc::new(std::sync::Mutex::new(Vec::new())),
             control_link_status: Arc::new(std::sync::Mutex::new(None)),
+            binary_sha256: Arc::new(std::sync::OnceLock::new()),
         };
         engine.stats.reconcile_outbounds(&engine.config());
         engine.traffic.reconcile(&engine.config());
@@ -317,6 +321,19 @@ impl Engine {
     pub fn config_generation(&self) -> u64 {
         self.config_generation
             .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Record the running executable's lowercase hex SHA-256 digest once at
+    /// startup. Subsequent calls are ignored so the captured image digest
+    /// remains immutable for the lifetime of this process.
+    pub fn set_binary_sha256(&self, sha256: String) {
+        let _ = self.binary_sha256.set(sha256);
+    }
+
+    /// Lowercase hex SHA-256 of the running executable image, if captured at
+    /// startup.
+    pub fn binary_sha256(&self) -> Option<&str> {
+        self.binary_sha256.get().map(String::as_str)
     }
 
     pub(crate) fn advance_config_generation(&self) -> u64 {

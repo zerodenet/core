@@ -362,6 +362,7 @@ fn prepare_spec(
             reconnect_max: Duration::from_millis(config.reconnect_max_delay_ms),
             auto_subscribe,
             announce_health_on_connect: config.announce_health_on_connect,
+            permissions: config.permissions.clone(),
         })),
     })
 }
