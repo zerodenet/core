@@ -3,6 +3,24 @@ use super::*;
 
 impl ComponentSlot {
     pub async fn start(&self, deadline: Instant) -> Result<(), ChannelError> {
+        self.start_inner(deadline, true).await
+    }
+
+    /// Plan-level activation defers the per-slot task scan to one batched
+    /// `ComponentPlan::scan_tasks` pass instead of one global supervisor pass
+    /// per slot (which made startup quadratic in configured outbounds).
+    pub(in crate::component) async fn start_for_plan(
+        &self,
+        deadline: Instant,
+    ) -> Result<(), ChannelError> {
+        self.start_inner(deadline, false).await
+    }
+
+    async fn start_inner(
+        &self,
+        deadline: Instant,
+        scan_after_start: bool,
+    ) -> Result<(), ChannelError> {
         if let Some(failure) = self.observe_resource_fault() {
             return Err(retained(failure.source.clone()));
         }
@@ -28,7 +46,9 @@ impl ComponentSlot {
             match result {
                 Ok(live) if live.started.get().is_none() => {}
                 _ => {
-                    if matches!(result, Ok(live) if matches!(live.started.get(), Some(Ok(())))) {
+                    if scan_after_start
+                        && matches!(result, Ok(live) if matches!(live.started.get(), Some(Ok(()))))
+                    {
                         self.scan_tasks(deadline).await?;
                     }
                     return started(self.id, result);
@@ -225,10 +245,22 @@ impl ComponentSlot {
                     Err(error) => Err(error),
                 };
                 let started = match started {
-                    Ok(()) if self.recipe.spec().task_limit.is_some() => {
+                    Ok(()) if self.recipe.spec().task_limit.is_some() && scan_after_start => {
                         live.tasks.scan(deadline, || self.wake_supervision()).await
                     }
                     other => other,
+                };
+                // Plan-level start defers the global scan, but still performs
+                // one bounded local poll of this slot's just-started tasks so an
+                // immediate critical failure aborts before the next slot starts.
+                let started = if !scan_after_start && started.is_ok() {
+                    if let Some(budget) = self.recipe.spec().task_limit {
+                        live.tasks.poll_local(self.instance_id(), budget.get());
+                    }
+                    self.wake_supervision();
+                    started
+                } else {
+                    started
                 };
                 let started = match live.tasks.fault() {
                     Some(failure) => Err(failure.error()),

@@ -177,7 +177,7 @@ impl ComponentPlan {
 
     pub async fn start(&self, deadline: tokio::time::Instant) -> Result<(), ChannelError> {
         for slot in self.startable_for_initial_activation() {
-            slot.start(deadline).await?;
+            slot.start_for_plan(deadline).await?;
         }
         self.scan_tasks(deadline).await?;
         if self
@@ -194,6 +194,7 @@ impl ComponentPlan {
         &self,
         deadline: tokio::time::Instant,
     ) -> Result<(), ChannelError> {
+        let mut pending = Vec::new();
         for slot in &self.order {
             if let Some(source) = slot.owned_start_failure() {
                 return Err(crate::component::instance::retained(source));
@@ -209,7 +210,14 @@ impl ComponentPlan {
             {
                 continue;
             }
-            slot.scan_tasks(deadline).await?;
+            if let Some(epoch) = slot.begin_task_scan()? {
+                pending.push((Arc::clone(slot), epoch));
+            }
+        }
+        // All epochs are visible before the first waiter wakes the single
+        // inline supervisor, so one census pass satisfies every slot.
+        for (slot, epoch) in pending {
+            slot.wait_task_scan(epoch, deadline).await?;
         }
         Ok(())
     }

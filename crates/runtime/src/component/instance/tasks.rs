@@ -127,23 +127,19 @@ impl TaskMonitor {
         }
         self.changed.notify_waiters();
     }
-    /// Only the catalog's elected inline driver polls this common join consumer.
-    pub(super) fn poll(
+    fn poll_with_context(
         &self,
-        target: &Arc<WaitTarget>,
+        cx: &mut Context<'_>,
         instance: ComponentInstanceId,
         budget: usize,
     ) -> bool {
-        self.wake.bind(target);
-        let waker = std::task::Waker::from(self.wake.clone());
-        let mut cx = Context::from_waker(&waker);
         let epoch = self.requested.load(Ordering::Acquire);
         let mut retired = Vec::new();
         let mut progress = false;
         {
             let mut tasks = self.lock();
             for _ in 0..budget {
-                let Poll::Ready(Some(receipt)) = tasks.scope.poll_exit(&mut cx) else {
+                let Poll::Ready(Some(receipt)) = tasks.scope.poll_exit(cx) else {
                     break;
                 };
                 progress = true;
@@ -217,13 +213,30 @@ impl TaskMonitor {
         }
         progress
     }
-    pub(super) async fn scan(
+    /// Only the catalog's elected inline driver polls this common join consumer.
+    pub(super) fn poll(
         &self,
-        deadline: Instant,
-        wake: impl FnOnce(),
-    ) -> Result<(), ChannelError> {
+        target: &Arc<WaitTarget>,
+        instance: ComponentInstanceId,
+        budget: usize,
+    ) -> bool {
+        self.wake.bind(target);
+        let waker = std::task::Waker::from(self.wake.clone());
+        let mut cx = Context::from_waker(&waker);
+        self.poll_with_context(&mut cx, instance, budget)
+    }
+    /// Bounded local fault observation for the just-started slot inside the
+    /// same inline driver. Does not rebind the shared driver wake target.
+    pub(super) fn poll_local(&self, instance: ComponentInstanceId, budget: usize) -> bool {
+        let waker = std::task::Waker::from(self.wake.clone());
+        let mut cx = Context::from_waker(&waker);
+        self.poll_with_context(&mut cx, instance, budget)
+    }
+    /// Begin a scan epoch without waiting. Callers may batch several epochs
+    /// before the single inline supervisor pass observes them.
+    pub(super) fn begin_scan(&self) -> Result<u64, ChannelError> {
         let mut current = self.requested.load(Ordering::Acquire);
-        let epoch = loop {
+        loop {
             let next = current
                 .checked_add(1)
                 .ok_or_else(|| invalid(Reason::Internal, "component scan identity exhausted"))?;
@@ -233,10 +246,23 @@ impl TaskMonitor {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => break next,
+                Ok(_) => return Ok(next),
                 Err(observed) => current = observed,
             }
-        };
+        }
+    }
+    pub(super) async fn wait_scanned(
+        &self,
+        epoch: u64,
+        deadline: Instant,
+        wake: impl FnOnce(),
+    ) -> Result<(), ChannelError> {
+        if let Some(failure) = self.fault() {
+            return Err(failure.error());
+        }
+        if self.scanned.load(Ordering::Acquire) >= epoch {
+            return Ok(());
+        }
         wake();
         tokio::time::timeout_at(deadline, async {
             loop {
@@ -259,6 +285,14 @@ impl TaskMonitor {
                 "component supervision scan remains pending",
             )
         })?
+    }
+    pub(super) async fn scan(
+        &self,
+        deadline: Instant,
+        wake: impl FnOnce(),
+    ) -> Result<(), ChannelError> {
+        let epoch = self.begin_scan()?;
+        self.wait_scanned(epoch, deadline, wake).await
     }
 }
 
@@ -297,10 +331,7 @@ impl ComponentSlot {
         }
         progress || initialized
     }
-    pub(in crate::component) async fn scan_tasks(
-        &self,
-        deadline: Instant,
-    ) -> Result<(), ChannelError> {
+    pub(in crate::component) fn begin_task_scan(&self) -> Result<Option<u64>, ChannelError> {
         if let Some(failure) = self.observe_resource_fault() {
             return Err(retained(failure.source.clone()));
         }
@@ -314,13 +345,35 @@ impl ComponentSlot {
             ));
         }
         if self.recipe.spec().task_limit.is_none() {
-            return Ok(());
+            return Ok(None);
         }
         if let Some(Ok(live)) = self.live.get() {
-            live.tasks.scan(deadline, || self.wake_supervision()).await
+            live.tasks.begin_scan().map(Some)
         } else {
             Err(self.failure(Reason::StalePlan, "component runtime owner was not built"))
         }
+    }
+    pub(in crate::component) async fn wait_task_scan(
+        &self,
+        epoch: u64,
+        deadline: Instant,
+    ) -> Result<(), ChannelError> {
+        if let Some(Ok(live)) = self.live.get() {
+            live.tasks
+                .wait_scanned(epoch, deadline, || self.wake_supervision())
+                .await
+        } else {
+            Err(self.failure(Reason::StalePlan, "component runtime owner was not built"))
+        }
+    }
+    pub(in crate::component) async fn scan_tasks(
+        &self,
+        deadline: Instant,
+    ) -> Result<(), ChannelError> {
+        let Some(epoch) = self.begin_task_scan()? else {
+            return Ok(());
+        };
+        self.wait_task_scan(epoch, deadline).await
     }
 }
 
