@@ -313,10 +313,16 @@ impl ConditionCompilation for RuleConditionConfig {
                     RuleCondition::Ip(values.clone())
                 })
             }
-            Self::RuleSet { tag } => compiled_rule_sets
+            Self::RuleSet { tag, no_resolve } => compiled_rule_sets
                 .get(tag)
                 .cloned()
-                .map(RuleCondition::RuleSet)
+                .map(|matcher| {
+                    if *no_resolve {
+                        RuleCondition::KnownRuleSet(matcher)
+                    } else {
+                        RuleCondition::RuleSet(matcher)
+                    }
+                })
                 .ok_or_else(|| ConfigError::UndefinedRuleSetTag { tag: tag.clone() }),
             Self::GeoIp { values, no_resolve } => {
                 if values.is_empty() {

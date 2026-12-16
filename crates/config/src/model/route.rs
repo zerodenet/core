@@ -170,7 +170,12 @@ pub enum RuleConditionConfig {
         no_resolve: bool,
     },
     #[serde(rename = "rule_set")]
-    RuleSet { tag: String },
+    RuleSet {
+        tag: String,
+        /// Match only destination addresses already available at this condition.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        no_resolve: bool,
+    },
     #[serde(rename = "geoip")]
     GeoIp {
         values: Vec<String>,

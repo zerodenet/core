@@ -650,6 +650,216 @@ fn ip_rule_set_opens_visibility_only_for_later_no_resolve_conditions() {
 }
 
 #[test]
+fn known_rule_set_matches_existing_facts_without_opening_visibility() {
+    let (mixed, _) = RuleSetCompiler
+        .compile(MatcherRuleSet::new(vec![
+            MatcherRule::DomainSuffix("blocked.invalid".into()),
+            MatcherRule::Ipv4Cidr("10.0.0.0/8".parse().unwrap()),
+        ]))
+        .unwrap();
+    let mixed = Arc::new(mixed);
+    let marked = RuleSet::new(
+        vec![Rule {
+            condition: RuleCondition::KnownRuleSet(RuleSetMatcher::new("mixed", mixed.clone())),
+            action: RouteAction::Reject,
+            mode: RouteMode::Flow,
+        }],
+        RouteAction::Route("final".into()),
+    );
+    assert!(!marked.requires_resolved_ip());
+    assert_eq!(
+        marked.decide(&Address::Domain("api.blocked.invalid".into()), None),
+        RouteAction::Reject
+    );
+    assert_eq!(
+        marked.decide(&Address::Ipv4([10, 1, 2, 3]), None),
+        RouteAction::Reject
+    );
+
+    let domain = Address::Domain("probe.invalid".into());
+    let context = RouteContext::new(&domain);
+    let ips = ["10.1.2.3".parse().unwrap()];
+    let mut visible = false;
+    let trace = marked.decide_trace_with_visibility(context, &ips, &mut visible);
+    assert_eq!(trace.action, RouteAction::Route("final".into()));
+    assert!(!visible);
+    assert_eq!(
+        marked.decide_with_context_and_resolved_ips(context, &ips),
+        RouteAction::Reject
+    );
+    let mut retained = context;
+    retained.retained_ip = Some("10.1.2.3".parse().unwrap());
+    assert_eq!(
+        marked.decide_with_context_and_resolved_ips(retained, &[]),
+        RouteAction::Reject
+    );
+
+    let ordinary = RuleSet::new(
+        vec![Rule {
+            condition: RuleCondition::RuleSet(RuleSetMatcher::new("mixed", mixed)),
+            action: RouteAction::Reject,
+            mode: RouteMode::Flow,
+        }],
+        RouteAction::Route("final".into()),
+    );
+    assert!(ordinary.requires_resolved_ip());
+    let mut visible = false;
+    let trace = ordinary.decide_trace_with_visibility(context, &ips, &mut visible);
+    assert_eq!(trace.action, RouteAction::Reject);
+    assert!(visible);
+}
+
+#[test]
+fn known_rule_set_preserves_rule_order_and_later_resolution() {
+    let (mixed, _) = RuleSetCompiler
+        .compile(MatcherRuleSet::new(vec![
+            MatcherRule::DomainSuffix("blocked.invalid".into()),
+            MatcherRule::Ipv4Cidr("10.0.0.0/8".parse().unwrap()),
+        ]))
+        .unwrap();
+    let router = RuleSet::new(
+        vec![
+            Rule {
+                condition: RuleCondition::KnownRuleSet(RuleSetMatcher::new(
+                    "mixed",
+                    Arc::new(mixed),
+                )),
+                action: RouteAction::Reject,
+                mode: RouteMode::Flow,
+            },
+            Rule {
+                condition: RuleCondition::Ip(vec!["10.0.0.0/8".parse().unwrap()]),
+                action: RouteAction::Route("resolved".into()),
+                mode: RouteMode::Auto,
+            },
+        ],
+        RouteAction::Route("final".into()),
+    );
+    assert!(router.requires_resolved_ip());
+    let domain = Address::Domain("probe.invalid".into());
+    let context = RouteContext::new(&domain);
+    let ips = ["10.1.2.3".parse().unwrap()];
+
+    let mut visible = false;
+    let trace = router.decide_trace_with_visibility(context, &ips, &mut visible);
+    assert_eq!(trace.action, RouteAction::Route("resolved".into()));
+    assert_eq!(trace.matched_rule.unwrap().index, 1);
+    assert!(visible);
+
+    let mut visible = true;
+    let trace = router.decide_trace_with_visibility(context, &ips, &mut visible);
+    assert_eq!(trace.action, RouteAction::Reject);
+    assert_eq!(trace.matched_rule.unwrap().index, 0);
+    assert!(visible);
+
+    let blocked = Address::Domain("api.blocked.invalid".into());
+    let mut visible = false;
+    let trace =
+        router.decide_trace_with_visibility(RouteContext::new(&blocked), &ips, &mut visible);
+    assert_eq!(trace.action, RouteAction::Reject);
+    assert_eq!(trace.matched_rule.unwrap().index, 0);
+    assert!(!visible);
+
+    let mut retained = context;
+    retained.retained_ip = Some("10.1.2.3".parse().unwrap());
+    let mut visible = false;
+    let trace = router.decide_trace_with_visibility(retained, &[], &mut visible);
+    assert_eq!(trace.action, RouteAction::Reject);
+    assert_eq!(trace.matched_rule.unwrap().index, 0);
+    assert!(!visible);
+}
+
+#[test]
+fn known_rule_set_nested_short_circuit_matches_known_ip_semantics() {
+    use RuleCondition::{And, Domain, Ip, KnownIp, Not, Or};
+    let set = |tag: &str, cidr: &str| {
+        let (compiled, _) = RuleSetCompiler
+            .compile(MatcherRuleSet::new(vec![MatcherRule::Ipv4Cidr(
+                cidr.parse().unwrap(),
+            )]))
+            .unwrap();
+        RuleCondition::KnownRuleSet(RuleSetMatcher::new(tag, Arc::new(compiled)))
+    };
+    let a = "192.0.2.80/32";
+    let b = "10.1.2.3/32";
+    let not = |item| Not(Box::new(item));
+    let conditions = |use_set: bool| {
+        let a_leaf = if use_set {
+            set("a", a)
+        } else {
+            KnownIp(vec![a.parse().unwrap()])
+        };
+        let b_leaf = if use_set {
+            set("b", b)
+        } else {
+            KnownIp(vec![b.parse().unwrap()])
+        };
+        let r_b = Ip(vec![b.parse().unwrap()]);
+        vec![
+            And(vec![
+                not(Domain(vec!["other.invalid".into()])),
+                a_leaf.clone(),
+            ]),
+            Or(vec![Domain(vec!["probe.invalid".into()]), b_leaf.clone()]),
+            And(vec![Domain(vec!["other.invalid".into()]), b_leaf.clone()]),
+            not(Or(vec![not(a_leaf.clone()), not(r_b.clone())])),
+            And(vec![
+                not(Or(vec![not(a_leaf.clone()), not(r_b.clone())])),
+                a_leaf.clone(),
+            ]),
+            Or(vec![not(r_b), a_leaf]),
+        ]
+    };
+    let domain = Address::Domain("probe.invalid".into());
+    let mut context = RouteContext::new(&domain);
+    context.retained_ip = Some("192.0.2.80".parse().unwrap());
+    let answers = ["10.1.2.3".parse().unwrap()];
+    let mut compared = 0;
+    for (ip_condition, set_condition) in conditions(false).into_iter().zip(conditions(true)) {
+        let router = |condition| {
+            RuleSet::new(
+                vec![Rule {
+                    condition,
+                    action: RouteAction::Direct,
+                    mode: RouteMode::Flow,
+                }],
+                RouteAction::Reject,
+            )
+        };
+        let ip_router = router(ip_condition);
+        let set_router = router(set_condition);
+        for entry in [false, true] {
+            for answers in [&[][..], &answers[..]] {
+                let mut ip_visible = entry;
+                let mut set_visible = entry;
+                let ip_trace =
+                    ip_router.decide_trace_with_visibility(context, answers, &mut ip_visible);
+                let set_trace =
+                    set_router.decide_trace_with_visibility(context, answers, &mut set_visible);
+                assert_eq!(set_visible, ip_visible);
+                assert_eq!(set_trace.action, ip_trace.action);
+                compared += 1;
+            }
+        }
+    }
+    assert_eq!(compared, 24);
+
+    // Nested short circuit does not visit a later marked leaf or open answers.
+    let short = RuleSet::new(
+        vec![Rule {
+            condition: Or(vec![Domain(vec!["probe.invalid".into()]), set("b", b)]),
+            action: RouteAction::Direct,
+            mode: RouteMode::Flow,
+        }],
+        RouteAction::Reject,
+    );
+    let mut visible = false;
+    let trace = short.decide_trace_with_visibility(context, &answers, &mut visible);
+    assert_eq!(trace.action, RouteAction::Direct);
+    assert!(!visible);
+}
+
+#[test]
 fn routes_domain_suffix_to_reject() {
     let rules = vec![Rule {
         condition: RuleCondition::Domain(vec!["blocked.example".to_owned()]),

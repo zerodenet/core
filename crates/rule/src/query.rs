@@ -93,4 +93,12 @@ impl PreparedRuleQuery {
     pub fn destination_ip(&self) -> Option<IpAddr> {
         self.destination_ip
     }
+
+    /// Return the same normalized domain with a different destination-IP view.
+    pub fn with_destination_ip(&self, destination_ip: Option<IpAddr>) -> Self {
+        Self {
+            domain: self.domain.clone(),
+            destination_ip,
+        }
+    }
 }

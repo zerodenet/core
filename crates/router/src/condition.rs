@@ -132,6 +132,7 @@ pub enum RuleCondition {
     Ip(Vec<IpNet>),
     KnownIp(Vec<IpNet>),
     RuleSet(RuleSetMatcher),
+    KnownRuleSet(RuleSetMatcher),
     GeoIp(Vec<String>),
     KnownGeoIp(Vec<String>),
     Sni(Vec<String>),
@@ -177,6 +178,9 @@ pub fn condition_describe(condition: &RuleCondition) -> String {
             format!("{kind}: {}", networks.join(", "))
         }
         RuleCondition::RuleSet(rule_set) => format!("rule_set: {}", rule_set.tag()),
+        RuleCondition::KnownRuleSet(rule_set) => {
+            format!("rule_set(no_resolve): {}", rule_set.tag())
+        }
         RuleCondition::GeoIp(values) => format!("geoip: {}", join(values)),
         RuleCondition::KnownGeoIp(values) => format!("geoip(no_resolve): {}", join(values)),
         RuleCondition::Sni(values) => format!("sni: {}", join(values)),
@@ -217,6 +221,7 @@ pub(crate) fn condition_matches(
         match condition {
             RuleCondition::Ip(_) | RuleCondition::GeoIp(_) => *visible = true,
             RuleCondition::RuleSet(set) => *visible = set.requires_destination_ip(),
+            RuleCondition::KnownRuleSet(_) => {}
             _ => {}
         }
     }
@@ -269,6 +274,21 @@ pub(crate) fn condition_matches(
         }
         RuleCondition::RuleSet(rule_set) => {
             rule_query.is_some_and(|query| rule_set.matches(query))
+                || (rule_set.requires_process_name()
+                    && process().is_some_and(|name| rule_set.matches_process_name(name)))
+                || (rule_set.requires_clash_process_name()
+                    && clash().is_some_and(|name| rule_set.matches_clash_process_name(name)))
+        }
+        RuleCondition::KnownRuleSet(rule_set) => {
+            let known_address = address(true);
+            let query_matches = rule_query.is_some_and(|query| {
+                if query.destination_ip() == known_address {
+                    rule_set.matches(query)
+                } else {
+                    rule_set.matches(&query.with_destination_ip(known_address))
+                }
+            });
+            query_matches
                 || (rule_set.requires_process_name()
                     && process().is_some_and(|name| rule_set.matches_process_name(name)))
                 || (rule_set.requires_clash_process_name()
@@ -395,7 +415,9 @@ fn prepare_ip_route_query(address: IpAddr) -> Vec<PreparedRouteQuery> {
 
 pub(crate) fn uses_retained_ip(condition: &RuleCondition) -> bool {
     match condition {
-        RuleCondition::KnownIp(_) | RuleCondition::KnownGeoIp(_) => true,
+        RuleCondition::KnownIp(_)
+        | RuleCondition::KnownGeoIp(_)
+        | RuleCondition::KnownRuleSet(_) => true,
         RuleCondition::Not(inner) => uses_retained_ip(inner),
         RuleCondition::And(items) | RuleCondition::Or(items) => items.iter().any(uses_retained_ip),
         _ => false,
@@ -423,7 +445,13 @@ pub(crate) fn can_match_with_fewer_markers(
                 items.iter().any(|item| can(item, wanted))
             }
         }
-        RuleCondition::KnownIp(_) | RuleCondition::KnownGeoIp(_) if !wanted => true,
+        RuleCondition::KnownIp(_)
+        | RuleCondition::KnownGeoIp(_)
+        | RuleCondition::KnownRuleSet(_)
+            if !wanted =>
+        {
+            true
+        }
         _ => condition_matches(condition, context, geoip_db, query, None, &mut true) == wanted,
     }
 }
@@ -480,7 +508,7 @@ fn candidate_evidence(
     }
     let marked = matches!(
         condition,
-        RuleCondition::KnownIp(_) | RuleCondition::KnownGeoIp(_)
+        RuleCondition::KnownIp(_) | RuleCondition::KnownGeoIp(_) | RuleCondition::KnownRuleSet(_)
     );
     let (rule_query, ip) = match candidate {
         Candidate::Answer(query) => (query.rule_query(), query.resolved_ip()),
@@ -556,7 +584,9 @@ pub(crate) fn has_retained_candidate(context: RouteContext<'_>, answers: &[IpAdd
 pub(crate) fn requires_resolved_ip(condition: &RuleCondition) -> bool {
     match condition {
         RuleCondition::Ip(_) | RuleCondition::GeoIp(_) => true,
-        RuleCondition::KnownIp(_) | RuleCondition::KnownGeoIp(_) => false,
+        RuleCondition::KnownIp(_)
+        | RuleCondition::KnownGeoIp(_)
+        | RuleCondition::KnownRuleSet(_) => false,
         RuleCondition::RuleSet(rule_set) => rule_set.requires_destination_ip(),
         RuleCondition::Not(inner) => requires_resolved_ip(inner),
         RuleCondition::And(conditions) | RuleCondition::Or(conditions) => {

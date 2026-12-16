@@ -95,7 +95,7 @@ impl RuleConditionConfig {
 
                 Ok(())
             }
-            Self::RuleSet { tag } => {
+            Self::RuleSet { tag, .. } => {
                 if tag.trim().is_empty() {
                     return Err(ConfigError::InvalidRuleCondition(
                         "`rule_set` condition requires a non-empty `tag`".to_owned(),

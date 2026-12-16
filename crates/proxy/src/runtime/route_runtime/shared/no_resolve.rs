@@ -35,6 +35,22 @@ fn config(port: u16, bypass: Vec<Value>, conditions: Vec<Value>) -> RuntimeConfi
     .unwrap()
 }
 
+fn config_with_route(port: u16, route: Value) -> RuntimeConfig {
+    RuntimeConfig::parse(
+        &json!({
+            "runtime":{"dns":{
+                "servers":{"mock":{"type":"udp","host":"127.0.0.1","port":port}},
+                "default_server":"mock",
+                "policy":{"timeout_ms":300,"address_family":"ipv4_only"}
+            }},
+            "outbounds":[{"tag":"fallback","protocol":{"type":"direct"}}],
+            "route":route
+        })
+        .to_string(),
+    )
+    .unwrap()
+}
+
 fn session(target: Address, network: Network) -> Session {
     Session::new(1, target, 443, network, ProtocolType::UNKNOWN)
 }
@@ -147,6 +163,185 @@ async fn nested_conditions_replay_only_after_reached_lookup_and_preserve_address
         } else {
             check(trace, Some(1), RouteDecision::Direct);
         }
+    }
+}
+
+#[cfg(feature = "dns")]
+#[tokio::test]
+async fn rule_set_no_resolve_controls_dns_packets_and_exit_order() {
+    use std::time::Duration;
+    use zero_engine::EngineHandle;
+    use RouteDecision::{Direct, Reject, Route};
+    let dir = tempfile::tempdir().unwrap();
+    let mixed_path = dir.path().join("mixed.json");
+    std::fs::write(
+        &mixed_path,
+        r#"{"version":1,"rules":[
+            {"type":"domain_suffix","value":"blocked.invalid"},
+            {"type":"ipv4_cidr","value":"10.0.0.0/8"}
+        ]}"#,
+    )
+    .unwrap();
+    let marked = json!({"type":"rule_set","tag":"mixed","no_resolve":true});
+    let unmarked = json!({"type":"rule_set","tag":"mixed"});
+    let ordinary_ip = json!({"type":"ip","values":["10.0.0.0/8"]});
+    let domain = |name: &str| json!({"type":"domain","values":[name]});
+    let rule = |condition: Value, action: &str| json!({"condition":condition,"action":{"type":action},"mode":"flow"});
+    let cases = vec![
+        (
+            "marked_ip_falls_through_without_dns",
+            "probe.invalid",
+            vec![],
+            vec![rule(marked.clone(), "reject")],
+            0,
+            None,
+            Route("fallback".into()),
+        ),
+        (
+            "unmarked_ip_resolves_and_rejects",
+            "probe.invalid",
+            vec![],
+            vec![rule(unmarked.clone(), "reject")],
+            1,
+            Some(0),
+            Reject,
+        ),
+        (
+            "marked_domain_matches_without_dns",
+            "blocked.invalid",
+            vec![],
+            vec![rule(marked.clone(), "reject")],
+            0,
+            Some(0),
+            Reject,
+        ),
+        (
+            "marked_does_not_preempt_later_ordinary_rule",
+            "probe.invalid",
+            vec![],
+            vec![
+                rule(marked.clone(), "reject"),
+                rule(ordinary_ip.clone(), "direct"),
+            ],
+            1,
+            Some(1),
+            Direct,
+        ),
+        (
+            "nested_or_domain_short_circuits_before_marked",
+            "probe.invalid",
+            vec![],
+            vec![
+                rule(
+                    json!({"type":"or","items":[domain("probe.invalid"),marked.clone()]}),
+                    "reject",
+                ),
+                rule(ordinary_ip.clone(), "direct"),
+            ],
+            0,
+            Some(0),
+            Reject,
+        ),
+        (
+            "nested_and_short_circuits_and_later_rule_resolves",
+            "probe.invalid",
+            vec![],
+            vec![
+                rule(
+                    json!({"type":"and","items":[domain("other.invalid"),marked.clone()]}),
+                    "reject",
+                ),
+                rule(ordinary_ip.clone(), "direct"),
+            ],
+            1,
+            Some(1),
+            Direct,
+        ),
+        (
+            "marked_bypass_does_not_trigger_or_see_dns",
+            "probe.invalid",
+            vec![marked.clone()],
+            vec![],
+            0,
+            None,
+            Route("fallback".into()),
+        ),
+        (
+            "marked_bypass_does_not_preempt_later_ordinary_rule",
+            "probe.invalid",
+            vec![marked.clone()],
+            vec![rule(ordinary_ip.clone(), "direct")],
+            1,
+            Some(0),
+            Direct,
+        ),
+        (
+            "unmarked_bypass_resolves_and_is_final",
+            "probe.invalid",
+            vec![unmarked],
+            vec![rule(ordinary_ip, "direct")],
+            1,
+            None,
+            Direct,
+        ),
+    ];
+    for (name, target, bypass, rules, packets, index, decision) in cases {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let cfg = config_with_route(
+            socket.local_addr().unwrap().port(),
+            json!({
+                "rule_sets":[{
+                    "tag":"mixed","type":"file",
+                    "path":mixed_path.display().to_string(),
+                    "format":"zero_rule_ir"
+                }],
+                "bypass":bypass,
+                "rules":rules,
+                "final":{"type":"route","outbound":"fallback"}
+            }),
+        );
+        let proxy = crate::Proxy::new(cfg.clone()).unwrap();
+        let running = proxy.spawn();
+        let handle =
+            crate::ProxyHandle::new(EngineHandle::new(proxy.engine().clone()), proxy.clone());
+        handle
+            .apply_runtime_config_and_wait(cfg, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let services = proxy.tcp_runtime_services();
+        let request = session(Address::Domain(target.into()), Network::Tcp);
+        let route = route_trace_for_session(&services, &request);
+        tokio::pin!(route);
+        let mut count = 0;
+        let mut buf = [0; 512];
+        let trace = loop {
+            tokio::select! {
+                result = socket.recv_from(&mut buf) => {
+                    let (size, peer) = result.unwrap();
+                    count += 1;
+                    let response = zero_dns::udp::build_dns_response(
+                        &buf[..size],
+                        &[IpAddress::V4([10, 1, 2, 3])],
+                    );
+                    socket.send_to(&response, peer).await.unwrap();
+                }
+                trace = &mut route => break trace,
+            }
+        };
+        running.shutdown().await.unwrap();
+        assert_eq!(count, packets, "{name}");
+        assert_eq!(trace.mode, "rule", "{name}");
+        assert_eq!(trace.matched_rule.map(|m| m.index), index, "{name}");
+        assert_eq!(trace.decision, decision, "{name}");
+        assert_eq!(
+            trace.route_mode,
+            if index.is_some() {
+                RouteMode::Flow
+            } else {
+                RouteMode::Auto
+            },
+            "{name}"
+        );
     }
 }
 
