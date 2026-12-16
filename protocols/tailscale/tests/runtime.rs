@@ -3425,3 +3425,302 @@ async fn node_key_rotation_aborts_cleanly_when_state_path_persistence_fails() {
     net.shutdown();
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[tokio::test]
+async fn upnp_and_nat_pmp_portmap_release_on_shutdown_and_network_change() {
+    // Part 1: UPnP IGD establishes mapping and sends DeletePortMapping via
+    // dial_cleanup_tcp on BOTH network change AND shutdown even when dial_tcp
+    // rejects post-cancel dials (matching HostNodeTransport).
+    struct CancelAwarePortmapTransport {
+        inner: MockNodeTransport,
+        cancel: CancellationToken,
+    }
+
+    impl NodeTransport for CancelAwarePortmapTransport {
+        fn dial_tcp<'a>(
+            &'a self,
+            host: &'a str,
+            port: u16,
+        ) -> BoxFuture<'a, io::Result<BoxNodeStream>> {
+            if self.cancel.is_cancelled() {
+                return Box::pin(async {
+                    Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "dial_tcp cancelled on shutdown",
+                    ))
+                });
+            }
+            self.inner.dial_tcp(host, port)
+        }
+
+        fn dial_cleanup_tcp<'a>(
+            &'a self,
+            host: &'a str,
+            port: u16,
+        ) -> BoxFuture<'a, io::Result<BoxNodeStream>> {
+            self.inner.dial_tcp(host, port)
+        }
+
+        fn dial_tls<'a>(
+            &'a self,
+            host: &'a str,
+            port: u16,
+            sni: &'a str,
+            verify_cert: bool,
+            cert_pin_sha256: Option<[u8; 32]>,
+        ) -> BoxFuture<'a, io::Result<BoxNodeStream>> {
+            self.inner
+                .dial_tls(host, port, sni, verify_cert, cert_pin_sha256)
+        }
+
+        fn open_udp<'a>(
+            &'a self,
+            bind_port: u16,
+        ) -> BoxFuture<'a, io::Result<Arc<dyn NodeUdpSocket>>> {
+            self.inner.open_udp(bind_port)
+        }
+
+        fn local_interface_ips(&self) -> Vec<IpAddr> {
+            self.inner.local_interface_ips()
+        }
+
+        fn default_gateway(&self) -> Option<Ipv4Addr> {
+            self.inner.default_gateway()
+        }
+
+        fn resolve_host<'a>(
+            &'a self,
+            host: &'a str,
+            port: u16,
+        ) -> BoxFuture<'a, io::Result<Vec<SocketAddr>>> {
+            self.inner.resolve_host(host, port)
+        }
+    }
+
+    let net = MockControlAndDerpNetwork::new();
+    let gateway_ip = Ipv4Addr::new(192, 168, 54, 1);
+    let ext_ip = Ipv4Addr::new(203, 0, 113, 214);
+    let local_port = 41654u16;
+
+    // Reply with immediate error on PCP/NAT-PMP so probe falls through fast to UPnP.
+    let pcp_sock = net.udp.bind(SocketAddr::new(IpAddr::V4(gateway_ip), 5351));
+    let pcp_cancel = net.shutdown.child_token();
+    let pcp_task = tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        loop {
+            let next = pcp_cancel
+                .run_until_cancelled(pcp_sock.recv_from(&mut buf))
+                .await;
+            let Some(Ok((n, src))) = next else { break };
+            if n >= 60 && buf[0] == 2 {
+                // PCP UNSUPP_VERSION error response
+                let mut resp = [0u8; 60];
+                resp[0] = 2;
+                resp[1] = 0x81;
+                resp[3] = 1;
+                let _ = pcp_sock.send_to(&resp, src).await;
+            } else if n >= 2 && buf[0] == 0 {
+                // NAT-PMP Unsupported Version / Refused error response
+                let mut resp = [0u8; 12];
+                resp[0] = 0;
+                resp[1] = 128;
+                resp[2..4].copy_from_slice(&2u16.to_be_bytes());
+                let _ = pcp_sock.send_to(&resp, src).await;
+            }
+        }
+    });
+
+    // Mock SSDP responder on gateway:1900.
+    let ssdp_sock = net.udp.bind(SocketAddr::new(IpAddr::V4(gateway_ip), 1900));
+    let ssdp_cancel = net.shutdown.child_token();
+    let ssdp_task = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nLOCATION: http://{gateway_ip}:5000/rootDesc.xml\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n"
+        );
+        loop {
+            let next = ssdp_cancel
+                .run_until_cancelled(ssdp_sock.recv_from(&mut buf))
+                .await;
+            let Some(Ok((_n, src))) = next else { break };
+            let _ = ssdp_sock.send_to(reply.as_bytes(), src).await;
+        }
+    });
+
+    // Mock UPnP HTTP server on gateway:5000 handling rootDesc, AddPortMapping, GetExternalIPAddress, DeletePortMapping.
+    let delete_count = Arc::new(AtomicUsize::new(0));
+    let delete_count_srv = Arc::clone(&delete_count);
+    net.register_tcp_handler(
+        &gateway_ip.to_string(),
+        5000,
+        Arc::new(move |mut stream| {
+            let deletes = Arc::clone(&delete_count_srv);
+            tokio::spawn(async move {
+                let mut req_buf = vec![0u8; 4096];
+                let n = stream.read(&mut req_buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                let resp = if req_str.starts_with("GET /rootDesc.xml") {
+                    let body = "<root><device><serviceList><service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>/ctl/IPConn</controlURL></service></serviceList></device></root>";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else if req_str.contains("#AddPortMapping") {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                } else if req_str.contains("#GetExternalIPAddress") {
+                    let body = format!(
+                        "<s:Envelope><s:Body><u:GetExternalIPAddressResponse><NewExternalIPAddress>{ext_ip}</NewExternalIPAddress></u:GetExternalIPAddressResponse></s:Body></s:Envelope>"
+                    );
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else if req_str.contains("#DeletePortMapping")
+                    && req_str.contains(&format!("<NewExternalPort>{local_port}</NewExternalPort>"))
+                {
+                    deletes.fetch_add(1, Ordering::SeqCst);
+                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }),
+    );
+
+    let spawner = TrackingSpawner::new();
+    let cancel = CancellationToken::new();
+    let udp_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 54, 10)), local_port);
+    let transport = Arc::new(CancelAwarePortmapTransport {
+        inner: MockNodeTransport {
+            net: Arc::clone(&net),
+            udp_addr,
+            gateway: Some(gateway_ip),
+            primary_udp_bound: AtomicBool::new(false),
+        },
+        cancel: cancel.clone(),
+    });
+    let (handle, _events) = TailscaleNode::start(
+        node_config("upnp-release-node"),
+        transport,
+        Arc::clone(&spawner) as Arc<dyn NodeTaskSpawner>,
+        cancel.clone(),
+    )
+    .expect("start UPnP node");
+
+    wait_for("UPnP mapping established", || {
+        let snap = handle.snapshot();
+        snap.portmap_protocol == Some("upnp")
+            && snap.portmap_external_addr == Some(SocketAddr::new(IpAddr::V4(ext_ip), local_port))
+    })
+    .await;
+
+    // Trigger network change: must send DeletePortMapping, then re-establish UPnP mapping.
+    handle.notify_network_change();
+    wait_for("UPnP DeletePortMapping sent on network change", || {
+        delete_count.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    wait_for("UPnP mapping re-established after network change", || {
+        let snap = handle.snapshot();
+        snap.portmap_protocol == Some("upnp")
+            && snap.portmap_external_addr == Some(SocketAddr::new(IpAddr::V4(ext_ip), local_port))
+    })
+    .await;
+
+    // Trigger shutdown (cancels cancel token FIRST, proving dial_cleanup_tcp succeeds).
+    let deletes_before_shutdown = delete_count.load(Ordering::SeqCst);
+    cancel.cancel();
+    spawner.assert_all_finished(Duration::from_secs(3)).await;
+    assert!(
+        delete_count.load(Ordering::SeqCst) > deletes_before_shutdown,
+        "UPnP DeletePortMapping must be sent via dial_cleanup_tcp during shutdown"
+    );
+
+    net.shutdown();
+    let _ = pcp_task.await;
+    let _ = ssdp_task.await;
+
+    // Part 2: NAT-PMP establishes mapping and sends lifetime=0 on shutdown.
+    let net_pmp = MockControlAndDerpNetwork::new();
+    let gw_pmp = Ipv4Addr::new(192, 168, 55, 1);
+    let pmp_ext_ip = Ipv4Addr::new(203, 0, 113, 215);
+    let pmp_ext_port = 54325u16;
+    let pmp_sock = net_pmp.udp.bind(SocketAddr::new(IpAddr::V4(gw_pmp), 5351));
+    let pmp_released = Arc::new(AtomicBool::new(false));
+    let pmp_released_srv = Arc::clone(&pmp_released);
+    let pmp_cancel = net_pmp.shutdown.child_token();
+    let pmp_task = tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        loop {
+            let next = pmp_cancel
+                .run_until_cancelled(pmp_sock.recv_from(&mut buf))
+                .await;
+            let Some(Ok((n, src))) = next else { break };
+            if n >= 60 && buf[0] == 2 {
+                // Reject PCP so client falls back to NAT-PMP.
+                let mut resp = [0u8; 60];
+                resp[0] = 2;
+                resp[1] = 0x81;
+                resp[3] = 1;
+                let _ = pmp_sock.send_to(&resp, src).await;
+            } else if n == 2 && buf[0] == 0 && buf[1] == 0 {
+                // NAT-PMP external IP response
+                let mut resp = [0u8; 12];
+                resp[0] = 0;
+                resp[1] = 128;
+                resp[8..12].copy_from_slice(&pmp_ext_ip.octets());
+                let _ = pmp_sock.send_to(&resp, src).await;
+            } else if n == 12 && buf[0] == 0 && buf[1] == 1 {
+                let internal_port = u16::from_be_bytes([buf[4], buf[5]]);
+                let lifetime = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
+                if lifetime == 0 {
+                    pmp_released_srv.store(true, Ordering::SeqCst);
+                    continue;
+                }
+                let mut resp = [0u8; 16];
+                resp[0] = 0;
+                resp[1] = 129;
+                resp[8..10].copy_from_slice(&internal_port.to_be_bytes());
+                resp[10..12].copy_from_slice(&pmp_ext_port.to_be_bytes());
+                resp[12..16].copy_from_slice(&7200u32.to_be_bytes());
+                let _ = pmp_sock.send_to(&resp, src).await;
+            }
+        }
+    });
+
+    let spawner_pmp = TrackingSpawner::new();
+    let cancel_pmp = CancellationToken::new();
+    let udp_pmp = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 55, 10)), 41655);
+    let (handle_pmp, _events_pmp) = TailscaleNode::start(
+        node_config("natpmp-release-node"),
+        net_pmp.transport_for_node_with_gateway(udp_pmp, gw_pmp),
+        Arc::clone(&spawner_pmp) as Arc<dyn NodeTaskSpawner>,
+        cancel_pmp,
+    )
+    .expect("start NAT-PMP node");
+
+    wait_for("NAT-PMP mapping established", || {
+        let snap = handle_pmp.snapshot();
+        snap.portmap_protocol == Some("nat-pmp")
+            && snap.portmap_external_addr
+                == Some(SocketAddr::new(IpAddr::V4(pmp_ext_ip), pmp_ext_port))
+    })
+    .await;
+
+    handle_pmp.request_shutdown();
+    spawner_pmp
+        .assert_all_finished(Duration::from_secs(2))
+        .await;
+    wait_for("NAT-PMP lifetime=0 release received", || {
+        pmp_released.load(Ordering::SeqCst)
+    })
+    .await;
+
+    net_pmp.shutdown();
+    let _ = pmp_task.await;
+}

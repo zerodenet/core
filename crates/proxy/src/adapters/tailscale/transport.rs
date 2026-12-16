@@ -129,6 +129,38 @@ impl HostNodeTransport {
             )
         }))
     }
+    async fn connect_cleanup_tcp_socket(&self, host: &str, port: u16) -> io::Result<TokioSocket> {
+        let candidates: Vec<SocketAddr> = if let Ok(ip) = host.parse::<IpAddr>() {
+            vec![SocketAddr::new(ip, port)]
+        } else {
+            let resolved = tokio::net::lookup_host((host, port)).await?;
+            let addrs: Vec<SocketAddr> = resolved.collect();
+            if addrs.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    format!("no addresses resolved for {host}:{port}"),
+                ));
+            }
+            addrs
+        };
+        let mut last_err = None;
+        for addr in candidates {
+            let egress = self
+                .network
+                .as_ref()
+                .and_then(|net| net.egress.current_for(addr.is_ipv6()));
+            match TokioSocket::connect_addr_on(addr, egress.as_ref()).await {
+                Ok(socket) => return Ok(socket),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                format!("failed to connect to {host}:{port}"),
+            )
+        }))
+    }
 }
 
 impl NodeTransport for HostNodeTransport {
@@ -139,6 +171,17 @@ impl NodeTransport for HostNodeTransport {
     ) -> BoxFuture<'a, io::Result<BoxNodeStream>> {
         Box::pin(async move {
             let socket = self.connect_tcp_socket(host, port).await?;
+            Ok(Box::pin(self.boundary.wrap_outer_stream(socket)) as BoxNodeStream)
+        })
+    }
+
+    fn dial_cleanup_tcp<'a>(
+        &'a self,
+        host: &'a str,
+        port: u16,
+    ) -> BoxFuture<'a, io::Result<BoxNodeStream>> {
+        Box::pin(async move {
+            let socket = self.connect_cleanup_tcp_socket(host, port).await?;
             Ok(Box::pin(self.boundary.wrap_outer_stream(socket)) as BoxNodeStream)
         })
     }

@@ -43,6 +43,19 @@ pub trait NodeTransport: Send + Sync + 'static {
     fn dial_tcp<'a>(&'a self, host: &'a str, port: u16)
         -> BoxFuture<'a, io::Result<BoxNodeStream>>;
 
+    /// Opens a short-lived plaintext TCP connection used for best-effort
+    /// teardown cleanup (e.g. UPnP `DeletePortMapping`) after the node's
+    /// shutdown cancellation token has fired.
+    ///
+    /// Callers must always bound cleanup operations with a short timeout.
+    fn dial_cleanup_tcp<'a>(
+        &'a self,
+        host: &'a str,
+        port: u16,
+    ) -> BoxFuture<'a, io::Result<BoxNodeStream>> {
+        self.dial_tcp(host, port)
+    }
+
     /// Opens a TLS connection to `host:port` with SNI `sni`.
     ///
     /// When `verify_cert` is `false` (e.g. ts2021 port 443 fallback where Noise

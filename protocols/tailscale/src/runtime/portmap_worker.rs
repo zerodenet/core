@@ -153,16 +153,9 @@ pub(crate) async fn release_portmap(
                 service_type,
                 lease.external_port,
             );
-            let cancel = CancellationToken::new();
             let _ = tokio::time::timeout(
                 RELEASE_TIMEOUT,
-                http_exchange(
-                    transport.as_ref(),
-                    control_host,
-                    *control_port,
-                    &req,
-                    &cancel,
-                ),
+                http_exchange_cleanup(transport.as_ref(), control_host, *control_port, &req),
             )
             .await;
         }
@@ -345,6 +338,28 @@ async fn udp_exchange(
         Some(Ok(Ok((n, _src)))) => Some(buf[..n].to_vec()),
         _ => None,
     }
+}
+
+async fn http_exchange_cleanup(
+    transport: &dyn NodeTransport,
+    host: &str,
+    port: u16,
+    request: &[u8],
+) -> Option<String> {
+    let mut stream = transport.dial_cleanup_tcp(host, port).await.ok()?;
+    stream.write_all(request).await.ok()?;
+    stream.flush().await.ok()?;
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 2048];
+    while out.len() < MAX_UPNP_HTTP_BYTES {
+        let n = stream.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            break;
+        }
+        let take = n.min(MAX_UPNP_HTTP_BYTES - out.len());
+        out.extend_from_slice(&chunk[..take]);
+    }
+    String::from_utf8(out).ok()
 }
 
 async fn http_exchange(

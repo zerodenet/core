@@ -35,7 +35,6 @@ runtime = [
     "dep:x25519-dalek",
     "dep:zeroize",
     "dep:zero-platform-tokio",
-    "dep:zero-transport",
     "dep:zstd",
 ]
 
@@ -61,7 +60,6 @@ x25519-dalek = { version = "2.0.1", default-features = false, features = ["stati
 zeroize = { version = "1", default-features = false, features = ["derive"], optional = true }
 zero-platform-tokio = { path = "../../crates/platform/tokio", optional = true }
 zero-traits = { path = "../../crates/traits" }
-zero-transport = { path = "../../crates/transport", features = ["tls"], optional = true }
 zstd = { version = "0.13", optional = true }
 
 [dev-dependencies]
