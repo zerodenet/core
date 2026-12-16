@@ -43,6 +43,11 @@ async fn main() {
     };
     let code = match &result {
         Ok(Ok(())) => 0,
+        Ok(Err(error)) if error.is::<application::Unhealthy>() => 1,
+        Ok(Err(error)) if error.is::<application::ProbeFailure>() => {
+            eprintln!("{error}");
+            2
+        }
         Ok(Err(error)) => {
             tracing::error!(error = %error, "zero process terminating with fatal error");
             error_report::print_error(error.as_ref());

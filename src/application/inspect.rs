@@ -10,6 +10,25 @@ pub async fn execute(
     client: Option<&crate::ipc::client::Caller>,
 ) -> Result<(), Box<dyn Error>> {
     match command {
+        Command::Health { socket_path } => {
+            let socket = resolve_socket(socket_path.as_deref())?;
+            let request = crate::ipc::protocol::IpcRequest::Query {
+                id: None,
+                request: QueryRequest::Health(Default::default()),
+            };
+            let caller = client.expect("actual health caller installed");
+            let reply = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                caller.request(&socket, &request),
+            )
+            .await??
+            .ensure_ok("health query rejected")?;
+            if reply.print_health()? {
+                Ok(())
+            } else {
+                Err(Box::new(super::Unhealthy))
+            }
+        }
         Command::Status {
             config_path,
             json,

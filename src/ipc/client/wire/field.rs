@@ -66,6 +66,38 @@ fn length(raw: &RawValue) -> Result<usize, serde_json::Error> {
     serde::Deserializer::deserialize_seq(&mut serde_json::Deserializer::from_str(raw.get()), Length)
 }
 impl Reply {
+    /// Forward the daemon snapshot without a second owned tree or dropping extension fields.
+    pub(crate) fn print_health(&self) -> io::Result<bool> {
+        #[derive(serde::Deserialize)]
+        struct Snapshot<'a> {
+            #[serde(borrow)]
+            health: &'a RawValue,
+        }
+        #[derive(serde::Deserialize)]
+        struct State {
+            healthy: bool,
+        }
+        let _credit = self.book.reserve(ControlCharge::ResponseBytes(
+            self.layout.workspace(self.frame.bytes.len())?,
+        ))?;
+        let header = self.header()?;
+        let raw = header
+            .result
+            .filter(|_| header.ok && header.error.is_none())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing health result"))?;
+        let snapshot: Snapshot<'_> = serde_json::from_str(raw.get()).map_err(io::Error::other)?;
+        if !snapshot.health.get().starts_with('{') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected health object",
+            ));
+        }
+        let state: State = serde_json::from_str(snapshot.health.get()).map_err(io::Error::other)?;
+        let mut out = io::stdout().lock();
+        io::Write::write_all(&mut out, snapshot.health.get().as_bytes())?;
+        io::Write::write_all(&mut out, b"\n")?;
+        Ok(state.healthy)
+    }
     pub(crate) fn print_status(&self, socket: &str, json: bool) -> io::Result<()> {
         if let Some(owned) = &self.owned {
             return print_original_status(

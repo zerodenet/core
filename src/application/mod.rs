@@ -30,6 +30,37 @@ pub async fn execute_with_logging(
         ),
         command => (command, Default::default()),
     };
+    let health = matches!(command, Command::Health { .. });
+    let outcome = execute_command(command, limits, logging).await;
+    match outcome {
+        Err(error) if health && !error.is::<Unhealthy>() => Err(Box::new(ProbeFailure(error))),
+        other => other,
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Unhealthy;
+impl std::fmt::Display for Unhealthy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("daemon reported unhealthy")
+    }
+}
+impl Error for Unhealthy {}
+
+#[derive(Debug)]
+pub(crate) struct ProbeFailure(Box<dyn Error>);
+impl std::fmt::Display for ProbeFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "health query failed: {}", self.0)
+    }
+}
+impl Error for ProbeFailure {}
+
+async fn execute_command(
+    command: Command,
+    limits: crate::ipc::client::Limits,
+    logging: Option<zero_logging::LoggingHandle>,
+) -> Result<(), Box<dyn Error>> {
     let client = if command.uses_control_client() {
         Some(crate::ipc::client::Caller::begin(limits).await?)
     } else {

@@ -63,7 +63,8 @@ pub fn config_path_from_args(args: &[String]) -> Option<&str> {
             _ => None,
         },
         // Commands that talk to a running daemon via IPC — no config needed.
-        "select"
+        "health"
+        | "select"
         | "flows"
         | "policies"
         | "events"
@@ -97,6 +98,9 @@ pub enum Command {
         ipc_hook_socket: Option<String>,
         maintenance_dir: Option<String>,
         parent_lifetime_stdin: bool,
+    },
+    Health {
+        socket_path: Option<String>,
     },
     Status {
         config_path: Option<String>,
@@ -200,7 +204,8 @@ impl Command {
             Self::Status {
                 config_path: None,
                 ..
-            } | Self::Select { .. }
+            } | Self::Health { .. }
+                | Self::Select { .. }
                 | Self::Flows { .. }
                 | Self::Policies { .. }
                 | Self::Events { .. }
@@ -227,6 +232,14 @@ fn parse_original_args(args: impl IntoIterator<Item = String>) -> Result<Command
 
     match first.as_str() {
         "run" => parse_run(args.collect()),
+        "health" => {
+            let mut args: Vec<_> = args.collect();
+            // JSON is the default and only output format for this machine probe.
+            if let Some(index) = args.iter().position(|arg| arg == "--json") {
+                args.remove(index);
+            }
+            parse_client_command(args, |socket_path| Command::Health { socket_path })
+        }
         "status" => parse_status(args.collect()),
         "select" => parse_select(args.collect()),
         "flows" => {
@@ -329,6 +342,7 @@ fn parse_macos_tun_create_helper(args: Vec<String>) -> Result<Command, CliError>
 pub fn usage() -> &'static str {
     "Usage:
   zero run [--status-listen HOST:PORT] [--control-socket PATH] [--maintenance-dir PATH] [--parent-lifetime-stdin] CONFIG
+  zero health [--json] [--socket PATH]
   zero status [--json] [--socket PATH] [CONFIG]
   zero select <group> <target> [--socket PATH]
   zero flows [--socket PATH]

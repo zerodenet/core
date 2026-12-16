@@ -202,7 +202,7 @@ futures-util = "0.3"
 percent-encoding = { version = "2", optional = true }
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
+ring = "0.17"
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -232,6 +232,7 @@ zero-grpc = { path = "crates/grpc", optional = true }
 zero-tun = { path = "crates/tun" }
 
 [dev-dependencies]
+sha2.workspace = true
 zero-proxy = { path = "crates/proxy", default-features = false, features = ["test-support"] }
 futures-util = "0.3"
 rcgen = "0.14"

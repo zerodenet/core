@@ -155,3 +155,22 @@ fn private_owned_helper_uses_the_same_socket_command_and_rejects_a_second_implic
     )
     .is_err());
 }
+
+#[test]
+fn health_probes_a_running_daemon_without_loading_configuration() {
+    let args = ["zero", "health", "--json", "--socket", "/tmp/test.sock"].map(String::from);
+    assert_eq!(config_path_from_args(&args), None);
+    assert_eq!(
+        parse_args(args).unwrap(),
+        Command::Health {
+            socket_path: Some("/tmp/test.sock".into()),
+        }
+    );
+    for invalid in [
+        vec!["zero", "health", "config.json"],
+        vec!["zero", "health", "--socket"],
+        vec!["zero", "health", "--json", "--json"],
+    ] {
+        assert!(parse_args(invalid.into_iter().map(String::from)).is_err());
+    }
+}

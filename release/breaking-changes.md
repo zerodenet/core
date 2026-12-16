@@ -1,5 +1,13 @@
 # 控制面兼容性与破坏性变更
 
+### Unreleased · 本地健康探测
+
+`zero health --json --socket PATH` 通过现有 IPC 查询正在运行的实例，标准输出只包含 `result.health` 对象。命令省略 `--json` 时输出相同。原有 `status` 输出和 `maintenance.notify.v1` 保持兼容。
+
+- 退出码 `0` 表示实例返回 `healthy=true`，`1` 表示实例返回 `healthy=false`。两种情况均输出健康快照。
+- 连接失败、查询被拒绝、IPC 请求超过 5 秒，或响应缺少布尔型 `healthy` 时，退出码为 `2`，错误写到标准错误。
+- 制品切换的调用方应独立核对 `core_instance_id`、`engine_build_id` 和 `binary_sha256`。摘要在启动时采集，Linux 读取 `/proc/self/exe`。字段缺失时无法确认制品身份。配置文件摘要与运行实例的制品摘要各有独立含义。
+
 ### Unreleased (`zero.api.v2` / `zero.event.v2`): 移除 `config_revision` 与 `intent_revision`、新增 `version` 字段并统一 Endpoint 退休确认
 
 本次内核架构整改完成了以下破坏性与行为变更，控制面契约标识由 `zero.api.v1` / `zero.event.v1`（`CONTROL_API_VERSION = 1`）升级为 `zero.api.v2` / `zero.event.v2`（`CONTROL_API_VERSION = 2`，`minimum_supported = 2`）。配置文件格式 `schema_version` 保持为 `1`（省略时默认 `1`，不支持的版本在启动及重载校验阶段显式拒绝）；HTTP `/api/v1/*` 路径与 gRPC Protobuf 包名 `zero.api.v1` 保持不变。

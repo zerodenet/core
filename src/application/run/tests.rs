@@ -138,6 +138,7 @@ async fn quota_control_startup_failure_finishes_the_original_writer_before_retry
                 None,
                 Some(unavailable.to_str().unwrap()),
                 None,
+                None,
                 false,
                 None,
             ),
