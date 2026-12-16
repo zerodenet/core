@@ -28,6 +28,7 @@ jobs:
     outputs:
       sha: ${{ steps.source.outputs.sha }}
       branch: ${{ steps.source.outputs.branch }}
+      version: ${{ steps.source.outputs.version }}
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -41,6 +42,32 @@ jobs:
       - name: Validate tag policy
         run: ./scripts/release.sh --verify-tag "$RELEASE_TAG"
 
+      - name: Refuse to overwrite an immutable published release
+        uses: actions/github-script@v7
+        env:
+          CURRENT_TAG: ${{ env.RELEASE_TAG }}
+        with:
+          script: |
+            const tag = process.env.CURRENT_TAG;
+            try {
+              const { data: release } = await github.rest.repos.getReleaseByTag({
+                ...context.repo,
+                tag,
+              });
+              if (!release.draft) {
+                throw new Error(
+                  `Refusing to overwrite immutable published release ${tag} (${release.html_url})`
+                );
+              }
+              core.info(`Existing unpublished draft release found for ${tag}; continuing.`);
+            } catch (err) {
+              if (err.status === 404) {
+                core.info(`No published release exists yet for ${tag}.`);
+                return;
+              }
+              throw err;
+            }
+
       - name: Ensure tag points to its authoritative branch
         id: source
         shell: bash
@@ -52,8 +79,10 @@ jobs:
             echo "::error::Tag ${RELEASE_TAG} is not contained in $BRANCH"
             exit 1
           fi
+          VERSION="${RELEASE_TAG#v}"
           echo "sha=$TAG_COMMIT" >> "$GITHUB_OUTPUT"
           echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
   build:
     name: Build (${{ matrix.name }})
@@ -68,22 +97,42 @@ jobs:
             target: x86_64-unknown-linux-gnu
             name: linux-x86_64
             ext: tar.gz
+            artifact_os: linux
+            artifact_arch: amd64
+            artifact_abi: gnu
+            binary_name: zero
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-musl
             name: linux-x86_64-musl
             ext: tar.gz
+            artifact_os: linux
+            artifact_arch: amd64
+            artifact_abi: musl
+            binary_name: zero
           - os: macos-15-intel
             target: x86_64-apple-darwin
             name: darwin-x86_64
             ext: tar.gz
+            artifact_os: darwin
+            artifact_arch: amd64
+            artifact_abi: darwin
+            binary_name: zero
           - os: macos-15
             target: aarch64-apple-darwin
             name: darwin-aarch64
             ext: tar.gz
+            artifact_os: darwin
+            artifact_arch: arm64
+            artifact_abi: darwin
+            binary_name: zero
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             name: windows-x86_64
             ext: zip
+            artifact_os: windows
+            artifact_arch: amd64
+            artifact_abi: msvc
+            binary_name: zero.exe
 
     steps:
       - uses: actions/checkout@v4
@@ -93,6 +142,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -148,6 +201,8 @@ jobs:
 
       - name: Build release
         shell: bash
+        env:
+          ZERO_GIT_COMMIT: ${{ needs.guard.outputs.sha }}
         run: cargo build --all-features --release --target ${{ matrix.target }}
 
       - name: Verify binary size and startup
@@ -211,6 +266,29 @@ jobs:
           7z a "$ARCHIVE" zero.exe wintun.dll wintun-LICENSE.txt
           sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
 
+      - name: Record artifact manifest metadata
+        shell: bash
+        env:
+          RELEASE_BINARY: target/${{ matrix.target }}/release/${{ matrix.binary_name }}
+          ARCHIVE: target/${{ matrix.target }}/release/zero-${{ matrix.name }}.${{ matrix.ext }}
+          BUILD_INFO_JSON: target/${{ matrix.target }}/release/build-info.json
+          META_OUT: target/${{ matrix.target }}/release/zero-${{ matrix.name }}.${{ matrix.ext }}.meta.json
+          RELEASE_VERSION: ${{ needs.guard.outputs.version }}
+          RELEASE_COMMIT: ${{ needs.guard.outputs.sha }}
+        run: |
+          "$RELEASE_BINARY" build-info --json > "$BUILD_INFO_JSON"
+          python scripts/release-manifest.py record-artifact \
+            --archive "$ARCHIVE" \
+            --build-info "$BUILD_INFO_JSON" \
+            --os "${{ matrix.artifact_os }}" \
+            --arch "${{ matrix.artifact_arch }}" \
+            --abi "${{ matrix.artifact_abi }}" \
+            --binary-name "${{ matrix.binary_name }}" \
+            --target "${{ matrix.target }}" \
+            --expected-version "$RELEASE_VERSION" \
+            --git-commit "$RELEASE_COMMIT" \
+            --output "$META_OUT"
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
@@ -271,6 +349,87 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
+
+      - name: Re-verify release immutability before publication
+        uses: actions/github-script@v7
+        env:
+          CURRENT_TAG: ${{ env.RELEASE_TAG }}
+        with:
+          script: |
+            const tag = process.env.CURRENT_TAG;
+            try {
+              const { data: release } = await github.rest.repos.getReleaseByTag({
+                ...context.repo,
+                tag,
+              });
+              if (!release.draft) {
+                throw new Error(
+                  `Refusing to overwrite immutable published release ${tag} (${release.html_url})`
+                );
+              }
+            } catch (err) {
+              if (err.status !== 404) {
+                throw err;
+              }
+            }
+
+      - name: Generate release-manifest.json (v1)
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.guard.outputs.version }}
+          RELEASE_COMMIT: ${{ needs.guard.outputs.sha }}
+        run: |
+          python3 scripts/release-manifest.py generate \
+            --version "$RELEASE_VERSION" \
+            --git-commit "$RELEASE_COMMIT" \
+            --artifacts-dir artifacts \
+            --output artifacts/release-manifest.json
+          rm -f artifacts/*.meta.json
+
+      - name: Install Minisign
+        shell: bash
+        run: sudo apt-get update && sudo apt-get install --yes minisign
+
+      - name: Sign and verify release-manifest.json with Minisign
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.guard.outputs.version }}
+          RELEASE_COMMIT: ${{ needs.guard.outputs.sha }}
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          MINISIGN_KEY_PASSWORD: ${{ secrets.MINISIGN_KEY_PASSWORD }}
+          MINISIGN_PUBLIC_KEY: ${{ secrets.MINISIGN_PUBLIC_KEY }}
+        run: |
+          if [ -z "$MINISIGN_SECRET_KEY" ] || [ -z "$MINISIGN_PUBLIC_KEY" ]; then
+            echo "::error::Missing required CI signing secrets (MINISIGN_SECRET_KEY and MINISIGN_PUBLIC_KEY). Refusing to publish an unsigned release."
+            exit 1
+          fi
+          KEY_FILE="$(mktemp "${RUNNER_TEMP:-/tmp}/zero-minisign.XXXXXX.key")"
+          trap 'rm -f "$KEY_FILE"' EXIT
+          chmod 600 "$KEY_FILE"
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$KEY_FILE"
+
+          if [ -n "$MINISIGN_KEY_PASSWORD" ]; then
+            printf '%s\n' "$MINISIGN_KEY_PASSWORD" | minisign -S \
+              -s "$KEY_FILE" \
+              -m artifacts/release-manifest.json \
+              -x artifacts/release-manifest.json.minisig \
+              -t "product:zero version:${RELEASE_VERSION} commit:${RELEASE_COMMIT}"
+          else
+            minisign -S \
+              -s "$KEY_FILE" \
+              -m artifacts/release-manifest.json \
+              -x artifacts/release-manifest.json.minisig \
+              -t "product:zero version:${RELEASE_VERSION} commit:${RELEASE_COMMIT}" </dev/null
+          fi
+
+          python3 scripts/release-manifest.py verify \
+            --manifest artifacts/release-manifest.json \
+            --artifacts-dir artifacts \
+            --expected-version "$RELEASE_VERSION" \
+            --expected-commit "$RELEASE_COMMIT" \
+            --signature artifacts/release-manifest.json.minisig \
+            --pubkey "$MINISIGN_PUBLIC_KEY" \
+            --require-minisign-cli
 
       - name: Generate release notes
         shell: bash
