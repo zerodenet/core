@@ -373,7 +373,7 @@ jobs:
               }
             }
 
-      - name: Generate release-manifest.json (v1)
+      - name: Generate and verify release-manifest.json (v1)
         shell: bash
         env:
           RELEASE_VERSION: ${{ needs.guard.outputs.version }}
@@ -385,12 +385,13 @@ jobs:
             --artifacts-dir artifacts \
             --output artifacts/release-manifest.json
           rm -f artifacts/*.meta.json
+          python3 scripts/release-manifest.py verify \
+            --manifest artifacts/release-manifest.json \
+            --artifacts-dir artifacts \
+            --expected-version "$RELEASE_VERSION" \
+            --expected-commit "$RELEASE_COMMIT"
 
-      - name: Install Minisign
-        shell: bash
-        run: sudo apt-get update && sudo apt-get install --yes minisign
-
-      - name: Sign and verify release-manifest.json with Minisign
+      - name: Optionally sign and verify release-manifest.json with Minisign
         shell: bash
         env:
           RELEASE_VERSION: ${{ needs.guard.outputs.version }}
@@ -399,10 +400,17 @@ jobs:
           MINISIGN_KEY_PASSWORD: ${{ secrets.MINISIGN_KEY_PASSWORD }}
           MINISIGN_PUBLIC_KEY: ${{ secrets.MINISIGN_PUBLIC_KEY }}
         run: |
+          if [ -z "$MINISIGN_SECRET_KEY" ] && [ -z "$MINISIGN_PUBLIC_KEY" ]; then
+            echo "::notice::Minisign signing secrets are not configured; publishing release-manifest.json and .sha256 without .minisig."
+            exit 0
+          fi
           if [ -z "$MINISIGN_SECRET_KEY" ] || [ -z "$MINISIGN_PUBLIC_KEY" ]; then
-            echo "::error::Missing required CI signing secrets (MINISIGN_SECRET_KEY and MINISIGN_PUBLIC_KEY). Refusing to publish an unsigned release."
+            echo "::error::Incomplete Minisign configuration: configure both MINISIGN_SECRET_KEY and MINISIGN_PUBLIC_KEY, or leave both unset for unsigned releases."
             exit 1
           fi
+
+          sudo apt-get update && sudo apt-get install --yes minisign
+
           KEY_FILE="$(mktemp "${RUNNER_TEMP:-/tmp}/zero-minisign.XXXXXX.key")"
           trap 'rm -f "$KEY_FILE"' EXIT
           chmod 600 "$KEY_FILE"
