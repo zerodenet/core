@@ -303,6 +303,7 @@ jobs:
     timeout-minutes: 65
     steps:
       - name: Require successful CI for the release commit
+        id: release-ci-gate
         uses: actions/github-script@v7
         env:
           CI_SHA: ${{ needs.guard.outputs.sha }}

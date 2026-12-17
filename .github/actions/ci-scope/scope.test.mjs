@@ -249,7 +249,10 @@ test('both result gates propagate failures and cancellations but accept intentio
 
 test('release gate accepts only successful CI for its exact source commit', async () => {
   const workflow = readText('.github/workflows/release.yml');
-  const source = workflow.match(/          script: \|\n((?:            [^\n]*\n)+)/)[1]
+  const gates = workflow.split(/^      - /m)
+    .filter(step => /^        id: release-ci-gate$/m.test(step));
+  assert.equal(gates.length, 1, 'expected one release CI gate step');
+  const source = gates[0].match(/          script: \|\n((?:            [^\n]*\n)+)/)[1]
     .split('\n').map(line => line.slice(12)).join('\n');
   const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
   const gate = new AsyncFunction('github', 'context', 'core', 'process', 'Date', 'setTimeout', source);
