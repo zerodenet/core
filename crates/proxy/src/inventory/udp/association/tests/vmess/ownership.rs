@@ -63,14 +63,26 @@ async fn ordinary_vmess_datagram_retains_original_control_until_actual_peer_eof(
         .wait_closed(Instant::now() + Duration::from_millis(30))
         .await
         .unwrap();
-    assert!(!incomplete.is_complete(),"returned business views cannot close the original while its real Source/RX still retains it");
+    assert!(
+        !incomplete.is_complete(),
+        "returned business views cannot close the original while its real Source/RX still retains it"
+    );
     assert!(originals.iter().all(|original| original.closed().is_none()));
     let closed = tokio::spawn(flow.finish_all());
-    timeout(Duration::from_secs(3), eof_rx)
-        .await
-        .unwrap()
-        .unwrap();
-    release_tx.send(()).unwrap();
+    // The first wait_closed started global shutdown. Only the global waiter
+    // can now drive the retained controller while the Source returns its RX.
+    let (report, ()) = tokio::join!(
+        retired.wait_closed(Instant::now() + Duration::from_secs(3)),
+        async {
+            timeout(Duration::from_secs(3), eof_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            release_tx.send(()).unwrap();
+        }
+    );
+    let report = report.unwrap();
+    assert!(report.is_complete(), "{report:?}");
     closed.await.unwrap();
     server.await.unwrap();
     confirm_native_retirement(&proxy, &originals).await;
