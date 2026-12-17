@@ -857,6 +857,17 @@ impl OrchestrationState {
         self.services.accept().await;
         #[cfg(feature = "raw-ip-runtime")]
         proxy.publish_reconciled_device_generation(self.device_generation);
+        proxy
+            .engine
+            .record_config_apply(zero_api::ConfigApplyHealthSnapshot {
+                succeeded: true,
+                stage: Some("complete".to_owned()),
+                retryable: true,
+                error: None,
+                recorded_at_unix_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as u64),
+            });
         proxy.complete_reload(&self.applied_snapshot, Ok(()));
     }
 

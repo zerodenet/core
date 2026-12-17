@@ -3,7 +3,10 @@ use super::*;
 use crate::adapters::devices::HealthRow;
 use serde::ser::{SerializeMap, SerializeStruct};
 use std::{io, sync::Arc};
-use zero_api::{ControlLinkStatus, InboundListenerHealthSnapshot, MetadataBudgetHealthSnapshot};
+use zero_api::{
+    ConfigApplyHealthSnapshot, ControlLinkStatus, InboundListenerHealthSnapshot,
+    MetadataBudgetHealthSnapshot,
+};
 use zero_runtime::configuration::ControlBudgetPermit;
 
 mod rows;
@@ -37,10 +40,27 @@ pub(in crate::runtime::handle) fn metadata_budget_health(
 pub(in crate::runtime::handle) fn compute_degraded_reasons(
     metadata_budget: &MetadataBudgetHealthSnapshot,
     inbound_listeners: &[InboundListenerHealthSnapshot],
+    isolated_components: usize,
+    isolated_inbounds: usize,
+    pending_cleanup: bool,
+    last_config_apply: Option<&ConfigApplyHealthSnapshot>,
 ) -> Vec<String> {
     let mut reasons = Vec::new();
     if metadata_budget.exhausted {
         reasons.push("metadata_budget_exhausted".to_owned());
+    }
+    if isolated_components > 0 {
+        reasons.push(format!("isolated_components:{isolated_components}"));
+    }
+    if isolated_inbounds > 0 {
+        reasons.push(format!("isolated_inbounds:{isolated_inbounds}"));
+    }
+    if pending_cleanup {
+        reasons.push("pending_resource_cleanup".to_owned());
+    }
+    if let Some(apply) = last_config_apply.filter(|apply| !apply.succeeded) {
+        let stage = apply.stage.as_deref().unwrap_or("unknown");
+        reasons.push(format!("last_config_apply_failed:{stage}"));
     }
     for listener in inbound_listeners {
         if listener.capacity_waiting {
@@ -50,11 +70,21 @@ pub(in crate::runtime::handle) fn compute_degraded_reasons(
     reasons
 }
 
+fn config_apply_workspace_bytes(apply: &ConfigApplyHealthSnapshot) -> usize {
+    std::mem::size_of::<ConfigApplyHealthSnapshot>()
+        + apply.stage.as_ref().map_or(0, String::len)
+        + apply.error.as_ref().map_or(0, String::len)
+}
+
 pub struct ProxyHealthQuery<'a> {
     engine: &'a zero_engine::Engine,
     snapshot: Arc<zero_engine::EngineRuntimeSnapshot>,
     metadata_budget: MetadataBudgetHealthSnapshot,
     inbound_listeners: Vec<InboundListenerHealthSnapshot>,
+    isolated_components: usize,
+    isolated_inbounds: usize,
+    pending_cleanup: bool,
+    last_config_apply: Option<ConfigApplyHealthSnapshot>,
     degraded_reasons: Vec<String>,
     forwarding_ready: bool,
     rows: Vec<HealthRow>,
@@ -71,6 +101,10 @@ pub struct ProxyDiagnosticsQuery<'a> {
     stats: zero_api::StatsSnapshot,
     metadata_budget: MetadataBudgetHealthSnapshot,
     inbound_listeners: Vec<InboundListenerHealthSnapshot>,
+    isolated_components: usize,
+    isolated_inbounds: usize,
+    pending_cleanup: bool,
+    last_config_apply: Option<ConfigApplyHealthSnapshot>,
     degraded_reasons: Vec<String>,
     forwarding_ready: bool,
 }
@@ -120,7 +154,22 @@ impl ProxyHandle {
             .inbound_owners
             .fill_listener_health(&mut inbound_listeners);
         let metadata_budget = metadata_budget_health(&self.proxy);
-        let degraded_reasons = compute_degraded_reasons(&metadata_budget, &inbound_listeners);
+        let isolated_components = self.proxy.protocols.faulted_component_instances().len();
+        let isolated_inbounds = self.proxy.inbound_owners.faulted_count();
+        let pending_cleanup = self.proxy.protocols.has_pending_component_cleanup()
+            || self.proxy.inbound_owners.has_pending_cleanup();
+        let last_config_apply = engine.last_config_apply();
+        if let Some(ref apply) = last_config_apply {
+            workspace.grow(config_apply_workspace_bytes(apply))?;
+        }
+        let degraded_reasons = compute_degraded_reasons(
+            &metadata_budget,
+            &inbound_listeners,
+            isolated_components,
+            isolated_inbounds,
+            pending_cleanup,
+            last_config_apply.as_ref(),
+        );
         if !degraded_reasons.is_empty() {
             let reason_bytes: usize = degraded_reasons
                 .iter()
@@ -138,6 +187,10 @@ impl ProxyHandle {
             snapshot,
             metadata_budget,
             inbound_listeners,
+            isolated_components,
+            isolated_inbounds,
+            pending_cleanup,
+            last_config_apply,
             degraded_reasons,
             forwarding_ready,
             rows,
@@ -163,7 +216,22 @@ impl ProxyHandle {
             .inbound_owners
             .fill_listener_health(&mut inbound_listeners);
         let metadata_budget = metadata_budget_health(&self.proxy);
-        let degraded_reasons = compute_degraded_reasons(&metadata_budget, &inbound_listeners);
+        let isolated_components = self.proxy.protocols.faulted_component_instances().len();
+        let isolated_inbounds = self.proxy.inbound_owners.faulted_count();
+        let pending_cleanup = self.proxy.protocols.has_pending_component_cleanup()
+            || self.proxy.inbound_owners.has_pending_cleanup();
+        let last_config_apply = engine.last_config_apply();
+        if let Some(ref apply) = last_config_apply {
+            workspace.grow(config_apply_workspace_bytes(apply))?;
+        }
+        let degraded_reasons = compute_degraded_reasons(
+            &metadata_budget,
+            &inbound_listeners,
+            isolated_components,
+            isolated_inbounds,
+            pending_cleanup,
+            last_config_apply.as_ref(),
+        );
         if !degraded_reasons.is_empty() {
             let reason_bytes: usize = degraded_reasons
                 .iter()
@@ -178,6 +246,10 @@ impl ProxyHandle {
             stats,
             metadata_budget,
             inbound_listeners,
+            isolated_components,
+            isolated_inbounds,
+            pending_cleanup,
+            last_config_apply,
             degraded_reasons,
             forwarding_ready,
         })
@@ -216,6 +288,10 @@ impl Serialize for Body<'_> {
             + usize::from(zero_api::KERNEL_GIT_COMMIT.is_some())
             + usize::from(binary_sha256.is_some())
             + usize::from(!view.degraded_reasons.is_empty())
+            + usize::from(view.isolated_components > 0)
+            + usize::from(view.isolated_inbounds > 0)
+            + usize::from(view.pending_cleanup)
+            + usize::from(view.last_config_apply.is_some())
             + usize::from(!view.inbound_listeners.is_empty())
             + usize::from(!view.rows.is_empty())
             + usize::from(view.control_link.is_some());
@@ -236,6 +312,18 @@ impl Serialize for Body<'_> {
         out.serialize_field("forwarding_ready", &view.forwarding_ready)?;
         if !view.degraded_reasons.is_empty() {
             out.serialize_field("degraded_reasons", &view.degraded_reasons)?;
+        }
+        if view.isolated_components > 0 {
+            out.serialize_field("isolated_components", &view.isolated_components)?;
+        }
+        if view.isolated_inbounds > 0 {
+            out.serialize_field("isolated_inbounds", &view.isolated_inbounds)?;
+        }
+        if view.pending_cleanup {
+            out.serialize_field("pending_cleanup", &view.pending_cleanup)?;
+        }
+        if let Some(apply) = &view.last_config_apply {
+            out.serialize_field("last_config_apply", apply)?;
         }
         out.serialize_field("metadata_budget", &view.metadata_budget)?;
         if !view.inbound_listeners.is_empty() {
@@ -260,6 +348,18 @@ impl Serialize for DiagnosticsBody<'_> {
         out.serialize_entry("forwarding_ready", &view.forwarding_ready)?;
         if !view.degraded_reasons.is_empty() {
             out.serialize_entry("degraded_reasons", &view.degraded_reasons)?;
+        }
+        if view.isolated_components > 0 {
+            out.serialize_entry("isolated_components", &view.isolated_components)?;
+        }
+        if view.isolated_inbounds > 0 {
+            out.serialize_entry("isolated_inbounds", &view.isolated_inbounds)?;
+        }
+        if view.pending_cleanup {
+            out.serialize_entry("pending_cleanup", &view.pending_cleanup)?;
+        }
+        if let Some(apply) = &view.last_config_apply {
+            out.serialize_entry("last_config_apply", apply)?;
         }
         out.serialize_entry("active_sessions", &view.stats.active_sessions)?;
         out.serialize_entry("completed_sessions", &view.stats.completed_sessions)?;

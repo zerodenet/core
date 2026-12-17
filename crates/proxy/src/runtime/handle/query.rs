@@ -61,15 +61,26 @@ impl zero_api::QueryService for ProxyHandle {
             self.proxy
                 .inbound_owners
                 .fill_listener_health(&mut inbound_listeners);
+            let isolated_components = self.proxy.protocols.faulted_component_instances().len();
+            let isolated_inbounds = self.proxy.inbound_owners.faulted_count();
+            let pending_cleanup = self.proxy.protocols.has_pending_component_cleanup()
+                || self.proxy.inbound_owners.has_pending_cleanup();
             let degraded_reasons = super::control_query::compute_degraded_reasons(
                 &metadata_budget,
                 &inbound_listeners,
+                isolated_components,
+                isolated_inbounds,
+                pending_cleanup,
+                health.last_config_apply.as_ref(),
             );
             let forwarding_ready = degraded_reasons.is_empty();
             health.healthy = forwarding_ready;
             health.process_alive = Some(true);
             health.forwarding_ready = Some(forwarding_ready);
             health.degraded_reasons = degraded_reasons;
+            health.isolated_components = isolated_components;
+            health.isolated_inbounds = isolated_inbounds;
+            health.pending_cleanup = pending_cleanup;
             health.metadata_budget = Some(metadata_budget);
             health.inbound_listeners = inbound_listeners;
             #[cfg(feature = "raw-ip-runtime")]
@@ -89,9 +100,18 @@ impl zero_api::QueryService for ProxyHandle {
             self.proxy
                 .inbound_owners
                 .fill_listener_health(&mut inbound_listeners);
+            let isolated_components = self.proxy.protocols.faulted_component_instances().len();
+            let isolated_inbounds = self.proxy.inbound_owners.faulted_count();
+            let pending_cleanup = self.proxy.protocols.has_pending_component_cleanup()
+                || self.proxy.inbound_owners.has_pending_cleanup();
+            let last_config_apply = self.proxy.engine().last_config_apply();
             let degraded_reasons = super::control_query::compute_degraded_reasons(
                 &metadata_budget,
                 &inbound_listeners,
+                isolated_components,
+                isolated_inbounds,
+                pending_cleanup,
+                last_config_apply.as_ref(),
             );
             let forwarding_ready = degraded_reasons.is_empty();
             let mut body = serde_json::Map::new();
@@ -106,6 +126,24 @@ impl zero_api::QueryService for ProxyHandle {
                     "degraded_reasons".into(),
                     serde_json::json!(degraded_reasons),
                 );
+            }
+            if isolated_components > 0 {
+                body.insert(
+                    "isolated_components".into(),
+                    serde_json::json!(isolated_components),
+                );
+            }
+            if isolated_inbounds > 0 {
+                body.insert(
+                    "isolated_inbounds".into(),
+                    serde_json::json!(isolated_inbounds),
+                );
+            }
+            if pending_cleanup {
+                body.insert("pending_cleanup".into(), serde_json::json!(pending_cleanup));
+            }
+            if let Some(apply) = &last_config_apply {
+                body.insert("last_config_apply".into(), serde_json::json!(apply));
             }
             body.insert(
                 "active_sessions".into(),

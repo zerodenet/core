@@ -59,14 +59,14 @@ pub use flow::{
     PolicySelectedPayload, RouteDecision, TargetAddress, TrafficStats, WarningPayload,
 };
 pub use query::{
-    CapabilitiesQuery, ConfigQuery, DeviceLoadQuery, DiagnosticsQuery, FlowFilter, FlowGetQuery,
-    FlowListQuery, HealthQuery, HealthSnapshot, InboundListenerHealthSnapshot,
-    MetadataBudgetHealthSnapshot, OutboundDeviceCarrierKind, OutboundDeviceDiagnosticsSnapshot,
-    OutboundDeviceHealthSnapshot, OutboundDeviceHealthState, OutboundDeviceQuiescenceBlocker,
-    PoliciesQuery, PolicyGetQuery, PrincipalFlowsQuery, PrincipalsQuery, QueryRequest,
-    QueryResponse, RuntimeQuery, SinkStatusSnapshot, SinksQuery, StatsQuery,
-    TunFamilyEgressAvailability, TunFamilyEgressSnapshot, TunLifecyclePhase, TunStatusQuery,
-    TunStatusSnapshot,
+    CapabilitiesQuery, ConfigApplyHealthSnapshot, ConfigQuery, DeviceLoadQuery, DiagnosticsQuery,
+    FlowFilter, FlowGetQuery, FlowListQuery, HealthQuery, HealthSnapshot,
+    InboundListenerHealthSnapshot, MetadataBudgetHealthSnapshot, OutboundDeviceCarrierKind,
+    OutboundDeviceDiagnosticsSnapshot, OutboundDeviceHealthSnapshot, OutboundDeviceHealthState,
+    OutboundDeviceQuiescenceBlocker, PoliciesQuery, PolicyGetQuery, PrincipalFlowsQuery,
+    PrincipalsQuery, QueryRequest, QueryResponse, RuntimeQuery, SinkStatusSnapshot, SinksQuery,
+    StatsQuery, TunFamilyEgressAvailability, TunFamilyEgressSnapshot, TunLifecyclePhase,
+    TunStatusQuery, TunStatusSnapshot,
 };
 pub use request::ControlRequest;
 pub use response::{ApiResponse, EnvelopeError, RawResponse};

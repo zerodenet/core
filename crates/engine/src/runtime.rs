@@ -97,6 +97,8 @@ pub struct Engine {
     /// Process-immutable lowercase hex SHA-256 of the running executable image,
     /// captured once at startup before any external replacement.
     binary_sha256: Arc<std::sync::OnceLock<String>>,
+    /// Sanitized outcome of the most recent configuration apply/reload attempt.
+    last_config_apply: Arc<std::sync::Mutex<Option<zero_api::ConfigApplyHealthSnapshot>>>,
 }
 
 #[derive(Clone)]
@@ -268,6 +270,7 @@ impl Engine {
             sink_status: Arc::new(std::sync::Mutex::new(Vec::new())),
             control_link_status: Arc::new(std::sync::Mutex::new(None)),
             binary_sha256: Arc::new(std::sync::OnceLock::new()),
+            last_config_apply: Arc::new(std::sync::Mutex::new(None)),
         };
         engine.stats.reconcile_outbounds(&engine.config());
         engine.traffic.reconcile(&engine.config());
@@ -334,6 +337,22 @@ impl Engine {
     /// startup.
     pub fn binary_sha256(&self) -> Option<&str> {
         self.binary_sha256.get().map(String::as_str)
+    }
+
+    /// Record the sanitized status of the most recent configuration apply/reload.
+    pub fn record_config_apply(&self, snapshot: zero_api::ConfigApplyHealthSnapshot) {
+        *self
+            .last_config_apply
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(snapshot);
+    }
+
+    /// Snapshot of the most recent configuration apply/reload outcome, if any.
+    pub fn last_config_apply(&self) -> Option<zero_api::ConfigApplyHealthSnapshot> {
+        self.last_config_apply
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     pub(crate) fn advance_config_generation(&self) -> u64 {

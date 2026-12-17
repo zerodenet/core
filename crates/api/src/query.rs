@@ -148,6 +148,29 @@ pub struct PolicyGetQuery {
     pub policy_tag: String,
 }
 
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
+}
+
+/// Concise, sanitized status of the most recent configuration apply/reload
+/// attempt. Contains no raw configuration contents or credentials.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigApplyHealthSnapshot {
+    #[serde(default)]
+    pub succeeded: bool,
+    /// Stable lifecycle phase (`"prepare"`, `"reconcile"`, `"rollback"`, `"complete"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    /// True when retrying a valid configuration apply is expected to be safe.
+    #[serde(default)]
+    pub retryable: bool,
+    /// Concise sanitized diagnostic summary on failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub recorded_at_unix_ms: u64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthSnapshot {
     #[serde(default)]
@@ -177,6 +200,19 @@ pub struct HealthSnapshot {
     pub forwarding_ready: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub degraded_reasons: Vec<String>,
+    /// Number of catalog components currently isolated by supervision faults.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub isolated_components: usize,
+    /// Number of inbound sources currently isolated by supervision faults.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub isolated_inbounds: usize,
+    /// True when components or inbound resources have unconfirmed cleanup or
+    /// recovery work pending.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending_cleanup: bool,
+    /// Concise status of the most recent configuration apply/reload attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_config_apply: Option<ConfigApplyHealthSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata_budget: Option<MetadataBudgetHealthSnapshot>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

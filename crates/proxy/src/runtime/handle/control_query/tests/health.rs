@@ -116,3 +116,117 @@ fn health_query_exposes_prepaid_control_link_status_when_registered() {
     .unwrap();
     assert!(cleared["health"].get("control_link").is_none());
 }
+
+#[test]
+fn health_and_diagnostics_reflect_config_apply_failure_and_recovery_identically_under_budget() {
+    let config =
+        zero_config::RuntimeConfig::parse(r#"{"route":{"final":{"type":"direct"}}}"#).unwrap();
+    let proxy = crate::Proxy::new(config).unwrap();
+    let engine = proxy.engine().clone();
+    let handle = ProxyHandle::new(zero_engine::EngineHandle::new(engine.clone()), proxy);
+
+    // Initially healthy with no recorded config apply failure.
+    let initial = serde_json::to_value(
+        handle
+            .query(QueryRequest::Health(Default::default()))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(initial["health"]["healthy"], true);
+    assert_eq!(initial["health"]["forwarding_ready"], true);
+    // Zero/false operational fault fields are omitted on the wire to preserve
+    // clean-path prepaid budget sizing, and default cleanly when deserialized.
+    assert!(initial["health"].get("isolated_components").is_none());
+    assert!(initial["health"].get("isolated_inbounds").is_none());
+    assert!(initial["health"].get("pending_cleanup").is_none());
+    assert!(initial["health"].get("last_config_apply").is_none());
+    let parsed_initial: zero_api::HealthSnapshot =
+        serde_json::from_value(initial["health"].clone()).unwrap();
+    assert_eq!(parsed_initial.isolated_components, 0);
+    assert_eq!(parsed_initial.isolated_inbounds, 0);
+    assert!(!parsed_initial.pending_cleanup);
+
+    // Record a failed config apply: process remains alive, but healthy and
+    // forwarding_ready become false with explicit stage & retryability.
+    engine.record_config_apply(zero_api::ConfigApplyHealthSnapshot {
+        succeeded: false,
+        stage: Some("reconcile".to_owned()),
+        retryable: true,
+        error: Some("simulated reload failure".to_owned()),
+        recorded_at_unix_ms: 1_700_000_000_000,
+    });
+
+    let degraded = serde_json::to_value(
+        handle
+            .query(QueryRequest::Health(Default::default()))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(degraded["health"]["process_alive"], true);
+    assert_eq!(degraded["health"]["healthy"], false);
+    assert_eq!(degraded["health"]["forwarding_ready"], false);
+    assert_eq!(degraded["health"]["last_config_apply"]["succeeded"], false);
+    assert_eq!(
+        degraded["health"]["last_config_apply"]["stage"],
+        "reconcile"
+    );
+    assert_eq!(degraded["health"]["last_config_apply"]["retryable"], true);
+    assert_eq!(
+        degraded["health"]["last_config_apply"]["error"],
+        "simulated reload failure"
+    );
+    let reasons = degraded["health"]["degraded_reasons"]
+        .as_array()
+        .expect("degraded_reasons array");
+    assert!(
+        reasons
+            .iter()
+            .any(|v| v.as_str() == Some("last_config_apply_failed:reconcile")),
+        "expected last_config_apply_failed:reconcile in {reasons:?}"
+    );
+
+    // Prepaid control_health_query must match handle.query byte-for-byte and
+    // release all charged response bytes on drop.
+    let book = ControlBudget::new(ControlBudgetLimits::from_runtime(&Default::default()));
+    let mut workspace = book.reserve(ControlCharge::ResponseBytes(0)).unwrap();
+    let view = handle.control_health_query(&mut workspace).unwrap();
+    assert!(book.usage().response_bytes > 0);
+    assert_eq!(serde_json::to_value(&view).unwrap(), degraded);
+    drop(view);
+    drop(workspace);
+    assert_eq!(book.usage().response_bytes, 0);
+
+    // Diagnostics query surfaces the same operational status fields.
+    let diag = serde_json::to_value(
+        handle
+            .query(QueryRequest::Diagnostics(Default::default()))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(diag["diagnostics"]["healthy"], false);
+    assert_eq!(
+        diag["diagnostics"]["last_config_apply"]["stage"],
+        "reconcile"
+    );
+
+    // Recording a subsequent successful config apply restores healthy=true.
+    engine.record_config_apply(zero_api::ConfigApplyHealthSnapshot {
+        succeeded: true,
+        stage: Some("complete".to_owned()),
+        retryable: true,
+        error: None,
+        recorded_at_unix_ms: 1_700_000_001_000,
+    });
+    let recovered = serde_json::to_value(
+        handle
+            .query(QueryRequest::Health(Default::default()))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(recovered["health"]["healthy"], true);
+    assert_eq!(recovered["health"]["forwarding_ready"], true);
+    assert_eq!(recovered["health"]["last_config_apply"]["succeeded"], true);
+    assert!(recovered["health"]["degraded_reasons"]
+        .as_array()
+        .is_none_or(|a| a.is_empty()));
+}

@@ -379,8 +379,45 @@ impl OrchestrationState {
             }
             self.publish_endpoint_facts(proxy);
             self.publish_rejected_endpoints(proxy, rejected, &acknowledgement);
+            let stage = if !can_restore {
+                "rollback"
+            } else if !rejected.configuration_publication().is_committed() {
+                "prepare"
+            } else {
+                "reconcile"
+            };
+            let retryable = can_restore
+                && !proxy.protocols.has_pending_component_cleanup()
+                && !proxy.inbound_owners.has_pending_cleanup();
+            let summary = sanitize_config_apply_summary(&acknowledgement);
+            proxy
+                .engine
+                .record_config_apply(zero_api::ConfigApplyHealthSnapshot {
+                    succeeded: false,
+                    stage: Some(stage.to_owned()),
+                    retryable,
+                    error: Some(summary),
+                    recorded_at_unix_ms: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_millis() as u64),
+                });
             proxy.complete_reload(rejected, Err(acknowledgement));
         })
+    }
+}
+
+fn sanitize_config_apply_summary(raw: &str) -> String {
+    const MAX_LEN: usize = 256;
+    let collapsed: String = raw
+        .chars()
+        .map(|ch| if ch == '\r' || ch == '\n' { ' ' } else { ch })
+        .take(MAX_LEN)
+        .collect();
+    let trimmed = collapsed.trim();
+    if trimmed.len() < raw.trim().len() {
+        format!("{trimmed}...")
+    } else {
+        trimmed.to_owned()
     }
 }
 
