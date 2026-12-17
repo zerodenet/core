@@ -116,12 +116,12 @@ impl Epoch {
         }
     }
     pub(super) fn wait_io(&self, events: i16) -> io::Result<()> {
-        let timeout = self
-            .startup_wait
-            .map_or(Ok(-1), |wait| wait.poll_timeout(i32::MAX))?;
-        self.wait_io_timeout(events, timeout)
+        self.poll_epoch_fds(events, None)
     }
     pub(super) fn wait_io_timeout(&self, events: i16, timeout_ms: i32) -> io::Result<()> {
+        self.poll_epoch_fds(events, Some(timeout_ms))
+    }
+    fn poll_epoch_fds(&self, events: i16, bounded_ms: Option<i32>) -> io::Result<()> {
         let mut fds = [
             libc::pollfd {
                 fd: self.native.control_fd().unwrap_or(-1),
@@ -145,18 +145,18 @@ impl Epoch {
             },
         ];
         loop {
-            let timeout = if timeout_ms < 0 {
-                self.startup_wait
-                    .map_or(Ok(-1), |wait| wait.poll_timeout(i32::MAX))?
-            } else {
-                timeout_ms
+            let timeout = match bounded_ms {
+                Some(ms) => ms,
+                None => self
+                    .startup_wait
+                    .map_or(Ok(-1), |wait| wait.poll_timeout(i32::MAX))?,
             };
             let count = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout) };
             if count > 0 {
                 return Ok(());
             }
             if count == 0 {
-                if timeout_ms >= 0 {
+                if bounded_ms.is_some() {
                     return Ok(());
                 }
                 continue;
