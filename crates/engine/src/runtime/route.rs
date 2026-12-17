@@ -46,7 +46,19 @@ impl Engine {
         resolved_ips: &[IpAddr],
     ) -> RouteEvaluation {
         let mode = self.mode.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        evaluate(snapshot, &mode, context, resolved_ips)
+        evaluate(snapshot, &mode, context, resolved_ips, true)
+    }
+
+    /// Replay only answers obtained for this routing pass. Callers with
+    /// pre-existing addresses use `evaluate_route_context_in_snapshot`.
+    pub fn route_after_lookup_in_snapshot(
+        &self,
+        snapshot: &EngineRuntimeSnapshot,
+        context: RouteContext<'_>,
+        answers: &[IpAddr],
+    ) -> RouteTrace {
+        let mode = self.mode.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        evaluate(snapshot, &mode, context, answers, false).trace
     }
 
     /// Reuse pure IP rule evaluation within one snapshot and proxy mode.
@@ -74,6 +86,7 @@ impl Engine {
             &mode,
             RouteContext::new(&destination).with_inbound_tag(inbound_tag),
             &[],
+            true,
         );
         cache.insert(address, evaluation.clone());
         evaluation
@@ -85,6 +98,7 @@ fn evaluate(
     mode: &ModeConfig,
     context: RouteContext<'_>,
     resolved_ips: &[IpAddr],
+    mut visible: bool,
 ) -> RouteEvaluation {
     let normalized_address = match context.address {
         Address::Domain(_) => context.address.as_ip_literal().map(Address::from_ip),
@@ -94,9 +108,10 @@ fn evaluate(
         Some(address) => RouteContext { address, ..context },
         None => context,
     };
-    let exception = snapshot
-        .bypass
-        .decide_trace_with_context_and_resolved_ips(context, resolved_ips);
+    let exception =
+        snapshot
+            .bypass
+            .decide_trace_with_visibility(context, resolved_ips, &mut visible);
     if matches!(exception.action, RouteAction::Direct) {
         return RouteEvaluation {
             trace: RouteTrace {
@@ -110,9 +125,10 @@ fn evaluate(
     }
     let trace = match mode {
         ModeConfig::Rule => {
-            let trace = snapshot
-                .router
-                .decide_trace_with_context_and_resolved_ips(context, resolved_ips);
+            let trace =
+                snapshot
+                    .router
+                    .decide_trace_with_visibility(context, resolved_ips, &mut visible);
             let decision = match trace.action {
                 RouteAction::Route(tag) => RouteDecision::Route(tag),
                 RouteAction::Direct => RouteDecision::Direct,
@@ -141,13 +157,19 @@ fn evaluate(
             matched_rule: None,
         },
     };
+    // Static demand preserves legacy routing, including short-circuited
+    // ordinary leaves. Visibility is advanced only by actual traversal.
+    // A lookup must also be permitted with any subset of the markers:
+    // clearing one must never turn an allowed lookup into a table hit.
     let needs_resolution = resolved_ips.is_empty()
         && matches!(context.address, Address::Domain(_))
         && !matches!(mode, ModeConfig::Direct)
         && (snapshot.bypass.requires_resolved_ip()
             || (matches!(mode, ModeConfig::Rule)
                 && trace.matched_rule.is_none()
-                && snapshot.router.requires_resolved_ip()));
+                && snapshot.router.requires_resolved_ip()
+                && !snapshot.router.may_gain_unresolved_match(context)))
+        && !snapshot.bypass.may_gain_unresolved_match(context);
     RouteEvaluation {
         trace,
         needs_resolution,

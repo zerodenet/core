@@ -25,6 +25,30 @@ fn zero_rule_ir_v1_round_trips_every_rule_type() {
 }
 
 #[test]
+fn malformed_documents_are_not_empty_sets() {
+    for input in [
+        "",
+        " \n",
+        "[]",
+        "[1,null,[]]",
+        "{}",
+        r#"{"version":1}"#,
+        r#"{"rules":[]}"#,
+        r#"{"version":1,"rules":null}"#,
+        r#"{"version":1,"rules":[],"rules":[]}"#,
+        r#"{"version":1,"rules":[null]}"#,
+        r#"{"version":1,"rules":[]"#,
+    ] {
+        assert!(decode_json(input.as_bytes()).is_err(), "{input}");
+    }
+    let bad = br#"{"version":1,"rules":[{"type":"domain_exact","value":"."}]}"#;
+    assert!(matches!(
+        zero_rule::RuleSetCompiler.compile(decode_json(bad).unwrap()),
+        Err(zero_rule::CompileError::InvalidDomain { index: 0, .. })
+    ));
+}
+
+#[test]
 fn rejects_unknown_versions_fields_and_rule_types() {
     let wrong_version = br#"{"version":2,"rules":[]}"#;
     assert!(matches!(
@@ -37,7 +61,8 @@ fn rejects_unknown_versions_fields_and_rule_types() {
 
     for input in [
         br#"{"version":1,"unknown":true,"rules":[]}"#.as_slice(),
-        br#"{"version":1,"rules":[{"type":"process_name","value":"app"}]}"#.as_slice(),
+        br#"{"version":1,"rules":[{"type":"process_regex","value":"app"}]}"#.as_slice(),
+        br#"{"version":1,"rules":[{"type":"process_name","value":null}]}"#.as_slice(),
     ] {
         assert!(matches!(
             decode_json(input),

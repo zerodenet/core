@@ -4,6 +4,9 @@ use zero_engine::RouteDecision;
 
 use super::route_trace_for_session;
 
+#[path = "no_resolve.rs"]
+mod no_resolve;
+
 #[tokio::test]
 async fn domain_trace_rechecks_resolved_ip_rules() {
     let config = RuntimeConfig::parse(

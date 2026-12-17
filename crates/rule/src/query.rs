@@ -27,6 +27,23 @@ pub trait RuleMatcher: Send + Sync {
         self.lookup(query).is_some()
     }
 
+    /// True only for sets containing process-name entries.
+    fn requires_process_name(&self) -> bool {
+        false
+    }
+
+    /// Independent of domain/IP validity. The caller supplies an observed name.
+    fn matches_process_name(&self, _name: &str) -> bool {
+        false
+    }
+
+    fn requires_clash_process_name(&self) -> bool {
+        false
+    }
+    fn matches_clash_process_name(&self, _name: &str) -> bool {
+        false
+    }
+
     /// Whether this matcher can accept a destination IP.
     ///
     /// Unknown implementations conservatively return `true` so callers do not
@@ -75,5 +92,13 @@ impl PreparedRuleQuery {
 
     pub fn destination_ip(&self) -> Option<IpAddr> {
         self.destination_ip
+    }
+
+    /// Return the same normalized domain with a different destination-IP view.
+    pub fn with_destination_ip(&self, destination_ip: Option<IpAddr>) -> Self {
+        Self {
+            domain: self.domain.clone(),
+            destination_ip,
+        }
     }
 }

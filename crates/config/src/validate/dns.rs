@@ -353,6 +353,7 @@ fn validate_dns_condition(
         | RuleConditionConfig::SourcePort { .. }
         | RuleConditionConfig::Network { .. }
         | RuleConditionConfig::Protocol { .. }
+        | RuleConditionConfig::ClashProcessName { .. }
         | RuleConditionConfig::ProcessName { .. }
         | RuleConditionConfig::ProcessPath { .. }
         | RuleConditionConfig::User { .. } => {
@@ -360,7 +361,7 @@ fn validate_dns_condition(
                 "condition requires facts unavailable before DNS resolution".to_owned(),
             ));
         }
-        RuleConditionConfig::RuleSet { tag }
+        RuleConditionConfig::RuleSet { tag, .. }
             if matches!(
                 rule_sets
                     .iter()

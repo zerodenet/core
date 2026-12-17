@@ -15,6 +15,8 @@ use super::{VerifyMode, ZrsError};
 pub struct VerifiedRuleSet<'a> {
     bytes: &'a [u8],
     layout: Layout,
+    clash: Option<Set<&'a [u8]>>,
+    process: Option<Set<&'a [u8]>>,
     exact: Set<&'a [u8]>,
     suffix: Set<&'a [u8]>,
 }
@@ -26,6 +28,16 @@ impl<'a> VerifiedRuleSet<'a> {
         let suffix = Set::new(slice(bytes, layout.suffix)).map_err(ZrsError::InvalidFst)?;
         Ok(Self {
             bytes,
+            clash: layout
+                .clash
+                .map(|s| Set::new(slice(bytes, s)))
+                .transpose()
+                .map_err(ZrsError::InvalidFst)?,
+            process: layout
+                .process
+                .map(|s| Set::new(slice(bytes, s)))
+                .transpose()
+                .map_err(ZrsError::InvalidFst)?,
             layout,
             exact,
             suffix,
@@ -57,6 +69,23 @@ impl<'a> VerifiedRuleSet<'a> {
 }
 
 impl RuleMatcher for VerifiedRuleSet<'_> {
+    fn requires_clash_process_name(&self) -> bool {
+        self.clash.as_ref().is_some_and(|set| !set.is_empty())
+    }
+    fn matches_clash_process_name(&self, name: &str) -> bool {
+        self.clash
+            .as_ref()
+            .is_some_and(|set| set.contains(crate::clash_name_key(name)))
+    }
+    fn requires_process_name(&self) -> bool {
+        self.process.as_ref().is_some_and(|set| !set.is_empty())
+    }
+    fn matches_process_name(&self, name: &str) -> bool {
+        self.process
+            .as_ref()
+            .is_some_and(|set| set.contains(name.to_ascii_lowercase()))
+    }
+
     fn lookup(&self, query: &PreparedRuleQuery) -> Option<RuleMatch> {
         VerifiedRuleSet::lookup(self, query)
     }
@@ -69,7 +98,9 @@ impl RuleMatcher for VerifiedRuleSet<'_> {
 
 pub struct MappedRuleSet {
     mmap: Arc<Mmap>,
-    roots: [(usize, usize); 5],
+    roots: [(usize, usize); 7],
+    clash: Option<Set<MappedSection>>,
+    process: Option<Set<MappedSection>>,
     metadata: RuleSetMetadata,
     exact: Set<MappedSection>,
     suffix: Set<MappedSection>,
@@ -129,7 +160,19 @@ impl MappedRuleSet {
             .map_err(ZrsError::InvalidFst)?;
         Ok(Self {
             mmap: Arc::clone(&mmap),
+            process: layout
+                .process
+                .map(|s| Set::new(MappedSection::new(Arc::clone(&mmap), s)))
+                .transpose()
+                .map_err(ZrsError::InvalidFst)?,
+            clash: layout
+                .clash
+                .map(|s| Set::new(MappedSection::new(Arc::clone(&mmap), s)))
+                .transpose()
+                .map_err(ZrsError::InvalidFst)?,
             roots: [
+                layout.clash.map(section_endpoints).unwrap_or_default(),
+                layout.process.map(section_endpoints).unwrap_or_default(),
                 section_endpoints(layout.exact),
                 section_endpoints(layout.suffix),
                 section_endpoints(layout.keyword),
@@ -158,7 +201,7 @@ impl MappedRuleSet {
         let mmap = &self.mmap;
         let touched_pages = match policy {
             PrewarmPolicy::Roots => {
-                let mut pages = Vec::with_capacity(11);
+                let mut pages = Vec::with_capacity(15);
                 pages.push(0);
                 for (start, end) in self.roots {
                     pages.push(start / PAGE_SIZE);
@@ -215,6 +258,23 @@ fn section_endpoints(section: Section) -> (usize, usize) {
 }
 
 impl RuleMatcher for MappedRuleSet {
+    fn requires_clash_process_name(&self) -> bool {
+        self.clash.as_ref().is_some_and(|set| !set.is_empty())
+    }
+    fn matches_clash_process_name(&self, name: &str) -> bool {
+        self.clash
+            .as_ref()
+            .is_some_and(|set| set.contains(crate::clash_name_key(name)))
+    }
+    fn requires_process_name(&self) -> bool {
+        self.process.as_ref().is_some_and(|set| !set.is_empty())
+    }
+    fn matches_process_name(&self, name: &str) -> bool {
+        self.process
+            .as_ref()
+            .is_some_and(|set| set.contains(name.to_ascii_lowercase()))
+    }
+
     fn lookup(&self, query: &PreparedRuleQuery) -> Option<RuleMatch> {
         MappedRuleSet::lookup(self, query)
     }

@@ -86,7 +86,7 @@ impl RuleConditionConfig {
                 Ok(())
             }
             Self::Domain { values } => validate_values("domain", values),
-            Self::Ip { values } => {
+            Self::Ip { values, .. } => {
                 if values.is_empty() {
                     return Err(ConfigError::InvalidRuleCondition(
                         "`ip` condition requires at least one CIDR".to_owned(),
@@ -95,7 +95,7 @@ impl RuleConditionConfig {
 
                 Ok(())
             }
-            Self::RuleSet { tag } => {
+            Self::RuleSet { tag, .. } => {
                 if tag.trim().is_empty() {
                     return Err(ConfigError::InvalidRuleCondition(
                         "`rule_set` condition requires a non-empty `tag`".to_owned(),
@@ -120,7 +120,7 @@ impl RuleConditionConfig {
                 }
                 Ok(())
             }
-            Self::GeoIp { values } => {
+            Self::GeoIp { values, .. } => {
                 if values.is_empty() {
                     return Err(ConfigError::InvalidRuleCondition(
                         "`geoip` condition requires at least one country code".to_owned(),
@@ -152,6 +152,7 @@ impl RuleConditionConfig {
                 Ok(())
             }
             Self::Protocol { values } => validate_values("protocol", values),
+            Self::ClashProcessName { values } => validate_values("clash_process_name", values),
             Self::ProcessName { values } => validate_values("process_name", values),
             Self::ProcessPath { values } => validate_values("process_path", values),
             Self::User { values } => validate_values("user", values),

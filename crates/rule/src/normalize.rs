@@ -38,6 +38,29 @@ pub(crate) fn label_count(domain: &str) -> usize {
     domain.bytes().filter(|byte| *byte == b'.').count() + 1
 }
 
+pub(crate) fn process_name(value: &str) -> Option<String> {
+    let name = value.trim();
+    (!name.is_empty() && value.len() <= crate::MAX_RULE_VALUE_BYTES && !value.contains('\0'))
+        .then(|| name.to_ascii_lowercase())
+}
+
+/// Unicode simple folding onto the Android package alphabet. Only long s
+/// and the Kelvin sign share a simple-fold class with an ASCII letter.
+/// No expansion (e.g. sharp s is not "ss") or locale-specific mapping.
+pub fn clash_name_key(name: &str) -> String {
+    name.chars()
+        .map(|c| match c {
+            'ſ' => 's',
+            'K' => 'k',
+            _ => c.to_ascii_lowercase(),
+        })
+        .collect()
+}
+
+pub(crate) fn clash_process_name(value: &str) -> Option<String> {
+    process_name(value).map(|name| clash_name_key(&name))
+}
+
 pub(crate) fn keyword(value: &str) -> Result<String, String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {

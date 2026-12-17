@@ -40,6 +40,21 @@ impl RuleSetMatcher {
         self.matcher.matches(query)
     }
 
+    pub(crate) fn requires_process_name(&self) -> bool {
+        self.matcher.requires_process_name()
+    }
+
+    pub(crate) fn matches_process_name(&self, name: &str) -> bool {
+        self.matcher.matches_process_name(name)
+    }
+
+    pub(crate) fn requires_clash_process_name(&self) -> bool {
+        self.matcher.requires_clash_process_name()
+    }
+    pub(crate) fn matches_clash_process_name(&self, name: &str) -> bool {
+        self.matcher.matches_clash_process_name(name)
+    }
+
     pub fn requires_destination_ip(&self) -> bool {
         self.matcher.requires_destination_ip()
     }

@@ -57,7 +57,7 @@ impl ComponentCatalog {
         };
         for slot in &plan.order {
             if plan.deferred_devices.contains(&slot.id) {
-                slot.start(deadline).await?;
+                slot.start_for_plan(deadline).await?;
             }
         }
         plan.scan_tasks(deadline).await?;

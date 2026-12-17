@@ -158,6 +158,11 @@ pub(super) async fn accept(
         session.inbound_peer_identity = stream.peer_identity();
         session.transparent_target = true;
         let runtime = runtime_factory.for_connection(Some(source_addr));
+        if cfg!(target_os = "android") && tun.is_some() {
+            session.android_tun_remote = Some(zero_platform_tokio::socket_address_to_socket_addr(
+                destination,
+            ));
+        }
         let sniff_policy = tun
             .as_ref()
             .filter(|policy| policy.sniff)

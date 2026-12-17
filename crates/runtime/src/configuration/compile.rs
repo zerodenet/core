@@ -300,27 +300,41 @@ impl ConditionCompilation for RuleConditionConfig {
                     ))),
                 }
             }
-            Self::Ip { values } => {
+            Self::Ip { values, no_resolve } => {
                 if values.is_empty() {
                     return Err(ConfigError::InvalidRuleCondition(
                         "`ip` condition requires at least one CIDR".to_owned(),
                     ));
                 }
 
-                Ok(RuleCondition::Ip(values.clone()))
+                Ok(if *no_resolve {
+                    RuleCondition::KnownIp(values.clone())
+                } else {
+                    RuleCondition::Ip(values.clone())
+                })
             }
-            Self::RuleSet { tag } => compiled_rule_sets
+            Self::RuleSet { tag, no_resolve } => compiled_rule_sets
                 .get(tag)
                 .cloned()
-                .map(RuleCondition::RuleSet)
+                .map(|matcher| {
+                    if *no_resolve {
+                        RuleCondition::KnownRuleSet(matcher)
+                    } else {
+                        RuleCondition::RuleSet(matcher)
+                    }
+                })
                 .ok_or_else(|| ConfigError::UndefinedRuleSetTag { tag: tag.clone() }),
-            Self::GeoIp { values } => {
+            Self::GeoIp { values, no_resolve } => {
                 if values.is_empty() {
                     return Err(ConfigError::InvalidRuleCondition(
                         "`geoip` condition requires at least one country code".to_owned(),
                     ));
                 }
-                Ok(RuleCondition::GeoIp(values.clone()))
+                Ok(if *no_resolve {
+                    RuleCondition::KnownGeoIp(values.clone())
+                } else {
+                    RuleCondition::GeoIp(values.clone())
+                })
             }
             Self::Sni { values } => {
                 validate_domain_values(values)?;
@@ -359,6 +373,10 @@ impl ConditionCompilation for RuleConditionConfig {
                         .map(|v| v.trim().to_ascii_lowercase())
                         .collect(),
                 ))
+            }
+            Self::ClashProcessName { values } => {
+                validate_non_empty_values("clash_process_name", values)?;
+                Ok(RuleCondition::ClashProcessName(values.clone()))
             }
             Self::ProcessName { values } => {
                 validate_non_empty_values("process_name", values)?;

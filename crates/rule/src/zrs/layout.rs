@@ -1,9 +1,10 @@
 pub const MAGIC: [u8; 4] = *b"ZRS!";
 pub const MAJOR_VERSION: u16 = 0;
-pub const MINOR_VERSION: u16 = 1;
+pub const MINOR_VERSION: u16 = 2;
 pub const HEADER_SIZE: usize = 128;
 pub const SECTION_ENTRY_SIZE: usize = 24;
-pub const SECTION_COUNT: usize = 5;
+pub const KIND_PROCESS_NAME: u16 = 6;
+pub const KIND_CLASH_PROCESS_NAME: u16 = 7;
 pub const MAX_SECTION_COUNT: usize = 64;
 pub const MAX_FILE_SIZE: u64 = 1024 * 1024 * 1024;
 pub const MAX_SECTION_SIZE: u64 = 512 * 1024 * 1024;

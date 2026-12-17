@@ -151,6 +151,14 @@ pub(crate) struct LeasedInbound {
     lease: InboundBindLease,
 }
 impl LeasedInbound {
+    pub(in crate::runtime) fn primary_tcp(
+        &mut self,
+    ) -> Option<&mut zero_platform_tokio::ControlledTcpListener> {
+        match self.lease.listener.as_mut()? {
+            NativeListenerView::Tcp(view) => Some(view),
+            _ => None,
+        }
+    }
     #[cfg(test)]
     pub(in crate::runtime::inbound_owners) fn owner(&self) -> Arc<InboundOwner> {
         self.lease.owner()

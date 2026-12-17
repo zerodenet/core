@@ -31,6 +31,29 @@ pub const SOCKET_PROTECTOR_EFFECTIVE: bool = cfg!(unix);
 pub trait SocketProtector: Send + Sync {
     fn protect_fd(&self, fd: RawSocketDescriptor) -> io::Result<()>;
 
+    /// Optional owner of an original TUN flow (6 TCP, 17 UDP). Return only a
+    /// trusted, unambiguous name; never infer an owner from a port alone.
+    /// The future must not block the executor and may be dropped on timeout.
+    fn tun_process_name(
+        &self,
+        _protocol: u8,
+        _local: SocketAddr,
+        _remote: SocketAddr,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + '_>> {
+        Box::pin(std::future::ready(None))
+    }
+
+    /// Unique Android application owner, NOT a process name or PID.
+    /// Same tuple and cancellation contract as `tun_process_name`.
+    fn tun_package_name(
+        &self,
+        _protocol: u8,
+        _local: SocketAddr,
+        _remote: SocketAddr,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + '_>> {
+        Box::pin(std::future::ready(None))
+    }
+
     /// Protect a still-owned socket before any network I/O. The borrow ties
     /// protection to the lifetime of the caller's original descriptor, which
     /// may close as soon as this future is dropped. Do not move a copied raw FD

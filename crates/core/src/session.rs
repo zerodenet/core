@@ -140,6 +140,9 @@ pub struct Session {
     pub source_port: Option<u16>,
     /// Local endpoint of the original inbound, when supplied by its carrier.
     pub inbound_local: Option<(Address, u16)>,
+    /// Original Android device TUN destination before sniffing or fake-IP
+    /// recovery. Never populated from proxy protocol metadata.
+    pub android_tun_remote: Option<core::net::SocketAddr>,
     /// Local process ID that initiated this connection, if resolved.
     pub process_id: Option<u32>,
     /// Local process name, if resolved.
@@ -180,6 +183,7 @@ impl Session {
             source_ip: None,
             source_port: None,
             inbound_local: None,
+            android_tun_remote: None,
             process_id: None,
             process_name: None,
             process_path: None,

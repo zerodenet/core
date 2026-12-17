@@ -10,6 +10,8 @@ use crate::normalize;
 pub struct RuleSetCompiler;
 
 impl RuleSetCompiler {
+    /// An explicit empty set compiles to an index with no entries. Source adapters
+    /// must reject failed or filtered-away input before constructing a `RuleSet`.
     pub fn compile(
         &self,
         input: RuleSet,
@@ -21,13 +23,11 @@ impl RuleSetCompiler {
                 maximum: crate::MAX_RULES,
             });
         }
-        if input.rules.is_empty() {
-            return Err(CompileError::EmptyRuleSet);
-        }
-
         let input_rules = input.rules.len();
         let mut exact = BTreeSet::new();
         let mut suffix = BTreeSet::new();
+        let mut clash_process_name = BTreeSet::new();
+        let mut process_name = BTreeSet::new();
         let mut keyword = BTreeSet::new();
         let mut ipv4 = BTreeSet::new();
         let mut ipv6 = BTreeSet::new();
@@ -55,6 +55,14 @@ impl RuleSetCompiler {
                     })?;
                     suffix.insert(value)
                 }
+                Rule::ClashProcessName(value) => clash_process_name.insert(
+                    normalize::clash_process_name(&value)
+                        .ok_or(CompileError::InvalidProcessName { index })?,
+                ),
+                Rule::ProcessName(value) => process_name.insert(
+                    normalize::process_name(&value)
+                        .ok_or(CompileError::InvalidProcessName { index })?,
+                ),
                 Rule::DomainKeyword(value) => {
                     let value = normalize::keyword(&value).map_err(|reason| {
                         CompileError::InvalidDomain {
@@ -104,6 +112,8 @@ impl RuleSetCompiler {
             display_name: input.display_name,
             domain_exact,
             domain_suffix,
+            clash_process_name: clash_process_name.into_iter().collect(),
+            process_name: process_name.into_iter().collect(),
             domain_keyword: keyword.into_iter().collect(),
             ipv4_ranges,
             ipv6_ranges,

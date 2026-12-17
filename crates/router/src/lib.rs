@@ -98,18 +98,18 @@ impl RuleSet {
             None => context,
         };
         let route_queries = condition::prepare_route_queries(context.address, resolved_ips);
+        let retained = condition::has_retained_candidate(context, resolved_ips);
         self.rules
             .iter()
             .find(|rule| {
-                route_queries.iter().any(|query| {
-                    condition::condition_matches(
-                        &rule.condition,
-                        context,
-                        self.geoip_db.as_deref(),
-                        query.rule_query(),
-                        query.resolved_ip(),
-                    )
-                })
+                condition::matches_candidates(
+                    &rule.condition,
+                    context,
+                    self.geoip_db.as_deref(),
+                    &route_queries,
+                    retained,
+                    &mut true,
+                )
             })
             .map(|rule| &rule.action)
             .unwrap_or(&self.final_action)
@@ -148,6 +148,17 @@ impl RuleSet {
         context: RouteContext<'_>,
         resolved_ips: &[IpAddr],
     ) -> RouteDecision {
+        self.decide_trace_with_visibility(context, resolved_ips, &mut true)
+    }
+
+    /// Start with `false` only for fresh routing DNS answers. Carry visibility
+    /// from bypass to ordinary rules, never backwards to skipped conditions.
+    pub fn decide_trace_with_visibility(
+        &self,
+        context: RouteContext<'_>,
+        resolved_ips: &[IpAddr],
+        visible: &mut bool,
+    ) -> RouteDecision {
         let normalized_address = match context.address {
             Address::Domain(_) => context.address.as_ip_literal().map(Address::from_ip),
             _ => None,
@@ -157,16 +168,16 @@ impl RuleSet {
             None => context,
         };
         let route_queries = condition::prepare_route_queries(context.address, resolved_ips);
+        let retained = condition::has_retained_candidate(context, resolved_ips);
         if let Some((index, rule)) = self.rules.iter().enumerate().find(|(_, rule)| {
-            route_queries.iter().any(|query| {
-                condition::condition_matches(
-                    &rule.condition,
-                    context,
-                    self.geoip_db.as_deref(),
-                    query.rule_query(),
-                    query.resolved_ip(),
-                )
-            })
+            condition::matches_candidates(
+                &rule.condition,
+                context,
+                self.geoip_db.as_deref(),
+                &route_queries,
+                retained,
+                visible,
+            )
         }) {
             RouteDecision {
                 action: rule.action.clone(),
@@ -190,6 +201,32 @@ impl RuleSet {
             .iter()
             .any(|rule| condition::requires_resolved_ip(&rule.condition))
     }
+
+    /// After an unresolved table miss, could clearing some no_resolve
+    /// positions make a rule match? This is lookup permission only.
+    pub fn may_gain_unresolved_match(&self, context: RouteContext<'_>) -> bool {
+        let Address::Domain(domain) = context.address else {
+            return false;
+        };
+        if context.retained_ip.is_none() {
+            return false;
+        }
+        let mut query = None;
+        self.rules.iter().any(|rule| {
+            condition::uses_retained_ip(&rule.condition)
+                && condition::can_match_with_fewer_markers(
+                    &rule.condition,
+                    true,
+                    context,
+                    self.geoip_db.as_deref(),
+                    query
+                        .get_or_insert_with(|| {
+                            zero_rule::PreparedRuleQuery::new(Some(domain), None).ok()
+                        })
+                        .as_ref(),
+                )
+        })
+    }
 }
 
 /// The rule that produced a routing decision (for `diagnostics.trace_route`).
@@ -211,8 +248,19 @@ pub struct RouteDecision {
 }
 
 #[derive(Debug, Clone, Copy)]
+pub enum ClashOwner<'a> {
+    Process,
+    AndroidPackage(Option<&'a str>),
+    /// Records demand only when normal ordered evaluation reaches the leaf.
+    PendingAndroid(&'a std::sync::atomic::AtomicBool),
+}
+
+#[derive(Debug, Clone, Copy)]
 pub struct RouteContext<'a> {
     pub address: &'a Address,
+    /// Dial IP retained alongside a sniffed routing domain. Only no_resolve
+    /// leaves may use it; it is not a DNS answer for the domain.
+    pub retained_ip: Option<IpAddr>,
     pub sni: Option<&'a str>,
     pub inbound_tag: Option<&'a str>,
     pub port: Option<u16>,
@@ -220,6 +268,7 @@ pub struct RouteContext<'a> {
     pub source_port: Option<u16>,
     pub network: Option<&'a str>,
     pub protocol: Option<&'a str>,
+    pub clash_owner: ClashOwner<'a>,
     pub process_name: Option<&'a str>,
     pub process_path: Option<&'a str>,
     pub user: Option<&'a str>,
@@ -229,6 +278,7 @@ impl<'a> RouteContext<'a> {
     pub const fn new(address: &'a Address) -> Self {
         Self {
             address,
+            retained_ip: None,
             sni: None,
             inbound_tag: None,
             port: None,
@@ -236,6 +286,11 @@ impl<'a> RouteContext<'a> {
             source_port: None,
             network: None,
             protocol: None,
+            clash_owner: if cfg!(target_os = "android") {
+                ClashOwner::AndroidPackage(None)
+            } else {
+                ClashOwner::Process
+            },
             process_name: None,
             process_path: None,
             user: None,
@@ -274,6 +329,16 @@ impl<'a> RouteContext<'a> {
 
     pub const fn with_protocol(mut self, protocol: Option<&'a str>) -> Self {
         self.protocol = protocol;
+        self
+    }
+
+    pub fn with_android_package(mut self, package: Option<&'a str>) -> Self {
+        self.clash_owner = ClashOwner::AndroidPackage(package);
+        self
+    }
+
+    pub fn probe_android_package(mut self, demand: &'a std::sync::atomic::AtomicBool) -> Self {
+        self.clash_owner = ClashOwner::PendingAndroid(demand);
         self
     }
 
@@ -336,6 +401,7 @@ impl<T> DomainDispatcher<T> {
                         None,
                         query.rule_query(),
                         query.resolved_ip(),
+                        &mut true,
                     )
                 })
             })

@@ -5,6 +5,8 @@ pub(super) mod fixtures;
 use std::error::Error;
 use tokio::time::{Duration, Instant};
 use zero_platform_tokio::contract::lifecycle::TaskClass;
+#[path = "plan/batched_scan.rs"]
+mod batched_scan;
 
 fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(3)

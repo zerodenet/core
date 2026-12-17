@@ -31,6 +31,8 @@ pub struct RuleTypeCounts {
     pub domain_exact: u64,
     pub domain_suffix: u64,
     pub domain_keyword: u32,
+    pub process_name: u64,
+    pub clash_process_name: u64,
     pub ipv4_ranges: u32,
     pub ipv6_ranges: u32,
 }
@@ -39,6 +41,8 @@ impl RuleTypeCounts {
     pub fn entry_count(self) -> u64 {
         self.domain_exact
             + self.domain_suffix
+            + self.process_name
+            + self.clash_process_name
             + u64::from(self.domain_keyword)
             + u64::from(self.ipv4_ranges)
             + u64::from(self.ipv6_ranges)
@@ -54,6 +58,8 @@ pub struct RuleSectionBytes {
     pub domain_exact: u64,
     pub domain_suffix: u64,
     pub domain_keyword: u64,
+    pub process_name: u64,
+    pub clash_process_name: u64,
     pub ipv4_ranges: u64,
     pub ipv6_ranges: u64,
 }
@@ -62,6 +68,8 @@ impl RuleSectionBytes {
     pub fn index_bytes(self) -> u64 {
         self.domain_exact
             + self.domain_suffix
+            + self.process_name
+            + self.clash_process_name
             + self.domain_keyword
             + self.ipv4_ranges
             + self.ipv6_ranges
@@ -84,6 +92,8 @@ pub(crate) struct Layout {
     pub exact: Section,
     pub suffix: Section,
     pub keyword: Section,
+    pub process: Option<Section>,
+    pub clash: Option<Section>,
     pub ipv4: Section,
     pub ipv6: Section,
 }
@@ -147,7 +157,14 @@ pub(crate) fn verify_layout(bytes: &[u8], mode: VerifyMode) -> Result<Layout, Zr
                 reason: "unknown section flags",
             });
         }
-        let known = matches!(kind, KIND_DOMAIN_EXACT..=KIND_IPV6_RANGE);
+        let process = minor >= 2 && matches!(kind, KIND_PROCESS_NAME | KIND_CLASH_PROCESS_NAME);
+        if process && flags != SECTION_FLAG_REQUIRED {
+            return Err(ZrsError::InvalidSection {
+                kind,
+                reason: "process section must be required",
+            });
+        }
+        let known = process || matches!(kind, KIND_DOMAIN_EXACT..=KIND_IPV6_RANGE);
         if !known && flags & SECTION_FLAG_REQUIRED != 0 {
             return Err(ZrsError::InvalidSection {
                 kind,
@@ -182,6 +199,37 @@ pub(crate) fn verify_layout(bytes: &[u8], mode: VerifyMode) -> Result<Layout, Zr
         return Err(ZrsError::InvalidHeader("overlapping sections"));
     }
 
+    let process = (minor >= 2)
+        .then(|| required(&sections, KIND_PROCESS_NAME, ENCODING_FST_SET_V1))
+        .transpose()?;
+    let clash = (minor >= 2)
+        .then(|| required(&sections, KIND_CLASH_PROCESS_NAME, ENCODING_FST_SET_V1))
+        .transpose()?;
+    let verify_names = |section: Option<Section>,
+                        canonical: fn(&str) -> Option<String>|
+     -> Result<u64, ZrsError> {
+        let Some(section) = section else {
+            return Ok(0);
+        };
+        let set = fst::Set::new(slice(bytes, section)).map_err(ZrsError::InvalidFst)?;
+        let count = set.len() as u64;
+        limit("process name entries", count, MAX_ENTRIES_PER_SECTION)?;
+        if mode != VerifyMode::Structure {
+            let mut stream = set.stream();
+            while let Some(value) = stream.next() {
+                let value = std::str::from_utf8(value).map_err(|_| ZrsError::InvalidUtf8)?;
+                if canonical(value).as_deref() != Some(value) {
+                    return Err(ZrsError::InvalidSection {
+                        kind: section.kind,
+                        reason: "non-canonical process name",
+                    });
+                }
+            }
+        }
+        Ok(count)
+    };
+    let process_count = verify_names(process, normalize::process_name)?;
+    let clash_count = verify_names(clash, normalize::clash_process_name)?;
     let exact = required(&sections, KIND_DOMAIN_EXACT, ENCODING_FST_SET_V1)?;
     let suffix = required(&sections, KIND_DOMAIN_SUFFIX, ENCODING_FST_SET_V1)?;
     let keyword = required(&sections, KIND_DOMAIN_KEYWORD, ENCODING_STRING_TABLE_V1)?;
@@ -231,6 +279,8 @@ pub(crate) fn verify_layout(bytes: &[u8], mode: VerifyMode) -> Result<Layout, Zr
         counts: RuleTypeCounts {
             domain_exact: exact_count,
             domain_suffix: suffix_count,
+            process_name: process_count,
+            clash_process_name: clash_count,
             domain_keyword: keyword_count,
             ipv4_ranges: ipv4_count,
             ipv6_ranges: ipv6_count,
@@ -238,6 +288,8 @@ pub(crate) fn verify_layout(bytes: &[u8], mode: VerifyMode) -> Result<Layout, Zr
         section_bytes: RuleSectionBytes {
             domain_exact: exact.length as u64,
             domain_suffix: suffix.length as u64,
+            clash_process_name: clash.map_or(0, |s| s.length as u64),
+            process_name: process.map_or(0, |s| s.length as u64),
             domain_keyword: keyword.length as u64,
             ipv4_ranges: ipv4.length as u64,
             ipv6_ranges: ipv6.length as u64,
@@ -248,6 +300,8 @@ pub(crate) fn verify_layout(bytes: &[u8], mode: VerifyMode) -> Result<Layout, Zr
         exact,
         suffix,
         keyword,
+        process,
+        clash,
         ipv4,
         ipv6,
     })
