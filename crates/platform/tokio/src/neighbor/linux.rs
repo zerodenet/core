@@ -46,10 +46,26 @@ fn lookup_proc_net_arp(target: Ipv4Addr) -> Option<MacAddress> {
     None
 }
 
+// Linux UAPI <linux/neighbour.h>. libc exposes the RTM/NUD constants
+// but not struct ndmsg. Keep the explicit padding in the request on the wire.
+#[repr(C)]
+struct NeighborMessage {
+    ndm_family: u8,
+    _pad1: u8,
+    _pad2: u16,
+    _ifindex: i32,
+    ndm_state: u16,
+    _flags: u8,
+    _kind: u8,
+}
+
+const _: () = assert!(size_of::<NeighborMessage>() == 12);
+const _: () = assert!(std::mem::offset_of!(NeighborMessage, ndm_state) == 8);
+
 #[repr(C)]
 struct NeighDumpRequest {
     nlh: libc::nlmsghdr,
-    ndm: libc::ndmsg,
+    ndm: NeighborMessage,
 }
 
 fn lookup_netlink_neigh(target: IpAddr) -> Option<MacAddress> {
@@ -136,7 +152,7 @@ fn lookup_netlink_neigh(target: IpAddr) -> Option<MacAddress> {
                 return fallback;
             }
             if nlh.nlmsg_type == libc::RTM_NEWNEIGH
-                && msg_len >= size_of::<libc::nlmsghdr>() + size_of::<libc::ndmsg>()
+                && msg_len >= size_of::<libc::nlmsghdr>() + size_of::<NeighborMessage>()
             {
                 let payload = &buf[offset + size_of::<libc::nlmsghdr>()..offset + msg_len];
                 if let Some((priority, mac)) = parse_neigh_msg(payload, target) {
@@ -156,11 +172,11 @@ fn lookup_netlink_neigh(target: IpAddr) -> Option<MacAddress> {
 }
 
 fn parse_neigh_msg(payload: &[u8], target: IpAddr) -> Option<(u8, MacAddress)> {
-    if payload.len() < size_of::<libc::ndmsg>() {
+    if payload.len() < size_of::<NeighborMessage>() {
         return None;
     }
     // SAFETY: Bounds checked above.
-    let ndm: libc::ndmsg = unsafe { std::ptr::read_unaligned(payload.as_ptr().cast()) };
+    let ndm: NeighborMessage = unsafe { std::ptr::read_unaligned(payload.as_ptr().cast()) };
     let priority = if (ndm.ndm_state & (libc::NUD_REACHABLE | libc::NUD_PERMANENT)) != 0 {
         2
     } else if (ndm.ndm_state & (libc::NUD_STALE | libc::NUD_DELAY | libc::NUD_PROBE)) != 0 {
@@ -172,7 +188,7 @@ fn parse_neigh_msg(payload: &[u8], target: IpAddr) -> Option<(u8, MacAddress)> {
     let mut dst_ip: Option<IpAddr> = None;
     let mut lladdr: Option<MacAddress> = None;
 
-    let mut attr_off = nlmsg_align(size_of::<libc::ndmsg>());
+    let mut attr_off = nlmsg_align(size_of::<NeighborMessage>());
     while attr_off + size_of::<libc::rtattr>() <= payload.len() {
         // SAFETY: Bounds checked above.
         let rta: libc::rtattr =
@@ -221,3 +237,7 @@ const fn nlmsg_align(len: usize) -> usize {
 const fn rta_align(len: usize) -> usize {
     (len + 3) & !3
 }
+
+#[cfg(test)]
+#[path = "tests/linux.rs"]
+mod tests;

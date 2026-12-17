@@ -13,6 +13,7 @@ on:
       - 'crates/proxy/**'
       - 'crates/runtime/**'
       - 'crates/config/**'
+      - 'crates/platform/tokio/**'
       - 'scripts/prepare-mieru-interop.py'
       - '.github/workflows/mieru-interop.yml'
   pull_request:
@@ -27,6 +28,7 @@ on:
       - 'crates/proxy/**'
       - 'crates/runtime/**'
       - 'crates/config/**'
+      - 'crates/platform/tokio/**'
       - 'scripts/prepare-mieru-interop.py'
       - '.github/workflows/mieru-interop.yml'
   workflow_dispatch:
