@@ -509,21 +509,46 @@ pub(super) fn start_resources<'a>(
     retained: &'a HashMap<String, InboundConfig>,
 ) -> BoxFuture<'a, Result<(), EngineError>> {
     Box::pin(async move {
-        proxy
-            .protocols
-            .start_components(
-                config.clone(),
-                tokio::time::Instant::now() + std::time::Duration::from_secs(5),
-            )
-            .await
-            .inspect_err(|source| {
-                tracing::warn!(
-                    ?source,
-                    "same catalog StopOld/ordinary start retained original failure"
-                );
-                #[cfg(test)]
-                eprintln!("actual catalog StopOld original failure: {source:?}");
-            })?;
+        // Snapshot already-isolated component instances before `StopOld`.
+        // If `StopOld` physically closes those pre-isolated generations and
+        // durably publishes their historical faults to `ApplyOwner` (with no
+        // Host-impact or new `Stage::Close` cleanup faults), continue into
+        // `BuildNew` for the user's new valid config rather than letting an
+        // old isolated failure reject every subsequent reload.
+        let mut pre_isolated = proxy.protocols.faulted_component_failures();
+        loop {
+            let result = proxy
+                .protocols
+                .start_components(
+                    config.clone(),
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+                )
+                .await;
+            match result {
+                Ok(()) => break,
+                Err(source)
+                    if !pre_isolated.is_empty()
+                        && proxy
+                            .protocols
+                            .consume_released_pre_isolated_replacement(&mut pre_isolated) =>
+                {
+                    tracing::warn!(
+                        ?source,
+                        "pre-isolated component retired with confirmed physical close and published historical fault; continuing reload with candidate generation"
+                    );
+                    continue;
+                }
+                Err(source) => {
+                    tracing::warn!(
+                        ?source,
+                        "same catalog StopOld/ordinary start retained original failure"
+                    );
+                    #[cfg(test)]
+                    eprintln!("actual catalog StopOld original failure: {source:?}");
+                    return Err(source);
+                }
+            }
+        }
         start_deferred_resources(proxy, config, services, preparing, retained).await
     })
 }

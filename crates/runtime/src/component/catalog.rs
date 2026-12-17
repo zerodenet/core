@@ -88,6 +88,10 @@ struct State {
     replacement: Option<Arc<replacement::Replacement>>,
     // One high-water generation per still-owned logical ID, not a history log.
     issued: BTreeMap<ComponentId, ResourceGeneration>,
+    // Exact external Source generations already isolated by InboundOwnerRegistry.
+    // Prevents shared CarrierOriginalTotals faults on an isolated Source from
+    // re-firing as orphan Host-wide failures before Source shutdown retires them.
+    isolated_sources: std::collections::BTreeSet<zero_core::component::ComponentInstanceId>,
 }
 impl State {
     fn prune_issued(&mut self) {

@@ -34,11 +34,50 @@ pub(in crate::runtime) fn component_failure(
     proxy: &Proxy,
     failure: SupervisionFailure,
 ) -> Result<(), EngineError> {
+    let cause_chain = format_cause_chain(&failure.source);
+    if !failure.isolated
+        && matches!(
+            failure.kind,
+            zero_runtime::component::catalog::supervision::SupervisionFailureKind::Host
+        )
+        && zero_runtime::component::catalog::supervision::safely_component_scoped(&failure.source)
+    {
+        if let Some(instance) = failure.instance {
+            if failure
+                .source
+                .component
+                .is_none_or(|component| component == instance.component)
+                && proxy
+                    .inbound_owners
+                    .isolate_source_failure(instance, failure.source.clone())
+            {
+                let isolated = proxy
+                    .protocols
+                    .isolate_source_dependents(instance, failure.source.clone())
+                    && proxy
+                        .inbound_owners
+                        .stop_faulted_dependencies(&proxy.protocols);
+                tracing::error!(
+                    core_instance_id = proxy.core_instance_id(),
+                    instance = ?failure.instance, kind = ?failure.kind,
+                    stage = ?failure.source.stage, reason = ?failure.source.reason,
+                    impact = ?failure.source.impact, delivery = ?failure.source.delivery,
+                    decision = if isolated { "isolate_source" } else { "stop_host" },
+                    cause_chain = %cause_chain,
+                    source = ?failure.source,
+                    "component supervision fault disposition"
+                );
+                if isolated {
+                    return Ok(());
+                }
+                return Err(std::io::Error::other(failure.source).into());
+            }
+        }
+    }
     let isolated = failure.isolated
         && proxy
             .inbound_owners
             .stop_faulted_dependencies(&proxy.protocols);
-    let cause_chain = format_cause_chain(&failure.source);
     tracing::error!(
         core_instance_id = proxy.core_instance_id(),
         instance = ?failure.instance, kind = ?failure.kind,

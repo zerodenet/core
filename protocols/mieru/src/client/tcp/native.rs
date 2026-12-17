@@ -57,13 +57,13 @@ impl ClientConnection {
         let scope_stop = owner.scope_cancel.clone();
         let component = owner.instance.component;
         let registration = lease.registering();
-        let (_,witness)=adoption.spawn_driver(&owner.tasks,TaskClass::Critical,prepared,|driver|async move {
+        let (_,witness)=adoption.spawn_driver(&owner.tasks,TaskClass::Auxiliary,prepared,|driver|async move {
             let _lease=lease;let _completion=completion;
             tokio::select! {biased;
                 _=stop.cancelled()=>Ok(()),
                 _=scope_stop.cancelled()=>Ok(()),
                 result=driver=>result.map_err(|source| {
-                    let mut error=ChannelError::new(Stage::Receive,Reason::Io,Impact::Component).with_source(source);
+                    let mut error=ChannelError::new(Stage::Receive,Reason::Io,Impact::Session).with_source(source);
                     error.component=Some(component);error
                 }),
             }
@@ -110,14 +110,14 @@ impl ClientConnection {
         let scope_stop = owner.scope_cancel.clone();
         let component = owner.instance.component;
         let registration = lease.registering();
-        let (_, witness)=owner.tasks.spawn_tracked(TaskClass::Critical,async move {
+        let (_, witness)=owner.tasks.spawn_tracked(TaskClass::Auxiliary,async move {
             let _lease=lease;
             let _completion=completion;
             tokio::select! {biased;
                 _=stop.cancelled()=>Ok(()),
                 _=scope_stop.cancelled()=>Ok(()),
                 result=prepared.driver=>result.map_err(|source|{
-                    let mut error=ChannelError::new(Stage::Receive,Reason::Io,Impact::Component).with_source(source);
+                    let mut error=ChannelError::new(Stage::Receive,Reason::Io,Impact::Session).with_source(source);
                     error.component=Some(component); error
                 }),
             }

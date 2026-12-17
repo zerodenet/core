@@ -74,7 +74,7 @@ async fn registered_driver_reuses_same_pool_and_clear_cannot_recycle_even_an_act
         .unwrap();
     assert_eq!(
         joined.class,
-        zero_platform_tokio::contract::lifecycle::TaskClass::Critical
+        zero_platform_tokio::contract::lifecycle::TaskClass::Auxiliary
     );
     let denied = pool
         .open_managed_tcp(
@@ -190,7 +190,7 @@ async fn registered_driver_failure_retains_original_io_payload_and_actual_scope_
     let error = exit.result.unwrap_err();
     assert_eq!(error.stage, Stage::Receive);
     assert_eq!(error.reason, Reason::Io);
-    assert_eq!(error.impact, Impact::Component);
+    assert_eq!(error.impact, Impact::Session);
     let original =
         original_failure(&error).expect("same rich I/O payload through tracked scope forwarding");
     assert!(Arc::ptr_eq(&original.0, &marker));
@@ -218,6 +218,126 @@ async fn registered_driver_failure_retains_original_io_payload_and_actual_scope_
         [Unfinished::Io(_)]
     ));
     assert!(tasks.is_complete());
+}
+
+#[tokio::test]
+async fn remote_connection_reset_on_pooled_tcp_carrier_recovers_without_isolating_pool() {
+    use zero_core::InboundRouteMultiplexer as _;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let echoed_first = Arc::new(tokio::sync::Notify::new());
+    let server_echoed = echoed_first.clone();
+    let server = tokio::spawn(async move {
+        // Connection 1: echo one payload, then inject corrupt wire bytes and drop
+        // the server socket so the client carrier fails on receive.
+        let (socket, _) = listener.accept().await.unwrap();
+        let raw = socket.into_std().unwrap();
+        let mut saboteur = raw.try_clone().unwrap();
+        let socket = tokio::net::TcpStream::from_std(raw).unwrap();
+        let connection =
+            crate::inbound::MieruInboundProfile::from_config(vec![("u".into(), "p".into())])
+                .accept_multiplexer(zero_platform_tokio::TcpRelayStream::new(socket))
+                .await
+                .unwrap();
+        let mut stream = connection.accept_next().await.unwrap().unwrap();
+        let mut req = [0_u8; 4];
+        stream.read_exact(&mut req).await.unwrap();
+        stream.write_all(&req).await.unwrap();
+        server_echoed.notified().await;
+        let _ = std::io::Write::write_all(&mut saboteur, &[0xFF; 64]);
+        drop(saboteur);
+        drop(stream);
+        drop(connection);
+
+        // Connection 2: healthy replacement carrier echoes normally.
+        let (socket2, _) = listener.accept().await.unwrap();
+        let connection2 =
+            crate::inbound::MieruInboundProfile::from_config(vec![("u".into(), "p".into())])
+                .accept_multiplexer(zero_platform_tokio::TcpRelayStream::new(socket2))
+                .await
+                .unwrap();
+        let mut streams = tokio::task::JoinSet::new();
+        while let Ok(Some(mut stream)) = connection2.accept_next().await {
+            streams.spawn(async move {
+                let (mut read, mut write) = tokio::io::split(&mut stream);
+                let _ = tokio::io::copy(&mut read, &mut write).await;
+            });
+        }
+        streams.shutdown().await;
+    });
+
+    let pool = Arc::new(ClientPool::default());
+    let opener = Arc::new(Loopback::default());
+    let (mut scope, ctx) = controlled_context(1, address, opener.clone());
+    let actual = ctx.instance();
+    let mut owner = PoolFactory
+        .build(
+            Arc::new(pool.component_options(NonZeroUsize::new(1).unwrap())),
+            ctx,
+        )
+        .unwrap();
+    owner.lifecycle.start(deadline()).await.unwrap();
+    let options = Default::default();
+    let mut first = pool
+        .open_managed_tcp(
+            actual,
+            key_at("reset-recovery-1", address),
+            &options,
+            Some(deadline()),
+        )
+        .await
+        .unwrap();
+    first.write_all(b"ping").await.unwrap();
+    let mut buf = [0_u8; 4];
+    first.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"ping");
+
+    // Trigger abrupt remote TCP RST on the pooled carrier.
+    let original = first.original_carrier().unwrap().clone();
+    echoed_first.notify_one();
+    let exit = tokio::time::timeout_at(deadline(), scope.next_exit())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        exit.class,
+        zero_platform_tokio::contract::lifecycle::TaskClass::Auxiliary,
+        "pooled carrier reset must be Auxiliary so it never isolates the pool component"
+    );
+    let err = exit.result.expect_err("peer RST must surface driver error");
+    assert_eq!(err.impact, Impact::Session);
+    drop(first);
+
+    // A second request on the same 1-slot pool must acknowledge the Auxiliary+Session
+    // failure, reclaim the exited carrier slot, and open a fresh carrier cleanly.
+    let mut second = pool
+        .open_managed_tcp(
+            actual,
+            key_at("reset-recovery-2", address),
+            &options,
+            Some(deadline()),
+        )
+        .await
+        .unwrap();
+    assert!(original.closed().is_some());
+    assert_eq!(opener.opens.load(Ordering::SeqCst), 2);
+    second.write_all(b"pong").await.unwrap();
+    second.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"pong");
+    drop(second);
+
+    let end = deadline();
+    let (protocol, tasks) = tokio::join!(owner.lifecycle.shutdown(end), scope.shutdown(end));
+    let report = protocol.unwrap();
+    assert!(report.is_complete(), "{report:?}");
+    assert!(
+        tasks.is_complete() && tasks.failed_tasks.is_empty(),
+        "acknowledged Auxiliary+Session reset must not leave unacknowledged failed tasks"
+    );
+    tokio::time::timeout_at(deadline(), server)
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 fn component_source<'a>(error: &'a (dyn std::error::Error + 'static)) -> &'a ChannelError {

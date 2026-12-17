@@ -200,3 +200,98 @@ async fn replacing_real_closed_panic_original_destroys_it_after_the_configuratio
     catalog.commit(&next, || Ok(())).unwrap();
     catalog.shutdown(deadline()).await.unwrap();
 }
+
+#[tokio::test]
+async fn pre_isolated_component_replacement_recovers_same_candidate_generation_on_reload() {
+    let host = Arc::new(crate::RuntimeHost::<()>::new(
+        crate::component::tests::default_factories(),
+    ));
+    let catalog = host.components();
+    let (panicking, panic) = native::task_slot(catalog, true).await;
+    let faulted_instance = panicking.instance_id();
+    let old = plan(vec![panicking.clone()]);
+    TestContext::new(old.order.iter().map(AsRef::as_ref))
+        .drive(old.start(deadline()))
+        .await
+        .unwrap();
+    catalog.state.lock().unwrap().current = Some(Current {
+        config: config(),
+        plan: Ok(old.clone()),
+    });
+
+    // Trigger real critical task fault and let supervision isolate it before reload.
+    let mut peer = panic.peer.lock().unwrap().take().unwrap();
+    peer.write_u8(1).await.unwrap();
+    drop(peer);
+    let event = tokio::time::timeout_at(
+        deadline(),
+        catalog.drive_supervised(catalog.next_supervision_failure()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(event.instance, Some(faulted_instance));
+    assert!(event.isolated);
+
+    // Snapshot pre-isolated instances just as budget_barrier::start_resources does.
+    let mut pre_isolated = catalog.faulted_instance_failures();
+    assert!(pre_isolated.contains_key(&faulted_instance));
+
+    let target = config();
+    let next = catalog.prepare(target.clone()).unwrap();
+
+    // First start() physically closes gen 1 and publishes its historical fault
+    // to ApplyOwner, returning Err(historical_fault) while marking replacement released.
+    let first_err = catalog.start(target.clone(), deadline()).await.unwrap_err();
+    assert!(
+        catalog
+            .state
+            .lock()
+            .unwrap()
+            .replacement
+            .as_ref()
+            .unwrap()
+            .released(),
+        "StopOld must durably publish historical fault to ApplyOwner"
+    );
+    assert!(host.apply().current_component_retirement().is_some());
+    assert!(
+        !next.started.load(Ordering::Acquire),
+        "candidate must not start before released replacement continuation"
+    );
+
+    // Non-pre-isolated caller cannot bypass the fault.
+    let mut empty = BTreeMap::new();
+    assert!(
+        !catalog.consume_released_pre_isolated_replacement(&mut empty),
+        "unexpected non-pre-isolated faults must not be bypassed"
+    );
+
+    // Pre-isolated caller consumes the already-released historical fault and
+    // immediately continues into the exact staged candidate generation without rollback.
+    assert!(
+        catalog.consume_released_pre_isolated_replacement(&mut pre_isolated),
+        "pre-isolated historical fault published to ApplyOwner must allow reload continuation"
+    );
+    assert!(
+        !pre_isolated.contains_key(&faulted_instance),
+        "consumed instance must be removed so continuation is bounded to once per fault"
+    );
+    assert!(!catalog.consume_released_pre_isolated_replacement(&mut pre_isolated));
+
+    // Continuation starts and commits the exact same staged candidate `next` (no gen skip!).
+    catalog.start(target.clone(), deadline()).await.unwrap();
+    catalog.commit(&target, || Ok(())).unwrap();
+    assert!(next.started.load(Ordering::Acquire));
+    assert!(
+        !catalog.has_pending_cleanup(),
+        "no pending cleanup after clean replacement commit"
+    );
+    // Original fault remains durably retained on ApplyOwner for auditability.
+    let retained = host.apply().current_component_retirement().unwrap();
+    assert_eq!(retained.failures().len(), 1);
+    assert_eq!(
+        original_failure(&first_err).key(),
+        retained.failures()[0].key()
+    );
+    catalog.shutdown(deadline()).await.unwrap();
+}

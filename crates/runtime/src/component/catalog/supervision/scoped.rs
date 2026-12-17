@@ -40,6 +40,77 @@ impl ComponentCatalog {
             .collect()
     }
 
+    /// Exact generations already fenced by scoped faults, including consumers,
+    /// paired with the original scoped error that caused isolation.
+    pub fn faulted_instance_failures(&self) -> BTreeMap<ComponentInstanceId, SharedError> {
+        self.supervised_slots()
+            .iter()
+            .filter_map(|slot| {
+                slot.faulted_failure()
+                    .map(|failure| (slot.instance_id(), failure.clone()))
+            })
+            .collect()
+    }
+
+    /// True when the catalog currently retains an unconfirmed replacement or
+    /// retired plan awaiting physical shutdown confirmation.
+    pub fn has_pending_cleanup(&self) -> bool {
+        let state = self.state.lock().expect("component catalog poisoned");
+        state.retired.is_some()
+            || state
+                .replacement
+                .as_ref()
+                .is_some_and(|pending| !pending.released())
+    }
+
+    /// True when the active replacement has completed full physical `StopOld`
+    /// closure and durably published its terminal faults to `ApplyOwner`, AND
+    /// every published fault matches a component generation that was already
+    /// isolated prior to this reload attempt (same scoped `(stage, reason, impact)`
+    /// with no Host-impact or native cleanup failure receipt). Removes those
+    /// retired instances from `pre_isolated` so each retired generation grants
+    /// at most one bounded continuation into `BuildNew`.
+    pub fn consume_released_pre_isolated_replacement(
+        &self,
+        pre_isolated: &mut BTreeMap<ComponentInstanceId, SharedError>,
+    ) -> bool {
+        let replacement = {
+            let state = self.state.lock().expect("component catalog poisoned");
+            state.replacement.clone()
+        };
+        let Some(pending) = replacement else {
+            return false;
+        };
+        if !pending.released() {
+            return false;
+        }
+        let Some(terminal) = pending.terminal() else {
+            return false;
+        };
+        let failures = terminal.failures();
+        if failures.is_empty() {
+            return false;
+        }
+        let all_pre_isolated = failures.iter().all(|failure| {
+            let Some(prior) = pre_isolated.get(&failure.instance()) else {
+                return false;
+            };
+            let original = failure.original();
+            safely_component_scoped(original)
+                && original.cleanup_failure_receipt().is_none()
+                && original.stage == prior.stage
+                && original.reason == prior.reason
+                && original.impact == prior.impact
+        });
+        if !all_pre_isolated {
+            return false;
+        }
+        for failure in failures {
+            pre_isolated.remove(&failure.instance());
+        }
+        true
+    }
+
     /// Caller MUST have verified and fenced the original external Source owner
     /// at this exact instance (not a component-only ID). No Source owner is
     /// registered here. An empty dependent closure is a successful isolation.
@@ -53,6 +124,11 @@ impl ComponentCatalog {
         if !safely_component_scoped(&source) {
             return false;
         }
+        self.state
+            .lock()
+            .expect("component catalog poisoned")
+            .isolated_sources
+            .insert(instance);
         self.fence_failure_dependents(instance, source);
         true
     }
@@ -205,18 +281,29 @@ impl ComponentCatalog {
                 }
             }
         }
-        for fault in self.original_budgets().carrier.failures_with_instances() {
+        let carrier_failures = self.original_budgets().carrier.failures_with_instances();
+        let isolated_sources = {
+            let mut state = self.state.lock().expect("component catalog poisoned");
+            state.isolated_sources.retain(|id| {
+                carrier_failures
+                    .iter()
+                    .any(|fault| fault.instance == Some(*id))
+            });
+            state.isolated_sources.clone()
+        };
+        for fault in carrier_failures {
             let source = Arc::new(crate::component::instance::retained(fault.source));
             // Known Component originals are observed through their own Slot
-            // above; unknown/orphan originals still escalate conservatively.
+            // above, and already-isolated external Sources are owned by
+            // InboundOwnerRegistry; unknown/orphan originals still escalate.
             if safely_component_scoped(&source)
                 && fault.instance.is_some_and(|id| {
                     source
                         .component
                         .is_none_or(|component| component == id.component)
-                        && slots.iter().any(|slot| {
+                        && (slots.iter().any(|slot| {
                             slot.instance_id() == id && slot.faulted_failure().is_some()
-                        })
+                        }) || isolated_sources.contains(&id))
                 })
             {
                 continue;

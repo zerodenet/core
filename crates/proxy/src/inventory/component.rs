@@ -203,6 +203,30 @@ impl super::ProtocolInventory {
         self.devices.release_component_resources(config)?;
         Ok(())
     }
+    pub(crate) fn faulted_component_instances(
+        &self,
+    ) -> Vec<zero_core::component::ComponentInstanceId> {
+        self.host.components().faulted_instances()
+    }
+    pub(crate) fn faulted_component_failures(
+        &self,
+    ) -> std::collections::BTreeMap<zero_core::component::ComponentInstanceId, SharedError> {
+        self.host.components().faulted_instance_failures()
+    }
+    pub(crate) fn has_pending_component_cleanup(&self) -> bool {
+        self.host.components().has_pending_cleanup()
+    }
+    pub(crate) fn consume_released_pre_isolated_replacement(
+        &self,
+        pre_isolated: &mut std::collections::BTreeMap<
+            zero_core::component::ComponentInstanceId,
+            SharedError,
+        >,
+    ) -> bool {
+        self.host
+            .components()
+            .consume_released_pre_isolated_replacement(pre_isolated)
+    }
     pub(crate) async fn start_components(
         &self,
         config: Arc<RuntimeConfig>,

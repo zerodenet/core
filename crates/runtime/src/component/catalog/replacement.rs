@@ -309,6 +309,9 @@ impl Replacement {
 mod tests;
 
 impl Replacement {
+    pub(super) fn terminal(&self) -> Option<&Arc<DeclaredComponentTerminal>> {
+        self.terminal.get()
+    }
     pub(super) fn budget_pause(&self) -> Option<Arc<ReplacementUsersPause>> {
         self.budget_pause.get().cloned()
     }

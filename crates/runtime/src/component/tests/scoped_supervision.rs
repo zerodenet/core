@@ -305,3 +305,36 @@ async fn real_journal_fault_preserves_resource_original_without_fabricating_task
     assert!(report.failed_tasks.is_empty());
     assert!(Arc::ptr_eq(&report.resource_failures[0], &original_fault));
 }
+
+#[test]
+fn isolated_external_source_is_tracked_while_host_impact_still_rejects_demotion() {
+    let catalog = ComponentCatalog::default();
+    let external_source = ComponentInstanceId {
+        component: ComponentId(850),
+        generation: ResourceGeneration(1),
+    };
+    let (dependent, _) = fixtures::dependent_slot(730, external_source);
+    current(&catalog, plan(vec![dependent.clone()]));
+
+    let scoped_error = Arc::new(ChannelError::new(
+        Stage::Prepare,
+        Reason::Io,
+        Impact::Component,
+    ));
+    assert!(catalog.isolate_source_dependents(external_source, scoped_error));
+    assert!(dependent.faulted_failure().is_some());
+    assert!(
+        catalog
+            .state
+            .lock()
+            .unwrap()
+            .isolated_sources
+            .contains(&external_source),
+        "isolated external source must be tracked to suppress duplicate Host escalation"
+    );
+
+    // Host-impact faults are never demoted by external source isolation.
+    let host_error = Arc::new(ChannelError::new(Stage::Prepare, Reason::Io, Impact::Host));
+    assert!(!safely_component_scoped(&host_error));
+    assert!(!catalog.isolate_source_dependents(external_source, host_error));
+}

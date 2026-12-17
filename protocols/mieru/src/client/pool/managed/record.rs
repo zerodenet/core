@@ -110,6 +110,7 @@ impl CarrierRecord {
         let join = self.0.lock().unwrap().join.clone();
         if let Some(join) = join {
             let _ = join.wait().await;
+            self.acknowledge_session_failure();
         }
     }
     pub(super) fn registered_with(&self, witness: &TaskJoinWitness) -> bool {
@@ -120,10 +121,26 @@ impl CarrierRecord {
             .as_ref()
             .is_some_and(|actual| actual.same_registration(witness))
     }
+    fn acknowledge_session_failure(&self) {
+        let join = self.0.lock().unwrap().join.clone();
+        if let Some(witness) = join {
+            if let Some(joined) = witness.try_joined() {
+                if joined.class() == zero_platform_tokio::contract::lifecycle::TaskClass::Auxiliary
+                {
+                    if let Err(source) = joined.result() {
+                        if source.impact == zero_platform_tokio::contract::Impact::Session {
+                            let _ = witness.acknowledge_hosted_failure(&joined);
+                        }
+                    }
+                }
+            }
+        }
+    }
     pub(super) async fn retire(
         &self,
         deadline: tokio::time::Instant,
     ) -> Result<bool, zero_platform_tokio::contract::ChannelError> {
+        self.acknowledge_session_failure();
         let mut complete = true;
         if let Some(adoption) = self.adoption() {
             complete &= adoption.retire(deadline).await?.is_complete();
@@ -135,12 +152,14 @@ impl CarrierRecord {
         for pending in self.pending() {
             complete &= pending.retire(deadline).await?.is_complete();
         }
+        self.acknowledge_session_failure();
         Ok(complete)
     }
     pub(super) fn adoption(&self) -> Option<CarrierAdoption> {
         self.0.lock().unwrap().adoption.clone()
     }
     pub(super) fn closed(&self, instance: zero_core::component::ComponentInstanceId) -> bool {
+        self.acknowledge_session_failure();
         if self
             .protocols()
             .is_some_and(|children| !children.returned())

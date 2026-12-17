@@ -232,7 +232,11 @@ pub(crate) async fn run(
     loop {
         tokio::select! {
             packet=driver.io.receive()=> {
-                let packet=packet?;
+                let packet = match packet {
+                    Ok(packet) => packet,
+                    Err(error) if is_transient_udp_receive_error(&error) => continue,
+                    Err(error) => return Err(error),
+                };
                 if let Ok(segment)=driver.codec.decode(&packet) {
                     if !driver.client && segment.session_meta.as_ref().is_some_and(|m| m.protocol_type == crate::metadata::OPEN_SESSION_REQUEST) && !driver.codec.accept_open(&packet) { continue; }
                     driver.receive(segment).await?;
@@ -267,4 +271,17 @@ pub(crate) async fn run(
             driver.idle = Instant::now();
         }
     }
+}
+
+fn is_transient_udp_receive_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::NetworkDown
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::AddrNotAvailable
+            | io::ErrorKind::Interrupted
+    )
 }
