@@ -74,8 +74,19 @@ impl Serialize for Body<'_> {
                     .as_ref()
                     .expect("diagnostics froze original header")
                     .header;
-                let mut m = s.serialize_struct("Diagnostics", 5)?;
-                m.serialize_field("healthy", &true)?;
+                let healthy = v.degraded_reasons.is_empty();
+                let field_count = 6
+                    + usize::from(!v.degraded_reasons.is_empty())
+                    + usize::from(v.last_config_apply.is_some());
+                let mut m = s.serialize_struct("Diagnostics", field_count)?;
+                m.serialize_field("healthy", &healthy)?;
+                m.serialize_field("process_alive", &true)?;
+                if !v.degraded_reasons.is_empty() {
+                    m.serialize_field("degraded_reasons", &v.degraded_reasons)?;
+                }
+                if let Some(apply) = &v.last_config_apply {
+                    m.serialize_field("last_config_apply", apply)?;
+                }
                 m.serialize_field("active_sessions", &stats.active_sessions)?;
                 m.serialize_field("completed_sessions", &stats.completed_sessions)?;
                 m.serialize_field("failed_sessions", &stats.failed_sessions)?;

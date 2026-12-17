@@ -94,27 +94,32 @@ fn query_engine(engine: &Engine, request: QueryRequest) -> zero_api::ApiResult<Q
             "maintenance.status requires an authorized reverse WSS control session",
         )),
         QueryRequest::Capabilities(_) => Ok(QueryResponse::Capabilities(capabilities())),
-        QueryRequest::Health(_) => Ok(QueryResponse::Health(zero_api::HealthSnapshot {
-            engine_build_id: env!("CARGO_PKG_VERSION").to_owned(),
-            git_commit: zero_api::KERNEL_GIT_COMMIT.map(str::to_owned),
-            binary_sha256: engine.binary_sha256().map(str::to_owned),
-            target: Some(zero_api::KERNEL_TARGET.to_owned()),
-            core_instance_id: engine.core_instance_id().to_owned(),
-            config_generation: Some(engine.config_generation()),
-            started_at_unix_ms: Some(engine.started_at_unix_ms()),
-            healthy: true,
-            process_alive: Some(true),
-            forwarding_ready: None,
-            degraded_reasons: Vec::new(),
-            isolated_components: 0,
-            isolated_inbounds: 0,
-            pending_cleanup: false,
-            last_config_apply: engine.last_config_apply(),
-            metadata_budget: None,
-            inbound_listeners: Vec::new(),
-            outbound_devices: Vec::new(),
-            control_link: engine.control_link_status(),
-        })),
+        QueryRequest::Health(_) => {
+            let last_config_apply = engine.last_config_apply();
+            let degraded_reasons = engine_health_degraded_reasons(last_config_apply.as_ref());
+            let healthy = degraded_reasons.is_empty();
+            Ok(QueryResponse::Health(zero_api::HealthSnapshot {
+                engine_build_id: env!("CARGO_PKG_VERSION").to_owned(),
+                git_commit: zero_api::KERNEL_GIT_COMMIT.map(str::to_owned),
+                binary_sha256: engine.binary_sha256().map(str::to_owned),
+                target: Some(zero_api::KERNEL_TARGET.to_owned()),
+                core_instance_id: engine.core_instance_id().to_owned(),
+                config_generation: Some(engine.config_generation()),
+                started_at_unix_ms: Some(engine.started_at_unix_ms()),
+                healthy,
+                process_alive: Some(true),
+                forwarding_ready: None,
+                degraded_reasons,
+                isolated_components: 0,
+                isolated_inbounds: 0,
+                pending_cleanup: false,
+                last_config_apply,
+                metadata_budget: None,
+                inbound_listeners: Vec::new(),
+                outbound_devices: Vec::new(),
+                control_link: engine.control_link_status(),
+            }))
+        }
         QueryRequest::Config(_) => Ok(QueryResponse::Config(engine.export_config())),
         QueryRequest::Runtime(_) => Ok(QueryResponse::Runtime(engine.export_runtime())),
         QueryRequest::DeviceLoad(_) => Ok(QueryResponse::DeviceLoad(engine.device_load().clone())),
@@ -196,13 +201,23 @@ fn query_engine(engine: &Engine, request: QueryRequest) -> zero_api::ApiResult<Q
         }
         QueryRequest::Diagnostics(_) => {
             let stats = engine.stats_snapshot();
-            Ok(QueryResponse::Diagnostics(json!({
-                "healthy": true,
-                "active_sessions": stats.active_sessions,
-                "completed_sessions": stats.completed_sessions,
-                "failed_sessions": stats.failed_sessions,
-                "udp_upstream": stats.udp_upstream,
-            })))
+            let last_config_apply = engine.last_config_apply();
+            let degraded_reasons = engine_health_degraded_reasons(last_config_apply.as_ref());
+            let healthy = degraded_reasons.is_empty();
+            let mut body = serde_json::Map::new();
+            body.insert("healthy".into(), json!(healthy));
+            body.insert("process_alive".into(), json!(true));
+            if !degraded_reasons.is_empty() {
+                body.insert("degraded_reasons".into(), json!(degraded_reasons));
+            }
+            if let Some(apply) = &last_config_apply {
+                body.insert("last_config_apply".into(), json!(apply));
+            }
+            body.insert("active_sessions".into(), json!(stats.active_sessions));
+            body.insert("completed_sessions".into(), json!(stats.completed_sessions));
+            body.insert("failed_sessions".into(), json!(stats.failed_sessions));
+            body.insert("udp_upstream".into(), json!(stats.udp_upstream));
+            Ok(QueryResponse::Diagnostics(serde_json::Value::Object(body)))
         }
         QueryRequest::Sinks(_) => {
             let sinks = engine.sink_status_snapshot();
@@ -424,14 +439,70 @@ fn execute_engine_command(
     }
 }
 
+pub(crate) fn engine_health_degraded_reasons(
+    last_config_apply: Option<&zero_api::ConfigApplyHealthSnapshot>,
+) -> Vec<String> {
+    let mut reasons = Vec::new();
+    if let Some(apply) = last_config_apply.filter(|apply| !apply.succeeded) {
+        match apply.rollback_status {
+            Some(zero_api::ConfigRollbackStatus::Failed) => {
+                reasons.push("config_rollback_failed".to_owned());
+            }
+            Some(zero_api::ConfigRollbackStatus::Unconfirmed) => {
+                reasons.push("config_rollback_unconfirmed".to_owned());
+            }
+            _ => {}
+        }
+    }
+    reasons
+}
+
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
 fn apply_config_command(
     engine: &Engine,
     command: ConfigApplyCommand,
 ) -> zero_api::ApiResult<CommandResponse> {
-    let new_config = parse_config_apply(engine, command)?;
-    engine
+    let new_config = match parse_config_apply(engine, command) {
+        Ok(config) => config,
+        Err(error) => {
+            engine.record_config_apply(zero_api::ConfigApplyHealthSnapshot {
+                succeeded: false,
+                stage: Some("prepare".to_owned()),
+                retryable: true,
+                rollback_status: Some(zero_api::ConfigRollbackStatus::NotNeeded),
+                error: Some(zero_api::sanitize_diagnostic_summary(&error.message)),
+                recorded_at_unix_ms: unix_now_ms(),
+            });
+            return Err(error);
+        }
+    };
+    if let Err(error) = engine
         .reload_config(new_config)
-        .map_err(engine_error_to_api)?;
+        .map_err(engine_error_to_api)
+    {
+        engine.record_config_apply(zero_api::ConfigApplyHealthSnapshot {
+            succeeded: false,
+            stage: Some("reconcile".to_owned()),
+            retryable: true,
+            rollback_status: Some(zero_api::ConfigRollbackStatus::Restored),
+            error: Some(zero_api::sanitize_diagnostic_summary(&error.message)),
+            recorded_at_unix_ms: unix_now_ms(),
+        });
+        return Err(error);
+    }
+    engine.record_config_apply(zero_api::ConfigApplyHealthSnapshot {
+        succeeded: true,
+        stage: Some("complete".to_owned()),
+        retryable: true,
+        rollback_status: None,
+        error: None,
+        recorded_at_unix_ms: unix_now_ms(),
+    });
 
     Ok(CommandResponse {
         accepted: true,
@@ -446,10 +517,42 @@ fn apply_runtime_config_command(
     engine: &Engine,
     command: ConfigApplyCommand,
 ) -> zero_api::ApiResult<CommandResponse> {
-    let new_config = parse_config_apply(engine, command)?;
-    engine
+    let new_config = match parse_config_apply(engine, command) {
+        Ok(config) => config,
+        Err(error) => {
+            engine.record_config_apply(zero_api::ConfigApplyHealthSnapshot {
+                succeeded: false,
+                stage: Some("prepare".to_owned()),
+                retryable: true,
+                rollback_status: Some(zero_api::ConfigRollbackStatus::NotNeeded),
+                error: Some(zero_api::sanitize_diagnostic_summary(&error.message)),
+                recorded_at_unix_ms: unix_now_ms(),
+            });
+            return Err(error);
+        }
+    };
+    if let Err(error) = engine
         .reload_runtime_config(new_config)
-        .map_err(engine_error_to_api)?;
+        .map_err(engine_error_to_api)
+    {
+        engine.record_config_apply(zero_api::ConfigApplyHealthSnapshot {
+            succeeded: false,
+            stage: Some("reconcile".to_owned()),
+            retryable: true,
+            rollback_status: Some(zero_api::ConfigRollbackStatus::Restored),
+            error: Some(zero_api::sanitize_diagnostic_summary(&error.message)),
+            recorded_at_unix_ms: unix_now_ms(),
+        });
+        return Err(error);
+    }
+    engine.record_config_apply(zero_api::ConfigApplyHealthSnapshot {
+        succeeded: true,
+        stage: Some("complete".to_owned()),
+        retryable: true,
+        rollback_status: None,
+        error: None,
+        recorded_at_unix_ms: unix_now_ms(),
+    });
 
     Ok(CommandResponse {
         accepted: true,

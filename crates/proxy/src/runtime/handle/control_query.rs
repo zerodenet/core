@@ -5,7 +5,7 @@ mod endpoint;
 mod health;
 pub use endpoint::{ProxyEndpointQuery, ProxyEndpointQueryError, ProxyEndpointQueryGuard};
 mod tun;
-pub(in crate::runtime::handle) use health::{compute_degraded_reasons, metadata_budget_health};
+pub(in crate::runtime::handle) use health::{evaluate_runtime_health, metadata_budget_health};
 pub use health::{ProxyDiagnosticsQuery, ProxyHealthQuery};
 mod capabilities;
 pub use capabilities::ProxyCapabilitiesQuery;

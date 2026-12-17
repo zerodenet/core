@@ -5,6 +5,8 @@ use async_trait::async_trait;
 use zero_config::RuntimeConfig;
 
 use super::ProxyHandle;
+use crate::runtime::ProxyReloadFailure;
+use zero_api::{ConfigApplyHealthSnapshot, ConfigRollbackStatus};
 mod carrier_budget;
 mod control_budget;
 mod operation;
@@ -100,6 +102,76 @@ impl ProxyHandle {
         .await
     }
 
+    pub(super) fn record_config_apply_success(&self) {
+        self.proxy
+            .engine
+            .record_config_apply(ConfigApplyHealthSnapshot {
+                succeeded: true,
+                stage: Some("complete".to_owned()),
+                retryable: true,
+                rollback_status: None,
+                error: None,
+                recorded_at_unix_ms: unix_now_ms(),
+            });
+    }
+
+    pub(super) fn record_config_apply_failure(&self, failure: &ProxyReloadFailure) {
+        let pending_cleanup = self.proxy.protocols.has_pending_component_cleanup()
+            || self.proxy.inbound_owners.has_pending_cleanup();
+        let control_retained = self
+            .proxy
+            .host
+            .control_budget()
+            .retained_candidate()
+            .is_some();
+        let closing = self.proxy.host.apply().is_closing();
+        let effective_rollback = if matches!(
+            failure.rollback_status,
+            ConfigRollbackStatus::NotNeeded | ConfigRollbackStatus::Restored
+        ) && (pending_cleanup || control_retained)
+        {
+            ConfigRollbackStatus::Unconfirmed
+        } else {
+            failure.rollback_status
+        };
+        let effective_stage = if matches!(
+            effective_rollback,
+            ConfigRollbackStatus::Failed | ConfigRollbackStatus::Unconfirmed
+        ) && failure.stage == "prepare"
+        {
+            "rollback"
+        } else {
+            failure.stage
+        };
+        let retryable = matches!(
+            effective_rollback,
+            ConfigRollbackStatus::NotNeeded | ConfigRollbackStatus::Restored
+        ) && !pending_cleanup
+            && !control_retained
+            && !closing;
+        let summary = zero_api::sanitize_diagnostic_summary(&failure.message);
+        self.proxy
+            .engine
+            .record_config_apply(ConfigApplyHealthSnapshot {
+                succeeded: false,
+                stage: Some(effective_stage.to_owned()),
+                retryable,
+                rollback_status: Some(effective_rollback),
+                error: Some(summary),
+                recorded_at_unix_ms: unix_now_ms(),
+            });
+    }
+
+    /// Record a prepare-stage rejection detected before entering the serialized
+    /// apply guard (e.g. JSON parse or pre-validation failure). Only updates
+    /// `last_config_apply` when no other apply transaction currently holds the
+    /// serialization lock so in-flight transactions are never overwritten.
+    pub(super) fn record_prepare_rejection(&self, message: &str) {
+        if let Ok(_guard) = self.proxy.host.apply_lock().try_lock() {
+            self.record_config_apply_failure(&ProxyReloadFailure::prepare_not_needed(message));
+        }
+    }
+
     pub(super) async fn apply_config_transaction_with_impact(
         &self,
         mut candidate: RuntimeConfig,
@@ -112,9 +184,11 @@ impl ProxyHandle {
         // Typed callers may supply an unprojected canonical resource. The
         // acknowledgement and application services must see the same candidate
         // that Engine will publish, not its pre-materialization shape.
-        candidate
-            .materialize_endpoints()
-            .map_err(|error| error.to_string())?;
+        if let Err(error) = candidate.materialize_endpoints() {
+            let message = error.to_string();
+            self.record_prepare_rejection(&message);
+            return Err(message);
+        }
         let handle = self.clone();
         // The actual retained ApplyOwner accepts one boxed operation. Keep
         // its transaction state out of every control caller's future layout.
@@ -122,17 +196,25 @@ impl ProxyHandle {
             'static,
             Result<Option<ConfigReconcileResult>, String>,
         > = Box::pin(async move {
-            let result = Box::pin(handle.apply_config_under_owned_guard(
+            match Box::pin(handle.apply_config_under_owned_guard(
                 candidate,
                 expected_current.as_ref(),
                 timeout,
                 persist,
             ))
-            .await?;
-            if result.is_some() {
-                handle.enforce_principal_impact(&disabled_principals, &changed_principals);
+            .await
+            {
+                Ok(Some(reconciled)) => {
+                    handle.enforce_principal_impact(&disabled_principals, &changed_principals);
+                    handle.record_config_apply_success();
+                    Ok(Some(reconciled))
+                }
+                Ok(None) => Ok(None),
+                Err(failure) => {
+                    handle.record_config_apply_failure(&failure);
+                    Err(failure.message)
+                }
             }
-            Ok(result)
         });
         let operation = self
             .proxy
@@ -141,6 +223,7 @@ impl ProxyHandle {
             .run(self.proxy.host.apply_lock().clone(), work);
         // This bounds only the caller's wait. ApplyOwner retains accepted work
         // and its original ACK through actual commit or confirmed compensation.
+        // Caller timeout must NOT fabricate a terminal `last_config_apply`.
         tokio::time::timeout(timeout, operation)
             .await
             .map_err(|_| {
@@ -155,7 +238,7 @@ impl ProxyHandle {
         expected_current: Option<&RuntimeConfig>,
         timeout: Duration,
         persist: bool,
-    ) -> Result<Option<ConfigReconcileResult>, String> {
+    ) -> Result<Option<ConfigReconcileResult>, ProxyReloadFailure> {
         let previous = self.proxy.engine.runtime_snapshot();
         if expected_current.is_some_and(|expected| expected != previous.config().as_ref()) {
             return Ok(None);
@@ -163,21 +246,27 @@ impl ProxyHandle {
         self.proxy
             .protocols
             .validate_runtime_candidate(&candidate)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| ProxyReloadFailure::prepare_not_needed(error.to_string()))?;
         self.proxy
             .engine
             .configuration_source()
             .ensure_available()
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| ProxyReloadFailure::prepare_not_needed(error.to_string()))?;
         if let Some(reconciler) = &self.config_reconciler {
-            reconciler.validate(previous.config().as_ref(), &candidate)?;
+            reconciler
+                .validate(previous.config().as_ref(), &candidate)
+                .map_err(ProxyReloadFailure::prepare_not_needed)?;
         }
 
         if self.proxy.host.apply().is_closing() {
-            return Err("proxy stopped before accepting configuration changes".to_owned());
+            return Err(ProxyReloadFailure::prepare_not_needed(
+                "proxy stopped before accepting configuration changes",
+            ));
         }
 
-        let wire = self.prepare_wire_transition(&candidate)?;
+        let wire = self
+            .prepare_wire_transition(&candidate)
+            .map_err(ProxyReloadFailure::prepare_not_needed)?;
         let control = self.prepare_control_transition(&candidate, timeout).await?;
         let result = Box::pin(self.apply_config_after_control_prepared(
             candidate,
@@ -196,15 +285,19 @@ impl ProxyHandle {
         prepared: &Arc<zero_engine::EngineRuntimeSnapshot>,
         target: Arc<RuntimeConfig>,
         original: &str,
-    ) -> Result<Arc<zero_engine::EngineRuntimeSnapshot>, String> {
+    ) -> Result<Arc<zero_engine::EngineRuntimeSnapshot>, ProxyReloadFailure> {
         if prepared.configuration_publication().is_committed() {
             let finalization = reconciler.committed(target).await;
-            return Err(format!(
-                "{original}; configuration was already committed; query current state{}",
-                finalization
-                    .err()
-                    .map(|error| format!("; application finalization failed: {error}"))
-                    .unwrap_or_default()
+            return Err(ProxyReloadFailure::new(
+                format!(
+                    "{original}; configuration was already committed; query current state{}",
+                    finalization
+                        .err()
+                        .map(|error| format!("; application finalization failed: {error}"))
+                        .unwrap_or_default()
+                ),
+                "reconcile",
+                ConfigRollbackStatus::Unconfirmed,
             ));
         }
         // Drive both retained obligations, but reconstruct no dependencies
@@ -213,9 +306,11 @@ impl ProxyHandle {
         let source = self.confirm_source_compensation(prepared);
         match (application, source) {
             (Ok(()), Ok(snapshot)) => Ok(snapshot),
-            (application, source) => Err(format!("{original}; application cleanup: {}; source cleanup: {}; proxy recovery was not started",
+            (application, source) => Err(ProxyReloadFailure::rollback_unconfirmed(format!(
+                "{original}; application cleanup: {}; source cleanup: {}; proxy recovery was not started",
                 application.err().unwrap_or_else(|| "confirmed".to_owned()),
-                source.err().unwrap_or_else(|| "confirmed".to_owned()))),
+                source.err().unwrap_or_else(|| "confirmed".to_owned())
+            ))),
         }
     }
 
@@ -259,7 +354,7 @@ impl ProxyHandle {
         &self,
         previous: Arc<zero_engine::EngineRuntimeSnapshot>,
         timeout: Duration,
-    ) -> Result<(), String> {
+    ) -> Result<(), ProxyReloadFailure> {
         self.proxy.resolver.discard_prepared_reload();
         let result = self
             .apply_proxy_config_under_guard(
@@ -274,36 +369,49 @@ impl ProxyHandle {
         // Retirement may have closed the previous persistent backend before a
         // later commit failed. Recovery must confirm and publish the exact new
         // old-config candidate; discarding it cannot revive a closed pool.
-        let token = self.retire_prepared_dns(timeout).await?;
+        let token = self
+            .retire_prepared_dns(timeout)
+            .await
+            .map_err(ProxyReloadFailure::rollback_unconfirmed)?;
         let component_config = previous.resource_config().clone();
         self.proxy
             .protocols
             .scan_components(&component_config, tokio::time::Instant::now() + timeout)
             .await
-            .map_err(|error| error.to_string())?;
-        self.proxy.host.apply().compensate(|| {
-            self.proxy
-                .protocols
-                .commit_components(&component_config, || {
-                    self.proxy
-                        .resolver
-                        .commit_reload_resources(&token)
-                        .map_err(|error| format!("DNS recovery commit failed: {error}"))
-                })?;
-            self.proxy
-                .inbound_owners
-                .finish_recovery_transition(&component_config);
-            Ok(())
-        })?;
+            .map_err(|error| ProxyReloadFailure::rollback_unconfirmed(error.to_string()))?;
+        self.proxy
+            .host
+            .apply()
+            .compensate(|| {
+                self.proxy
+                    .protocols
+                    .commit_components(&component_config, || {
+                        self.proxy
+                            .resolver
+                            .commit_reload_resources(&token)
+                            .map_err(|error| format!("DNS recovery commit failed: {error}"))
+                    })?;
+                self.proxy
+                    .inbound_owners
+                    .finish_recovery_transition(&component_config);
+                Ok(())
+            })
+            .map_err(ProxyReloadFailure::rollback_failed)?;
         #[cfg(feature = "raw-ip-runtime")]
         self.proxy
             .protocols
             .finish_device_publication(&component_config)
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| ProxyReloadFailure::rollback_unconfirmed(error.to_string()))?;
         self.proxy.publish_endpoint_facts(&previous);
         Ok(())
     }
+}
+
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
 #[cfg(test)]

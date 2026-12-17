@@ -152,8 +152,26 @@ fn is_zero_usize(value: &usize) -> bool {
     *value == 0
 }
 
-/// Concise, sanitized status of the most recent configuration apply/reload
-/// attempt. Contains no raw configuration contents or credentials.
+/// Rollback/recovery outcome for the most recent terminated external
+/// configuration operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigRollbackStatus {
+    /// No rollback was needed because the active runtime state was not modified.
+    NotNeeded,
+    /// Active runtime state was confirmed restored to the previous effective configuration.
+    Restored,
+    /// Rollback or recovery failed.
+    Failed,
+    /// Rollback or recovery outcome could not be confirmed (e.g. cleanup remains pending).
+    Unconfirmed,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Concise, sanitized status of the most recent terminated external
+/// configuration apply/reload operation. Contains no raw configuration
+/// contents or credentials.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigApplyHealthSnapshot {
     #[serde(default)]
@@ -164,6 +182,9 @@ pub struct ConfigApplyHealthSnapshot {
     /// True when retrying a valid configuration apply is expected to be safe.
     #[serde(default)]
     pub retryable: bool,
+    /// Rollback/recovery outcome when an apply fails.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_status: Option<ConfigRollbackStatus>,
     /// Concise sanitized diagnostic summary on failure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,

@@ -17,6 +17,7 @@ pub use packet_route::*;
 pub mod query;
 pub mod request;
 pub mod response;
+pub mod sanitize;
 pub mod sink;
 pub mod snapshot;
 pub mod traffic;
@@ -59,17 +60,18 @@ pub use flow::{
     PolicySelectedPayload, RouteDecision, TargetAddress, TrafficStats, WarningPayload,
 };
 pub use query::{
-    CapabilitiesQuery, ConfigApplyHealthSnapshot, ConfigQuery, DeviceLoadQuery, DiagnosticsQuery,
-    FlowFilter, FlowGetQuery, FlowListQuery, HealthQuery, HealthSnapshot,
-    InboundListenerHealthSnapshot, MetadataBudgetHealthSnapshot, OutboundDeviceCarrierKind,
-    OutboundDeviceDiagnosticsSnapshot, OutboundDeviceHealthSnapshot, OutboundDeviceHealthState,
-    OutboundDeviceQuiescenceBlocker, PoliciesQuery, PolicyGetQuery, PrincipalFlowsQuery,
-    PrincipalsQuery, QueryRequest, QueryResponse, RuntimeQuery, SinkStatusSnapshot, SinksQuery,
-    StatsQuery, TunFamilyEgressAvailability, TunFamilyEgressSnapshot, TunLifecyclePhase,
-    TunStatusQuery, TunStatusSnapshot,
+    CapabilitiesQuery, ConfigApplyHealthSnapshot, ConfigQuery, ConfigRollbackStatus,
+    DeviceLoadQuery, DiagnosticsQuery, FlowFilter, FlowGetQuery, FlowListQuery, HealthQuery,
+    HealthSnapshot, InboundListenerHealthSnapshot, MetadataBudgetHealthSnapshot,
+    OutboundDeviceCarrierKind, OutboundDeviceDiagnosticsSnapshot, OutboundDeviceHealthSnapshot,
+    OutboundDeviceHealthState, OutboundDeviceQuiescenceBlocker, PoliciesQuery, PolicyGetQuery,
+    PrincipalFlowsQuery, PrincipalsQuery, QueryRequest, QueryResponse, RuntimeQuery,
+    SinkStatusSnapshot, SinksQuery, StatsQuery, TunFamilyEgressAvailability,
+    TunFamilyEgressSnapshot, TunLifecyclePhase, TunStatusQuery, TunStatusSnapshot,
 };
 pub use request::ControlRequest;
 pub use response::{ApiResponse, EnvelopeError, RawResponse};
+pub use sanitize::sanitize_diagnostic_summary;
 pub use sink::{
     CallbackEventSink, DeadLetterSink, DeliveryBufferStatus, JsonLineEventSink, MemorySink,
     OutboxCorruptionClass, OutboxRecoveryState, OutboxRecoveryStatus, OutboxStorageStatus,

@@ -723,7 +723,10 @@ impl OrchestrationState {
                 )
                 .await;
             let mut message = message;
+            let mut rollback_failed = false;
+            let mut rollback_unconfirmed = false;
             if let Err(error) = discarded {
+                rollback_unconfirmed = true;
                 message.push_str(&format!(
                     "; exact cold candidate cleanup remains unconfirmed: {error}"
                 ));
@@ -739,6 +742,7 @@ impl OrchestrationState {
                     .engine
                     .restore_staged_snapshot(self.applied_snapshot.clone(), false)
                 {
+                    rollback_failed = true;
                     message.push_str(&format!("; original domain restore failed: {error}"));
                 }
             }
@@ -752,13 +756,30 @@ impl OrchestrationState {
                 )
                 .await
             {
+                rollback_unconfirmed = true;
                 message.push_str(&format!(
                     "; active Source cold recovery remains unconfirmed: {error}"
                 ));
             }
             self.publish_endpoint_facts(proxy);
             self.publish_rejected_endpoints(proxy, rejected, &message);
-            proxy.complete_reload(rejected, Err(message));
+            let pending_cleanup = proxy.protocols.has_pending_component_cleanup()
+                || proxy.inbound_owners.has_pending_cleanup();
+            let (stage, rollback_status) = if rollback_failed {
+                ("rollback", zero_api::ConfigRollbackStatus::Failed)
+            } else if rollback_unconfirmed || pending_cleanup {
+                ("rollback", zero_api::ConfigRollbackStatus::Unconfirmed)
+            } else {
+                ("prepare", zero_api::ConfigRollbackStatus::NotNeeded)
+            };
+            proxy.complete_reload(
+                rejected,
+                Err(crate::runtime::ProxyReloadFailure::new(
+                    message,
+                    stage,
+                    rollback_status,
+                )),
+            );
         })
     }
 }

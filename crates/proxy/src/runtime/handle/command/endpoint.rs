@@ -304,6 +304,7 @@ impl ProxyHandle {
                     &error.message,
                 )
                 .await
+                .map_err(|failure| failure.message)
             } else {
                 self.confirm_source_compensation(&candidate)
             }
@@ -352,7 +353,7 @@ impl ProxyHandle {
             None,
         )
         .await
-        .map_err(|message| ApiError::new(ApiErrorCode::Internal, message))?;
+        .map_err(|failure| ApiError::new(ApiErrorCode::Internal, failure.message))?;
         if let Some(reconciler) = &self.config_reconciler {
             reconciler
                 .reconcile(snapshot.config().clone())

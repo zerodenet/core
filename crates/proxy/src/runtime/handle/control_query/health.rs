@@ -4,8 +4,8 @@ use crate::adapters::devices::HealthRow;
 use serde::ser::{SerializeMap, SerializeStruct};
 use std::{io, sync::Arc};
 use zero_api::{
-    ConfigApplyHealthSnapshot, ControlLinkStatus, InboundListenerHealthSnapshot,
-    MetadataBudgetHealthSnapshot,
+    ConfigApplyHealthSnapshot, ConfigRollbackStatus, ControlLinkStatus,
+    InboundListenerHealthSnapshot, MetadataBudgetHealthSnapshot,
 };
 use zero_runtime::configuration::ControlBudgetPermit;
 
@@ -37,15 +37,26 @@ pub(in crate::runtime::handle) fn metadata_budget_health(
     }
 }
 
-pub(in crate::runtime::handle) fn compute_degraded_reasons(
+pub(in crate::runtime::handle) struct RuntimeHealthEvaluation {
+    pub(in crate::runtime::handle) healthy: bool,
+    pub(in crate::runtime::handle) forwarding_ready: bool,
+    pub(in crate::runtime::handle) degraded_reasons: Vec<String>,
+}
+
+/// Evaluate current runtime health and forwarding readiness strictly from live
+/// runtime facts. A recovered (`Restored`) or cold-rejected (`NotNeeded`)
+/// historical config apply failure is exposed via `last_config_apply` and MUST
+/// NOT poison current `healthy`, `forwarding_ready`, or `degraded_reasons`.
+pub(in crate::runtime::handle) fn evaluate_runtime_health(
     metadata_budget: &MetadataBudgetHealthSnapshot,
     inbound_listeners: &[InboundListenerHealthSnapshot],
     isolated_components: usize,
     isolated_inbounds: usize,
     pending_cleanup: bool,
     last_config_apply: Option<&ConfigApplyHealthSnapshot>,
-) -> Vec<String> {
+) -> RuntimeHealthEvaluation {
     let mut reasons = Vec::new();
+    let mut rollback_impaired = false;
     if metadata_budget.exhausted {
         reasons.push("metadata_budget_exhausted".to_owned());
     }
@@ -59,15 +70,42 @@ pub(in crate::runtime::handle) fn compute_degraded_reasons(
         reasons.push("pending_resource_cleanup".to_owned());
     }
     if let Some(apply) = last_config_apply.filter(|apply| !apply.succeeded) {
-        let stage = apply.stage.as_deref().unwrap_or("unknown");
-        reasons.push(format!("last_config_apply_failed:{stage}"));
+        match apply.rollback_status {
+            Some(ConfigRollbackStatus::Failed) => {
+                rollback_impaired = true;
+                reasons.push("config_rollback_failed".to_owned());
+            }
+            Some(ConfigRollbackStatus::Unconfirmed) => {
+                rollback_impaired = true;
+                reasons.push("config_rollback_unconfirmed".to_owned());
+            }
+            Some(
+                ConfigRollbackStatus::NotNeeded
+                | ConfigRollbackStatus::Restored
+                | ConfigRollbackStatus::Unknown,
+            )
+            | None => {}
+        }
     }
+    let mut any_capacity_waiting = false;
     for listener in inbound_listeners {
         if listener.capacity_waiting {
+            any_capacity_waiting = true;
             reasons.push(format!("inbound_capacity_waiting:{}", listener.tag));
         }
     }
-    reasons
+    let healthy = reasons.is_empty();
+    let all_inbounds_isolated =
+        isolated_inbounds > 0 && isolated_inbounds >= inbound_listeners.len();
+    let forwarding_ready = !metadata_budget.exhausted
+        && !rollback_impaired
+        && !any_capacity_waiting
+        && !all_inbounds_isolated;
+    RuntimeHealthEvaluation {
+        healthy,
+        forwarding_ready,
+        degraded_reasons: reasons,
+    }
 }
 
 fn config_apply_workspace_bytes(apply: &ConfigApplyHealthSnapshot) -> usize {
@@ -86,6 +124,7 @@ pub struct ProxyHealthQuery<'a> {
     pending_cleanup: bool,
     last_config_apply: Option<ConfigApplyHealthSnapshot>,
     degraded_reasons: Vec<String>,
+    healthy: bool,
     forwarding_ready: bool,
     rows: Vec<HealthRow>,
     control_link: Option<ControlLinkStatus>,
@@ -106,6 +145,7 @@ pub struct ProxyDiagnosticsQuery<'a> {
     pending_cleanup: bool,
     last_config_apply: Option<ConfigApplyHealthSnapshot>,
     degraded_reasons: Vec<String>,
+    healthy: bool,
     forwarding_ready: bool,
 }
 impl std::fmt::Debug for ProxyDiagnosticsQuery<'_> {
@@ -162,7 +202,7 @@ impl ProxyHandle {
         if let Some(ref apply) = last_config_apply {
             workspace.grow(config_apply_workspace_bytes(apply))?;
         }
-        let degraded_reasons = compute_degraded_reasons(
+        let evaluation = evaluate_runtime_health(
             &metadata_budget,
             &inbound_listeners,
             isolated_components,
@@ -170,14 +210,14 @@ impl ProxyHandle {
             pending_cleanup,
             last_config_apply.as_ref(),
         );
-        if !degraded_reasons.is_empty() {
-            let reason_bytes: usize = degraded_reasons
+        if !evaluation.degraded_reasons.is_empty() {
+            let reason_bytes: usize = evaluation
+                .degraded_reasons
                 .iter()
                 .map(|r| std::mem::size_of::<String>() + r.len())
                 .sum();
             workspace.grow(reason_bytes)?;
         }
-        let forwarding_ready = degraded_reasons.is_empty();
         let control_link = engine.control_link_status();
         if let Some(ref link) = control_link {
             workspace.grow(control_link_workspace_bytes(link))?;
@@ -191,8 +231,9 @@ impl ProxyHandle {
             isolated_inbounds,
             pending_cleanup,
             last_config_apply,
-            degraded_reasons,
-            forwarding_ready,
+            degraded_reasons: evaluation.degraded_reasons,
+            healthy: evaluation.healthy,
+            forwarding_ready: evaluation.forwarding_ready,
             rows,
             control_link,
         })
@@ -224,7 +265,7 @@ impl ProxyHandle {
         if let Some(ref apply) = last_config_apply {
             workspace.grow(config_apply_workspace_bytes(apply))?;
         }
-        let degraded_reasons = compute_degraded_reasons(
+        let evaluation = evaluate_runtime_health(
             &metadata_budget,
             &inbound_listeners,
             isolated_components,
@@ -232,14 +273,14 @@ impl ProxyHandle {
             pending_cleanup,
             last_config_apply.as_ref(),
         );
-        if !degraded_reasons.is_empty() {
-            let reason_bytes: usize = degraded_reasons
+        if !evaluation.degraded_reasons.is_empty() {
+            let reason_bytes: usize = evaluation
+                .degraded_reasons
                 .iter()
                 .map(|r| std::mem::size_of::<String>() + r.len())
                 .sum();
             workspace.grow(reason_bytes)?;
         }
-        let forwarding_ready = degraded_reasons.is_empty();
         let stats = engine.stats_snapshot();
         Ok(ProxyDiagnosticsQuery {
             _engine: engine,
@@ -250,8 +291,9 @@ impl ProxyHandle {
             isolated_inbounds,
             pending_cleanup,
             last_config_apply,
-            degraded_reasons,
-            forwarding_ready,
+            degraded_reasons: evaluation.degraded_reasons,
+            healthy: evaluation.healthy,
+            forwarding_ready: evaluation.forwarding_ready,
         })
     }
 }
@@ -307,7 +349,7 @@ impl Serialize for Body<'_> {
         out.serialize_field("core_instance_id", view.engine.core_instance_id())?;
         out.serialize_field("config_generation", &view.engine.config_generation())?;
         out.serialize_field("started_at_unix_ms", &view.engine.started_at_unix_ms())?;
-        out.serialize_field("healthy", &view.forwarding_ready)?;
+        out.serialize_field("healthy", &view.healthy)?;
         out.serialize_field("process_alive", &true)?;
         out.serialize_field("forwarding_ready", &view.forwarding_ready)?;
         if !view.degraded_reasons.is_empty() {
@@ -343,7 +385,7 @@ impl Serialize for DiagnosticsBody<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let view = self.0;
         let mut out = s.serialize_map(None)?;
-        out.serialize_entry("healthy", &view.forwarding_ready)?;
+        out.serialize_entry("healthy", &view.healthy)?;
         out.serialize_entry("process_alive", &true)?;
         out.serialize_entry("forwarding_ready", &view.forwarding_ready)?;
         if !view.degraded_reasons.is_empty() {

@@ -1,5 +1,8 @@
 //! Actual application/proxy prepare, compensation and commit ordering.
 use super::*;
+use crate::runtime::ProxyReloadFailure;
+use zero_api::ConfigRollbackStatus;
+
 impl ProxyHandle {
     pub(super) async fn apply_config_after_control_prepared(
         &self,
@@ -8,7 +11,7 @@ impl ProxyHandle {
         timeout: Duration,
         persist: bool,
         wire: Option<&wire_budget::WireCandidate>,
-    ) -> Result<Option<ConfigReconcileResult>, String> {
+    ) -> Result<Option<ConfigReconcileResult>, ProxyReloadFailure> {
         let application_prepared = if let Some(reconciler) = &self.config_reconciler {
             match reconciler
                 .prepare_carrier_budget(previous.config(), Arc::new(candidate.clone()))
@@ -26,6 +29,7 @@ impl ProxyHandle {
                             timeout,
                             false,
                             error,
+                            "prepare",
                         )
                         .await);
                 }
@@ -38,7 +42,7 @@ impl ProxyHandle {
             .await
         {
             Ok(prepared) => prepared,
-            Err(error) if application_prepared.is_some() => {
+            Err(failure) if application_prepared.is_some() => {
                 if let Some(wire) = wire {
                     wire.rollback();
                 }
@@ -48,15 +52,16 @@ impl ProxyHandle {
                         Arc::new(candidate.clone()),
                         timeout,
                         true,
-                        error,
+                        failure.message,
+                        failure.stage,
                     )
                     .await);
             }
-            Err(error) => {
+            Err(failure) => {
                 if let Some(wire) = wire {
                     wire.rollback();
                 }
-                return Err(error);
+                return Err(failure);
             }
         };
 
@@ -68,17 +73,41 @@ impl ProxyHandle {
                 if let Some(wire) = wire {
                     wire.rollback();
                 }
+                if prepared.configuration_publication().is_committed() {
+                    return Err(ProxyReloadFailure::new(
+                        error,
+                        "reconcile",
+                        ConfigRollbackStatus::Unconfirmed,
+                    ));
+                }
                 let recovery = self
                     .confirm_source_compensation(&prepared)
-                    .map_err(|recovery| format!("{error}; {recovery}"))?;
+                    .map_err(|recovery| {
+                        ProxyReloadFailure::rollback_unconfirmed(format!("{error}; {recovery}"))
+                    })?;
                 let rollback = self.rollback_proxy_dns_under_guard(recovery, timeout).await;
                 let mut message = error;
-                if let Err(error) = rollback {
-                    message.push_str(&format!("; proxy rollback failed: {error}"));
-                } else {
-                    message.push_str("; restored last-known-good configuration");
-                }
-                return Err(message);
+                return Err(match rollback {
+                    Ok(()) => {
+                        message.push_str("; restored last-known-good configuration");
+                        ProxyReloadFailure::new(
+                            message,
+                            "reconcile",
+                            ConfigRollbackStatus::Restored,
+                        )
+                    }
+                    Err(rollback_failure) => {
+                        message.push_str(&format!(
+                            "; proxy rollback failed: {}",
+                            rollback_failure.message
+                        ));
+                        let status = match rollback_failure.rollback_status {
+                            ConfigRollbackStatus::Unconfirmed => ConfigRollbackStatus::Unconfirmed,
+                            _ => ConfigRollbackStatus::Failed,
+                        };
+                        ProxyReloadFailure::new(message, "rollback", status)
+                    }
+                });
             }
             return Ok(Some(ConfigReconcileResult::default()));
         };
@@ -118,30 +147,35 @@ impl ProxyHandle {
                     } else {
                         Err("application rollback skipped because proxy rollback failed".to_owned())
                     };
-                    let mut message = error;
-                    if let Err(error) = proxy_rollback {
-                        message.push_str(&format!("; proxy rollback failed: {error}"));
-                    }
-                    if let Err(error) = app_rollback {
-                        message.push_str(&format!("; application rollback failed: {error}"));
-                    } else {
-                        message.push_str("; restored last-known-good configuration");
-                    }
-                    return Err(message);
+                    return Err(combine_rollback_failure(
+                        error,
+                        proxy_rollback,
+                        app_rollback,
+                    ));
                 }
-                reconciler.committed(candidate.clone()).await.map_err(|error| format!("configuration committed; application finalization failed: {error}; query current state"))?;
+                if let Err(error) = reconciler.committed(candidate.clone()).await {
+                    return Err(ProxyReloadFailure::new(
+                        format!(
+                            "configuration committed; application finalization failed: {error}; query current state"
+                        ),
+                        "reconcile",
+                        ConfigRollbackStatus::Unconfirmed,
+                    ));
+                }
                 Ok(Some(result))
             }
             Err(apply_error) => {
                 if let Some(wire) = wire {
                     wire.rollback();
                 }
+                let base_message =
+                    format!("application service reconciliation failed: {apply_error}");
                 let recovery = self
                     .retire_application_for_recovery(
                         reconciler.as_ref(),
                         &prepared,
                         candidate.clone(),
-                        &format!("application service reconciliation failed: {apply_error}"),
+                        &base_message,
                     )
                     .await?;
                 let proxy_rollback = self
@@ -158,18 +192,42 @@ impl ProxyHandle {
                 } else {
                     Err("application rollback skipped because proxy rollback failed".to_owned())
                 };
-                let mut message =
-                    format!("application service reconciliation failed: {apply_error}");
-                if let Err(error) = proxy_rollback {
-                    message.push_str(&format!("; proxy rollback failed: {error}"));
-                }
-                if let Err(error) = app_rollback {
-                    message.push_str(&format!("; application rollback failed: {error}"));
-                } else {
-                    message.push_str("; restored last-known-good configuration");
-                }
-                Err(message)
+                Err(combine_rollback_failure(
+                    base_message,
+                    proxy_rollback,
+                    app_rollback,
+                ))
             }
         }
+    }
+}
+
+fn combine_rollback_failure<T>(
+    mut message: String,
+    proxy_rollback: Result<(), ProxyReloadFailure>,
+    app_rollback: Result<T, String>,
+) -> ProxyReloadFailure {
+    let mut proxy_unconfirmed = false;
+    let mut failed = false;
+    if let Err(error) = proxy_rollback {
+        if error.rollback_status == ConfigRollbackStatus::Unconfirmed {
+            proxy_unconfirmed = true;
+        } else {
+            failed = true;
+        }
+        message.push_str(&format!("; proxy rollback failed: {}", error.message));
+    }
+    if let Err(error) = app_rollback {
+        failed = true;
+        message.push_str(&format!("; application rollback failed: {error}"));
+    } else if !failed && !proxy_unconfirmed {
+        message.push_str("; restored last-known-good configuration");
+    }
+    if !failed && !proxy_unconfirmed {
+        ProxyReloadFailure::new(message, "reconcile", ConfigRollbackStatus::Restored)
+    } else if proxy_unconfirmed && !failed {
+        ProxyReloadFailure::rollback_unconfirmed(message)
+    } else {
+        ProxyReloadFailure::rollback_failed(message)
     }
 }

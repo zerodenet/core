@@ -102,26 +102,47 @@ impl zero_api::CommandService for ProxyHandle {
             | zero_api::CommandRequest::ConfigApplyRuntime(request) = &command
             {
                 let persist = matches!(&command, zero_api::CommandRequest::ConfigApply(_));
-                let raw =
-                    super::input::serialize(&request.config, &self.proxy.host.control_budget())?;
+                let raw = match super::input::serialize(
+                    &request.config,
+                    &self.proxy.host.control_budget(),
+                ) {
+                    Ok(raw) => raw,
+                    Err(error) => {
+                        self.record_prepare_rejection(&error.message);
+                        return Err(error);
+                    }
+                };
                 let source_dir = self.proxy.engine.config().source_dir.clone().or_else(|| {
                     self.proxy
                         .engine
                         .config_path()
                         .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
                 });
-                let config =
-                    zero_config::RuntimeConfig::parse_with_source_dir(raw.as_ref(), source_dir)
-                        .map_err(zero_engine::config_error_to_api)?;
+                let config = match zero_config::RuntimeConfig::parse_with_source_dir(
+                    raw.as_ref(),
+                    source_dir,
+                )
+                .map_err(zero_engine::config_error_to_api)
+                {
+                    Ok(config) => config,
+                    Err(error) => {
+                        self.record_prepare_rejection(&error.message);
+                        return Err(error);
+                    }
+                };
                 // The actual parsed candidate owns its fields. This temporary
                 // canonical document is no longer borrowed by any parser.
                 drop(raw);
                 if let Some(reconciler) = &self.config_reconciler {
-                    reconciler
-                        .validate(self.proxy.engine.config().as_ref(), &config)
-                        .map_err(|error| {
-                            zero_api::ApiError::new(zero_api::ApiErrorCode::InvalidArgument, error)
-                        })?;
+                    if let Err(error) =
+                        reconciler.validate(self.proxy.engine.config().as_ref(), &config)
+                    {
+                        self.record_prepare_rejection(&error);
+                        return Err(zero_api::ApiError::new(
+                            zero_api::ApiErrorCode::InvalidArgument,
+                            error,
+                        ));
+                    }
                 }
                 let reconciled = self
                     .apply_config_transaction_and_wait(

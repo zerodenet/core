@@ -2,7 +2,8 @@ use crate::runtime::Proxy;
 
 // These aliases retain the original accepted operation's exact ACK channel
 // and prepared snapshot; they introduce no additional ownership container.
-type ReloadAcknowledgement = tokio::sync::oneshot::Receiver<Result<(), String>>;
+type ReloadAcknowledgement =
+    tokio::sync::oneshot::Receiver<Result<(), super::super::ProxyReloadFailure>>;
 type PreparedReloadAcknowledgement = (
     ReloadAcknowledgement,
     std::sync::Arc<zero_engine::EngineRuntimeSnapshot>,
@@ -187,30 +188,39 @@ impl ProxyHandle {
         restore: Option<std::sync::Arc<zero_engine::EngineRuntimeSnapshot>>,
         compensating: bool,
         wire: Option<&super::configuration::wire_budget::WireCandidate>,
-    ) -> Result<std::sync::Arc<zero_engine::EngineRuntimeSnapshot>, String> {
+    ) -> Result<std::sync::Arc<zero_engine::EngineRuntimeSnapshot>, super::super::ProxyReloadFailure>
+    {
         let mut ready = self.proxy.orchestration_ready.subscribe();
         if !*ready.borrow() {
             tokio::time::timeout(timeout, async {
                 while !*ready.borrow() {
-                    ready
-                        .changed()
-                        .await
-                        .map_err(|_| "proxy runtime stopped before becoming ready".to_owned())?;
+                    ready.changed().await.map_err(|_| {
+                        super::super::ProxyReloadFailure::prepare_not_needed(
+                            "proxy runtime stopped before becoming ready",
+                        )
+                    })?;
                 }
-                Ok::<(), String>(())
+                Ok::<(), super::super::ProxyReloadFailure>(())
             })
             .await
-            .map_err(|_| "timed out waiting for proxy runtime startup".to_owned())??;
+            .map_err(|_| {
+                super::super::ProxyReloadFailure::prepare_not_needed(
+                    "timed out waiting for proxy runtime startup",
+                )
+            })??;
         }
 
         let (receiver, candidate) = self
             .begin_acknowledged_reload(config, restore, compensating, wire)
-            .await?;
+            .await
+            .map_err(super::super::ProxyReloadFailure::prepare_not_needed)?;
         // The accepted host operation owns this exact acknowledgement. A
         // waiting caller's deadline/cancellation cannot clear it, construct a
         // second recovery candidate, or certify original resource cleanup.
         receiver.await.map_err(|_| {
-            "proxy reload acknowledgement was lost; resource cleanup remains unconfirmed; query current state".to_owned()
+            super::super::ProxyReloadFailure::rollback_unconfirmed(
+                "proxy reload acknowledgement was lost; resource cleanup remains unconfirmed; query current state",
+            )
         })??;
         Ok(candidate)
     }

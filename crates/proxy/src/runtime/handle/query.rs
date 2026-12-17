@@ -65,7 +65,7 @@ impl zero_api::QueryService for ProxyHandle {
             let isolated_inbounds = self.proxy.inbound_owners.faulted_count();
             let pending_cleanup = self.proxy.protocols.has_pending_component_cleanup()
                 || self.proxy.inbound_owners.has_pending_cleanup();
-            let degraded_reasons = super::control_query::compute_degraded_reasons(
+            let evaluation = super::control_query::evaluate_runtime_health(
                 &metadata_budget,
                 &inbound_listeners,
                 isolated_components,
@@ -73,11 +73,10 @@ impl zero_api::QueryService for ProxyHandle {
                 pending_cleanup,
                 health.last_config_apply.as_ref(),
             );
-            let forwarding_ready = degraded_reasons.is_empty();
-            health.healthy = forwarding_ready;
+            health.healthy = evaluation.healthy;
             health.process_alive = Some(true);
-            health.forwarding_ready = Some(forwarding_ready);
-            health.degraded_reasons = degraded_reasons;
+            health.forwarding_ready = Some(evaluation.forwarding_ready);
+            health.degraded_reasons = evaluation.degraded_reasons;
             health.isolated_components = isolated_components;
             health.isolated_inbounds = isolated_inbounds;
             health.pending_cleanup = pending_cleanup;
@@ -105,7 +104,7 @@ impl zero_api::QueryService for ProxyHandle {
             let pending_cleanup = self.proxy.protocols.has_pending_component_cleanup()
                 || self.proxy.inbound_owners.has_pending_cleanup();
             let last_config_apply = self.proxy.engine().last_config_apply();
-            let degraded_reasons = super::control_query::compute_degraded_reasons(
+            let evaluation = super::control_query::evaluate_runtime_health(
                 &metadata_budget,
                 &inbound_listeners,
                 isolated_components,
@@ -113,18 +112,17 @@ impl zero_api::QueryService for ProxyHandle {
                 pending_cleanup,
                 last_config_apply.as_ref(),
             );
-            let forwarding_ready = degraded_reasons.is_empty();
             let mut body = serde_json::Map::new();
-            body.insert("healthy".into(), serde_json::json!(forwarding_ready));
+            body.insert("healthy".into(), serde_json::json!(evaluation.healthy));
             body.insert("process_alive".into(), serde_json::json!(true));
             body.insert(
                 "forwarding_ready".into(),
-                serde_json::json!(forwarding_ready),
+                serde_json::json!(evaluation.forwarding_ready),
             );
-            if !degraded_reasons.is_empty() {
+            if !evaluation.degraded_reasons.is_empty() {
                 body.insert(
                     "degraded_reasons".into(),
-                    serde_json::json!(degraded_reasons),
+                    serde_json::json!(evaluation.degraded_reasons),
                 );
             }
             if isolated_components > 0 {

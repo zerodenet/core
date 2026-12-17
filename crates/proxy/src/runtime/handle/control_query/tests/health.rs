@@ -125,7 +125,7 @@ fn health_and_diagnostics_reflect_config_apply_failure_and_recovery_identically_
     let engine = proxy.engine().clone();
     let handle = ProxyHandle::new(zero_engine::EngineHandle::new(engine.clone()), proxy);
 
-    // Initially healthy with no recorded config apply failure.
+    // Scenario A: Initially healthy with no recorded config apply failure.
     let initial = serde_json::to_value(
         handle
             .query(QueryRequest::Health(Default::default()))
@@ -134,8 +134,6 @@ fn health_and_diagnostics_reflect_config_apply_failure_and_recovery_identically_
     .unwrap();
     assert_eq!(initial["health"]["healthy"], true);
     assert_eq!(initial["health"]["forwarding_ready"], true);
-    // Zero/false operational fault fields are omitted on the wire to preserve
-    // clean-path prepaid budget sizing, and default cleanly when deserialized.
     assert!(initial["health"].get("isolated_components").is_none());
     assert!(initial["health"].get("isolated_inbounds").is_none());
     assert!(initial["health"].get("pending_cleanup").is_none());
@@ -146,16 +144,43 @@ fn health_and_diagnostics_reflect_config_apply_failure_and_recovery_identically_
     assert_eq!(parsed_initial.isolated_inbounds, 0);
     assert!(!parsed_initial.pending_cleanup);
 
-    // Record a failed config apply: process remains alive, but healthy and
-    // forwarding_ready become false with explicit stage & retryability.
+    // Scenario B: Failed config apply whose rollback was confirmed Restored must
+    // NOT poison current healthy/forwarding_ready or degraded_reasons.
     engine.record_config_apply(zero_api::ConfigApplyHealthSnapshot {
         succeeded: false,
         stage: Some("reconcile".to_owned()),
         retryable: true,
+        rollback_status: Some(zero_api::ConfigRollbackStatus::Restored),
         error: Some("simulated reload failure".to_owned()),
         recorded_at_unix_ms: 1_700_000_000_000,
     });
+    let restored = serde_json::to_value(
+        handle
+            .query(QueryRequest::Health(Default::default()))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(restored["health"]["process_alive"], true);
+    assert_eq!(restored["health"]["healthy"], true);
+    assert_eq!(restored["health"]["forwarding_ready"], true);
+    assert!(restored["health"].get("degraded_reasons").is_none());
+    assert_eq!(restored["health"]["last_config_apply"]["succeeded"], false);
+    assert_eq!(
+        restored["health"]["last_config_apply"]["rollback_status"],
+        "restored"
+    );
+    assert_eq!(restored["health"]["last_config_apply"]["retryable"], true);
 
+    // Scenario E: Unrecovered rollback failure marks healthy=false and
+    // forwarding_ready=false, with matching prepaid budget accounting.
+    engine.record_config_apply(zero_api::ConfigApplyHealthSnapshot {
+        succeeded: false,
+        stage: Some("rollback".to_owned()),
+        retryable: false,
+        rollback_status: Some(zero_api::ConfigRollbackStatus::Failed),
+        error: Some("listener rollback failed".to_owned()),
+        recorded_at_unix_ms: 1_700_000_000_500,
+    });
     let degraded = serde_json::to_value(
         handle
             .query(QueryRequest::Health(Default::default()))
@@ -165,24 +190,19 @@ fn health_and_diagnostics_reflect_config_apply_failure_and_recovery_identically_
     assert_eq!(degraded["health"]["process_alive"], true);
     assert_eq!(degraded["health"]["healthy"], false);
     assert_eq!(degraded["health"]["forwarding_ready"], false);
-    assert_eq!(degraded["health"]["last_config_apply"]["succeeded"], false);
     assert_eq!(
-        degraded["health"]["last_config_apply"]["stage"],
-        "reconcile"
+        degraded["health"]["last_config_apply"]["rollback_status"],
+        "failed"
     );
-    assert_eq!(degraded["health"]["last_config_apply"]["retryable"], true);
-    assert_eq!(
-        degraded["health"]["last_config_apply"]["error"],
-        "simulated reload failure"
-    );
+    assert_eq!(degraded["health"]["last_config_apply"]["retryable"], false);
     let reasons = degraded["health"]["degraded_reasons"]
         .as_array()
         .expect("degraded_reasons array");
     assert!(
         reasons
             .iter()
-            .any(|v| v.as_str() == Some("last_config_apply_failed:reconcile")),
-        "expected last_config_apply_failed:reconcile in {reasons:?}"
+            .any(|v| v.as_str() == Some("config_rollback_failed")),
+        "expected config_rollback_failed in {reasons:?}"
     );
 
     // Prepaid control_health_query must match handle.query byte-for-byte and
@@ -204,16 +224,24 @@ fn health_and_diagnostics_reflect_config_apply_failure_and_recovery_identically_
     )
     .unwrap();
     assert_eq!(diag["diagnostics"]["healthy"], false);
+    assert_eq!(diag["diagnostics"]["forwarding_ready"], false);
     assert_eq!(
-        diag["diagnostics"]["last_config_apply"]["stage"],
-        "reconcile"
+        diag["diagnostics"]["last_config_apply"]["rollback_status"],
+        "failed"
     );
+    let mut workspace = book.reserve(ControlCharge::ResponseBytes(0)).unwrap();
+    let diag_view = handle.control_diagnostics_query(&mut workspace).unwrap();
+    assert_eq!(serde_json::to_value(&diag_view).unwrap(), diag);
+    drop(diag_view);
+    drop(workspace);
+    assert_eq!(book.usage().response_bytes, 0);
 
-    // Recording a subsequent successful config apply restores healthy=true.
+    // Scenario F: Recording a subsequent successful config apply restores healthy=true.
     engine.record_config_apply(zero_api::ConfigApplyHealthSnapshot {
         succeeded: true,
         stage: Some("complete".to_owned()),
         retryable: true,
+        rollback_status: None,
         error: None,
         recorded_at_unix_ms: 1_700_000_001_000,
     });
@@ -226,7 +254,50 @@ fn health_and_diagnostics_reflect_config_apply_failure_and_recovery_identically_
     assert_eq!(recovered["health"]["healthy"], true);
     assert_eq!(recovered["health"]["forwarding_ready"], true);
     assert_eq!(recovered["health"]["last_config_apply"]["succeeded"], true);
-    assert!(recovered["health"]["degraded_reasons"]
-        .as_array()
-        .is_none_or(|a| a.is_empty()));
+    assert!(recovered["health"]["last_config_apply"]
+        .get("rollback_status")
+        .is_none());
+    assert!(recovered["health"]["last_config_apply"]
+        .get("error")
+        .is_none());
+    assert!(recovered["health"].get("degraded_reasons").is_none());
+}
+
+#[test]
+fn evaluate_runtime_health_allows_healthy_false_with_forwarding_ready_true_on_partial_isolation() {
+    let budget = zero_api::MetadataBudgetHealthSnapshot::default();
+    let listeners = vec![
+        zero_api::InboundListenerHealthSnapshot {
+            tag: "in-1".to_owned(),
+            ..Default::default()
+        },
+        zero_api::InboundListenerHealthSnapshot {
+            tag: "in-2".to_owned(),
+            ..Default::default()
+        },
+    ];
+
+    // Scenario D1: One outbound component isolated while all inbounds are up.
+    let partial_component = evaluate_runtime_health(&budget, &listeners, 1, 0, false, None);
+    assert!(!partial_component.healthy);
+    assert!(partial_component.forwarding_ready);
+    assert_eq!(
+        partial_component.degraded_reasons,
+        vec!["isolated_components:1"]
+    );
+
+    // Scenario D2: One of two inbounds isolated -> healthy=false, forwarding_ready=true.
+    let partial_inbound = evaluate_runtime_health(&budget, &listeners, 0, 1, false, None);
+    assert!(!partial_inbound.healthy);
+    assert!(partial_inbound.forwarding_ready);
+    assert_eq!(
+        partial_inbound.degraded_reasons,
+        vec!["isolated_inbounds:1"]
+    );
+
+    // Scenario D3: All inbounds isolated -> healthy=false, forwarding_ready=false.
+    let all_inbounds = evaluate_runtime_health(&budget, &listeners, 0, 2, false, None);
+    assert!(!all_inbounds.healthy);
+    assert!(!all_inbounds.forwarding_ready);
+    assert_eq!(all_inbounds.degraded_reasons, vec!["isolated_inbounds:2"]);
 }

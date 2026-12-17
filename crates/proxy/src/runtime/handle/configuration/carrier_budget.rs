@@ -1,5 +1,8 @@
 //! Recover the existing paused application after its concrete carrier barrier.
 use super::*;
+use crate::runtime::ProxyReloadFailure;
+use zero_api::ConfigRollbackStatus;
+
 impl ProxyHandle {
     pub(super) async fn restore_carrier_budget_application(
         &self,
@@ -8,9 +11,10 @@ impl ProxyHandle {
         timeout: Duration,
         proxy_attempted: bool,
         mut error: String,
-    ) -> String {
+        original_stage: &'static str,
+    ) -> ProxyReloadFailure {
         let Some(reconciler) = &self.config_reconciler else {
-            return error;
+            return ProxyReloadFailure::new(error, original_stage, ConfigRollbackStatus::NotNeeded);
         };
         // No old-config native provider may be reconstructed until the exact
         // prepared application resources have really retired.
@@ -18,12 +22,12 @@ impl ProxyHandle {
             error.push_str(&format!(
                 "; application carrier cleanup remains unconfirmed: {cleanup}"
             ));
-            return error;
+            return ProxyReloadFailure::rollback_unconfirmed(error);
         }
         if proxy_attempted {
             if let Err(source) = self.proxy.engine.configuration_source().rollback_pending() {
                 error.push_str(&format!("; source recovery remains unconfirmed: {source}"));
-                return error;
+                return ProxyReloadFailure::rollback_unconfirmed(error);
             }
             // Use the original serialized proxy recovery transaction and its
             // actual native/Scope barriers, even after an earlier failed
@@ -33,8 +37,15 @@ impl ProxyHandle {
                 .rollback_proxy_dns_under_guard(previous.clone(), timeout)
                 .await
             {
-                error.push_str(&format!("; proxy recovery remains unconfirmed: {recovery}"));
-                return error;
+                error.push_str(&format!(
+                    "; proxy recovery remains unconfirmed: {}",
+                    recovery.message
+                ));
+                let status = match recovery.rollback_status {
+                    ConfigRollbackStatus::Failed => ConfigRollbackStatus::Failed,
+                    _ => ConfigRollbackStatus::Unconfirmed,
+                };
+                return ProxyReloadFailure::new(error, "rollback", status);
             }
         }
         let recovery = match reconciler.reconcile(previous.config().clone()).await {
@@ -45,7 +56,8 @@ impl ProxyHandle {
             error.push_str(&format!(
                 "; application recovery remains unconfirmed: {recovery}"
             ));
+            return ProxyReloadFailure::rollback_unconfirmed(error);
         }
-        error
+        ProxyReloadFailure::new(error, original_stage, ConfigRollbackStatus::Restored)
     }
 }

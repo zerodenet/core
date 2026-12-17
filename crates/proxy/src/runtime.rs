@@ -74,6 +74,7 @@ pub use handle::{
 };
 mod reload_ack;
 use reload_ack::PendingReloadAck;
+pub(crate) use reload_ack::ProxyReloadFailure;
 pub(crate) type RuntimeHost = zero_runtime::RuntimeHost<PendingReloadAck>;
 #[cfg(test)]
 #[path = "runtime/tests/host.rs"]
@@ -406,7 +407,7 @@ impl Proxy {
     pub(crate) fn complete_reload(
         &self,
         expected: &Arc<zero_engine::EngineRuntimeSnapshot>,
-        result: Result<(), String>,
+        result: Result<(), ProxyReloadFailure>,
     ) {
         let pending = {
             let mut pending = self

@@ -28,6 +28,8 @@ impl OrchestrationState {
             let retired = retire_rejected_bindings(&self.inbound_runtime_factory).await;
             let mut can_restore =
                 service_retired.is_ok() && retired.is_ok() && self.services.recovery_permitted();
+            let mut rollback_failed = false;
+            let mut rollback_unconfirmed = !can_restore;
             #[cfg(feature = "raw-ip-runtime")]
             let discarded = proxy
                 .protocols
@@ -38,6 +40,7 @@ impl OrchestrationState {
             #[cfg(feature = "raw-ip-runtime")]
             if discarded.is_err() {
                 can_restore = false;
+                rollback_unconfirmed = true;
             }
             self.pending_dns_reload = None;
             proxy.resolver.discard_prepared_reload();
@@ -81,6 +84,7 @@ impl OrchestrationState {
             }
             if let Err(rollback_error) = rollback {
                 can_restore = false;
+                rollback_failed = true;
                 warn!(
                     core_instance_id = proxy.core_instance_id(),
                     reason = "reload_rollback_error",
@@ -96,6 +100,7 @@ impl OrchestrationState {
                     .await
                 {
                     can_restore = false;
+                    rollback_failed = true;
                     warn!(
                         core_instance_id = proxy.core_instance_id(),
                         reason = "tun_reload_rollback_error",
@@ -118,6 +123,7 @@ impl OrchestrationState {
                     }
                     Err(error) => {
                         can_restore = false;
+                        rollback_unconfirmed = true;
                         acknowledgement.push_str(&format!(
                             "; System TUN original/Source/Root recovery remains owned: {error}"
                         ));
@@ -133,6 +139,7 @@ impl OrchestrationState {
                     Ok(plan) => recovery_components = Some(plan),
                     Err(error) => {
                         can_restore = false;
+                        rollback_failed = true;
                         acknowledgement
                             .push_str(&format!("; cold component recovery failed: {error}"));
                     }
@@ -150,6 +157,7 @@ impl OrchestrationState {
                     Ok(prepared) => staged_dns = Some(prepared),
                     Err(error) => {
                         can_restore = false;
+                        rollback_failed = true;
                         acknowledgement
                             .push_str(&format!("; DNS donor recovery preparation failed: {error}"));
                     }
@@ -165,6 +173,7 @@ impl OrchestrationState {
                     .await
                 {
                     can_restore = false;
+                    rollback_unconfirmed = true;
                     acknowledgement.push_str(&format!(
                         "; component rollback remains unconfirmed: {error}"
                     ));
@@ -178,6 +187,7 @@ impl OrchestrationState {
                 if can_restore {
                     if let Err(error) = restore_dns(proxy, &token, &mut guard).await {
                         can_restore = false;
+                        rollback_unconfirmed = true;
                         acknowledgement
                             .push_str(&format!("; DNS recovery remains unconfirmed: {error}"));
                     }
@@ -222,6 +232,7 @@ impl OrchestrationState {
                     Ok(devices) => recovered_devices = Some(devices),
                     Err(error) => {
                         can_restore = false;
+                        rollback_unconfirmed = true;
                         acknowledgement.push_str(&format!(
                             "; outbound device rollback remains unconfirmed: {error}"
                         ));
@@ -235,6 +246,7 @@ impl OrchestrationState {
                     .stage_device_publication(&previous_config, devices)
                 {
                     can_restore = false;
+                    rollback_failed = true;
                     acknowledgement.push_str(&format!("; device recovery staging failed: {error}"));
                 }
             }
@@ -253,6 +265,7 @@ impl OrchestrationState {
                     Ok(runtime) => restored_runtime = runtime,
                     Err(error) => {
                         can_restore = false;
+                        rollback_unconfirmed = true;
                         acknowledgement.push_str(&format!(
                             "; listener dependency recovery remains owned: {error}"
                         ));
@@ -293,6 +306,7 @@ impl OrchestrationState {
                     warn!(%error, sources = %crate::logging::sources::Sources(&error), reason = "listener_reload_rollback_error", "failed to restore last-known-good listeners after reload failure");
                     acknowledgement.push_str(&format!("; listener rollback failed: {error}"));
                     can_restore = false;
+                    rollback_failed = true;
                     break;
                 }
             }
@@ -316,6 +330,7 @@ impl OrchestrationState {
                 .await;
                 if let Err(error) = result {
                     can_restore = false;
+                    rollback_unconfirmed = true;
                     acknowledgement.push_str(&format!(
                         "; component recovery publication remains unconfirmed: {error}"
                     ));
@@ -326,11 +341,15 @@ impl OrchestrationState {
                         .finish_device_publication(&previous_config)
                         .await
                     {
+                        can_restore = false;
+                        rollback_failed = true;
                         acknowledgement
                             .push_str(&format!("; device recovery completion failed: {error}"));
                     }
                     #[cfg(feature = "raw-ip-runtime")]
                     if let Err(error) = proxy.confirm_tun_packet_budget(&previous_config) {
+                        can_restore = false;
+                        rollback_unconfirmed = true;
                         acknowledgement.push_str(&format!(
                             "; System TUN recovery completion remains owned: {error}"
                         ));
@@ -348,6 +367,7 @@ impl OrchestrationState {
                     .await
                 {
                     can_restore = false;
+                    rollback_unconfirmed = true;
                     acknowledgement
                         .push_str(&format!("; System TCP recovery remains owned: {error}"));
                 }
@@ -361,6 +381,8 @@ impl OrchestrationState {
                     )
                     .await
                 {
+                    can_restore = false;
+                    rollback_unconfirmed = true;
                     acknowledgement.push_str(&format!(
                         "; active Source recovery remains unconfirmed: {error}"
                     ));
@@ -379,45 +401,30 @@ impl OrchestrationState {
             }
             self.publish_endpoint_facts(proxy);
             self.publish_rejected_endpoints(proxy, rejected, &acknowledgement);
-            let stage = if !can_restore {
-                "rollback"
-            } else if !rejected.configuration_publication().is_committed() {
-                "prepare"
-            } else {
-                "reconcile"
-            };
-            let retryable = can_restore
-                && !proxy.protocols.has_pending_component_cleanup()
-                && !proxy.inbound_owners.has_pending_cleanup();
-            let summary = sanitize_config_apply_summary(&acknowledgement);
-            proxy
-                .engine
-                .record_config_apply(zero_api::ConfigApplyHealthSnapshot {
-                    succeeded: false,
-                    stage: Some(stage.to_owned()),
-                    retryable,
-                    error: Some(summary),
-                    recorded_at_unix_ms: std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |d| d.as_millis() as u64),
-                });
-            proxy.complete_reload(rejected, Err(acknowledgement));
+            let pending_cleanup = proxy.protocols.has_pending_component_cleanup()
+                || proxy.inbound_owners.has_pending_cleanup();
+            let (stage, rollback_status) =
+                if can_restore && !rollback_failed && !rollback_unconfirmed && !pending_cleanup {
+                    let original_stage = if !rejected.configuration_publication().is_committed() {
+                        "prepare"
+                    } else {
+                        "reconcile"
+                    };
+                    (original_stage, zero_api::ConfigRollbackStatus::Restored)
+                } else if rollback_failed {
+                    ("rollback", zero_api::ConfigRollbackStatus::Failed)
+                } else {
+                    ("rollback", zero_api::ConfigRollbackStatus::Unconfirmed)
+                };
+            proxy.complete_reload(
+                rejected,
+                Err(crate::runtime::ProxyReloadFailure::new(
+                    acknowledgement,
+                    stage,
+                    rollback_status,
+                )),
+            );
         })
-    }
-}
-
-fn sanitize_config_apply_summary(raw: &str) -> String {
-    const MAX_LEN: usize = 256;
-    let collapsed: String = raw
-        .chars()
-        .map(|ch| if ch == '\r' || ch == '\n' { ' ' } else { ch })
-        .take(MAX_LEN)
-        .collect();
-    let trimmed = collapsed.trim();
-    if trimmed.len() < raw.trim().len() {
-        format!("{trimmed}...")
-    } else {
-        trimmed.to_owned()
     }
 }
 

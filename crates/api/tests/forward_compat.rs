@@ -84,6 +84,101 @@ fn health_snapshot_defaults_missing_fields() {
 }
 
 #[test]
+fn config_apply_health_rollback_status_roundtrips_and_defaults_missing_to_none() {
+    use zero_api::{ConfigApplyHealthSnapshot, ConfigRollbackStatus};
+
+    // Legacy payload missing rollback_status must deserialize as None (unknown),
+    // never inferred as Restored.
+    let legacy: ConfigApplyHealthSnapshot = serde_json::from_value(json!({
+        "succeeded": false,
+        "stage": "reconcile",
+        "retryable": true,
+        "error": "bind failed"
+    }))
+    .expect("parse legacy config apply snapshot");
+    assert_eq!(legacy.rollback_status, None);
+
+    for (wire, expected) in [
+        ("not_needed", ConfigRollbackStatus::NotNeeded),
+        ("restored", ConfigRollbackStatus::Restored),
+        ("failed", ConfigRollbackStatus::Failed),
+        ("unconfirmed", ConfigRollbackStatus::Unconfirmed),
+        ("future_state", ConfigRollbackStatus::Unknown),
+    ] {
+        let parsed: ConfigApplyHealthSnapshot = serde_json::from_value(json!({
+            "succeeded": false,
+            "stage": "rollback",
+            "retryable": false,
+            "rollback_status": wire
+        }))
+        .expect("parse rollback_status");
+        assert_eq!(parsed.rollback_status, Some(expected));
+    }
+}
+
+#[test]
+fn sanitize_diagnostic_summary_redacts_credentials_urls_keys_and_configs_while_keeping_reason() {
+    let url_leak = "fetch failed for https://alice:s3cr3tPass@panel.example.com/api/v1/subscribe?token=tok_live_999&key=k123#my-node: connection refused";
+    let clean_url = zero_api::sanitize_diagnostic_summary(url_leak);
+    assert!(
+        clean_url.contains("https://panel.example.com/[REDACTED]"),
+        "{clean_url}"
+    );
+    assert!(clean_url.contains("connection refused"), "{clean_url}");
+    for secret in [
+        "alice",
+        "s3cr3tPass",
+        "tok_live_999",
+        "k123",
+        "my-node",
+        "subscribe",
+    ] {
+        assert!(
+            !clean_url.contains(secret),
+            "leaked {secret} in {clean_url}"
+        );
+    }
+
+    let proxy_uri = "invalid outbound vless://11111111-2222-3333-4444-555555555555@edge.example.com:443?pbk=secretPubKey&sid=abcd";
+    let clean_uri = zero_api::sanitize_diagnostic_summary(proxy_uri);
+    assert!(clean_uri.contains("vless://[REDACTED]"), "{clean_uri}");
+    assert!(!clean_uri.contains("11111111"), "{clean_uri}");
+    assert!(!clean_uri.contains("secretPubKey"), "{clean_uri}");
+
+    let auth_and_kv = "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig; Basic dXNlcjpwYXNz; password=topSecret123; \"private_key\": \"WG_PRIV_KEY_BASE64==\"; auth_key: tskey-auth-secret-99";
+    let clean_kv = zero_api::sanitize_diagnostic_summary(auth_and_kv);
+    for secret in [
+        "eyJhbGci",
+        "dXNlcjpwYXNz",
+        "topSecret123",
+        "WG_PRIV_KEY_BASE64",
+        "tskey-auth-secret-99",
+    ] {
+        assert!(!clean_kv.contains(secret), "leaked {secret} in {clean_kv}");
+    }
+    assert!(clean_kv.contains("Bearer [REDACTED]"), "{clean_kv}");
+    assert!(clean_kv.contains("Basic [REDACTED]"), "{clean_kv}");
+
+    let pem = "invalid tls key:\n-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj\n-----END PRIVATE KEY-----\nparse error";
+    let clean_pem = zero_api::sanitize_diagnostic_summary(pem);
+    assert!(clean_pem.contains("[REDACTED_KEY]"), "{clean_pem}");
+    assert!(clean_pem.contains("parse error"), "{clean_pem}");
+    assert!(!clean_pem.contains("MIIEvQIB"), "{clean_pem}");
+
+    let raw_cfg =
+        r#"invalid config: {"inbounds":[{"tag":"socks"}],"outbounds":[{"password":"secret"}]}"#;
+    let clean_cfg = zero_api::sanitize_diagnostic_summary(raw_cfg);
+    assert!(clean_cfg.contains("[REDACTED_CONFIG]"), "{clean_cfg}");
+    assert!(!clean_cfg.contains("secret"), "{clean_cfg}");
+
+    let actionable = "bind 127.0.0.1:1080 failed: address already in use (os error 98)";
+    assert_eq!(
+        zero_api::sanitize_diagnostic_summary(actionable),
+        actionable
+    );
+}
+
+#[test]
 fn health_snapshot_accepts_endpoint_resolution_state() {
     let result: HealthSnapshot = serde_json::from_value(json!({
         "outbound_devices": [{
