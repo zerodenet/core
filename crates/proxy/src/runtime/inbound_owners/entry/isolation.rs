@@ -44,6 +44,19 @@ impl InboundOwner {
         self.shutdown.subscribe()
     }
 
+    pub(in crate::runtime::inbound_owners) fn is_faulted(&self) -> bool {
+        self.failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// True when shutdown or cancellation has been requested for this owner but
+    /// physical closure has not yet produced a confirmed terminal receipt.
+    pub(in crate::runtime::inbound_owners) fn is_closing_pending(&self) -> bool {
+        (self.cancel.is_cancelled() || *self.shutdown.borrow()) && self.terminal.get().is_none()
+    }
+
     pub(in crate::runtime::inbound_owners) fn isolate_failure(
         &self,
         source: Arc<ChannelError>,

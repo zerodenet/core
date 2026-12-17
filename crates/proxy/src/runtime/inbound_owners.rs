@@ -253,6 +253,41 @@ impl InboundOwnerRegistry {
             .get(tag)
             .cloned()
     }
+    pub(crate) fn faulted_count(&self) -> usize {
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .filter(|owner| owner.is_faulted())
+            .count();
+        let reservations = self
+            .reservations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .values()
+            .filter(|owner| owner.is_faulted())
+            .count();
+        entries + reservations
+    }
+    pub(crate) fn has_pending_cleanup(&self) -> bool {
+        let reservations_pending = self
+            .reservations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .values()
+            .any(|owner| owner.is_closing_pending());
+        if reservations_pending {
+            return true;
+        }
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .any(|owner| owner.is_closing_pending())
+    }
     pub(crate) fn listener_health_count(&self) -> usize {
         self.entries
             .lock()

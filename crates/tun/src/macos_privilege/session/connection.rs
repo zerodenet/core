@@ -91,7 +91,37 @@ impl Epoch {
             })?;
         }
     }
+    pub(super) fn drive_rpc_bounded(&mut self, timeout: std::time::Duration) -> io::Result<()> {
+        let fd = self.native.control_fd()?;
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if self.rpc.progress(fd, &mut self.tools)? {
+                return Ok(());
+            }
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "helper RPC did not complete within shutdown budget",
+                ));
+            };
+            let slice_ms = remaining.as_millis().clamp(1, 100) as i32;
+            self.wait_io_timeout(
+                if self.rpc.submitted() {
+                    libc::POLLIN
+                } else {
+                    libc::POLLOUT
+                },
+                slice_ms,
+            )?;
+        }
+    }
     pub(super) fn wait_io(&self, events: i16) -> io::Result<()> {
+        let timeout = self
+            .startup_wait
+            .map_or(Ok(-1), |wait| wait.poll_timeout(i32::MAX))?;
+        self.wait_io_timeout(events, timeout)
+    }
+    pub(super) fn wait_io_timeout(&self, events: i16, timeout_ms: i32) -> io::Result<()> {
         let mut fds = [
             libc::pollfd {
                 fd: self.native.control_fd().unwrap_or(-1),
@@ -115,14 +145,20 @@ impl Epoch {
             },
         ];
         loop {
-            let timeout = self
-                .startup_wait
-                .map_or(Ok(-1), |wait| wait.poll_timeout(i32::MAX))?;
+            let timeout = if timeout_ms < 0 {
+                self.startup_wait
+                    .map_or(Ok(-1), |wait| wait.poll_timeout(i32::MAX))?
+            } else {
+                timeout_ms
+            };
             let count = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout) };
             if count > 0 {
                 return Ok(());
             }
             if count == 0 {
+                if timeout_ms >= 0 {
+                    return Ok(());
+                }
                 continue;
             }
             let source = io::Error::last_os_error();

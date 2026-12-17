@@ -162,7 +162,7 @@ impl MacosHelperOwner {
         {
             if epoch.rpc.pending() {
                 match epoch
-                    .drive_rpc()
+                    .drive_rpc_bounded(std::time::Duration::from_secs(2))
                     .and_then(|()| epoch.rpc.discard_response())
                 {
                     Ok(()) => {}
@@ -176,31 +176,43 @@ impl MacosHelperOwner {
                             if let Err(source) = epoch.native.close_control() {
                                 self.0.retain(index, Phase::Control, source);
                             }
-                            while !epoch.native.observe_exit()? {
-                                epoch.wait_io(libc::POLLIN)?;
-                            }
+                            wait_helper_exit_bounded(&mut epoch)?;
                             return self.0.finish_epoch(index, &mut epoch);
                         }
                     }
                 }
             }
-            if !epoch.shutdown_started {
-                epoch.rpc.begin(&HelperRequest::Shutdown, None)?;
-                epoch.shutdown_started = true;
-            }
-            while !epoch.rpc.submitted() {
-                let fd = epoch.native.control_fd()?;
-                epoch.rpc.write_request(fd)?;
-                if !epoch.rpc.submitted() {
-                    epoch.wait_io(libc::POLLOUT)?;
+            // Always close the control socket even if queueing/writing the
+            // Shutdown RPC fails: EOF on the control socket instructs the
+            // privileged helper to shut down rather than hanging indefinitely.
+            let shutdown_send = (|| -> io::Result<()> {
+                if !epoch.shutdown_started {
+                    epoch.rpc.begin(&HelperRequest::Shutdown, None)?;
+                    epoch.shutdown_started = true;
                 }
+                let write_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                while !epoch.rpc.submitted() {
+                    let fd = epoch.native.control_fd()?;
+                    epoch.rpc.write_request(fd)?;
+                    if !epoch.rpc.submitted() {
+                        if std::time::Instant::now() >= write_deadline {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "shutdown RPC write timed out",
+                            ));
+                        }
+                        epoch.wait_io_timeout(libc::POLLOUT, 100)?;
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(source) = shutdown_send {
+                self.0.retain(index, Phase::Shutdown, source);
             }
             if let Err(source) = epoch.native.close_control() {
                 self.0.retain(index, Phase::Control, source);
             }
-            while !epoch.native.observe_exit()? {
-                epoch.wait_io(libc::POLLIN)?;
-            }
+            wait_helper_exit_bounded(&mut epoch)?;
         }
         self.0.finish_epoch(index, &mut epoch)?;
         match self.failure() {
@@ -208,4 +220,23 @@ impl MacosHelperOwner {
             None => Ok(()),
         }
     }
+}
+
+fn wait_helper_exit_bounded(epoch: &mut Epoch) -> io::Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut escalated = false;
+    while !epoch.native.observe_exit()? {
+        if !escalated && std::time::Instant::now() >= deadline {
+            // Control socket is already closed (EOF delivered); if the
+            // authorization wrapper child is still hanging, terminate it
+            // so real OS exit confirmation can settle without faking close.
+            escalated = true;
+            epoch.native.terminate_authorization_child();
+        }
+        epoch.wait_io_timeout(libc::POLLIN, 100)?;
+        if escalated && std::time::Instant::now() >= deadline + std::time::Duration::from_secs(3) {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+        }
+    }
+    Ok(())
 }

@@ -23,6 +23,12 @@ impl InboundOwner {
                 let mut report = match owner.shutdown(deadline).await {
                     Ok(report) => report,
                     Err(mut error) => {
+                        tracing::warn!(
+                            source_identity = ?self.identity,
+                            resource_identity = ?resource.identity,
+                            %error,
+                            "inbound resource shutdown failed"
+                        );
                         #[cfg(test)]
                         eprintln!("actual Source {:?} original resource {:?} shutdown failure: {error:#?}", self.identity, resource.identity);
                         error.component.get_or_insert(resource.identity.component);
@@ -122,8 +128,20 @@ impl InboundOwner {
                 let groups = self.peers.lock().expect("peer owners poisoned").clone();
                 let mut failure = None;
                 for group in groups {
-                    if let Err(error) = group.wait_closed().await {
-                        failure.get_or_insert_with(|| std::io::Error::other(error));
+                    match timeout_at(deadline, group.wait_closed()).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => {
+                            failure.get_or_insert_with(|| std::io::Error::other(error));
+                        }
+                        Err(_) => {
+                            failure.get_or_insert_with(|| {
+                                std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "inbound peer groups remain unconfirmed",
+                                )
+                            });
+                            break;
+                        }
                     }
                     // A group's physical completion must not erase its
                     // actual sticky task source when no live observer remains.
@@ -140,7 +158,10 @@ impl InboundOwner {
             }
             Ok::<(), std::io::Error>(())
         };
-        let result = timeout_at(deadline, async {
+        // Each branch internally enforces `deadline`, avoiding an outer
+        // `timeout_at(deadline, ...)` race that discards detailed
+        // `close_resources` diagnostics when both expire together.
+        let result = {
             // The raw unexecuted-bound inventory is constructed only by the
             // retained-original test fixture. Production resources keep their
             // existing independent real Scope/native/peer cleanup branches.
@@ -160,8 +181,7 @@ impl InboundOwner {
                     tokio::join!(close_resources, close_tasks, close_peers);
                 resources.and(tasks).and(peers)
             }
-        })
-        .await;
+        };
         if self.confirm_physical_close() {
             // Failure reporting and actual physical completion are independent.
             return self.result();
@@ -170,18 +190,10 @@ impl InboundOwner {
         // Empty Scope completion cannot clear its original Unknown source.
         self.pending_native_result()?;
         match result {
-            Ok(Err(error)) => Err(error.into()),
-            Ok(Ok(())) => {
+            Err(error) => Err(error.into()),
+            Ok(()) => {
                 self.result()?;
                 Err(std::io::Error::other("inbound physical confirmation is incomplete").into())
-            }
-            Err(_) => {
-                self.result()?;
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "inbound owner shutdown remains unconfirmed",
-                )
-                .into())
             }
         }
     }

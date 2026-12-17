@@ -116,20 +116,30 @@ impl InboundOwnerRegistry {
             .retire_bind_reservations_reported(deadline, &mut publish)
             .await
             .err();
-        for tag in tags {
-            let result = async {
-                let Some(receipt) = self.confirm_shutdown(&tag, deadline).await? else {
-                    return Ok(());
-                };
-                let fault = self.release_closed(receipt, |terminal| {
-                    publish(&tag, terminal)?;
+        // Shut down independent inbound owners concurrently so one slow/hung
+        // owner (e.g. privileged TUN cleanup) cannot starve unrelated listeners
+        // of their shared shutdown budget.
+        let shutdowns = futures_util::future::join_all(tags.iter().map(|tag| async move {
+            let receipt = self.confirm_shutdown(tag, deadline).await;
+            (tag.as_str(), receipt)
+        }))
+        .await;
+        for (tag, receipt_result) in shutdowns {
+            let result = match receipt_result {
+                Ok(Some(receipt)) => match self.release_closed(receipt, |terminal| {
+                    publish(tag, terminal)?;
                     Ok(terminal.failure())
-                })?;
-                fault.map_or(Ok(()), |source| {
-                    Err(std::io::Error::other(crate::component::instance::retained(source)).into())
-                })
-            }
-            .await;
+                }) {
+                    Ok(Some(source)) => Err(std::io::Error::other(
+                        crate::component::instance::retained(source),
+                    )
+                    .into()),
+                    Ok(None) => Ok(()),
+                    Err(error) => Err(error),
+                },
+                Ok(None) => Ok(()),
+                Err(error) => Err(error),
+            };
             if let Err(error) = result {
                 failure.get_or_insert(error);
             }

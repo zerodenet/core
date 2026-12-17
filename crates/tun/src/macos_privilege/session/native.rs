@@ -252,10 +252,38 @@ impl Native {
         }
         Ok(())
     }
+    pub(super) fn terminate_authorization_child(&mut self) {
+        if self.waited.is_none() {
+            if let Some(child) = self.child.as_mut() {
+                if let Ok(Some(status)) = child.try_wait() {
+                    self.waited = Some(status);
+                } else {
+                    let _ = child.kill();
+                }
+            }
+        }
+    }
     pub(super) fn wait_authorization(&mut self) -> io::Result<()> {
         if self.waited.is_none() {
             if let Some(child) = self.child.as_mut() {
-                self.waited = Some(child.wait()?);
+                let grace_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                let mut killed = false;
+                loop {
+                    if let Some(status) = child.try_wait()? {
+                        self.waited = Some(status);
+                        break;
+                    }
+                    let now = std::time::Instant::now();
+                    if now >= grace_deadline {
+                        if !killed {
+                            killed = true;
+                            let _ = child.kill();
+                        } else if now >= grace_deadline + std::time::Duration::from_secs(1) {
+                            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
             }
         }
         Ok(())

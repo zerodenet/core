@@ -141,6 +141,21 @@ impl Session {
         }
         pending.duties[index] = false;
     }
+    pub(super) fn wait_signal_timeout(&self, initial: bool, duration: std::time::Duration) {
+        let index = usize::from(!initial);
+        let mut pending = self
+            .wait
+            .lock()
+            .unwrap_or_else(|source| source.into_inner());
+        if !pending.duties[index] {
+            let (guard, _) = self
+                .wake
+                .wait_timeout(pending, duration)
+                .unwrap_or_else(|source| source.into_inner());
+            pending = guard;
+        }
+        pending.duties[index] = false;
+    }
     pub(super) fn close_actor_wake(&self) {
         let sources = self
             .wake_io

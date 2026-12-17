@@ -30,11 +30,12 @@ impl MacosHelperOwner {
             })
         };
         if fds.iter().all(|fd| fd.fd < 0) {
-            self.0.wait_signal(initial);
+            self.0
+                .wait_signal_timeout(initial, std::time::Duration::from_millis(50));
             return;
         }
         loop {
-            if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, -1) } >= 0 {
+            if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, 250) } >= 0 {
                 return;
             }
             let source = io::Error::last_os_error();
