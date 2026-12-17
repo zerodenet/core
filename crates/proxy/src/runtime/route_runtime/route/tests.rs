@@ -54,7 +54,8 @@ async fn tun_package_name_is_flow_scoped_and_only_requested_by_interested_routes
         SharedIngressRuntimeServices::new(proxy.tcp_runtime_services()),
         "tun".into(),
     );
-    let local: Option<SocketAddr> = Some("192.0.2.1:5000".parse().unwrap());
+    let local_addr: SocketAddr = "192.0.2.1:5000".parse().unwrap();
+    let local = Some(local_addr);
     let remote: SocketAddr = "198.18.0.5:443".parse().unwrap();
     let old = factory.for_connection(local);
     let mut tcp = Session::new(
@@ -64,7 +65,7 @@ async fn tun_package_name_is_flow_scoped_and_only_requested_by_interested_routes
         Network::Tcp,
         ProtocolType::UNKNOWN,
     );
-    tcp.source_ip = Some(Address::from_ip(local.unwrap().ip()));
+    tcp.source_ip = Some(Address::from_ip(local_addr.ip()));
     tcp.source_port = Some(5000);
     tcp.android_tun_remote = Some(remote);
     assert_eq!(

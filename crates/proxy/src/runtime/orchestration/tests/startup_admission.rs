@@ -111,10 +111,7 @@ async fn closed(client: &mut TcpStream) {
             if matches!(
                 e.kind(),
                 std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
-            ) =>
-        {
-            ()
-        }
+            ) => {}
         result => panic!("unexpected early response: {result:?}"),
     }
 }
