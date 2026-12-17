@@ -152,7 +152,7 @@ impl TcpListenerTrait for TokioListener {
         match &self.inner {
             Inner::Native(listener) => {
                 let (stream, remote) = listener.accept().await?;
-                stream.set_nodelay(true)?;
+                crate::controlled_tcp::accepted::apply_accepted_nodelay(&stream)?;
                 Ok((
                     TokioSocket::new(stream),
                     Some(socket_addr_to_socket_address(remote)),

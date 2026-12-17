@@ -198,6 +198,18 @@ impl ControlledTcpListener {
                     pool.admission_ready();
                     Poll::Pending
                 }
+                Poll::Ready(Err(source)) if is_transient_accept_error(&source) => {
+                    reservation.entry.state().phase = Phase::Waiting;
+                    drop(state);
+                    drop(critical);
+                    if let Some(charge) = charge {
+                        charge.release_settled();
+                    }
+                    no_native();
+                    pool.admission_ready();
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
                 Poll::Ready(Err(source)) => {
                     let mut error =
                         ChannelError::new(Stage::Prepare, Reason::Io, Impact::Component)
@@ -247,5 +259,32 @@ impl ControlledTcpListener {
             }
         })
         .await
+    }
+}
+
+fn is_transient_accept_error(error: &std::io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::Interrupted
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        matches!(
+            error.raw_os_error(),
+            Some(libc::ECONNABORTED | libc::ECONNRESET | libc::EPROTO | libc::EINTR)
+        )
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Networking::WinSock::{WSAECONNABORTED, WSAECONNRESET};
+        matches!(error.raw_os_error(), Some(WSAECONNABORTED | WSAECONNRESET))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
     }
 }

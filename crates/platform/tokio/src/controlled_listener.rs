@@ -187,7 +187,9 @@ impl ControlledTcpListener {
             match listener.poll_accept(cx) {
                 Poll::Ready(Ok((socket, remote))) => {
                     // Match the ordinary platform listener's accepted-stream policy.
-                    if let Err(source) = socket.set_nodelay(true) {
+                    if let Err(source) =
+                        crate::controlled_tcp::accepted::apply_accepted_nodelay(&socket)
+                    {
                         return Poll::Ready(Err(source));
                     }
                     Poll::Ready(Ok((TokioSocket::new(socket), remote)))
