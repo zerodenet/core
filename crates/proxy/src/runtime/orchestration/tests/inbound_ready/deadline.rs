@@ -58,7 +58,7 @@ async fn actual_plugin_start_deadline_rejects_ready_ack_only_after_original_clea
         .terminal_for_test()
         .expect("actual original retired before rejection ACK");
     assert_eq!(
-        error,
+        error.message,
         ChannelError::new(Stage::Prepare, Reason::Timeout, Impact::Component).to_string(),
         "actual original terminal and complete error source: {terminal:#?}"
     );
