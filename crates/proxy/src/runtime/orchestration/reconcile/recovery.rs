@@ -403,27 +403,29 @@ impl OrchestrationState {
             self.publish_rejected_endpoints(proxy, rejected, &acknowledgement);
             let pending_cleanup = proxy.protocols.has_pending_component_cleanup()
                 || proxy.inbound_owners.has_pending_cleanup();
-            let (stage, rollback_status) =
-                if can_restore && !rollback_failed && !rollback_unconfirmed && !pending_cleanup {
+            let failure = if can_restore && !rollback_failed && !rollback_unconfirmed {
+                if pending_cleanup {
+                    crate::runtime::ProxyReloadFailure::restored_with_live_pending_cleanup(
+                        acknowledgement,
+                    )
+                } else {
                     let original_stage = if !rejected.configuration_publication().is_committed() {
                         "prepare"
                     } else {
                         "reconcile"
                     };
-                    (original_stage, zero_api::ConfigRollbackStatus::Restored)
-                } else if rollback_failed {
-                    ("rollback", zero_api::ConfigRollbackStatus::Failed)
-                } else {
-                    ("rollback", zero_api::ConfigRollbackStatus::Unconfirmed)
-                };
-            proxy.complete_reload(
-                rejected,
-                Err(crate::runtime::ProxyReloadFailure::new(
-                    acknowledgement,
-                    stage,
-                    rollback_status,
-                )),
-            );
+                    crate::runtime::ProxyReloadFailure::new(
+                        acknowledgement,
+                        original_stage,
+                        zero_api::ConfigRollbackStatus::Restored,
+                    )
+                }
+            } else if rollback_failed {
+                crate::runtime::ProxyReloadFailure::rollback_failed(acknowledgement)
+            } else {
+                crate::runtime::ProxyReloadFailure::rollback_unconfirmed(acknowledgement)
+            };
+            proxy.complete_reload(rejected, Err(failure));
         })
     }
 }

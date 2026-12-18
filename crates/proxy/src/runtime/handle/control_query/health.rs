@@ -4,9 +4,10 @@ use crate::adapters::devices::HealthRow;
 use serde::ser::{SerializeMap, SerializeStruct};
 use std::{io, sync::Arc};
 use zero_api::{
-    ConfigApplyHealthSnapshot, ConfigRollbackStatus, ControlLinkStatus,
-    InboundListenerHealthSnapshot, MetadataBudgetHealthSnapshot,
+    ConfigApplyHealthSnapshot, ControlLinkStatus, InboundListenerHealthSnapshot,
+    MetadataBudgetHealthSnapshot,
 };
+use zero_engine::ConfigRollbackImpairment;
 use zero_runtime::configuration::ControlBudgetPermit;
 
 mod rows;
@@ -44,16 +45,18 @@ pub(in crate::runtime::handle) struct RuntimeHealthEvaluation {
 }
 
 /// Evaluate current runtime health and forwarding readiness strictly from live
-/// runtime facts. A recovered (`Restored`) or cold-rejected (`NotNeeded`)
-/// historical config apply failure is exposed via `last_config_apply` and MUST
-/// NOT poison current `healthy`, `forwarding_ready`, or `degraded_reasons`.
+/// runtime facts (`metadata_budget`, `inbound_listeners`, isolated components/
+/// inbounds, `pending_cleanup`, and active `rollback_impairment`). Historical
+/// `last_config_apply` records (including subsequent rejected `not_needed`
+/// attempts) MUST NEVER clear an active `rollback_impairment` or poison a
+/// healthy runtime.
 pub(in crate::runtime::handle) fn evaluate_runtime_health(
     metadata_budget: &MetadataBudgetHealthSnapshot,
     inbound_listeners: &[InboundListenerHealthSnapshot],
     isolated_components: usize,
     isolated_inbounds: usize,
     pending_cleanup: bool,
-    last_config_apply: Option<&ConfigApplyHealthSnapshot>,
+    rollback_impairment: Option<ConfigRollbackImpairment>,
 ) -> RuntimeHealthEvaluation {
     let mut reasons = Vec::new();
     let mut rollback_impaired = false;
@@ -69,23 +72,16 @@ pub(in crate::runtime::handle) fn evaluate_runtime_health(
     if pending_cleanup {
         reasons.push("pending_resource_cleanup".to_owned());
     }
-    if let Some(apply) = last_config_apply.filter(|apply| !apply.succeeded) {
-        match apply.rollback_status {
-            Some(ConfigRollbackStatus::Failed) => {
-                rollback_impaired = true;
-                reasons.push("config_rollback_failed".to_owned());
-            }
-            Some(ConfigRollbackStatus::Unconfirmed) => {
-                rollback_impaired = true;
-                reasons.push("config_rollback_unconfirmed".to_owned());
-            }
-            Some(
-                ConfigRollbackStatus::NotNeeded
-                | ConfigRollbackStatus::Restored
-                | ConfigRollbackStatus::Unknown,
-            )
-            | None => {}
+    match rollback_impairment {
+        Some(ConfigRollbackImpairment::Failed) => {
+            rollback_impaired = true;
+            reasons.push("config_rollback_failed".to_owned());
         }
+        Some(ConfigRollbackImpairment::Unconfirmed) => {
+            rollback_impaired = true;
+            reasons.push("config_rollback_unconfirmed".to_owned());
+        }
+        None => {}
     }
     let mut any_capacity_waiting = false;
     for listener in inbound_listeners {
@@ -196,9 +192,9 @@ impl ProxyHandle {
         let metadata_budget = metadata_budget_health(&self.proxy);
         let isolated_components = self.proxy.protocols.faulted_component_instances().len();
         let isolated_inbounds = self.proxy.inbound_owners.faulted_count();
-        let pending_cleanup = self.proxy.protocols.has_pending_component_cleanup()
-            || self.proxy.inbound_owners.has_pending_cleanup();
-        let last_config_apply = engine.last_config_apply();
+        let (last_config_apply, rollback_impairment) = engine.config_apply_runtime_state();
+        let pending_cleanup = self.has_raw_pending_cleanup()
+            || rollback_impairment == Some(ConfigRollbackImpairment::Unconfirmed);
         if let Some(ref apply) = last_config_apply {
             workspace.grow(config_apply_workspace_bytes(apply))?;
         }
@@ -208,7 +204,7 @@ impl ProxyHandle {
             isolated_components,
             isolated_inbounds,
             pending_cleanup,
-            last_config_apply.as_ref(),
+            rollback_impairment,
         );
         if !evaluation.degraded_reasons.is_empty() {
             let reason_bytes: usize = evaluation
@@ -259,9 +255,9 @@ impl ProxyHandle {
         let metadata_budget = metadata_budget_health(&self.proxy);
         let isolated_components = self.proxy.protocols.faulted_component_instances().len();
         let isolated_inbounds = self.proxy.inbound_owners.faulted_count();
-        let pending_cleanup = self.proxy.protocols.has_pending_component_cleanup()
-            || self.proxy.inbound_owners.has_pending_cleanup();
-        let last_config_apply = engine.last_config_apply();
+        let (last_config_apply, rollback_impairment) = engine.config_apply_runtime_state();
+        let pending_cleanup = self.has_raw_pending_cleanup()
+            || rollback_impairment == Some(ConfigRollbackImpairment::Unconfirmed);
         if let Some(ref apply) = last_config_apply {
             workspace.grow(config_apply_workspace_bytes(apply))?;
         }
@@ -271,7 +267,7 @@ impl ProxyHandle {
             isolated_components,
             isolated_inbounds,
             pending_cleanup,
-            last_config_apply.as_ref(),
+            rollback_impairment,
         );
         if !evaluation.degraded_reasons.is_empty() {
             let reason_bytes: usize = evaluation

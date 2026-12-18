@@ -300,4 +300,26 @@ fn evaluate_runtime_health_allows_healthy_false_with_forwarding_ready_true_on_pa
     assert!(!all_inbounds.healthy);
     assert!(!all_inbounds.forwarding_ready);
     assert_eq!(all_inbounds.degraded_reasons, vec!["isolated_inbounds:2"]);
+
+    // Standalone async pending_cleanup without rollback impairment keeps forwarding_ready=true.
+    let async_cleanup = evaluate_runtime_health(&budget, &listeners, 0, 0, true, None);
+    assert!(!async_cleanup.healthy);
+    assert!(async_cleanup.forwarding_ready);
+    assert_eq!(
+        async_cleanup.degraded_reasons,
+        vec!["pending_resource_cleanup"]
+    );
+
+    // Active rollback impairment marks both healthy=false and forwarding_ready=false.
+    let impaired = evaluate_runtime_health(
+        &budget,
+        &listeners,
+        0,
+        0,
+        false,
+        Some(zero_engine::ConfigRollbackImpairment::Failed),
+    );
+    assert!(!impaired.healthy);
+    assert!(!impaired.forwarding_ready);
+    assert_eq!(impaired.degraded_reasons, vec!["config_rollback_failed"]);
 }

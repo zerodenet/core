@@ -102,64 +102,105 @@ impl ProxyHandle {
         .await
     }
 
+    pub(super) fn has_raw_pending_cleanup(&self) -> bool {
+        self.proxy.protocols.has_pending_component_cleanup()
+            || self.proxy.inbound_owners.has_pending_cleanup()
+            || self
+                .proxy
+                .host
+                .control_budget()
+                .retained_candidate()
+                .is_some()
+    }
+
     pub(super) fn record_config_apply_success(&self) {
-        self.proxy
-            .engine
-            .record_config_apply(ConfigApplyHealthSnapshot {
+        let retryable = !self.has_raw_pending_cleanup() && !self.proxy.host.apply().is_closing();
+        self.proxy.engine.record_config_apply_outcome(
+            ConfigApplyHealthSnapshot {
                 succeeded: true,
                 stage: Some("complete".to_owned()),
-                retryable: true,
+                retryable,
                 rollback_status: None,
                 error: None,
                 recorded_at_unix_ms: unix_now_ms(),
-            });
+            },
+            zero_engine::ConfigRollbackImpairmentUpdate::Clear,
+        );
     }
 
     pub(super) fn record_config_apply_failure(&self, failure: &ProxyReloadFailure) {
-        let pending_cleanup = self.proxy.protocols.has_pending_component_cleanup()
-            || self.proxy.inbound_owners.has_pending_cleanup();
-        let control_retained = self
-            .proxy
-            .host
-            .control_budget()
-            .retained_candidate()
-            .is_some();
+        let raw_pending_cleanup = self.has_raw_pending_cleanup();
         let closing = self.proxy.host.apply().is_closing();
-        let effective_rollback = if matches!(
-            failure.rollback_status,
-            ConfigRollbackStatus::NotNeeded | ConfigRollbackStatus::Restored
-        ) && (pending_cleanup || control_retained)
+        let (effective_rollback, effective_stage, impairment_update) = match failure.rollback_status
         {
-            ConfigRollbackStatus::Unconfirmed
-        } else {
-            failure.rollback_status
+            // A cold prepare rejection (`NotNeeded`) did not mutate runtime
+            // resources; it must keep its own `prepare` / `not_needed` status
+            // while strictly preserving any pre-existing live rollback fault.
+            ConfigRollbackStatus::NotNeeded => (
+                ConfigRollbackStatus::NotNeeded,
+                failure.stage,
+                zero_engine::ConfigRollbackImpairmentUpdate::Preserve,
+            ),
+            ConfigRollbackStatus::Restored => {
+                if raw_pending_cleanup {
+                    (
+                        ConfigRollbackStatus::Unconfirmed,
+                        "rollback",
+                        zero_engine::ConfigRollbackImpairmentUpdate::Preserve,
+                    )
+                } else {
+                    let update = if failure.full_rollback_confirmed {
+                        zero_engine::ConfigRollbackImpairmentUpdate::Clear
+                    } else {
+                        zero_engine::ConfigRollbackImpairmentUpdate::Preserve
+                    };
+                    (ConfigRollbackStatus::Restored, failure.stage, update)
+                }
+            }
+            ConfigRollbackStatus::Failed => (
+                ConfigRollbackStatus::Failed,
+                "rollback",
+                zero_engine::ConfigRollbackImpairmentUpdate::Set(
+                    zero_engine::ConfigRollbackImpairment::Failed,
+                ),
+            ),
+            ConfigRollbackStatus::Unconfirmed => {
+                let stage = if failure.stage == "prepare" {
+                    "rollback"
+                } else {
+                    failure.stage
+                };
+                let update = match failure.runtime_impairment {
+                    Some(impairment) => {
+                        zero_engine::ConfigRollbackImpairmentUpdate::Set(impairment)
+                    }
+                    None => zero_engine::ConfigRollbackImpairmentUpdate::Preserve,
+                };
+                (ConfigRollbackStatus::Unconfirmed, stage, update)
+            }
+            ConfigRollbackStatus::Unknown => (
+                ConfigRollbackStatus::Unknown,
+                failure.stage,
+                zero_engine::ConfigRollbackImpairmentUpdate::Preserve,
+            ),
         };
-        let effective_stage = if matches!(
-            effective_rollback,
-            ConfigRollbackStatus::Failed | ConfigRollbackStatus::Unconfirmed
-        ) && failure.stage == "prepare"
-        {
-            "rollback"
-        } else {
-            failure.stage
-        };
-        let retryable = matches!(
+        let can_retry_without_impairment = matches!(
             effective_rollback,
             ConfigRollbackStatus::NotNeeded | ConfigRollbackStatus::Restored
-        ) && !pending_cleanup
-            && !control_retained
+        ) && !raw_pending_cleanup
             && !closing;
         let summary = zero_api::sanitize_diagnostic_summary(&failure.message);
-        self.proxy
-            .engine
-            .record_config_apply(ConfigApplyHealthSnapshot {
+        self.proxy.engine.record_config_apply_outcome(
+            ConfigApplyHealthSnapshot {
                 succeeded: false,
                 stage: Some(effective_stage.to_owned()),
-                retryable,
+                retryable: can_retry_without_impairment,
                 rollback_status: Some(effective_rollback),
                 error: Some(summary),
                 recorded_at_unix_ms: unix_now_ms(),
-            });
+            },
+            impairment_update,
+        );
     }
 
     /// Record a prepare-stage rejection detected before entering the serialized

@@ -58,6 +58,7 @@ pub struct EngineRuntimeQuery<'a> {
     principal_details: Option<crate::session::PrincipalDetailQueryRows<'a>>,
     packets: Option<crate::runtime::packet_route::PacketQueryRows<'a>>,
     last_config_apply: Option<zero_api::ConfigApplyHealthSnapshot>,
+    pending_cleanup: bool,
     degraded_reasons: Vec<String>,
 }
 #[derive(Debug)]
@@ -243,26 +244,29 @@ impl EngineRuntimeQueryGuard<'_> {
         if packets.as_ref().is_some_and(|p| p.missing()) {
             return Ok(Err(MissingFlow(Missing::Packet)));
         }
-        let (last_config_apply, degraded_reasons) = if matches!(self.kind, Kind::Diagnostics) {
-            let apply = self.engine.last_config_apply();
-            if let Some(ref apply) = apply {
-                let bytes = std::mem::size_of::<zero_api::ConfigApplyHealthSnapshot>()
-                    + apply.stage.as_ref().map_or(0, String::len)
-                    + apply.error.as_ref().map_or(0, String::len);
-                workspace.grow(bytes)?;
-            }
-            let reasons = crate::api::engine_health_degraded_reasons(apply.as_ref());
-            if !reasons.is_empty() {
-                let bytes: usize = reasons
-                    .iter()
-                    .map(|r| std::mem::size_of::<String>() + r.len())
-                    .sum();
-                workspace.grow(bytes)?;
-            }
-            (apply, reasons)
-        } else {
-            (None, Vec::new())
-        };
+        let (last_config_apply, pending_cleanup, degraded_reasons) =
+            if matches!(self.kind, Kind::Diagnostics) {
+                let (apply, impairment) = self.engine.config_apply_runtime_state();
+                if let Some(ref apply) = apply {
+                    let bytes = std::mem::size_of::<zero_api::ConfigApplyHealthSnapshot>()
+                        + apply.stage.as_ref().map_or(0, String::len)
+                        + apply.error.as_ref().map_or(0, String::len);
+                    workspace.grow(bytes)?;
+                }
+                let pending_cleanup =
+                    impairment == Some(crate::ConfigRollbackImpairment::Unconfirmed);
+                let reasons = crate::api::engine_health_degraded_reasons(impairment);
+                if !reasons.is_empty() {
+                    let bytes: usize = reasons
+                        .iter()
+                        .map(|r| std::mem::size_of::<String>() + r.len())
+                        .sum();
+                    workspace.grow(bytes)?;
+                }
+                (apply, pending_cleanup, reasons)
+            } else {
+                (None, false, Vec::new())
+            };
         Ok(Ok(EngineRuntimeQuery {
             guard: self,
             active,
@@ -271,6 +275,7 @@ impl EngineRuntimeQueryGuard<'_> {
             principal_details,
             packets,
             last_config_apply,
+            pending_cleanup,
             degraded_reasons,
         }))
     }

@@ -231,7 +231,12 @@ impl Engine {
             .lock()
             .expect("control link status lock poisoned")
             .clone();
-        provider.and_then(|p| (p.0)())
+        provider.and_then(|p| (p.0)()).map(|mut status| {
+            status.last_error = status
+                .last_error
+                .map(|err| zero_api::sanitize_diagnostic_summary(&err));
+            status
+        })
     }
 }
 

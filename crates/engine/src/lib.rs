@@ -43,8 +43,9 @@ pub use principal::{
     PrincipalQuotaStateStatus,
 };
 pub use runtime::{
-    ConfigurationPublication, EndpointAdmission, EndpointChange, Engine, EngineRuntimeSnapshot,
-    OutboundHealthObservation, PrincipalRevokeReport, SessionIdentity,
+    ConfigRollbackImpairment, ConfigRollbackImpairmentUpdate, ConfigurationPublication,
+    EndpointAdmission, EndpointChange, Engine, EngineRuntimeSnapshot, OutboundHealthObservation,
+    PrincipalRevokeReport, SessionIdentity,
 };
 pub use runtime::{IpRouteCache, ParsedTraceRoute, RouteDecision, RouteEvaluation, RouteTrace};
 pub use runtime::{PacketRouteControl, PacketRouteLease};

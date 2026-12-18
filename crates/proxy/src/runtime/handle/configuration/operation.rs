@@ -95,6 +95,7 @@ impl ProxyHandle {
                             "reconcile",
                             ConfigRollbackStatus::Restored,
                         )
+                        .with_full_rollback_confirmed()
                     }
                     Err(rollback_failure) => {
                         message.push_str(&format!(
@@ -225,6 +226,7 @@ fn combine_rollback_failure<T>(
     }
     if !failed && !proxy_unconfirmed {
         ProxyReloadFailure::new(message, "reconcile", ConfigRollbackStatus::Restored)
+            .with_full_rollback_confirmed()
     } else if proxy_unconfirmed && !failed {
         ProxyReloadFailure::rollback_unconfirmed(message)
     } else {

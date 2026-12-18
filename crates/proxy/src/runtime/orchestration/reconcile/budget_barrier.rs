@@ -763,23 +763,14 @@ impl OrchestrationState {
             }
             self.publish_endpoint_facts(proxy);
             self.publish_rejected_endpoints(proxy, rejected, &message);
-            let pending_cleanup = proxy.protocols.has_pending_component_cleanup()
-                || proxy.inbound_owners.has_pending_cleanup();
-            let (stage, rollback_status) = if rollback_failed {
-                ("rollback", zero_api::ConfigRollbackStatus::Failed)
-            } else if rollback_unconfirmed || pending_cleanup {
-                ("rollback", zero_api::ConfigRollbackStatus::Unconfirmed)
+            let failure = if rollback_failed {
+                crate::runtime::ProxyReloadFailure::rollback_failed(message)
+            } else if rollback_unconfirmed {
+                crate::runtime::ProxyReloadFailure::rollback_unconfirmed(message)
             } else {
-                ("prepare", zero_api::ConfigRollbackStatus::NotNeeded)
+                crate::runtime::ProxyReloadFailure::prepare_not_needed(message)
             };
-            proxy.complete_reload(
-                rejected,
-                Err(crate::runtime::ProxyReloadFailure::new(
-                    message,
-                    stage,
-                    rollback_status,
-                )),
-            );
+            proxy.complete_reload(rejected, Err(failure));
         })
     }
 }

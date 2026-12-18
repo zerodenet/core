@@ -77,12 +77,16 @@ impl Serialize for Body<'_> {
                 let healthy = v.degraded_reasons.is_empty();
                 let field_count = 6
                     + usize::from(!v.degraded_reasons.is_empty())
+                    + usize::from(v.pending_cleanup)
                     + usize::from(v.last_config_apply.is_some());
                 let mut m = s.serialize_struct("Diagnostics", field_count)?;
                 m.serialize_field("healthy", &healthy)?;
                 m.serialize_field("process_alive", &true)?;
                 if !v.degraded_reasons.is_empty() {
                     m.serialize_field("degraded_reasons", &v.degraded_reasons)?;
+                }
+                if v.pending_cleanup {
+                    m.serialize_field("pending_cleanup", &true)?;
                 }
                 if let Some(apply) = &v.last_config_apply {
                     m.serialize_field("last_config_apply", apply)?;

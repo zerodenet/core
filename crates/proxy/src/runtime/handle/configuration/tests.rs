@@ -11,6 +11,7 @@ mod control_budget;
 #[cfg(feature = "wireguard")]
 mod endpoint_persistence;
 mod health_outcome;
+mod impairment_persistence;
 #[cfg(feature = "socks5")]
 mod metadata_budget;
 mod notifications;

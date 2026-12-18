@@ -97,8 +97,42 @@ pub struct Engine {
     /// Process-immutable lowercase hex SHA-256 of the running executable image,
     /// captured once at startup before any external replacement.
     binary_sha256: Arc<std::sync::OnceLock<String>>,
-    /// Sanitized outcome of the most recent configuration apply/reload attempt.
-    last_config_apply: Arc<std::sync::Mutex<Option<zero_api::ConfigApplyHealthSnapshot>>>,
+    /// Atomic pairing of historical `last_config_apply` and live unresolved
+    /// rollback impairment so rejected/no-op operations never clear live faults.
+    config_apply_state: Arc<std::sync::Mutex<ConfigApplyRuntimeState>>,
+}
+
+/// Live runtime fault caused by an unresolved configuration rollback failure
+/// or unconfirmed recovery. Tracked independently from `last_config_apply`
+/// (which records only the most recent completed external config operation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigRollbackImpairment {
+    /// Rollback explicitly failed and the runtime has not yet been confirmed
+    /// restored or replaced by a subsequent valid configuration.
+    Failed,
+    /// Rollback or resource retirement remains unconfirmed; recovery work is
+    /// still pending until confirmed or replaced.
+    Unconfirmed,
+}
+
+/// Explicit state-machine transition for [`ConfigRollbackImpairment`] when
+/// recording a completed configuration apply outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigRollbackImpairmentUpdate {
+    /// Leave any existing live rollback impairment unchanged (e.g. prepare
+    /// rejections with `rollback_status=not_needed` or partial rollbacks).
+    Preserve,
+    /// Record an active unresolved rollback impairment.
+    Set(ConfigRollbackImpairment),
+    /// Clear any active rollback impairment after confirmed full recovery or a
+    /// full successful configuration apply.
+    Clear,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ConfigApplyRuntimeState {
+    last_config_apply: Option<zero_api::ConfigApplyHealthSnapshot>,
+    rollback_impairment: Option<ConfigRollbackImpairment>,
 }
 
 #[derive(Clone)]
@@ -270,7 +304,7 @@ impl Engine {
             sink_status: Arc::new(std::sync::Mutex::new(Vec::new())),
             control_link_status: Arc::new(std::sync::Mutex::new(None)),
             binary_sha256: Arc::new(std::sync::OnceLock::new()),
-            last_config_apply: Arc::new(std::sync::Mutex::new(None)),
+            config_apply_state: Arc::new(std::sync::Mutex::new(ConfigApplyRuntimeState::default())),
         };
         engine.stats.reconcile_outbounds(&engine.config());
         engine.traffic.reconcile(&engine.config());
@@ -340,19 +374,87 @@ impl Engine {
     }
 
     /// Record the sanitized status of the most recent configuration apply/reload.
+    /// Live rollback impairment is updated conservatively: `succeeded=true`
+    /// clears prior impairment, `failed`/`unconfirmed` sets live impairment,
+    /// and `not_needed`/`restored`/unknown preserve any existing live fault.
     pub fn record_config_apply(&self, snapshot: zero_api::ConfigApplyHealthSnapshot) {
-        *self
-            .last_config_apply
+        let update = if snapshot.succeeded {
+            ConfigRollbackImpairmentUpdate::Clear
+        } else {
+            match snapshot.rollback_status {
+                Some(zero_api::ConfigRollbackStatus::Failed) => {
+                    ConfigRollbackImpairmentUpdate::Set(ConfigRollbackImpairment::Failed)
+                }
+                Some(zero_api::ConfigRollbackStatus::Unconfirmed) => {
+                    ConfigRollbackImpairmentUpdate::Set(ConfigRollbackImpairment::Unconfirmed)
+                }
+                _ => ConfigRollbackImpairmentUpdate::Preserve,
+            }
+        };
+        self.record_config_apply_outcome(snapshot, update);
+    }
+
+    /// Atomically record `last_config_apply` and apply an explicit live
+    /// rollback-impairment transition. Always sanitizes `snapshot.error` and
+    /// enforces `retryable = false` for failed operations while any live
+    /// rollback impairment remains active.
+    pub fn record_config_apply_outcome(
+        &self,
+        mut snapshot: zero_api::ConfigApplyHealthSnapshot,
+        impairment_update: ConfigRollbackImpairmentUpdate,
+    ) {
+        snapshot.error = snapshot
+            .error
+            .map(|error| zero_api::sanitize_diagnostic_summary(&error));
+        let mut state = self
+            .config_apply_state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(snapshot);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match impairment_update {
+            ConfigRollbackImpairmentUpdate::Preserve => {}
+            ConfigRollbackImpairmentUpdate::Set(impairment) => {
+                state.rollback_impairment = Some(impairment);
+            }
+            ConfigRollbackImpairmentUpdate::Clear => {
+                state.rollback_impairment = None;
+            }
+        }
+        if !snapshot.succeeded && state.rollback_impairment.is_some() {
+            snapshot.retryable = false;
+        }
+        state.last_config_apply = Some(snapshot);
     }
 
     /// Snapshot of the most recent configuration apply/reload outcome, if any.
     pub fn last_config_apply(&self) -> Option<zero_api::ConfigApplyHealthSnapshot> {
-        self.last_config_apply
+        self.config_apply_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .last_config_apply
             .clone()
+    }
+
+    /// Live unresolved configuration rollback impairment, independent of
+    /// subsequent rejected or no-op `last_config_apply` records.
+    pub fn config_rollback_impairment(&self) -> Option<ConfigRollbackImpairment> {
+        self.config_apply_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .rollback_impairment
+    }
+
+    /// Atomically read both `last_config_apply` and live `rollback_impairment`.
+    pub fn config_apply_runtime_state(
+        &self,
+    ) -> (
+        Option<zero_api::ConfigApplyHealthSnapshot>,
+        Option<ConfigRollbackImpairment>,
+    ) {
+        let state = self
+            .config_apply_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (state.last_config_apply.clone(), state.rollback_impairment)
     }
 
     pub(crate) fn advance_config_generation(&self) -> u64 {

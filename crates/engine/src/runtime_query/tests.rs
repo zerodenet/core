@@ -357,3 +357,61 @@ fn stats_tracks_outbound_active_flows_and_since_timestamp() {
     assert_eq!(direct.flows, 1);
     compare(&engine, QueryRequest::Stats(Default::default()));
 }
+
+#[test]
+fn engine_rollback_impairment_survives_invalid_config_rejections_and_matches_stream_diagnostics() {
+    use zero_api::{
+        CommandRequest, CommandService, ConfigApplyCommand, ConfigApplyHealthSnapshot,
+        ConfigRollbackStatus, QueryResponse,
+    };
+    let engine = engine();
+
+    // Seed an active rollback failure on the standalone engine.
+    engine.record_config_apply(ConfigApplyHealthSnapshot {
+        succeeded: false,
+        stage: Some("rollback".to_owned()),
+        retryable: false,
+        rollback_status: Some(ConfigRollbackStatus::Failed),
+        error: Some("rollback failed".to_owned()),
+        recorded_at_unix_ms: 1_700_000_000_000,
+    });
+    compare(&engine, QueryRequest::Diagnostics(Default::default()));
+
+    // Submitting an invalid config via standalone Engine must update last_config_apply
+    // to prepare/not_needed/retryable=false while preserving config_rollback_failed!
+    let bad_cmd = CommandRequest::ConfigApplyRuntime(ConfigApplyCommand {
+        config: serde_json::json!({"inbounds": "invalid"}),
+    });
+    assert!(engine.execute(bad_cmd).is_err());
+
+    let QueryResponse::Health(health) = engine
+        .query(QueryRequest::Health(Default::default()))
+        .unwrap()
+    else {
+        panic!("expected Health");
+    };
+    assert!(!health.healthy);
+    assert_eq!(health.degraded_reasons, vec!["config_rollback_failed"]);
+    let apply = health.last_config_apply.unwrap();
+    assert!(!apply.succeeded);
+    assert_eq!(apply.stage.as_deref(), Some("prepare"));
+    assert_eq!(apply.rollback_status, Some(ConfigRollbackStatus::NotNeeded));
+    assert!(!apply.retryable);
+    compare(&engine, QueryRequest::Diagnostics(Default::default()));
+
+    // Subsequent valid apply clears the impairment cleanly.
+    let valid_cmd = CommandRequest::ConfigApplyRuntime(ConfigApplyCommand {
+        config: serde_json::json!({"route": {"final": {"type": "direct"}}}),
+    });
+    engine.execute(valid_cmd).unwrap();
+    let QueryResponse::Health(recovered) = engine
+        .query(QueryRequest::Health(Default::default()))
+        .unwrap()
+    else {
+        panic!("expected Health");
+    };
+    assert!(recovered.healthy);
+    assert!(recovered.degraded_reasons.is_empty());
+    assert!(recovered.last_config_apply.unwrap().succeeded);
+    compare(&engine, QueryRequest::Diagnostics(Default::default()));
+}

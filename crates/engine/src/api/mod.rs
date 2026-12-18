@@ -95,8 +95,10 @@ fn query_engine(engine: &Engine, request: QueryRequest) -> zero_api::ApiResult<Q
         )),
         QueryRequest::Capabilities(_) => Ok(QueryResponse::Capabilities(capabilities())),
         QueryRequest::Health(_) => {
-            let last_config_apply = engine.last_config_apply();
-            let degraded_reasons = engine_health_degraded_reasons(last_config_apply.as_ref());
+            let (last_config_apply, rollback_impairment) = engine.config_apply_runtime_state();
+            let pending_cleanup =
+                rollback_impairment == Some(crate::ConfigRollbackImpairment::Unconfirmed);
+            let degraded_reasons = engine_health_degraded_reasons(rollback_impairment);
             let healthy = degraded_reasons.is_empty();
             Ok(QueryResponse::Health(zero_api::HealthSnapshot {
                 engine_build_id: env!("CARGO_PKG_VERSION").to_owned(),
@@ -112,7 +114,7 @@ fn query_engine(engine: &Engine, request: QueryRequest) -> zero_api::ApiResult<Q
                 degraded_reasons,
                 isolated_components: 0,
                 isolated_inbounds: 0,
-                pending_cleanup: false,
+                pending_cleanup,
                 last_config_apply,
                 metadata_budget: None,
                 inbound_listeners: Vec::new(),
@@ -201,14 +203,19 @@ fn query_engine(engine: &Engine, request: QueryRequest) -> zero_api::ApiResult<Q
         }
         QueryRequest::Diagnostics(_) => {
             let stats = engine.stats_snapshot();
-            let last_config_apply = engine.last_config_apply();
-            let degraded_reasons = engine_health_degraded_reasons(last_config_apply.as_ref());
+            let (last_config_apply, rollback_impairment) = engine.config_apply_runtime_state();
+            let pending_cleanup =
+                rollback_impairment == Some(crate::ConfigRollbackImpairment::Unconfirmed);
+            let degraded_reasons = engine_health_degraded_reasons(rollback_impairment);
             let healthy = degraded_reasons.is_empty();
             let mut body = serde_json::Map::new();
             body.insert("healthy".into(), json!(healthy));
             body.insert("process_alive".into(), json!(true));
             if !degraded_reasons.is_empty() {
                 body.insert("degraded_reasons".into(), json!(degraded_reasons));
+            }
+            if pending_cleanup {
+                body.insert("pending_cleanup".into(), json!(true));
             }
             if let Some(apply) = &last_config_apply {
                 body.insert("last_config_apply".into(), json!(apply));
@@ -440,19 +447,18 @@ fn execute_engine_command(
 }
 
 pub(crate) fn engine_health_degraded_reasons(
-    last_config_apply: Option<&zero_api::ConfigApplyHealthSnapshot>,
+    rollback_impairment: Option<crate::ConfigRollbackImpairment>,
 ) -> Vec<String> {
     let mut reasons = Vec::new();
-    if let Some(apply) = last_config_apply.filter(|apply| !apply.succeeded) {
-        match apply.rollback_status {
-            Some(zero_api::ConfigRollbackStatus::Failed) => {
-                reasons.push("config_rollback_failed".to_owned());
-            }
-            Some(zero_api::ConfigRollbackStatus::Unconfirmed) => {
-                reasons.push("config_rollback_unconfirmed".to_owned());
-            }
-            _ => {}
+    match rollback_impairment {
+        Some(crate::ConfigRollbackImpairment::Failed) => {
+            reasons.push("config_rollback_failed".to_owned());
         }
+        Some(crate::ConfigRollbackImpairment::Unconfirmed) => {
+            reasons.push("pending_resource_cleanup".to_owned());
+            reasons.push("config_rollback_unconfirmed".to_owned());
+        }
+        None => {}
     }
     reasons
 }
@@ -470,14 +476,17 @@ fn apply_config_command(
     let new_config = match parse_config_apply(engine, command) {
         Ok(config) => config,
         Err(error) => {
-            engine.record_config_apply(zero_api::ConfigApplyHealthSnapshot {
-                succeeded: false,
-                stage: Some("prepare".to_owned()),
-                retryable: true,
-                rollback_status: Some(zero_api::ConfigRollbackStatus::NotNeeded),
-                error: Some(zero_api::sanitize_diagnostic_summary(&error.message)),
-                recorded_at_unix_ms: unix_now_ms(),
-            });
+            engine.record_config_apply_outcome(
+                zero_api::ConfigApplyHealthSnapshot {
+                    succeeded: false,
+                    stage: Some("prepare".to_owned()),
+                    retryable: true,
+                    rollback_status: Some(zero_api::ConfigRollbackStatus::NotNeeded),
+                    error: Some(error.message.clone()),
+                    recorded_at_unix_ms: unix_now_ms(),
+                },
+                crate::ConfigRollbackImpairmentUpdate::Preserve,
+            );
             return Err(error);
         }
     };
@@ -485,24 +494,30 @@ fn apply_config_command(
         .reload_config(new_config)
         .map_err(engine_error_to_api)
     {
-        engine.record_config_apply(zero_api::ConfigApplyHealthSnapshot {
-            succeeded: false,
-            stage: Some("reconcile".to_owned()),
-            retryable: true,
-            rollback_status: Some(zero_api::ConfigRollbackStatus::Restored),
-            error: Some(zero_api::sanitize_diagnostic_summary(&error.message)),
-            recorded_at_unix_ms: unix_now_ms(),
-        });
+        engine.record_config_apply_outcome(
+            zero_api::ConfigApplyHealthSnapshot {
+                succeeded: false,
+                stage: Some("reconcile".to_owned()),
+                retryable: true,
+                rollback_status: Some(zero_api::ConfigRollbackStatus::Restored),
+                error: Some(error.message.clone()),
+                recorded_at_unix_ms: unix_now_ms(),
+            },
+            crate::ConfigRollbackImpairmentUpdate::Preserve,
+        );
         return Err(error);
     }
-    engine.record_config_apply(zero_api::ConfigApplyHealthSnapshot {
-        succeeded: true,
-        stage: Some("complete".to_owned()),
-        retryable: true,
-        rollback_status: None,
-        error: None,
-        recorded_at_unix_ms: unix_now_ms(),
-    });
+    engine.record_config_apply_outcome(
+        zero_api::ConfigApplyHealthSnapshot {
+            succeeded: true,
+            stage: Some("complete".to_owned()),
+            retryable: true,
+            rollback_status: None,
+            error: None,
+            recorded_at_unix_ms: unix_now_ms(),
+        },
+        crate::ConfigRollbackImpairmentUpdate::Clear,
+    );
 
     Ok(CommandResponse {
         accepted: true,
@@ -520,14 +535,17 @@ fn apply_runtime_config_command(
     let new_config = match parse_config_apply(engine, command) {
         Ok(config) => config,
         Err(error) => {
-            engine.record_config_apply(zero_api::ConfigApplyHealthSnapshot {
-                succeeded: false,
-                stage: Some("prepare".to_owned()),
-                retryable: true,
-                rollback_status: Some(zero_api::ConfigRollbackStatus::NotNeeded),
-                error: Some(zero_api::sanitize_diagnostic_summary(&error.message)),
-                recorded_at_unix_ms: unix_now_ms(),
-            });
+            engine.record_config_apply_outcome(
+                zero_api::ConfigApplyHealthSnapshot {
+                    succeeded: false,
+                    stage: Some("prepare".to_owned()),
+                    retryable: true,
+                    rollback_status: Some(zero_api::ConfigRollbackStatus::NotNeeded),
+                    error: Some(error.message.clone()),
+                    recorded_at_unix_ms: unix_now_ms(),
+                },
+                crate::ConfigRollbackImpairmentUpdate::Preserve,
+            );
             return Err(error);
         }
     };
@@ -535,24 +553,30 @@ fn apply_runtime_config_command(
         .reload_runtime_config(new_config)
         .map_err(engine_error_to_api)
     {
-        engine.record_config_apply(zero_api::ConfigApplyHealthSnapshot {
-            succeeded: false,
-            stage: Some("reconcile".to_owned()),
-            retryable: true,
-            rollback_status: Some(zero_api::ConfigRollbackStatus::Restored),
-            error: Some(zero_api::sanitize_diagnostic_summary(&error.message)),
-            recorded_at_unix_ms: unix_now_ms(),
-        });
+        engine.record_config_apply_outcome(
+            zero_api::ConfigApplyHealthSnapshot {
+                succeeded: false,
+                stage: Some("reconcile".to_owned()),
+                retryable: true,
+                rollback_status: Some(zero_api::ConfigRollbackStatus::Restored),
+                error: Some(error.message.clone()),
+                recorded_at_unix_ms: unix_now_ms(),
+            },
+            crate::ConfigRollbackImpairmentUpdate::Preserve,
+        );
         return Err(error);
     }
-    engine.record_config_apply(zero_api::ConfigApplyHealthSnapshot {
-        succeeded: true,
-        stage: Some("complete".to_owned()),
-        retryable: true,
-        rollback_status: None,
-        error: None,
-        recorded_at_unix_ms: unix_now_ms(),
-    });
+    engine.record_config_apply_outcome(
+        zero_api::ConfigApplyHealthSnapshot {
+            succeeded: true,
+            stage: Some("complete".to_owned()),
+            retryable: true,
+            rollback_status: None,
+            error: None,
+            recorded_at_unix_ms: unix_now_ms(),
+        },
+        crate::ConfigRollbackImpairmentUpdate::Clear,
+    );
 
     Ok(CommandResponse {
         accepted: true,

@@ -58,6 +58,12 @@ impl ProxyHandle {
             ));
             return ProxyReloadFailure::rollback_unconfirmed(error);
         }
-        ProxyReloadFailure::new(error, original_stage, ConfigRollbackStatus::Restored)
+        let failure =
+            ProxyReloadFailure::new(error, original_stage, ConfigRollbackStatus::Restored);
+        if proxy_attempted {
+            failure.with_full_rollback_confirmed()
+        } else {
+            failure
+        }
     }
 }
