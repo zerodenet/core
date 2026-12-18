@@ -179,6 +179,124 @@ fn sanitize_diagnostic_summary_redacts_credentials_urls_keys_and_configs_while_k
 }
 
 #[test]
+fn sanitize_diagnostic_summary_handles_camelcase_cookies_ipv6_urls_and_nested_configs() {
+    // CamelCase, PascalCase, kebab-case, dot-prefixed, and escaped JSON keys.
+    let camel = r#"config error: privateKey="WG_CAMEL_PRIV_123", authKey=tskey-camel-999, preSharedKey='PSK_VAL_77', X-API-Key: api_secret_42, subscriptionUrl=https://sub.example.com/p?t=1, \"clientSecret\":\"esc_sec_88\", wireguard.privateKey: Some("wrapped_wg_key"), shortId=abcd1234"#;
+    let clean_camel = zero_api::sanitize_diagnostic_summary(camel);
+    for secret in [
+        "WG_CAMEL_PRIV_123",
+        "tskey-camel-999",
+        "PSK_VAL_77",
+        "api_secret_42",
+        "esc_sec_88",
+        "wrapped_wg_key",
+        "abcd1234",
+        "?t=1",
+    ] {
+        assert!(
+            !clean_camel.contains(secret),
+            "leaked {secret} in {clean_camel}"
+        );
+    }
+
+    // Multi-field Cookie and Set-Cookie (both single-line with trailing error and multi-line).
+    let cookie_line = "upstream failed: Cookie: session=sec_a1; csrf=sec_b2; cf_clearance=sec_c3; upstream error: 502 bad gateway";
+    let clean_cookie = zero_api::sanitize_diagnostic_summary(cookie_line);
+    for secret in ["sec_a1", "sec_b2", "sec_c3", "cf_clearance"] {
+        assert!(
+            !clean_cookie.contains(secret),
+            "leaked {secret} in {clean_cookie}"
+        );
+    }
+    assert!(
+        clean_cookie.contains("Cookie: [REDACTED]"),
+        "{clean_cookie}"
+    );
+    assert!(
+        clean_cookie.contains("upstream error: 502 bad gateway"),
+        "{clean_cookie}"
+    );
+
+    let multiline_cookie =
+        "rejected request\nSet-Cookie: sid=top_cookie_secret; Path=/; HttpOnly; Secure\nHost: api.example.com";
+    let clean_multi_cookie = zero_api::sanitize_diagnostic_summary(multiline_cookie);
+    assert!(
+        !clean_multi_cookie.contains("top_cookie_secret"),
+        "{clean_multi_cookie}"
+    );
+    assert!(
+        clean_multi_cookie.contains("Host: api.example.com"),
+        "{clean_multi_cookie}"
+    );
+
+    // IPv6 URLs (general + userinfo + query/fragment + zone ID + proxy URI).
+    let ipv6_urls = "sync failed https://user:pw6@[2001:db8::1]:8443/sub/secret?token=v6tok#frag and wss://[::1]:9443/ws?authKey=k6 and https://[fe80::1%25eth0]:8080/private and vless://uuid-v6-secret@[2001:db8::1]:443?pbk=v6pbk&sid=v6sid";
+    let clean_v6 = zero_api::sanitize_diagnostic_summary(ipv6_urls);
+    for secret in [
+        "user",
+        "pw6",
+        "secret",
+        "v6tok",
+        "frag",
+        "k6",
+        "private",
+        "uuid-v6-secret",
+        "v6pbk",
+        "v6sid",
+    ] {
+        assert!(!clean_v6.contains(secret), "leaked {secret} in {clean_v6}");
+    }
+    assert!(
+        clean_v6.contains("https://[2001:db8::1]:8443/[REDACTED]"),
+        "{clean_v6}"
+    );
+    assert!(
+        clean_v6.contains("wss://[::1]:9443/[REDACTED]"),
+        "{clean_v6}"
+    );
+    assert!(clean_v6.contains("vless://[REDACTED]"), "{clean_v6}");
+
+    // Nested JSON, escaped JSON, Rust Debug structs, and truncated config blobs.
+    let nested = r#"apply failed -> parse: {"node":{"wireguard":{"privateKey":"nested_wg_sec","peers":[{"presharedKey":"nested_psk"}]}}}"#;
+    let clean_nested = zero_api::sanitize_diagnostic_summary(nested);
+    assert!(clean_nested.contains("[REDACTED_CONFIG]"), "{clean_nested}");
+    assert!(!clean_nested.contains("nested_wg_sec"), "{clean_nested}");
+    assert!(!clean_nested.contains("nested_psk"), "{clean_nested}");
+
+    let escaped_nested =
+        r#"invalid body: {\"tailscale\":{\"authKey\":\"tskey-esc-999\"},\"tag\":\"ts0\"}"#;
+    let clean_esc = zero_api::sanitize_diagnostic_summary(escaped_nested);
+    assert!(clean_esc.contains("[REDACTED_CONFIG]"), "{clean_esc}");
+    assert!(!clean_esc.contains("tskey-esc-999"), "{clean_esc}");
+
+    let truncated_blob =
+        r#"parse error near {"endpoints":[{"type":"tailscale","authKey":"tskey-trunc-777"#;
+    let clean_trunc = zero_api::sanitize_diagnostic_summary(truncated_blob);
+    assert!(clean_trunc.contains("[REDACTED_CONFIG]"), "{clean_trunc}");
+    assert!(!clean_trunc.contains("tskey-trunc-777"), "{clean_trunc}");
+
+    let debug_struct =
+        r#"WireGuardConfig { private_key: Some("dbg_wg_priv"), auth_key: Some("dbg_auth") }"#;
+    let clean_dbg = zero_api::sanitize_diagnostic_summary(debug_struct);
+    assert!(!clean_dbg.contains("dbg_wg_priv"), "{clean_dbg}");
+    assert!(!clean_dbg.contains("dbg_auth"), "{clean_dbg}");
+
+    // Preserve non-sensitive diagnostic context (IPv6 listen, publicKey, session_id, auth: failed).
+    let safe =
+        "bind [::1]:8080 failed (session_id=42, publicKey=pub123, auth: failed): permission denied";
+    assert_eq!(zero_api::sanitize_diagnostic_summary(safe), safe);
+
+    // Oversized pathological input stays bounded and redacted.
+    let huge = format!(
+        "prefix privateKey=giant_secret_123 {} tail",
+        "x".repeat(100_000)
+    );
+    let clean_huge = zero_api::sanitize_diagnostic_summary(&huge);
+    assert!(!clean_huge.contains("giant_secret_123"), "{clean_huge}");
+    assert!(clean_huge.chars().count() <= 259, "{clean_huge}");
+}
+
+#[test]
 fn health_snapshot_accepts_endpoint_resolution_state() {
     let result: HealthSnapshot = serde_json::from_value(json!({
         "outbound_devices": [{
