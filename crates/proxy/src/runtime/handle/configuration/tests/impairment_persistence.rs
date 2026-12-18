@@ -592,5 +592,285 @@ async fn real_config_apply_errors_sanitize_camelcase_cookies_ipv6_urls_and_neste
         );
     }
 
+    // 4. Multi-space Authorization schemes through real validate path and control_link.last_error.
+    *reconciler.validate_error.lock().unwrap() =
+        "auth check failed: Authorization: Bearer  real_bearer_ms_77; Basic\t dXNlcjpwYXNz_ms; bind [::1]:8443 refused"
+            .to_owned();
+    reconciler.fail_validate.store(true, Ordering::Release);
+    assert!(handle
+        .apply_runtime_config_and_wait(config("198.19.0.0/24", port), Duration::from_secs(5))
+        .await
+        .is_err());
+    reconciler.fail_validate.store(false, Ordering::Release);
+    let after_auth = query_health_and_verify_stream_parity(&handle);
+    let auth_err = after_auth
+        .last_config_apply
+        .unwrap()
+        .error
+        .expect("sanitized auth error");
+    for secret in ["real_bearer_ms_77", "dXNlcjpwYXNz_ms"] {
+        assert!(!auth_err.contains(secret), "leaked {secret} in {auth_err}");
+    }
+    assert!(auth_err.contains("Bearer [REDACTED]"), "{auth_err}");
+    assert!(auth_err.contains("Basic [REDACTED]"), "{auth_err}");
+    assert!(auth_err.contains("bind [::1]:8443 refused"), "{auth_err}");
+
+    proxy.engine().set_control_link_status_provider(|| {
+        Some(zero_api::ControlLinkStatus {
+            phase: zero_api::ControlLinkPhase::Backoff,
+            last_error: Some(
+                "dial https://ctrl:ctrlPass@[2001:db8::2]:443/ws?token=cltok failed: Authorization: Bearer  cl_bearer_88; Cookie: sid=cl_sid_1; csrf=cl_csrf_2"
+                    .to_owned(),
+            ),
+            ..Default::default()
+        })
+    });
+    let with_link = query_health_and_verify_stream_parity(&handle);
+    let link_err = with_link
+        .control_link
+        .expect("control_link")
+        .last_error
+        .expect("sanitized control_link.last_error");
+    for secret in ["ctrlPass", "cltok", "cl_bearer_88", "cl_sid_1", "cl_csrf_2"] {
+        assert!(!link_err.contains(secret), "leaked {secret} in {link_err}");
+    }
+    assert!(
+        link_err.contains("https://[2001:db8::2]:443/[REDACTED]"),
+        "{link_err}"
+    );
+    proxy.engine().clear_control_link_status_provider();
+
+    running.shutdown().await.expect("shutdown proxy");
+}
+
+async fn exercise_impairment_noise_and_assert(
+    handle: &ProxyHandle,
+    core_id: &str,
+    expected_gen: u64,
+    expected_reason: &str,
+    expected_pending_cleanup: bool,
+    occupied_port: u16,
+) {
+    // Repeated invalid configs (prepare / not_needed).
+    for invalid_payload in [
+        serde_json::json!({"inbounds": "not-an-array"}),
+        serde_json::json!({"inbounds": [{"tag": "bad", "listen": {"address": "not-an-ip", "port": 0}}]}),
+    ] {
+        assert!(handle
+            .execute_acknowledged(CommandRequest::ConfigApplyRuntime(ConfigApplyCommand {
+                config: invalid_payload,
+            }))
+            .await
+            .is_err());
+        let snap = query_health_and_verify_stream_parity(handle);
+        assert_eq!(snap.core_instance_id, core_id);
+        assert_eq!(snap.config_generation, Some(expected_gen));
+        assert!(!snap.healthy);
+        assert_eq!(snap.forwarding_ready, Some(false));
+        assert_eq!(snap.pending_cleanup, expected_pending_cleanup);
+        assert!(
+            snap.degraded_reasons.iter().any(|r| r == expected_reason),
+            "expected {expected_reason} in {:?}",
+            snap.degraded_reasons
+        );
+        let apply = snap.last_config_apply.unwrap();
+        assert!(!apply.succeeded);
+        assert_eq!(apply.stage.as_deref(), Some("prepare"));
+        assert_eq!(apply.rollback_status, Some(ConfigRollbackStatus::NotNeeded));
+        assert!(!apply.retryable);
+    }
+
+    // Partial recovery (port-conflict proxy-only rollback; reconciler not restored).
+    assert!(handle
+        .apply_runtime_config_and_wait(
+            config("198.19.0.0/24", occupied_port),
+            Duration::from_secs(5),
+        )
+        .await
+        .is_err());
+    let snap = query_health_and_verify_stream_parity(handle);
+    assert_eq!(snap.core_instance_id, core_id);
+    assert_eq!(snap.config_generation, Some(expected_gen));
+    assert!(!snap.healthy);
+    assert_eq!(snap.forwarding_ready, Some(false));
+    assert_eq!(snap.pending_cleanup, expected_pending_cleanup);
+    assert!(snap.degraded_reasons.iter().any(|r| r == expected_reason));
+    assert!(!snap.last_config_apply.unwrap().retryable);
+
+    // Unrelated control operations and read queries.
+    let _ = handle.execute(CommandRequest::ConfigValidate(ConfigValidateCommand {
+        config: serde_json::json!({"route": {"final": {"type": "direct"}}}),
+    }));
+    let _ = handle
+        .execute_acknowledged(CommandRequest::StatsReset(StatsResetCommand {
+            expected_core_instance_id: core_id.to_owned(),
+            targets: Vec::new(),
+            operation_id: None,
+        }))
+        .await;
+    let dns_handle = handle.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        dns_handle.execute(CommandRequest::DiagnosticsDnsCache(
+            DiagnosticsDnsCacheCommand::default(),
+        ))
+    })
+    .await;
+    let _ = handle.query(QueryRequest::Runtime(Default::default()));
+    let _ = handle.query(QueryRequest::Stats(Default::default()));
+
+    let snap = query_health_and_verify_stream_parity(handle);
+    assert_eq!(snap.core_instance_id, core_id);
+    assert_eq!(snap.config_generation, Some(expected_gen));
+    assert!(!snap.healthy);
+    assert_eq!(snap.forwarding_ready, Some(false));
+    assert_eq!(snap.pending_cleanup, expected_pending_cleanup);
+    assert!(snap.degraded_reasons.iter().any(|r| r == expected_reason));
+}
+
+#[tokio::test]
+async fn three_consecutive_rollback_impairment_rounds_preserve_fault_and_recover_cleanly() {
+    let reserved = crate::socket_fixture::tcp_udp();
+    let port = reserved.0.local_addr().unwrap().port();
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let occupied_port = occupied.local_addr().unwrap().port();
+
+    let proxy = Proxy::new(config("198.18.0.0/24", port)).expect("build proxy");
+    let reconciler = Arc::new(ImpairmentTestReconciler::new());
+    let handle = ProxyHandle::new(EngineHandle::new(proxy.engine().clone()), proxy.clone())
+        .with_config_apply_reconciler(reconciler.clone());
+    drop(reserved);
+    let running = proxy.spawn();
+
+    let mut ready = proxy.orchestration_ready.subscribe();
+    while !*ready.borrow() {
+        ready.changed().await.unwrap();
+    }
+    let baseline = query_health_and_verify_stream_parity(&handle);
+    assert!(baseline.healthy);
+    assert_eq!(baseline.forwarding_ready, Some(true));
+    assert_eq!(baseline.config_generation, Some(1));
+    let core_id = baseline.core_instance_id.clone();
+
+    // Round 1: rollback `failed` (candidate + rollback reconcile both fail).
+    reconciler
+        .fail_candidate_reconcile
+        .store(true, Ordering::Release);
+    reconciler
+        .fail_rollback_reconcile
+        .store(true, Ordering::Release);
+    assert!(handle
+        .apply_runtime_config_and_wait(config("198.19.0.0/24", port), Duration::from_secs(5))
+        .await
+        .is_err());
+    let r1 = query_health_and_verify_stream_parity(&handle);
+    assert_eq!(r1.core_instance_id, core_id);
+    assert_eq!(r1.config_generation, Some(1));
+    assert!(!r1.healthy);
+    assert_eq!(r1.forwarding_ready, Some(false));
+    assert!(!r1.pending_cleanup);
+    assert_eq!(r1.degraded_reasons, vec!["config_rollback_failed"]);
+    let r1_apply = r1.last_config_apply.unwrap();
+    assert_eq!(r1_apply.rollback_status, Some(ConfigRollbackStatus::Failed));
+    assert!(!r1_apply.retryable);
+    exercise_impairment_noise_and_assert(
+        &handle,
+        &core_id,
+        1,
+        "config_rollback_failed",
+        false,
+        occupied_port,
+    )
+    .await;
+
+    // Round 2: rollback `unconfirmed` (post-commit finalization fails; generation advances 1 -> 2).
+    reconciler
+        .fail_candidate_reconcile
+        .store(false, Ordering::Release);
+    reconciler
+        .fail_rollback_reconcile
+        .store(false, Ordering::Release);
+    reconciler.fail_committed.store(true, Ordering::Release);
+    assert!(handle
+        .apply_runtime_config_and_wait(config("198.19.0.0/24", port), Duration::from_secs(5))
+        .await
+        .is_err());
+    let r2 = query_health_and_verify_stream_parity(&handle);
+    assert_eq!(r2.core_instance_id, core_id);
+    assert_eq!(r2.config_generation, Some(2));
+    assert!(!r2.healthy);
+    assert_eq!(r2.forwarding_ready, Some(false));
+    assert!(r2.pending_cleanup);
+    assert!(r2
+        .degraded_reasons
+        .iter()
+        .any(|r| r == "config_rollback_unconfirmed"));
+    let r2_apply = r2.last_config_apply.unwrap();
+    assert_eq!(
+        r2_apply.rollback_status,
+        Some(ConfigRollbackStatus::Unconfirmed)
+    );
+    assert!(!r2_apply.retryable);
+    exercise_impairment_noise_and_assert(
+        &handle,
+        &core_id,
+        2,
+        "config_rollback_unconfirmed",
+        true,
+        occupied_port,
+    )
+    .await;
+
+    // Round 3: rollback `unconfirmed` again (post-commit finalization fails; generation 2 -> 3).
+    assert!(handle
+        .apply_runtime_config_and_wait(config("198.18.0.0/24", port), Duration::from_secs(5))
+        .await
+        .is_err());
+    let r3 = query_health_and_verify_stream_parity(&handle);
+    assert_eq!(r3.core_instance_id, core_id);
+    assert_eq!(r3.config_generation, Some(3));
+    assert!(!r3.healthy);
+    assert_eq!(r3.forwarding_ready, Some(false));
+    assert!(r3.pending_cleanup);
+    assert!(r3
+        .degraded_reasons
+        .iter()
+        .any(|r| r == "config_rollback_unconfirmed"));
+    let r3_apply = r3.last_config_apply.unwrap();
+    assert_eq!(
+        r3_apply.rollback_status,
+        Some(ConfigRollbackStatus::Unconfirmed)
+    );
+    assert!(!r3_apply.retryable);
+    exercise_impairment_noise_and_assert(
+        &handle,
+        &core_id,
+        3,
+        "config_rollback_unconfirmed",
+        true,
+        occupied_port,
+    )
+    .await;
+
+    // Full recovery via subsequent valid apply clears all live impairment (generation 3 -> 4).
+    reconciler.fail_committed.store(false, Ordering::Release);
+    handle
+        .apply_runtime_config_and_wait(config("198.19.0.0/24", port), Duration::from_secs(5))
+        .await
+        .expect("valid apply recovers after three consecutive impairment rounds");
+    let recovered = query_health_and_verify_stream_parity(&handle);
+    assert_eq!(recovered.core_instance_id, core_id);
+    assert_eq!(recovered.config_generation, Some(4));
+    assert!(recovered.healthy);
+    assert_eq!(recovered.forwarding_ready, Some(true));
+    assert!(!recovered.pending_cleanup);
+    assert!(recovered.degraded_reasons.is_empty());
+    let ok = recovered.last_config_apply.unwrap();
+    assert!(ok.succeeded);
+    assert_eq!(ok.stage.as_deref(), Some("complete"));
+    assert_eq!(ok.rollback_status, None);
+    assert_eq!(ok.error, None);
+    assert!(ok.retryable);
+
+    drop(occupied);
     running.shutdown().await.expect("shutdown proxy");
 }

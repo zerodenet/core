@@ -297,6 +297,22 @@ fn sanitize_diagnostic_summary_handles_camelcase_cookies_ipv6_urls_and_nested_co
 }
 
 #[test]
+fn sanitize_diagnostic_summary_redacts_auth_schemes_with_extra_whitespace() {
+    let input = "upstream rejected: Authorization: Bearer  tok_multi_space_99; Proxy-Authorization: Basic\t dXNlcjpwYXNz; Digest   username=\"alice\", response=\"digest_resp_88\"; reason: 407 proxy auth required";
+    let clean = zero_api::sanitize_diagnostic_summary(input);
+    for secret in ["tok_multi_space_99", "dXNlcjpwYXNz", "digest_resp_88"] {
+        assert!(!clean.contains(secret), "leaked {secret} in {clean}");
+    }
+    assert!(
+        clean.contains("407 proxy auth required"),
+        "context lost in {clean}"
+    );
+    assert!(clean.contains("Bearer [REDACTED]"), "{clean}");
+    assert!(clean.contains("Basic [REDACTED]"), "{clean}");
+    assert!(clean.contains("Digest [REDACTED]"), "{clean}");
+}
+
+#[test]
 fn health_snapshot_accepts_endpoint_resolution_state() {
     let result: HealthSnapshot = serde_json::from_value(json!({
         "outbound_devices": [{

@@ -466,13 +466,21 @@ fn redact_auth_schemes(input: &str) -> String {
             None
         };
         if let Some((prefix_len, multi_param)) = matched {
-            let val_start = idx + prefix_len;
+            let mut val_start = idx + prefix_len;
+            while input.as_bytes().get(val_start) == Some(&b' ') {
+                val_start += 1;
+            }
+            if val_start >= input.len() || input.as_bytes()[val_start] == b'\n' {
+                out.push_str(&input[idx..val_start]);
+                idx = val_start;
+                continue;
+            }
             if lower[val_start..].starts_with("[redacted") {
                 out.push_str(&input[idx..val_start]);
                 idx = val_start;
                 continue;
             }
-            out.push_str(&input[idx..val_start]);
+            out.push_str(&input[idx..idx + prefix_len]);
             out.push_str("[REDACTED]");
             idx = if multi_param {
                 find_digest_auth_end(input, val_start)
