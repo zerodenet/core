@@ -23,9 +23,13 @@ async fn diagnostic_requires_an_http_status_line_and_accepts_fragmented_response
     let server = tokio::spawn(async move {
         for valid in [false, true] {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let mut head = [0; 5];
-            socket.read_exact(&mut head).await.unwrap();
-            assert_eq!(&head, b"HEAD ");
+            // Closing with unread request bytes can reset the fragmented response.
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                assert!(head.len() < 16_384, "oversized probe request");
+                head.push(socket.read_u8().await.unwrap());
+            }
+            assert!(head.starts_with(b"HEAD "));
             if valid {
                 socket.write_all(b"HT").await.unwrap();
                 tokio::task::yield_now().await;
