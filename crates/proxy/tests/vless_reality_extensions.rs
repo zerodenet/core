@@ -2,10 +2,10 @@
 use crate::support;
 use serde_json::json;
 use support::interop::{
-    socks5_tcp_echo_once, socks5_udp_echo_sequence, spawn_tcp_echo, spawn_udp_echo_count,
-    ExternalProcess, TempMaterial,
+    socks5_tcp_echo_once, socks5_udp_echo_sequence, spawn_bound_tcp_echo,
+    spawn_bound_udp_echo_count, ExternalProcess, TempMaterial,
 };
-use support::{free_port, free_udp_port, spawn_engine, wait_for_listener};
+use support::{free_port, spawn_engine, wait_for_listener};
 use tokio::time::{timeout, Duration};
 const ID: &str = "01234567-89ab-cdef-0123-456789abcdef";
 const PRIVATE: &str = "OKMOFBeltHBXaTQ8cIcsgabVQcqXeTB9Ih3lPtWMY04";
@@ -65,8 +65,6 @@ async fn run(binary: Option<String>, official_server: bool, fingerprint: &str) {
     let tunnel = free_port();
     let socks = free_port();
     let target = free_port();
-    let echo_port = free_port();
-    let udp_port = free_udp_port();
     let material = TempMaterial::new("vless-reality-mldsa65");
     let decoy = spawn_decoy(target, binary.as_deref(), &material).await;
     let verify = vless::reality::mldsa::public_key(SEED).unwrap();
@@ -113,7 +111,7 @@ async fn run(binary: Option<String>, official_server: bool, fingerprint: &str) {
     wait_for_listener(socks).await;
     timeout(Duration::from_secs(20), async {
         let payload = vec![0x36; 65537];
-        let echo = spawn_tcp_echo(echo_port, payload.len()).await;
+        let (echo_port, echo) = spawn_bound_tcp_echo(payload.len()).await;
         assert_eq!(
             socks5_tcp_echo_once(socks, echo_port, &payload)
                 .await
@@ -121,9 +119,9 @@ async fn run(binary: Option<String>, official_server: bool, fingerprint: &str) {
             payload
         );
         echo.await.unwrap();
-        let echo = spawn_udp_echo_count(udp_port, 3).await;
         let large = vec![0x51; 1600];
         let packets: &[&[u8]] = &[b"first", &large, b"last"];
+        let (udp_port, echo) = spawn_bound_udp_echo_count(packets.len()).await;
         assert_eq!(
             socks5_udp_echo_sequence(socks, udp_port, packets).await,
             packets.iter().map(|b| b.to_vec()).collect::<Vec<_>>()
