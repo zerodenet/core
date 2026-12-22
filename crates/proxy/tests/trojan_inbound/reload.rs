@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test]
-async fn hot_credentials_publish_to_live_trojan_listener_without_restarting_its_actual_stream() {
+async fn hot_credentials_preserve_unchanged_trojan_stream_until_principal_removal() {
     timeout(Duration::from_secs(10), async {
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = target.local_addr().unwrap();
@@ -38,16 +38,14 @@ async fn hot_credentials_publish_to_live_trojan_listener_without_restarting_its_
         assert_eq!(&echoed, b"before");
 
         let mut updated = (*fixture.probe.engine().config()).clone();
-        let zero_config::InboundProtocolConfig::Trojan { users, .. } =
-            &mut updated.inbounds[0].protocol
-        else {
-            panic!("Trojan config");
-        };
-        users[0].password = "wrong-password".into();
-        users[0].principal_key = Some("account:new".into());
-        users[0].policy_revision = Some(8);
+        let users = trojan_users(&mut updated);
+        let mut added = users[0].clone();
+        added.password = "wrong-password".into();
+        added.principal_key = Some("account:new".into());
+        added.policy_revision = Some(8);
+        users.push(added);
         handle
-            .apply_runtime_config_and_wait(updated, Duration::from_secs(5))
+            .apply_runtime_config_and_wait(updated.clone(), Duration::from_secs(5))
             .await
             .unwrap();
 
@@ -56,10 +54,15 @@ async fn hot_credentials_publish_to_live_trojan_listener_without_restarting_its_
         old.write_all(b"after!").await.unwrap();
         old.read_exact(&mut echoed).await.unwrap();
         assert_eq!(&echoed, b"after!");
-        old.shutdown().await.unwrap();
-        let mut tail = Vec::new();
-        old.read_to_end(&mut tail).await.unwrap();
-        assert!(tail.is_empty(), "Trojan never inserts reply bytes");
+
+        // Only removal cancels the original stream. Leave the client open
+        // until the proxy closes it and check the actual session outcome below.
+        trojan_users(&mut updated).remove(0);
+        handle
+            .apply_runtime_config_and_wait(updated, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_no_response(&mut old).await;
 
         let before_rejection = fixture.probe.engine().mint_session_identity().unwrap();
         let (mut removed, _) = fixture.connect().await;
@@ -95,6 +98,10 @@ async fn hot_credentials_publish_to_live_trojan_listener_without_restarting_its_
                 .unwrap();
             assert_eq!(record.protocol.as_str(), "trojan");
             assert_eq!((record.bytes_up, record.bytes_down), (bytes, bytes));
+            if source == old_source {
+                assert_eq!(record.outcome, zero_engine::SessionOutcome::Cancelled);
+                assert_eq!(record.close_reason.as_deref(), Some("principal_disabled"));
+            }
             let auth = record.auth.as_ref().unwrap();
             assert_eq!(auth.scheme, "trojan");
             assert_eq!(auth.principal_key.as_deref(), Some(principal));
@@ -107,4 +114,12 @@ async fn hot_credentials_publish_to_live_trojan_listener_without_restarting_its_
     })
     .await
     .unwrap();
+}
+
+fn trojan_users(config: &mut RuntimeConfig) -> &mut Vec<zero_config::TrojanUserConfig> {
+    let zero_config::InboundProtocolConfig::Trojan { users, .. } = &mut config.inbounds[0].protocol
+    else {
+        panic!("Trojan config");
+    };
+    users
 }
