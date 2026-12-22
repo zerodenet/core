@@ -228,11 +228,10 @@ impl ProxyHandle {
     /// Apply a runtime-only configuration overlay, then enforce Principal
     /// connection invalidation only after listener reconciliation succeeds.
     ///
-    /// Semantic Principal authorization impact is always derived internally
+    /// Semantic Principal authorization impact is derived strictly internally
     /// under the configuration apply lock from the effective current and
-    /// candidate configurations. Any explicit `disabled_principals` /
-    /// `changed_principals` passed by legacy callers are merged with the
-    /// derived impact after commit.
+    /// candidate configurations. `disabled_principals` and `changed_principals`
+    /// are retained only for signature compatibility and are ignored.
     pub async fn apply_runtime_config_with_principal_impact_and_wait(
         &self,
         config: zero_config::RuntimeConfig,
@@ -240,16 +239,10 @@ impl ProxyHandle {
         changed_principals: Vec<String>,
         timeout: std::time::Duration,
     ) -> Result<(), String> {
-        self.apply_config_transaction_with_impact(
-            config,
-            None,
-            timeout,
-            false,
-            disabled_principals,
-            changed_principals,
-        )
-        .await?;
-        Ok(())
+        let _ = (disabled_principals, changed_principals);
+        self.apply_config_transaction_and_wait(config, timeout, false)
+            .await
+            .map(|_| ())
     }
 
     /// Apply a runtime-only configuration only if the effective configuration
@@ -259,6 +252,11 @@ impl ProxyHandle {
     /// `config.apply`, so a caller-derived overlay cannot overwrite a newer
     /// effective configuration. `Ok(false)` asks the caller to read the latest
     /// configuration and construct a new candidate.
+    ///
+    /// Semantic Principal authorization impact is derived strictly internally
+    /// under the configuration apply lock from the effective current and
+    /// candidate configurations. `disabled_principals` and `changed_principals`
+    /// are retained only for signature compatibility and are ignored.
     pub async fn apply_runtime_config_if_current_with_principal_impact_and_wait(
         &self,
         expected_current: &zero_config::RuntimeConfig,
@@ -267,14 +265,13 @@ impl ProxyHandle {
         changed_principals: Vec<String>,
         timeout: std::time::Duration,
     ) -> Result<bool, String> {
+        let _ = (disabled_principals, changed_principals);
         let result = self
-            .apply_config_transaction_with_impact(
+            .apply_config_transaction_and_wait_if_current(
                 config,
-                Some(expected_current.clone()),
+                Some(expected_current),
                 timeout,
                 false,
-                disabled_principals,
-                changed_principals,
             )
             .await?;
         Ok(result.is_some())

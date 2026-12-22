@@ -86,20 +86,64 @@ impl ProxyHandle {
 
     pub(super) async fn apply_config_transaction_and_wait_if_current(
         &self,
-        candidate: RuntimeConfig,
+        mut candidate: RuntimeConfig,
         expected_current: Option<&RuntimeConfig>,
         timeout: Duration,
         persist: bool,
     ) -> Result<Option<ConfigReconcileResult>, String> {
-        self.apply_config_transaction_with_impact(
-            candidate,
-            expected_current.cloned(),
-            timeout,
-            persist,
-            vec![],
-            vec![],
-        )
-        .await
+        // Typed callers may supply an unprojected canonical resource. The
+        // acknowledgement and application services must see the same candidate
+        // that Engine will publish, not its pre-materialization shape.
+        if let Err(error) = candidate.materialize_endpoints() {
+            let message = error.to_string();
+            self.record_prepare_rejection(&message);
+            return Err(message);
+        }
+        let expected_current = expected_current.cloned();
+        let handle = self.clone();
+        // The actual retained ApplyOwner accepts one boxed operation. Keep
+        // its transaction state out of every control caller's future layout.
+        let work: zero_platform_tokio::contract::BoxFuture<
+            'static,
+            Result<Option<ConfigReconcileResult>, String>,
+        > = Box::pin(async move {
+            match Box::pin(handle.apply_config_under_owned_guard(
+                candidate,
+                expected_current.as_ref(),
+                timeout,
+                persist,
+            ))
+            .await
+            {
+                Ok(Some((reconciled, impact))) => {
+                    handle.enforce_principal_impact(
+                        &impact.disabled_principals,
+                        &impact.changed_principals,
+                    );
+                    handle.record_config_apply_success();
+                    Ok(Some(reconciled))
+                }
+                Ok(None) => Ok(None),
+                Err(failure) => {
+                    handle.record_config_apply_failure(&failure);
+                    Err(failure.message)
+                }
+            }
+        });
+        let operation = self
+            .proxy
+            .host
+            .apply()
+            .run(self.proxy.host.apply_lock().clone(), work);
+        // This bounds only the caller's wait. ApplyOwner retains accepted work
+        // and its original ACK through actual commit or confirmed compensation.
+        // Caller timeout must NOT fabricate a terminal `last_config_apply`.
+        tokio::time::timeout(timeout, operation)
+            .await
+            .map_err(|_| {
+                "configuration wait timed out; accepted work remains owned; query current state"
+                    .to_owned()
+            })?
     }
 
     pub(super) fn cleanup_waits(&self) -> Vec<zero_api::CleanupWait> {
@@ -270,70 +314,6 @@ impl ProxyHandle {
         if let Ok(_guard) = self.proxy.host.apply_lock().try_lock() {
             self.record_config_apply_failure(&ProxyReloadFailure::prepare_not_needed(message));
         }
-    }
-
-    pub(super) async fn apply_config_transaction_with_impact(
-        &self,
-        mut candidate: RuntimeConfig,
-        expected_current: Option<RuntimeConfig>,
-        timeout: Duration,
-        persist: bool,
-        disabled_principals: Vec<String>,
-        changed_principals: Vec<String>,
-    ) -> Result<Option<ConfigReconcileResult>, String> {
-        // Typed callers may supply an unprojected canonical resource. The
-        // acknowledgement and application services must see the same candidate
-        // that Engine will publish, not its pre-materialization shape.
-        if let Err(error) = candidate.materialize_endpoints() {
-            let message = error.to_string();
-            self.record_prepare_rejection(&message);
-            return Err(message);
-        }
-        let handle = self.clone();
-        // The actual retained ApplyOwner accepts one boxed operation. Keep
-        // its transaction state out of every control caller's future layout.
-        let work: zero_platform_tokio::contract::BoxFuture<
-            'static,
-            Result<Option<ConfigReconcileResult>, String>,
-        > = Box::pin(async move {
-            match Box::pin(handle.apply_config_under_owned_guard(
-                candidate,
-                expected_current.as_ref(),
-                timeout,
-                persist,
-            ))
-            .await
-            {
-                Ok(Some((reconciled, mut impact))) => {
-                    impact.merge_explicit(&disabled_principals, &changed_principals);
-                    handle.enforce_principal_impact(
-                        &impact.disabled_principals,
-                        &impact.changed_principals,
-                    );
-                    handle.record_config_apply_success();
-                    Ok(Some(reconciled))
-                }
-                Ok(None) => Ok(None),
-                Err(failure) => {
-                    handle.record_config_apply_failure(&failure);
-                    Err(failure.message)
-                }
-            }
-        });
-        let operation = self
-            .proxy
-            .host
-            .apply()
-            .run(self.proxy.host.apply_lock().clone(), work);
-        // This bounds only the caller's wait. ApplyOwner retains accepted work
-        // and its original ACK through actual commit or confirmed compensation.
-        // Caller timeout must NOT fabricate a terminal `last_config_apply`.
-        tokio::time::timeout(timeout, operation)
-            .await
-            .map_err(|_| {
-                "configuration wait timed out; accepted work remains owned; query current state"
-                    .to_owned()
-            })?
     }
 
     async fn apply_config_under_owned_guard(

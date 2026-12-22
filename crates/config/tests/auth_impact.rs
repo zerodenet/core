@@ -2,8 +2,7 @@
 
 use serde_json::json;
 use zero_config::{
-    diff_principal_authorization_impact, PrincipalAuthorizationImpact,
-    PrincipalAuthorizationProjection, RuntimeConfig,
+    diff_principal_authorization_impact, PrincipalAuthorizationProjection, RuntimeConfig,
 };
 
 fn parse(value: serde_json::Value) -> RuntimeConfig {
@@ -456,20 +455,6 @@ fn projection_and_impact_never_expose_credential_material_in_debug() {
     let debug_impact = format!("{impact:?}");
     assert!(!debug_impact.contains(secret_uuid));
     assert!(!debug_impact.contains(secret_password));
-}
-
-#[test]
-fn merge_explicit_deduplicates_and_prefers_disabled_over_changed() {
-    let mut impact = PrincipalAuthorizationImpact {
-        disabled_principals: vec!["account:b".to_owned()],
-        changed_principals: vec!["account:a".to_owned(), "account:c".to_owned()],
-    };
-    impact.merge_explicit(
-        &["account:a".to_owned(), "account:b".to_owned()],
-        &["account:a".to_owned(), "account:d".to_owned()],
-    );
-    assert_eq!(impact.disabled_principals, vec!["account:a", "account:b"]);
-    assert_eq!(impact.changed_principals, vec!["account:c", "account:d"]);
 }
 
 #[test]

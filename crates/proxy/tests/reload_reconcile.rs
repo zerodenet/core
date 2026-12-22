@@ -267,32 +267,60 @@ async fn timed_out_reload_keeps_accepted_rollback_owned_until_the_next_public_ac
     running.shutdown().await.unwrap();
 }
 
+#[cfg(feature = "vless")]
 #[tokio::test]
 async fn runtime_config_principal_impact_is_enforced_after_reconciliation() {
     let port = free_port().await;
-    let proxy = Proxy::new(config(port)).unwrap();
+    let initial = vless_principals_config(
+        port,
+        serde_json::json!([
+            {
+                "id": "11111111-1111-1111-1111-111111111111",
+                "principal_key": "account:old"
+            },
+            {
+                "id": "22222222-2222-2222-2222-222222222222",
+                "principal_key": "account:keep"
+            }
+        ]),
+        false,
+    );
+    let proxy = Proxy::new(initial).unwrap();
     let engine = proxy.engine().clone();
     let handle = ProxyHandle::new(EngineHandle::new(engine.clone()), proxy.clone());
     let running = proxy.spawn();
     wait_for_connect(port).await;
 
-    let (cancelled_tx, mut cancelled_rx) = tokio::sync::mpsc::unbounded_channel();
-    let _registration = engine.register_principal_cancellation("account:old", move |reason| {
-        let _ = cancelled_tx.send(reason);
+    let (old_tx, mut old_rx) = tokio::sync::mpsc::unbounded_channel();
+    let _old_reg = engine.register_principal_cancellation("account:old", move |reason| {
+        let _ = old_tx.send(reason);
     });
+    let (keep_tx, mut keep_rx) = tokio::sync::mpsc::unbounded_channel();
+    let _keep_reg = engine.register_principal_cancellation("account:keep", move |reason| {
+        let _ = keep_tx.send(reason);
+    });
+
+    // Removing `account:old` closes it via internal semantic diff even without
+    // caller hints; `account:keep` remains untouched.
+    let updated = vless_principals_config(
+        port,
+        serde_json::json!([{
+            "id": "22222222-2222-2222-2222-222222222222",
+            "principal_key": "account:keep"
+        }]),
+        false,
+    );
     handle
         .apply_runtime_config_with_principal_impact_and_wait(
-            config(port),
-            vec!["account:old".to_owned()],
+            updated,
+            Vec::new(),
             Vec::new(),
             Duration::from_secs(5),
         )
         .await
         .expect("acknowledged user apply");
-    assert_eq!(
-        cancelled_rx.recv().await.as_deref(),
-        Some("principal_disabled")
-    );
+    assert_eq!(old_rx.recv().await.as_deref(), Some("principal_disabled"));
+    assert!(keep_rx.try_recv().is_err());
 
     running.shutdown().await.unwrap();
 }
@@ -331,12 +359,21 @@ async fn stale_runtime_overlay_cannot_overwrite_a_newer_local_config_apply() {
     running.shutdown().await.unwrap();
 }
 
+#[cfg(feature = "vless")]
 #[tokio::test]
 async fn failed_runtime_config_does_not_enforce_principal_impact() {
     let old_port = free_port().await;
     let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let occupied_port = occupied.local_addr().unwrap().port();
-    let proxy = Proxy::new(config(old_port)).unwrap();
+    let initial = vless_principals_config(
+        old_port,
+        serde_json::json!([{
+            "id": "11111111-1111-1111-1111-111111111111",
+            "principal_key": "account:old"
+        }]),
+        false,
+    );
+    let proxy = Proxy::new(initial).unwrap();
     let engine = proxy.engine().clone();
     let handle = ProxyHandle::new(EngineHandle::new(engine.clone()), proxy.clone());
     let running = proxy.spawn();
@@ -346,9 +383,17 @@ async fn failed_runtime_config_does_not_enforce_principal_impact() {
     let _registration = engine.register_principal_cancellation("account:old", move |reason| {
         let _ = cancelled_tx.send(reason);
     });
+    let failing = vless_principals_config(
+        occupied_port,
+        serde_json::json!([{
+            "id": "22222222-2222-2222-2222-222222222222",
+            "principal_key": "account:new"
+        }]),
+        false,
+    );
     handle
         .apply_runtime_config_with_principal_impact_and_wait(
-            config(occupied_port),
+            failing,
             vec!["account:old".to_owned()],
             Vec::new(),
             Duration::from_secs(5),
@@ -823,4 +868,374 @@ async fn semantic_diff_does_not_invalidate_on_failed_apply_or_stale_conditional_
 
     drop(occupied);
     running.shutdown().await.unwrap();
+}
+
+#[cfg(feature = "vless")]
+fn admit_principal_quota_session(
+    engine: &zero_engine::Engine,
+    principal_key: &str,
+    policy_revision: u64,
+    quota_remaining_bytes: u64,
+) -> Result<(u64, zero_engine::SessionHandle), zero_engine::EngineError> {
+    let mut session = zero_core::Session::new(
+        0,
+        zero_core::Address::Domain("example.com".to_owned()),
+        443,
+        zero_core::Network::Tcp,
+        zero_core::ProtocolType::new("vless"),
+    );
+    let mut auth = zero_core::SessionAuth::new("vless");
+    auth.principal_key = Some(principal_key.to_owned());
+    auth.policy_revision = Some(policy_revision);
+    auth.quota_remaining_bytes = Some(quota_remaining_bytes);
+    session.apply_auth(auth);
+    engine.prepare_session(&mut session, "managed-vless")?;
+    Ok((session.id, engine.track_session(session.id)))
+}
+
+#[cfg(feature = "vless")]
+fn exhaust_principal_quota(
+    engine: &zero_engine::Engine,
+    principal_key: &str,
+    policy_revision: u64,
+    quota_remaining_bytes: u64,
+) {
+    let (id, mut session) = admit_principal_quota_session(
+        engine,
+        principal_key,
+        policy_revision,
+        quota_remaining_bytes,
+    )
+    .expect("initial quota admission must succeed");
+    engine.record_session_inbound_rx(id, quota_remaining_bytes);
+    assert!(session.is_cancelled());
+    session
+        .finish_with_reason(
+            zero_engine::SessionOutcome::Cancelled,
+            session.cancellation_reason(),
+        )
+        .expect("finish exhausted session");
+    assert!(
+        matches!(
+            admit_principal_quota_session(
+                engine,
+                principal_key,
+                policy_revision,
+                quota_remaining_bytes,
+            ),
+            Err(zero_engine::EngineError::AdmissionDenied { .. })
+        ),
+        "exhausted quota must deny re-admission before policy state is forgotten"
+    );
+}
+
+#[cfg(feature = "vless")]
+#[tokio::test]
+async fn runtime_overlay_entrypoints_ignore_caller_hints_and_enforce_only_internal_diff() {
+    for use_conditional_entrypoint in [false, true] {
+        let port = free_port().await;
+        let initial = vless_principals_config(
+            port,
+            serde_json::json!([
+                {
+                    "id": "11111111-1111-1111-1111-111111111111",
+                    "principal_key": "account:unchanged",
+                    "up_bps": 1000
+                },
+                {
+                    "id": "22222222-2222-2222-2222-222222222222",
+                    "principal_key": "account:changed",
+                    "up_bps": 1000,
+                    "quota_remaining_bytes": 100,
+                    "policy_revision": 1
+                },
+                {
+                    "id": "33333333-3333-3333-3333-333333333333",
+                    "principal_key": "account:removed",
+                    "quota_remaining_bytes": 100,
+                    "policy_revision": 1
+                }
+            ]),
+            false,
+        );
+        let proxy = Proxy::new(initial).unwrap();
+        let engine = proxy.engine().clone();
+        let handle = ProxyHandle::new(EngineHandle::new(engine.clone()), proxy.clone());
+        let running = proxy.spawn();
+        wait_for_connect(port).await;
+
+        exhaust_principal_quota(&engine, "account:changed", 1, 100);
+        exhaust_principal_quota(&engine, "account:removed", 1, 100);
+
+        let (unchanged_tx, mut unchanged_rx) = tokio::sync::mpsc::unbounded_channel();
+        let _unchanged_reg =
+            engine.register_principal_cancellation("account:unchanged", move |reason| {
+                let _ = unchanged_tx.send(reason);
+            });
+        let (ghost_tx, mut ghost_rx) = tokio::sync::mpsc::unbounded_channel();
+        let _ghost_reg = engine.register_principal_cancellation("account:ghost", move |reason| {
+            let _ = ghost_tx.send(reason);
+        });
+        let (changed_tx, mut changed_rx) = tokio::sync::mpsc::unbounded_channel();
+        let _changed_reg =
+            engine.register_principal_cancellation("account:changed", move |reason| {
+                let _ = changed_tx.send(reason);
+            });
+        let (removed_tx, mut removed_rx) = tokio::sync::mpsc::unbounded_channel();
+        let _removed_reg =
+            engine.register_principal_cancellation("account:removed", move |reason| {
+                let _ = removed_tx.send(reason);
+            });
+
+        // 1. Identical config + wrong caller hints (both disabled and changed,
+        // including an active unchanged principal and an unknown principal)
+        // must cancel nothing and must not clear quota state.
+        let current_snapshot = (*engine.config()).clone();
+        if use_conditional_entrypoint {
+            let applied = handle
+                .apply_runtime_config_if_current_with_principal_impact_and_wait(
+                    &current_snapshot,
+                    current_snapshot.clone(),
+                    vec![
+                        "account:unchanged".to_owned(),
+                        "account:changed".to_owned(),
+                        "account:ghost".to_owned(),
+                    ],
+                    vec![
+                        "account:unchanged".to_owned(),
+                        "account:removed".to_owned(),
+                        "account:ghost".to_owned(),
+                    ],
+                    Duration::from_secs(5),
+                )
+                .await
+                .expect("conditional identical apply");
+            assert!(applied);
+        } else {
+            handle
+                .apply_runtime_config_with_principal_impact_and_wait(
+                    current_snapshot.clone(),
+                    vec![
+                        "account:unchanged".to_owned(),
+                        "account:changed".to_owned(),
+                        "account:ghost".to_owned(),
+                    ],
+                    vec![
+                        "account:unchanged".to_owned(),
+                        "account:removed".to_owned(),
+                        "account:ghost".to_owned(),
+                    ],
+                    Duration::from_secs(5),
+                )
+                .await
+                .expect("unconditional identical apply");
+        }
+        assert!(unchanged_rx.try_recv().is_err());
+        assert!(changed_rx.try_recv().is_err());
+        assert!(removed_rx.try_recv().is_err());
+        assert!(ghost_rx.try_recv().is_err());
+        match admit_principal_quota_session(&engine, "account:changed", 1, 100) {
+            Err(zero_engine::EngineError::AdmissionDenied { reason }) => {
+                assert!(
+                    reason.contains("exhausted its traffic quota"),
+                    "expected quota exhaustion denial, got: {reason}"
+                );
+            }
+            other => panic!("expected quota exhaustion denial, got: {other:?}"),
+        }
+
+        // 2. Materially modifying `account:changed` (up_bps 1000 -> 2000) while
+        // the caller falsely passes `account:changed` in `disabled_principals`
+        // must NOT escalate it to `principal_disabled` and must NOT clear its
+        // exhausted quota policy state.
+        let changed_only = vless_principals_config(
+            port,
+            serde_json::json!([
+                {
+                    "id": "11111111-1111-1111-1111-111111111111",
+                    "principal_key": "account:unchanged",
+                    "up_bps": 1000
+                },
+                {
+                    "id": "22222222-2222-2222-2222-222222222222",
+                    "principal_key": "account:changed",
+                    "up_bps": 2000,
+                    "quota_remaining_bytes": 100,
+                    "policy_revision": 1
+                },
+                {
+                    "id": "33333333-3333-3333-3333-333333333333",
+                    "principal_key": "account:removed",
+                    "quota_remaining_bytes": 100,
+                    "policy_revision": 1
+                }
+            ]),
+            false,
+        );
+        let expected_before_change = (*engine.config()).clone();
+        if use_conditional_entrypoint {
+            let applied = handle
+                .apply_runtime_config_if_current_with_principal_impact_and_wait(
+                    &expected_before_change,
+                    changed_only,
+                    vec!["account:changed".to_owned(), "account:unchanged".to_owned()],
+                    vec!["account:ghost".to_owned()],
+                    Duration::from_secs(5),
+                )
+                .await
+                .expect("conditional changed apply");
+            assert!(applied);
+        } else {
+            handle
+                .apply_runtime_config_with_principal_impact_and_wait(
+                    changed_only,
+                    vec!["account:changed".to_owned(), "account:unchanged".to_owned()],
+                    vec!["account:ghost".to_owned()],
+                    Duration::from_secs(5),
+                )
+                .await
+                .expect("unconditional changed apply");
+        }
+        assert_eq!(
+            changed_rx.recv().await.as_deref(),
+            Some("principal_policy_changed"),
+            "changed principal must not be escalated to principal_disabled (conditional={use_conditional_entrypoint})"
+        );
+        assert!(unchanged_rx.try_recv().is_err());
+        assert!(removed_rx.try_recv().is_err());
+        assert!(ghost_rx.try_recv().is_err());
+        match admit_principal_quota_session(&engine, "account:changed", 1, 100) {
+            Err(zero_engine::EngineError::AdmissionDenied { reason }) => {
+                assert!(
+                    reason.contains("exhausted its traffic quota"),
+                    "changed principal quota state must remain exhausted (conditional={use_conditional_entrypoint}), got: {reason}"
+                );
+            }
+            other => panic!(
+                "changed principal quota state must not be forgotten (conditional={use_conditional_entrypoint}), got: {other:?}"
+            ),
+        }
+
+        // 3. Genuine removal of `account:removed` must still close it with
+        // `principal_disabled` and forget its quota policy state, even when the
+        // caller supplies wrong/empty hints.
+        let removed_only = vless_principals_config(
+            port,
+            serde_json::json!([
+                {
+                    "id": "11111111-1111-1111-1111-111111111111",
+                    "principal_key": "account:unchanged",
+                    "up_bps": 1000
+                },
+                {
+                    "id": "22222222-2222-2222-2222-222222222222",
+                    "principal_key": "account:changed",
+                    "up_bps": 2000,
+                    "quota_remaining_bytes": 100,
+                    "policy_revision": 1
+                }
+            ]),
+            false,
+        );
+        let expected_before_remove = (*engine.config()).clone();
+        if use_conditional_entrypoint {
+            let applied = handle
+                .apply_runtime_config_if_current_with_principal_impact_and_wait(
+                    &expected_before_remove,
+                    removed_only,
+                    vec!["account:unchanged".to_owned()],
+                    vec!["account:removed".to_owned()],
+                    Duration::from_secs(5),
+                )
+                .await
+                .expect("conditional remove apply");
+            assert!(applied);
+        } else {
+            handle
+                .apply_runtime_config_with_principal_impact_and_wait(
+                    removed_only,
+                    vec!["account:unchanged".to_owned()],
+                    vec!["account:removed".to_owned()],
+                    Duration::from_secs(5),
+                )
+                .await
+                .expect("unconditional remove apply");
+        }
+        assert_eq!(
+            removed_rx.recv().await.as_deref(),
+            Some("principal_disabled"),
+            "genuinely removed principal must close with principal_disabled (conditional={use_conditional_entrypoint})"
+        );
+        assert!(unchanged_rx.try_recv().is_err());
+        assert!(ghost_rx.try_recv().is_err());
+        match admit_principal_quota_session(&engine, "account:removed", 1, 100) {
+            Err(zero_engine::EngineError::AdmissionDenied { reason }) => {
+                assert!(
+                    reason.contains("is disabled"),
+                    "removed principal must fail closed while absent, got: {reason}"
+                );
+            }
+            other => panic!("removed principal must fail closed while absent, got: {other:?}"),
+        }
+
+        // Re-adding `account:removed` with the same (policy_revision, quota)
+        // must admit cleanly because `forget_principal_policy_state` cleared
+        // its old exhausted quota state upon genuine removal.
+        let readded = vless_principals_config(
+            port,
+            serde_json::json!([
+                {
+                    "id": "11111111-1111-1111-1111-111111111111",
+                    "principal_key": "account:unchanged",
+                    "up_bps": 1000
+                },
+                {
+                    "id": "22222222-2222-2222-2222-222222222222",
+                    "principal_key": "account:changed",
+                    "up_bps": 2000,
+                    "quota_remaining_bytes": 100,
+                    "policy_revision": 1
+                },
+                {
+                    "id": "33333333-3333-3333-3333-333333333333",
+                    "principal_key": "account:removed",
+                    "quota_remaining_bytes": 100,
+                    "policy_revision": 1
+                }
+            ]),
+            false,
+        );
+        let expected_before_readd = (*engine.config()).clone();
+        if use_conditional_entrypoint {
+            let applied = handle
+                .apply_runtime_config_if_current_with_principal_impact_and_wait(
+                    &expected_before_readd,
+                    readded,
+                    Vec::new(),
+                    Vec::new(),
+                    Duration::from_secs(5),
+                )
+                .await
+                .expect("conditional re-add apply");
+            assert!(applied);
+        } else {
+            handle
+                .apply_runtime_config_with_principal_impact_and_wait(
+                    readded,
+                    Vec::new(),
+                    Vec::new(),
+                    Duration::from_secs(5),
+                )
+                .await
+                .expect("unconditional re-add apply");
+        }
+        let (_, mut fresh_removed_session) =
+            admit_principal_quota_session(&engine, "account:removed", 1, 100)
+                .expect("removed principal quota state must be forgotten on principal_disabled");
+        fresh_removed_session
+            .finish(zero_engine::SessionOutcome::DirectRelayed)
+            .expect("finish fresh session");
+
+        running.shutdown().await.unwrap();
+    }
 }

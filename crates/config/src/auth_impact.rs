@@ -35,33 +35,6 @@ impl PrincipalAuthorizationImpact {
     pub fn is_empty(&self) -> bool {
         self.disabled_principals.is_empty() && self.changed_principals.is_empty()
     }
-
-    /// Merge optional caller-supplied principal sets with the internally
-    /// derived semantic impact.
-    ///
-    /// Both lists are sorted and deduplicated. Any principal present in
-    /// `disabled_principals` is removed from `changed_principals` so a removed
-    /// principal is invalidated once with `principal_disabled`.
-    pub fn merge_explicit(&mut self, disabled: &[String], changed: &[String]) {
-        let mut disabled_set: BTreeSet<String> = self
-            .disabled_principals
-            .drain(..)
-            .chain(disabled.iter().cloned())
-            .filter(|key| !key.trim().is_empty())
-            .collect();
-        let mut changed_set: BTreeSet<String> = self
-            .changed_principals
-            .drain(..)
-            .chain(changed.iter().cloned())
-            .filter(|key| !key.trim().is_empty())
-            .collect();
-        for key in &disabled_set {
-            changed_set.remove(key);
-        }
-        self.disabled_principals = disabled_set.iter().cloned().collect();
-        disabled_set.clear();
-        self.changed_principals = changed_set.into_iter().collect();
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
