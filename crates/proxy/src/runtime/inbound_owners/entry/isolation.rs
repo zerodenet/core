@@ -54,7 +54,41 @@ impl InboundOwner {
     /// True when shutdown or cancellation has been requested for this owner but
     /// physical closure has not yet produced a confirmed terminal receipt.
     pub(in crate::runtime::inbound_owners) fn is_closing_pending(&self) -> bool {
-        (self.cancel.is_cancelled() || *self.shutdown.borrow()) && self.terminal.get().is_none()
+        (self.cancel.is_cancelled() || *self.shutdown.borrow())
+            && !self.physically_closed.load(Ordering::Acquire)
+    }
+
+    pub(in crate::runtime::inbound_owners) fn cleanup_wait(&self) -> Option<zero_api::CleanupWait> {
+        if !self.is_closing_pending() {
+            return None;
+        }
+        let resources = self.resources.lock().expect("inbound resources poisoned");
+        let pending = resources
+            .iter()
+            .rev()
+            .find(|r| !r.stopped.load(Ordering::Acquire));
+        let id = pending.map_or(self.identity, |r| r.identity);
+        let stage = if pending.is_some() {
+            "native_close"
+        } else if !self.scope_closed.load(Ordering::Acquire) {
+            "task_scope"
+        } else {
+            "source_terminal"
+        };
+        Some(zero_api::CleanupWait {
+            source: "inbound".into(),
+            component: Some(id.component.0),
+            generation: Some(id.generation.0),
+            stage: stage.into(),
+            elapsed_ms: self
+                .stop_started
+                .get()
+                .map(|t| t.elapsed().as_millis() as u64),
+            confirmed: resources
+                .iter()
+                .filter(|r| r.stopped.load(Ordering::Acquire))
+                .count(),
+        })
     }
 
     pub(in crate::runtime::inbound_owners) fn isolate_failure(

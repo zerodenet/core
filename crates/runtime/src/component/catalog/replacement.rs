@@ -38,6 +38,7 @@ pub(super) struct Replacement {
     // The whole diff seals commit ownership; the retirement parts additionally
     // contain affected shared/native owners and their transitive consumers.
     affected_current: Box<[ComponentInstanceId]>,
+    started: std::time::Instant,
     parts: Vec<Part>,
     waves: Vec<Vec<Vec<ComponentInstanceId>>>,
     dependencies: BTreeMap<ComponentInstanceId, BTreeSet<ComponentInstanceId>>,
@@ -162,6 +163,7 @@ impl Replacement {
         Ok(Self {
             candidate,
             affected_current,
+            started: std::time::Instant::now(),
             parts,
             waves,
             dependencies,
@@ -169,6 +171,25 @@ impl Replacement {
             released: Mutex::new(publication::Publication::Pending),
             budget_pause: OnceLock::new(),
         })
+    }
+    pub(super) fn cleanup_wait(&self) -> (Option<ComponentInstanceId>, std::time::Duration, usize) {
+        let mut first = None;
+        let mut confirmed = 0;
+        for part in &self.parts {
+            let closed = part
+                .plan
+                .confirmed_declared_close
+                .lock()
+                .expect("component close proof poisoned");
+            for instance in &part.instances {
+                if closed.contains(instance) {
+                    confirmed += 1;
+                } else {
+                    first.get_or_insert(*instance);
+                }
+            }
+        }
+        (first, self.started.elapsed(), confirmed)
     }
     pub(super) fn owned_plans(&self) -> impl Iterator<Item = &Arc<ComponentPlan>> {
         std::iter::once(&self.candidate).chain(self.parts.iter().map(|part| &part.plan))

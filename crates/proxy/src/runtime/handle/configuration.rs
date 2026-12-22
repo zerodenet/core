@@ -102,6 +102,60 @@ impl ProxyHandle {
         .await
     }
 
+    pub(super) fn cleanup_status(
+        &self,
+        last: Option<&ConfigApplyHealthSnapshot>,
+        impairment: Option<zero_engine::ConfigRollbackImpairment>,
+    ) -> (Vec<zero_api::CleanupWait>, bool, Option<bool>) {
+        let mut waits = Vec::with_capacity(3);
+        if let Some((id, elapsed, confirmed)) =
+            self.proxy.host.components().component_cleanup_wait()
+        {
+            waits.push(zero_api::CleanupWait {
+                source: "component".into(),
+                component: id.map(|i| i.component.0),
+                generation: id.map(|i| i.generation.0),
+                stage: if id.is_some() {
+                    "stop_old"
+                } else {
+                    "terminal_publication"
+                }
+                .into(),
+                elapsed_ms: Some(elapsed.as_millis() as u64),
+                confirmed,
+            });
+        }
+        if let Some(wait) = self.proxy.inbound_owners.cleanup_wait() {
+            waits.push(wait);
+        }
+        if let Some((serial, elapsed, committed)) =
+            self.proxy.host.control_budget().candidate_wait()
+        {
+            waits.push(zero_api::CleanupWait {
+                source: "control_candidate".into(),
+                component: None,
+                generation: Some(serial),
+                stage: if committed {
+                    "publication"
+                } else {
+                    "settlement"
+                }
+                .into(),
+                elapsed_ms: Some(elapsed.as_millis() as u64),
+                confirmed: usize::from(committed),
+            });
+        }
+        let pending = !waits.is_empty()
+            || impairment == Some(zero_engine::ConfigRollbackImpairment::Unconfirmed);
+        let retryable = last.map(|_| {
+            !pending
+                && impairment.is_none()
+                && !self.proxy.host.apply().is_closing()
+                && self.proxy.host.apply_lock().try_lock().is_ok()
+        });
+        (waits, pending, retryable)
+    }
+
     pub(super) fn has_raw_pending_cleanup(&self) -> bool {
         self.proxy.protocols.has_pending_component_cleanup()
             || self.proxy.inbound_owners.has_pending_cleanup()

@@ -118,6 +118,8 @@ pub struct ProxyHealthQuery<'a> {
     isolated_components: usize,
     isolated_inbounds: usize,
     pending_cleanup: bool,
+    cleanup_waits: Vec<zero_api::CleanupWait>,
+    config_retryable_now: Option<bool>,
     last_config_apply: Option<ConfigApplyHealthSnapshot>,
     degraded_reasons: Vec<String>,
     healthy: bool,
@@ -139,6 +141,8 @@ pub struct ProxyDiagnosticsQuery<'a> {
     isolated_components: usize,
     isolated_inbounds: usize,
     pending_cleanup: bool,
+    cleanup_waits: Vec<zero_api::CleanupWait>,
+    config_retryable_now: Option<bool>,
     last_config_apply: Option<ConfigApplyHealthSnapshot>,
     degraded_reasons: Vec<String>,
     healthy: bool,
@@ -193,8 +197,9 @@ impl ProxyHandle {
         let isolated_components = self.proxy.protocols.faulted_component_instances().len();
         let isolated_inbounds = self.proxy.inbound_owners.faulted_count();
         let (last_config_apply, rollback_impairment) = engine.config_apply_runtime_state();
-        let pending_cleanup = self.has_raw_pending_cleanup()
-            || rollback_impairment == Some(ConfigRollbackImpairment::Unconfirmed);
+        workspace.grow(3 * (std::mem::size_of::<zero_api::CleanupWait>() + 48))?;
+        let (cleanup_waits, pending_cleanup, config_retryable_now) =
+            self.cleanup_status(last_config_apply.as_ref(), rollback_impairment);
         if let Some(ref apply) = last_config_apply {
             workspace.grow(config_apply_workspace_bytes(apply))?;
         }
@@ -226,6 +231,8 @@ impl ProxyHandle {
             isolated_components,
             isolated_inbounds,
             pending_cleanup,
+            cleanup_waits,
+            config_retryable_now,
             last_config_apply,
             degraded_reasons: evaluation.degraded_reasons,
             healthy: evaluation.healthy,
@@ -256,8 +263,9 @@ impl ProxyHandle {
         let isolated_components = self.proxy.protocols.faulted_component_instances().len();
         let isolated_inbounds = self.proxy.inbound_owners.faulted_count();
         let (last_config_apply, rollback_impairment) = engine.config_apply_runtime_state();
-        let pending_cleanup = self.has_raw_pending_cleanup()
-            || rollback_impairment == Some(ConfigRollbackImpairment::Unconfirmed);
+        workspace.grow(3 * (std::mem::size_of::<zero_api::CleanupWait>() + 48))?;
+        let (cleanup_waits, pending_cleanup, config_retryable_now) =
+            self.cleanup_status(last_config_apply.as_ref(), rollback_impairment);
         if let Some(ref apply) = last_config_apply {
             workspace.grow(config_apply_workspace_bytes(apply))?;
         }
@@ -286,6 +294,8 @@ impl ProxyHandle {
             isolated_components,
             isolated_inbounds,
             pending_cleanup,
+            cleanup_waits,
+            config_retryable_now,
             last_config_apply,
             degraded_reasons: evaluation.degraded_reasons,
             healthy: evaluation.healthy,
@@ -329,6 +339,8 @@ impl Serialize for Body<'_> {
             + usize::from(view.isolated_components > 0)
             + usize::from(view.isolated_inbounds > 0)
             + usize::from(view.pending_cleanup)
+            + usize::from(!view.cleanup_waits.is_empty())
+            + usize::from(view.config_retryable_now.is_some())
             + usize::from(view.last_config_apply.is_some())
             + usize::from(!view.inbound_listeners.is_empty())
             + usize::from(!view.rows.is_empty())
@@ -359,6 +371,12 @@ impl Serialize for Body<'_> {
         }
         if view.pending_cleanup {
             out.serialize_field("pending_cleanup", &view.pending_cleanup)?;
+        }
+        if !view.cleanup_waits.is_empty() {
+            out.serialize_field("cleanup_waits", &view.cleanup_waits)?;
+        }
+        if let Some(retryable) = view.config_retryable_now {
+            out.serialize_field("config_retryable_now", &retryable)?;
         }
         if let Some(apply) = &view.last_config_apply {
             out.serialize_field("last_config_apply", apply)?;
@@ -395,6 +413,12 @@ impl Serialize for DiagnosticsBody<'_> {
         }
         if view.pending_cleanup {
             out.serialize_entry("pending_cleanup", &view.pending_cleanup)?;
+        }
+        if !view.cleanup_waits.is_empty() {
+            out.serialize_entry("cleanup_waits", &view.cleanup_waits)?;
+        }
+        if let Some(retryable) = view.config_retryable_now {
+            out.serialize_entry("config_retryable_now", &retryable)?;
         }
         if let Some(apply) = &view.last_config_apply {
             out.serialize_entry("last_config_apply", apply)?;

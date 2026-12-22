@@ -55,6 +55,8 @@ impl ControlCharge {
 }
 #[derive(Debug)]
 struct Pending {
+    serial: u64,
+    started: std::time::Instant,
     identity: Arc<()>,
     limits: ControlBudgetLimits,
     scope_pause: Option<Arc<crate::embedded_commands::limits::CommandScopePause>>,
@@ -66,6 +68,7 @@ struct State {
     used: ControlBudgetUsage,
     pending: Option<Pending>,
     closed: bool,
+    candidate_serial: u64,
     connection_serial: u64,
     connections: std::collections::BTreeMap<u64, connection::Usage>,
 }
@@ -136,6 +139,7 @@ impl ControlBudget {
                 used: ControlBudgetUsage::default(),
                 pending: None,
                 closed: false,
+                candidate_serial: 0,
                 connection_serial: 0,
                 connections: Default::default(),
             }),
@@ -202,6 +206,14 @@ impl ControlBudget {
         }
         Ok(())
     }
+    pub fn candidate_wait(&self) -> Option<(u64, std::time::Duration, bool)> {
+        let state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pending = state.pending.as_ref()?;
+        Some((pending.serial, pending.started.elapsed(), pending.committed))
+    }
     pub fn prepare(
         self: &Arc<Self>,
         limits: ControlBudgetLimits,
@@ -218,11 +230,18 @@ impl ControlBudget {
         if !fits(state.used, limits) || !connection::fits_all(&state, limits) {
             return Err(capacity());
         }
+        let serial = state
+            .candidate_serial
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("control candidate serial exhausted"))?;
         let identity = Arc::new(());
         let scope_pause = self
             .2
             .pause_for_limit(limits.messages.pending_commands, &identity)?;
+        state.candidate_serial = serial;
         state.pending = Some(Pending {
+            serial,
+            started: std::time::Instant::now(),
             identity: identity.clone(),
             limits,
             scope_pause,

@@ -159,6 +159,7 @@ impl PreparedComponentStart<'_> {
                 ));
             }
             state.retired = None;
+            state.retired_since = None;
             state.cold = None;
             state.staged = Some(Current {
                 config: self.config.clone(),
@@ -438,6 +439,7 @@ impl ComponentCatalog {
             });
             if !Arc::ptr_eq(previous.ready(), &plan) && needs_retirement {
                 state.retired = Some(previous.ready().clone());
+                state.retired_since = Some(std::time::Instant::now());
             }
         }
         self.admission

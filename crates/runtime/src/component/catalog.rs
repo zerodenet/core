@@ -84,6 +84,7 @@ struct State {
     cold: Option<Current>,
     staged: Option<Current>,
     retired: Option<Arc<ComponentPlan>>,
+    retired_since: Option<std::time::Instant>,
     maintenance: bool,
     replacement: Option<Arc<replacement::Replacement>>,
     // One high-water generation per still-owned logical ID, not a history log.

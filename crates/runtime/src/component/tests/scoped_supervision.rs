@@ -338,3 +338,42 @@ fn isolated_external_source_is_tracked_while_host_impact_still_rejects_demotion(
     assert!(!safely_component_scoped(&host_error));
     assert!(!catalog.isolate_source_dependents(external_source, host_error));
 }
+
+#[tokio::test]
+async fn retained_plan_waits_only_for_matching_original_close() {
+    let catalog = ComponentCatalog::default();
+    let (old, state) = fixtures::slot(881, false);
+    old.bind_original_budgets(catalog.original_budgets());
+    old.bind_admission(catalog.admission.clone());
+    catalog
+        .admission
+        .stage(std::iter::once(old.admission_grant()));
+    catalog.drive_supervised(old.start(end())).await.unwrap();
+    let fresh = Arc::new(ComponentSlot::from_recipe(
+        old.id,
+        ResourceGeneration(2),
+        old.recipe.clone(),
+        Default::default(),
+        "fresh",
+    ));
+    let retired = plan(vec![old.clone()]);
+    current(&catalog, plan(vec![fresh.clone()]));
+    catalog.state.lock().unwrap().retired = Some(retired.clone());
+    let foreign = std::collections::BTreeSet::from([fresh.instance_id()]);
+    assert!(retired.confirm_instances(&foreign, end()).await.is_err());
+    let closing = catalog.drive_supervised(retired.shutdown(end()));
+    tokio::pin!(closing);
+    tokio::select! {
+        _ = state.pending.notified() => {},
+        result = &mut closing => panic!("closed before native release: {result:?}"),
+    }
+    assert_eq!(
+        catalog.component_cleanup_wait().unwrap().0,
+        Some(old.instance_id())
+    );
+    drop(state.peer.lock().unwrap().take());
+    closing.await.unwrap();
+    assert!(state.closed.load(Ordering::Acquire));
+    assert!(!catalog.has_pending_cleanup());
+    assert!(catalog.state.lock().unwrap().retired.is_some());
+}

@@ -60,7 +60,7 @@ pub use flow::{
     PolicySelectedPayload, RouteDecision, TargetAddress, TrafficStats, WarningPayload,
 };
 pub use query::{
-    CapabilitiesQuery, ConfigApplyHealthSnapshot, ConfigQuery, ConfigRollbackStatus,
+    CapabilitiesQuery, CleanupWait, ConfigApplyHealthSnapshot, ConfigQuery, ConfigRollbackStatus,
     DeviceLoadQuery, DiagnosticsQuery, FlowFilter, FlowGetQuery, FlowListQuery, HealthQuery,
     HealthSnapshot, InboundListenerHealthSnapshot, MetadataBudgetHealthSnapshot,
     OutboundDeviceCarrierKind, OutboundDeviceDiagnosticsSnapshot, OutboundDeviceHealthSnapshot,

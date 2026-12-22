@@ -258,3 +258,51 @@ mod system_tun_budget;
 #[cfg(feature = "raw-ip-runtime")]
 #[path = "tests/source_exit.rs"]
 mod source_exit;
+
+#[tokio::test]
+async fn inbound_pending_ends_at_physical_confirmation_before_terminal_projection() {
+    let proxy = Proxy::new(
+        zero_config::RuntimeConfig::parse(r#"{"route":{"final":{"type":"direct"}}}"#).unwrap(),
+    )
+    .unwrap();
+    let registry = proxy.inbound_owners.clone();
+    let (stop, _) = watch::channel(false);
+    let installed = registry
+        .install("fixture", &proxy.protocols, 1, stop)
+        .unwrap();
+    let owner = installed.owner();
+    let (release, gate) = tokio::sync::oneshot::channel();
+    let (ready, entered) = tokio::sync::oneshot::channel();
+    owner
+        .spawn_driver(async move {
+            ready.send(()).unwrap();
+            gate.await.unwrap();
+            Ok(())
+        })
+        .unwrap();
+    entered.await.unwrap();
+    owner.request_stop();
+    assert_eq!(
+        registry.cleanup_wait().unwrap().generation,
+        Some(owner.identity().generation.0)
+    );
+    assert!(owner
+        .shutdown(Instant::now() + Duration::from_millis(1))
+        .await
+        .is_err());
+    assert!(registry.has_pending_cleanup());
+    release.send(()).unwrap();
+    owner
+        .shutdown(Instant::now() + Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert!(owner.physically_closed.load(Ordering::Acquire));
+    assert!(!registry.has_pending_cleanup());
+    assert!(registry.cleanup_wait().is_none());
+    let receipt = registry
+        .confirm_shutdown("fixture", Instant::now() + Duration::from_secs(2))
+        .await
+        .unwrap()
+        .unwrap();
+    registry.release_closed(receipt, |_| Ok(())).unwrap();
+}

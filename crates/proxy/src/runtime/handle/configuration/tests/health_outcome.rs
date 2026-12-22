@@ -486,3 +486,37 @@ async fn caller_timeout_does_not_fabricate_terminal_last_config_apply_before_tra
 
     running.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn late_control_receipt_restores_live_retry_without_rewriting_history() {
+    let proxy =
+        Proxy::new(RuntimeConfig::parse(r#"{"route":{"final":{"type":"direct"}}}"#).unwrap())
+            .unwrap();
+    let handle = ProxyHandle::new(EngineHandle::new(proxy.engine().clone()), proxy.clone());
+    let book = proxy.application_control_budget();
+    let old = book.prepare(book.limits()).unwrap();
+    old.retire().unwrap();
+    let current = book.prepare(book.limits()).unwrap();
+    handle.record_config_apply_failure(
+        &crate::runtime::ProxyReloadFailure::restored_with_live_pending_cleanup("session rejected"),
+    );
+    assert!(old.retire().is_err());
+    let QueryResponse::Health(health) = handle
+        .query(QueryRequest::Health(Default::default()))
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    assert!(health.pending_cleanup);
+    assert_eq!(health.config_retryable_now, Some(false));
+    assert_eq!(health.cleanup_waits.len(), 1);
+    assert_eq!(health.cleanup_waits[0].source, "control_candidate");
+    assert_eq!(health.cleanup_waits[0].generation, Some(2));
+    current.retire().unwrap();
+    let recovered = query_health_and_verify_stream_parity(&handle);
+    assert!(recovered.healthy && !recovered.pending_cleanup);
+    assert!(recovered.cleanup_waits.is_empty());
+    assert_eq!(recovered.config_retryable_now, Some(true));
+    assert_eq!(recovered.last_config_apply, health.last_config_apply);
+    assert!(!recovered.last_config_apply.unwrap().succeeded);
+}

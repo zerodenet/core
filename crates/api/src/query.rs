@@ -231,6 +231,11 @@ pub struct HealthSnapshot {
     /// recovery work pending.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pending_cleanup: bool,
+    /// First current blocker per owner class. Historical apply errors are separate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cleanup_waits: Vec<CleanupWait>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_retryable_now: Option<bool>,
     /// Concise status of the most recent configuration apply/reload attempt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_config_apply: Option<ConfigApplyHealthSnapshot>,
@@ -242,6 +247,17 @@ pub struct HealthSnapshot {
     pub outbound_devices: Vec<OutboundDeviceHealthSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_link: Option<crate::ControlLinkStatus>,
+}
+
+/// Only fixed labels and numeric original identities, never tags or configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanupWait {
+    pub source: String,
+    pub component: Option<u64>,
+    pub generation: Option<u64>,
+    pub stage: String,
+    pub elapsed_ms: Option<u64>,
+    pub confirmed: usize,
 }
 
 /// Read-only snapshot of the process-global packet/driver metadata budget.

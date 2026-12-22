@@ -55,12 +55,44 @@ impl ComponentCatalog {
     /// True when the catalog currently retains an unconfirmed replacement or
     /// retired plan awaiting physical shutdown confirmation.
     pub fn has_pending_cleanup(&self) -> bool {
+        self.component_cleanup_wait().is_some()
+    }
+
+    /// First actual blocker, elapsed time and number of confirmed originals.
+    /// A released replacement can retain resource-free settings for transferred
+    /// sessions until the next transaction. They have no StopOld receipt due.
+    pub fn component_cleanup_wait(
+        &self,
+    ) -> Option<(Option<ComponentInstanceId>, std::time::Duration, usize)> {
         let state = self.state.lock().expect("component catalog poisoned");
-        state.retired.is_some()
-            || state
-                .replacement
-                .as_ref()
-                .is_some_and(|pending| !pending.released())
+        if let Some(pending) = state.replacement.as_ref().filter(|p| !p.released()) {
+            return Some(pending.cleanup_wait());
+        }
+        let retired = state.retired.as_ref()?;
+        let active = state.current.as_ref().map(Current::ready);
+        let closed = retired
+            .confirmed_declared_close
+            .lock()
+            .expect("component close proof poisoned");
+        let pending = retired.order.iter().find(|slot| {
+            if closed.contains(&slot.instance_id())
+                || active.is_some_and(|plan| plan.order.iter().any(|keep| Arc::ptr_eq(keep, slot)))
+            {
+                return false;
+            }
+            // Same deferral rule as Replacement::new. A real task, original
+            // resource, or a fenced owner still requires exact generation proof.
+            let spec = slot.recipe.spec();
+            spec.roles.is_empty()
+                || !spec.resources.is_empty()
+                || spec.task_limit.is_some()
+                || retired.slot_retired(slot.instance_id())
+        })?;
+        Some((
+            Some(pending.instance_id()),
+            state.retired_since.map(|t| t.elapsed()).unwrap_or_default(),
+            closed.len(),
+        ))
     }
 
     /// True when the active replacement has completed full physical `StopOld`

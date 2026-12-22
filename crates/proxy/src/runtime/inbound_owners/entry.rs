@@ -120,6 +120,7 @@ pub(crate) struct InboundOwner {
     main_registration: Arc<MainRegistration>,
     driver_finished: AtomicBool,
     driver_was_stopping: OnceLock<bool>,
+    stop_started: OnceLock<std::time::Instant>,
     scope_closed: AtomicBool,
     physically_closed: AtomicBool,
     joined_count: Mutex<usize>,
@@ -365,6 +366,7 @@ impl InboundOwner {
             main_registration: Arc::default(),
             driver_finished: AtomicBool::new(false),
             driver_was_stopping: OnceLock::new(),
+            stop_started: OnceLock::new(),
             scope_closed: AtomicBool::new(false),
             physically_closed: AtomicBool::new(false),
             joined_count: Mutex::new(0),
@@ -549,6 +551,7 @@ impl InboundOwner {
         }
     }
     fn stop(&self) {
+        self.stop_started.get_or_init(std::time::Instant::now);
         let unstarted = self
             .main_launch
             .lock()

@@ -271,6 +271,22 @@ impl InboundOwnerRegistry {
             .count();
         entries + reservations
     }
+    pub(crate) fn cleanup_wait(&self) -> Option<zero_api::CleanupWait> {
+        let reservation = self
+            .reservations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .values()
+            .find_map(|owner| owner.cleanup_wait());
+        reservation.or_else(|| {
+            self.entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .values()
+                .find_map(|owner| owner.cleanup_wait())
+        })
+    }
     pub(crate) fn has_pending_cleanup(&self) -> bool {
         let reservations_pending = self
             .reservations

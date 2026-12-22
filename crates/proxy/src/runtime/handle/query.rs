@@ -65,8 +65,8 @@ impl zero_api::QueryService for ProxyHandle {
             let isolated_inbounds = self.proxy.inbound_owners.faulted_count();
             let (last_config_apply, rollback_impairment) =
                 self.proxy.engine().config_apply_runtime_state();
-            let pending_cleanup = self.has_raw_pending_cleanup()
-                || rollback_impairment == Some(zero_engine::ConfigRollbackImpairment::Unconfirmed);
+            let (cleanup_waits, pending_cleanup, config_retryable_now) =
+                self.cleanup_status(last_config_apply.as_ref(), rollback_impairment);
             let evaluation = super::control_query::evaluate_runtime_health(
                 &metadata_budget,
                 &inbound_listeners,
@@ -82,6 +82,8 @@ impl zero_api::QueryService for ProxyHandle {
             health.isolated_components = isolated_components;
             health.isolated_inbounds = isolated_inbounds;
             health.pending_cleanup = pending_cleanup;
+            health.cleanup_waits = cleanup_waits;
+            health.config_retryable_now = config_retryable_now;
             health.last_config_apply = last_config_apply;
             health.metadata_budget = Some(metadata_budget);
             health.inbound_listeners = inbound_listeners;
@@ -106,8 +108,8 @@ impl zero_api::QueryService for ProxyHandle {
             let isolated_inbounds = self.proxy.inbound_owners.faulted_count();
             let (last_config_apply, rollback_impairment) =
                 self.proxy.engine().config_apply_runtime_state();
-            let pending_cleanup = self.has_raw_pending_cleanup()
-                || rollback_impairment == Some(zero_engine::ConfigRollbackImpairment::Unconfirmed);
+            let (cleanup_waits, pending_cleanup, config_retryable_now) =
+                self.cleanup_status(last_config_apply.as_ref(), rollback_impairment);
             let evaluation = super::control_query::evaluate_runtime_health(
                 &metadata_budget,
                 &inbound_listeners,
@@ -143,6 +145,12 @@ impl zero_api::QueryService for ProxyHandle {
             }
             if pending_cleanup {
                 body.insert("pending_cleanup".into(), serde_json::json!(pending_cleanup));
+            }
+            if !cleanup_waits.is_empty() {
+                body.insert("cleanup_waits".into(), serde_json::json!(cleanup_waits));
+            }
+            if let Some(retryable) = config_retryable_now {
+                body.insert("config_retryable_now".into(), serde_json::json!(retryable));
             }
             if let Some(apply) = &last_config_apply {
                 body.insert("last_config_apply".into(), serde_json::json!(apply));

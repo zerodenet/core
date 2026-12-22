@@ -115,6 +115,8 @@ fn query_engine(engine: &Engine, request: QueryRequest) -> zero_api::ApiResult<Q
                 isolated_components: 0,
                 isolated_inbounds: 0,
                 pending_cleanup,
+                cleanup_waits: vec![],
+                config_retryable_now: None,
                 last_config_apply,
                 metadata_budget: None,
                 inbound_listeners: Vec::new(),
