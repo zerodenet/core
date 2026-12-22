@@ -1,11 +1,16 @@
 mod action;
 pub mod auth;
+mod auth_impact;
 mod auto_routes;
 mod error;
 mod model;
 mod validate;
 
 pub use auth::AuthRequirement;
+pub use auth_impact::{
+    diff_principal_authorization_impact, PrincipalAuthorizationImpact,
+    PrincipalAuthorizationProjection,
+};
 pub use error::ConfigError;
 pub use mieru_config::{MieruTrafficPatternConfig, MieruTransportOptions};
 pub use model::{

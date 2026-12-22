@@ -225,12 +225,14 @@ impl ProxyHandle {
         Ok(candidate)
     }
 
-    /// Apply a runtime-only configuration overlay, then enforce its neutral
-    /// principal effects only after listener reconciliation succeeds.
+    /// Apply a runtime-only configuration overlay, then enforce Principal
+    /// connection invalidation only after listener reconciliation succeeds.
     ///
-    /// The caller owns the use-case semantics that produced the complete
-    /// configuration and the two principal sets. The proxy only guarantees
-    /// transactional reconciliation and post-success session invalidation.
+    /// Semantic Principal authorization impact is always derived internally
+    /// under the configuration apply lock from the effective current and
+    /// candidate configurations. Any explicit `disabled_principals` /
+    /// `changed_principals` passed by legacy callers are merged with the
+    /// derived impact after commit.
     pub async fn apply_runtime_config_with_principal_impact_and_wait(
         &self,
         config: zero_config::RuntimeConfig,

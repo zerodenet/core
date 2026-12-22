@@ -304,8 +304,12 @@ impl ProxyHandle {
             ))
             .await
             {
-                Ok(Some(reconciled)) => {
-                    handle.enforce_principal_impact(&disabled_principals, &changed_principals);
+                Ok(Some((reconciled, mut impact))) => {
+                    impact.merge_explicit(&disabled_principals, &changed_principals);
+                    handle.enforce_principal_impact(
+                        &impact.disabled_principals,
+                        &impact.changed_principals,
+                    );
                     handle.record_config_apply_success();
                     Ok(Some(reconciled))
                 }
@@ -338,7 +342,13 @@ impl ProxyHandle {
         expected_current: Option<&RuntimeConfig>,
         timeout: Duration,
         persist: bool,
-    ) -> Result<Option<ConfigReconcileResult>, ProxyReloadFailure> {
+    ) -> Result<
+        Option<(
+            ConfigReconcileResult,
+            zero_config::PrincipalAuthorizationImpact,
+        )>,
+        ProxyReloadFailure,
+    > {
         let previous = self.proxy.engine.runtime_snapshot();
         if expected_current.is_some_and(|expected| expected != previous.config().as_ref()) {
             return Ok(None);
@@ -364,6 +374,11 @@ impl ProxyHandle {
             ));
         }
 
+        let derived_impact = zero_config::diff_principal_authorization_impact(
+            previous.config().as_ref(),
+            &candidate,
+        );
+
         let wire = self
             .prepare_wire_transition(&candidate)
             .map_err(ProxyReloadFailure::prepare_not_needed)?;
@@ -377,6 +392,7 @@ impl ProxyHandle {
         ))
         .await;
         self.finish_control_transition(control, result)
+            .map(|reconciled| reconciled.map(|result| (result, derived_impact)))
     }
 
     pub(super) async fn retire_application_for_recovery(

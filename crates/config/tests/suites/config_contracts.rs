@@ -2,6 +2,8 @@
 
 #[path = "../auth.rs"]
 mod auth;
+#[path = "../auth_impact.rs"]
+mod auth_impact;
 #[path = "../config_parse.rs"]
 mod config_parse;
 #[path = "../connector_webhook.rs"]

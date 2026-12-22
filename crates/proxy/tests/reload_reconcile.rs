@@ -459,3 +459,368 @@ async fn application_reconcile_failure_restores_proxy_file_and_services() {
 
     running.shutdown().await.unwrap();
 }
+
+#[cfg(feature = "vless")]
+fn vless_principals_config(
+    port: u16,
+    users: serde_json::Value,
+    extra_outbound: bool,
+) -> RuntimeConfig {
+    let mut doc = serde_json::json!({
+        "inbounds": [{
+            "tag": "managed-vless",
+            "listen": { "address": "127.0.0.1", "port": port },
+            "protocol": {
+                "type": "vless",
+                "users": users
+            }
+        }],
+        "outbounds": [{ "tag": "direct", "protocol": { "type": "direct" } }],
+        "route": { "rules": [], "final": { "type": "direct" } }
+    });
+    if extra_outbound {
+        doc["outbounds"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({ "tag": "extra", "protocol": { "type": "direct" } }));
+    }
+    RuntimeConfig::parse(&doc.to_string()).expect("parse vless principals config")
+}
+
+#[cfg(feature = "vless")]
+#[tokio::test]
+async fn semantic_diff_reapply_reorder_and_unrelated_changes_cause_no_churn() {
+    let port = free_port().await;
+    let initial = vless_principals_config(
+        port,
+        serde_json::json!([
+            {
+                "id": "11111111-1111-1111-1111-111111111111",
+                "principal_key": "account:a",
+                "up_bps": 1000,
+                "policy_revision": 1
+            },
+            {
+                "id": "22222222-2222-2222-2222-222222222222",
+                "principal_key": "account:b",
+                "device_limit": 2
+            }
+        ]),
+        false,
+    );
+    let proxy = Proxy::new(initial).unwrap();
+    let engine = proxy.engine().clone();
+    let handle = ProxyHandle::new(EngineHandle::new(engine.clone()), proxy.clone());
+    let running = proxy.spawn();
+    wait_for_connect(port).await;
+
+    let (tx_a, mut rx_a) = tokio::sync::mpsc::unbounded_channel();
+    let (tx_b, mut rx_b) = tokio::sync::mpsc::unbounded_channel();
+    let _reg_a = engine.register_principal_cancellation("account:a", move |reason| {
+        let _ = tx_a.send(reason);
+    });
+    let _reg_b = engine.register_principal_cancellation("account:b", move |reason| {
+        let _ = tx_b.send(reason);
+    });
+
+    // High-frequency equivalent applies across persistent, runtime-only, and
+    // command entrypoints: reordered users, normalized UUID/testseed, unrelated
+    // outbound additions, and adding a brand new principal must never cancel
+    // existing unchanged principals.
+    for iteration in 0..10 {
+        let users = if iteration % 2 == 0 {
+            serde_json::json!([
+                {
+                    "id": "22222222222222222222222222222222",
+                    "principal_key": "account:b",
+                    "device_limit": 2,
+                    "testseed": [900, 500, 900, 256]
+                },
+                {
+                    "id": "11111111-1111-1111-1111-111111111111",
+                    "principal_key": "account:a",
+                    "up_bps": 1000,
+                    "policy_revision": 1
+                }
+            ])
+        } else {
+            serde_json::json!([
+                {
+                    "id": "11111111111111111111111111111111",
+                    "principal_key": "account:a",
+                    "up_bps": 1000,
+                    "policy_revision": 1
+                },
+                {
+                    "id": "22222222-2222-2222-2222-222222222222",
+                    "principal_key": "account:b",
+                    "device_limit": 2
+                },
+                {
+                    "id": "33333333-3333-3333-3333-333333333333",
+                    "principal_key": "account:added"
+                }
+            ])
+        };
+        let candidate = vless_principals_config(port, users, iteration % 2 == 1);
+        match iteration % 3 {
+            0 => handle
+                .apply_config_and_wait(candidate, Duration::from_secs(5))
+                .await
+                .expect("persistent equivalent apply"),
+            1 => handle
+                .apply_runtime_config_and_wait(candidate, Duration::from_secs(5))
+                .await
+                .expect("runtime equivalent apply"),
+            _ => {
+                handle
+                    .execute_acknowledged(CommandRequest::ConfigApplyRuntime(ConfigApplyCommand {
+                        config: serde_json::to_value(candidate).unwrap(),
+                    }))
+                    .await
+                    .expect("command equivalent apply");
+            }
+        }
+    }
+
+    assert!(
+        rx_a.try_recv().is_err(),
+        "unchanged account:a was cancelled"
+    );
+    assert!(
+        rx_b.try_recv().is_err(),
+        "unchanged account:b was cancelled"
+    );
+
+    running.shutdown().await.unwrap();
+}
+
+#[cfg(feature = "vless")]
+#[tokio::test]
+async fn semantic_diff_invalidates_only_removed_or_changed_principals_across_entrypoints() {
+    let port = free_port().await;
+    let initial = vless_principals_config(
+        port,
+        serde_json::json!([
+            {
+                "id": "11111111-1111-1111-1111-111111111111",
+                "principal_key": "account:keep"
+            },
+            {
+                "id": "22222222-2222-2222-2222-222222222222",
+                "principal_key": "account:remove"
+            },
+            {
+                "id": "33333333-3333-3333-3333-333333333333",
+                "principal_key": "account:rotate"
+            },
+            {
+                "id": "44444444-4444-4444-4444-444444444444",
+                "principal_key": "account:rate",
+                "up_bps": 1000
+            },
+            {
+                "id": "55555555-5555-5555-5555-555555555555",
+                "principal_key": "account:command",
+                "policy_revision": 1
+            }
+        ]),
+        false,
+    );
+    let proxy = Proxy::new(initial).unwrap();
+    let engine = proxy.engine().clone();
+    let handle = ProxyHandle::new(EngineHandle::new(engine.clone()), proxy.clone());
+    let running = proxy.spawn();
+    wait_for_connect(port).await;
+
+    let (tx_keep, mut rx_keep) = tokio::sync::mpsc::unbounded_channel();
+    let (tx_remove, mut rx_remove) = tokio::sync::mpsc::unbounded_channel();
+    let (tx_rotate, mut rx_rotate) = tokio::sync::mpsc::unbounded_channel();
+    let (tx_rate, mut rx_rate) = tokio::sync::mpsc::unbounded_channel();
+    let (tx_command, mut rx_command) = tokio::sync::mpsc::unbounded_channel();
+    let _reg_keep = engine.register_principal_cancellation("account:keep", move |r| {
+        let _ = tx_keep.send(r);
+    });
+    let _reg_remove = engine.register_principal_cancellation("account:remove", move |r| {
+        let _ = tx_remove.send(r);
+    });
+    let _reg_rotate = engine.register_principal_cancellation("account:rotate", move |r| {
+        let _ = tx_rotate.send(r);
+    });
+    let _reg_rate = engine.register_principal_cancellation("account:rate", move |r| {
+        let _ = tx_rate.send(r);
+    });
+    let _reg_command = engine.register_principal_cancellation("account:command", move |r| {
+        let _ = tx_command.send(r);
+    });
+
+    // Persistent apply derives impact internally with no caller-supplied lists.
+    let updated = vless_principals_config(
+        port,
+        serde_json::json!([
+            {
+                "id": "11111111-1111-1111-1111-111111111111",
+                "principal_key": "account:keep"
+            },
+            {
+                "id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+                "principal_key": "account:rotate"
+            },
+            {
+                "id": "44444444-4444-4444-4444-444444444444",
+                "principal_key": "account:rate",
+                "up_bps": 2000
+            },
+            {
+                "id": "55555555-5555-5555-5555-555555555555",
+                "principal_key": "account:command",
+                "policy_revision": 1
+            }
+        ]),
+        false,
+    );
+    handle
+        .apply_config_and_wait(updated, Duration::from_secs(5))
+        .await
+        .expect("persistent apply");
+
+    assert_eq!(
+        rx_remove.recv().await.as_deref(),
+        Some("principal_disabled")
+    );
+    assert_eq!(
+        rx_rotate.recv().await.as_deref(),
+        Some("principal_policy_changed")
+    );
+    assert_eq!(
+        rx_rate.recv().await.as_deref(),
+        Some("principal_policy_changed")
+    );
+    assert!(rx_keep.try_recv().is_err());
+    assert!(rx_command.try_recv().is_err());
+
+    // Command entrypoint (HTTP/IPC/gRPC) uses the exact same semantic diff.
+    let command_updated = vless_principals_config(
+        port,
+        serde_json::json!([
+            {
+                "id": "11111111-1111-1111-1111-111111111111",
+                "principal_key": "account:keep"
+            },
+            {
+                "id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+                "principal_key": "account:rotate"
+            },
+            {
+                "id": "44444444-4444-4444-4444-444444444444",
+                "principal_key": "account:rate",
+                "up_bps": 2000
+            },
+            {
+                "id": "55555555-5555-5555-5555-555555555555",
+                "principal_key": "account:command",
+                "policy_revision": 2
+            }
+        ]),
+        false,
+    );
+    handle
+        .execute_acknowledged(CommandRequest::ConfigApplyRuntime(ConfigApplyCommand {
+            config: serde_json::to_value(command_updated).unwrap(),
+        }))
+        .await
+        .expect("command runtime apply");
+
+    assert_eq!(
+        rx_command.recv().await.as_deref(),
+        Some("principal_policy_changed")
+    );
+    assert!(rx_keep.try_recv().is_err());
+
+    running.shutdown().await.unwrap();
+}
+
+#[cfg(feature = "vless")]
+#[tokio::test]
+async fn semantic_diff_does_not_invalidate_on_failed_apply_or_stale_conditional_overlay() {
+    let old_port = free_port().await;
+    let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let occupied_port = occupied.local_addr().unwrap().port();
+    let initial = vless_principals_config(
+        old_port,
+        serde_json::json!([{
+            "id": "11111111-1111-1111-1111-111111111111",
+            "principal_key": "account:active"
+        }]),
+        false,
+    );
+    let proxy = Proxy::new(initial).unwrap();
+    let engine = proxy.engine().clone();
+    let handle = ProxyHandle::new(EngineHandle::new(engine.clone()), proxy.clone());
+    let running = proxy.spawn();
+    wait_for_connect(old_port).await;
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let _reg = engine.register_principal_cancellation("account:active", move |r| {
+        let _ = tx.send(r);
+    });
+
+    // 1. Failed apply removing account:active must not cancel its flows.
+    let failing = vless_principals_config(
+        occupied_port,
+        serde_json::json!([{
+            "id": "22222222-2222-2222-2222-222222222222",
+            "principal_key": "account:other"
+        }]),
+        false,
+    );
+    handle
+        .apply_config_and_wait(failing, Duration::from_secs(5))
+        .await
+        .expect_err("occupied port must fail apply");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), rx.recv())
+            .await
+            .is_err(),
+        "failed apply must not invalidate active principal"
+    );
+
+    // 2. Stale conditional runtime overlay removing account:active must neither
+    // apply nor invalidate flows.
+    let stale_expected = vless_principals_config(
+        old_port,
+        serde_json::json!([{
+            "id": "11111111-1111-1111-1111-111111111111",
+            "principal_key": "account:active"
+        }]),
+        true,
+    );
+    let candidate_removing_active = vless_principals_config(
+        old_port,
+        serde_json::json!([{
+            "id": "22222222-2222-2222-2222-222222222222",
+            "principal_key": "account:other"
+        }]),
+        false,
+    );
+    let applied = handle
+        .apply_runtime_config_if_current_with_principal_impact_and_wait(
+            &stale_expected,
+            candidate_removing_active,
+            Vec::new(),
+            Vec::new(),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("stale conditional apply returns Ok(false)");
+    assert!(!applied);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), rx.recv())
+            .await
+            .is_err(),
+        "stale conditional overlay must not invalidate active principal"
+    );
+
+    drop(occupied);
+    running.shutdown().await.unwrap();
+}
