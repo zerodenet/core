@@ -207,22 +207,44 @@ impl Device {
         if let Some((next_phase, reason)) = self.tunnel.timer_phase() {
             let prev = self.last_timer_phase.phase;
             let recovered = self.last_timer_phase.observe(next_phase, reason);
-            if prev != Some(next_phase) || recovered {
-                if !(prev.is_none() && next_phase == "active") {
-                    let handshake_age_ms = handshake_age.map(|age| age.as_millis() as u64);
-                    if matches!(next_phase, "parked_expired" | "keepalive_probing") {
-                        tracing::warn!(
-                            endpoint = %self.endpoint,
-                            from_phase = prev.unwrap_or("initial"),
-                            to_phase = next_phase,
-                            reason,
-                            handshake_age_ms = ?handshake_age_ms,
-                            "raw-IP standalone peer timer state transitioned"
-                        );
+            let initial_active = prev.is_none() && next_phase == "active";
+            if (prev != Some(next_phase) || recovered) && !initial_active {
+                let handshake_age_ms = handshake_age.map(|age| age.as_millis() as u64);
+                if matches!(next_phase, "parked_expired" | "keepalive_probing") {
+                    tracing::warn!(
+                        endpoint = %self.endpoint,
+                        from_phase = prev.unwrap_or("initial"),
+                        to_phase = next_phase,
+                        reason,
+                        handshake_age_ms = ?handshake_age_ms,
+                        "raw-IP standalone peer timer state transitioned"
+                    );
+                    self.traffic.report_transition(
+                        zero_api::EndpointRuntimeState::Running,
+                        zero_api::EndpointHealthState::Degraded,
+                        "peer_degraded",
+                        serde_json::json!({
+                            "peer_endpoint": self.endpoint.to_string(),
+                            "from_phase": prev.unwrap_or("initial"),
+                            "to_phase": next_phase,
+                            "reason": reason,
+                            "handshake_age_ms": handshake_age_ms,
+                        }),
+                    );
+                } else {
+                    tracing::info!(
+                        endpoint = %self.endpoint,
+                        from_phase = prev.unwrap_or("initial"),
+                        to_phase = next_phase,
+                        reason,
+                        handshake_age_ms = ?handshake_age_ms,
+                        "raw-IP standalone peer timer state transitioned"
+                    );
+                    if recovered {
                         self.traffic.report_transition(
                             zero_api::EndpointRuntimeState::Running,
-                            zero_api::EndpointHealthState::Degraded,
-                            "peer_degraded",
+                            zero_api::EndpointHealthState::Healthy,
+                            "peer_recovered",
                             serde_json::json!({
                                 "peer_endpoint": self.endpoint.to_string(),
                                 "from_phase": prev.unwrap_or("initial"),
@@ -231,29 +253,6 @@ impl Device {
                                 "handshake_age_ms": handshake_age_ms,
                             }),
                         );
-                    } else {
-                        tracing::info!(
-                            endpoint = %self.endpoint,
-                            from_phase = prev.unwrap_or("initial"),
-                            to_phase = next_phase,
-                            reason,
-                            handshake_age_ms = ?handshake_age_ms,
-                            "raw-IP standalone peer timer state transitioned"
-                        );
-                        if recovered {
-                            self.traffic.report_transition(
-                                zero_api::EndpointRuntimeState::Running,
-                                zero_api::EndpointHealthState::Healthy,
-                                "peer_recovered",
-                                serde_json::json!({
-                                    "peer_endpoint": self.endpoint.to_string(),
-                                    "from_phase": prev.unwrap_or("initial"),
-                                    "to_phase": next_phase,
-                                    "reason": reason,
-                                    "handshake_age_ms": handshake_age_ms,
-                                }),
-                            );
-                        }
                     }
                 }
             }
