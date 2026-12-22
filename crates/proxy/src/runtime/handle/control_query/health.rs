@@ -156,6 +156,20 @@ impl std::fmt::Debug for ProxyDiagnosticsQuery<'_> {
 }
 
 impl ProxyHandle {
+    fn control_cleanup_waits(
+        &self,
+        workspace: &mut ControlBudgetPermit,
+    ) -> io::Result<Vec<zero_api::CleanupWait>> {
+        // Freeze an empty observation without charging healthy queries. If
+        // pending, prepay up to one row per owner class and its fixed labels
+        // before collecting any strings, even if an owner settles meanwhile.
+        if !self.has_raw_pending_cleanup() {
+            return Ok(Vec::new());
+        }
+        workspace.grow(3 * (std::mem::size_of::<zero_api::CleanupWait>() + 48))?;
+        Ok(self.cleanup_waits())
+    }
+
     pub fn control_health_query(
         &self,
         workspace: &mut ControlBudgetPermit,
@@ -197,9 +211,11 @@ impl ProxyHandle {
         let isolated_components = self.proxy.protocols.faulted_component_instances().len();
         let isolated_inbounds = self.proxy.inbound_owners.faulted_count();
         let (last_config_apply, rollback_impairment) = engine.config_apply_runtime_state();
-        workspace.grow(3 * (std::mem::size_of::<zero_api::CleanupWait>() + 48))?;
-        let (cleanup_waits, pending_cleanup, config_retryable_now) =
-            self.cleanup_status(last_config_apply.as_ref(), rollback_impairment);
+        let (cleanup_waits, pending_cleanup, config_retryable_now) = self.cleanup_status(
+            self.control_cleanup_waits(workspace)?,
+            last_config_apply.as_ref(),
+            rollback_impairment,
+        );
         if let Some(ref apply) = last_config_apply {
             workspace.grow(config_apply_workspace_bytes(apply))?;
         }
@@ -263,9 +279,11 @@ impl ProxyHandle {
         let isolated_components = self.proxy.protocols.faulted_component_instances().len();
         let isolated_inbounds = self.proxy.inbound_owners.faulted_count();
         let (last_config_apply, rollback_impairment) = engine.config_apply_runtime_state();
-        workspace.grow(3 * (std::mem::size_of::<zero_api::CleanupWait>() + 48))?;
-        let (cleanup_waits, pending_cleanup, config_retryable_now) =
-            self.cleanup_status(last_config_apply.as_ref(), rollback_impairment);
+        let (cleanup_waits, pending_cleanup, config_retryable_now) = self.cleanup_status(
+            self.control_cleanup_waits(workspace)?,
+            last_config_apply.as_ref(),
+            rollback_impairment,
+        );
         if let Some(ref apply) = last_config_apply {
             workspace.grow(config_apply_workspace_bytes(apply))?;
         }

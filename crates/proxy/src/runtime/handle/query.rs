@@ -65,8 +65,11 @@ impl zero_api::QueryService for ProxyHandle {
             let isolated_inbounds = self.proxy.inbound_owners.faulted_count();
             let (last_config_apply, rollback_impairment) =
                 self.proxy.engine().config_apply_runtime_state();
-            let (cleanup_waits, pending_cleanup, config_retryable_now) =
-                self.cleanup_status(last_config_apply.as_ref(), rollback_impairment);
+            let (cleanup_waits, pending_cleanup, config_retryable_now) = self.cleanup_status(
+                self.cleanup_waits(),
+                last_config_apply.as_ref(),
+                rollback_impairment,
+            );
             let evaluation = super::control_query::evaluate_runtime_health(
                 &metadata_budget,
                 &inbound_listeners,
@@ -108,8 +111,11 @@ impl zero_api::QueryService for ProxyHandle {
             let isolated_inbounds = self.proxy.inbound_owners.faulted_count();
             let (last_config_apply, rollback_impairment) =
                 self.proxy.engine().config_apply_runtime_state();
-            let (cleanup_waits, pending_cleanup, config_retryable_now) =
-                self.cleanup_status(last_config_apply.as_ref(), rollback_impairment);
+            let (cleanup_waits, pending_cleanup, config_retryable_now) = self.cleanup_status(
+                self.cleanup_waits(),
+                last_config_apply.as_ref(),
+                rollback_impairment,
+            );
             let evaluation = super::control_query::evaluate_runtime_health(
                 &metadata_budget,
                 &inbound_listeners,

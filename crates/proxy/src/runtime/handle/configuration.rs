@@ -102,11 +102,7 @@ impl ProxyHandle {
         .await
     }
 
-    pub(super) fn cleanup_status(
-        &self,
-        last: Option<&ConfigApplyHealthSnapshot>,
-        impairment: Option<zero_engine::ConfigRollbackImpairment>,
-    ) -> (Vec<zero_api::CleanupWait>, bool, Option<bool>) {
+    pub(super) fn cleanup_waits(&self) -> Vec<zero_api::CleanupWait> {
         let mut waits = Vec::with_capacity(3);
         if let Some((id, elapsed, confirmed)) =
             self.proxy.host.components().component_cleanup_wait()
@@ -145,6 +141,15 @@ impl ProxyHandle {
                 confirmed: usize::from(committed),
             });
         }
+        waits
+    }
+
+    pub(super) fn cleanup_status(
+        &self,
+        waits: Vec<zero_api::CleanupWait>,
+        last: Option<&ConfigApplyHealthSnapshot>,
+        impairment: Option<zero_engine::ConfigRollbackImpairment>,
+    ) -> (Vec<zero_api::CleanupWait>, bool, Option<bool>) {
         let pending = !waits.is_empty()
             || impairment == Some(zero_engine::ConfigRollbackImpairment::Unconfirmed);
         let retryable = last.map(|_| {
