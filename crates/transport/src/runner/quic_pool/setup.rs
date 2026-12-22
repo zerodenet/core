@@ -9,6 +9,19 @@ pub(super) struct SetupFailure {
 }
 
 impl SetupFailure {
+    // The entry owns the original handshake result before task exit. Publishing
+    // the same session error as a task fault races StopOld's receipt collector.
+    // Cleanup and all non-session faults still travel through the hosted scope.
+    fn task_result(&self) -> Result<(), ChannelError> {
+        if self.source.stage == Stage::Handshake
+            && self.source.impact == zero_core::channel::Impact::Session
+            && self.source.cleanup_failure_receipt().is_none()
+        {
+            return Ok(());
+        }
+        Err(ChannelError::retained(self.source.clone()))
+    }
+
     fn terminal(source: ChannelError) -> Self {
         Self {
             source: Arc::new(source),
@@ -147,9 +160,9 @@ impl<P: QuicPoolProtocol> QuicPoolGeneration<P> {
                     if failure.next_candidate {
                         state.candidate_failures.push(failure.source.clone());
                     }
-                    let source = failure.source.clone();
+                    let result = failure.task_result();
                     state.setup_failure = Some(failure);
-                    Err(ChannelError::retained(source))
+                    result
                 }
                 None => {
                     let reason = if initializer_cancel.is_cancelled() {
@@ -295,3 +308,7 @@ impl<P: QuicPoolProtocol> QuicPoolGeneration<P> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "tests/setup.rs"]
+mod tests;

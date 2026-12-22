@@ -162,3 +162,67 @@ async fn successful_apply_commits_prepared_fake_ip_pool() {
 
     running.shutdown().await.expect("shutdown proxy");
 }
+
+#[cfg(all(feature = "hysteria2", feature = "dns"))]
+#[tokio::test]
+async fn hy2_pending_handshake_allows_hosts_and_fake_ip_reload() {
+    use tokio::time::timeout;
+    for fake in [false, true] {
+        // Receive the actual Initial, but withhold the server response until
+        // StopOld revokes the pending authenticated pool.
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut config = serde_json::json!({
+            "runtime":{"dns":{"servers":{"system":{"type":"system"}},"default_server":"system",
+                "hosts":{"hy.zero.invalid":"127.0.0.1"}}},
+            "outbounds":[{"tag":"hy","protocol":{"type":"hysteria2","server":"hy.zero.invalid",
+                "port":server.local_addr().unwrap().port(),"password":"local-test","insecure":true}}],
+            "route":{"final":{"type":"direct"}}
+        });
+        let proxy =
+            Proxy::new(RuntimeConfig::parse(r#"{"route":{"final":{"type":"direct"}}}"#).unwrap())
+                .unwrap();
+        let handle = ProxyHandle::new(EngineHandle::new(proxy.engine().clone()), proxy.clone());
+        let running = proxy.spawn();
+        let budget = Duration::from_secs(10);
+        handle
+            .apply_runtime_config_and_wait(
+                RuntimeConfig::parse(&config.to_string()).unwrap(),
+                budget,
+            )
+            .await
+            .unwrap();
+        let probe = proxy.probe_outbound_single("hy", "http://127.0.0.1:8080/");
+        tokio::pin!(probe);
+        let mut packet = [0u8; 2048];
+        tokio::select! {
+            result = &mut probe => panic!("probe finished before QUIC Initial: {result:?}"),
+            received = timeout(budget,server.recv_from(&mut packet)) => assert!(received.unwrap().unwrap().0 >= 1200),
+        }
+        if fake {
+            config["runtime"]["dns"]["answer"] =
+                serde_json::json!({"type":"fake_ip","cidr":"198.18.0.0/24","ttl_seconds":60});
+        } else {
+            config["runtime"]["dns"]["hosts"]["lab.invalid"] = serde_json::json!("127.0.0.2");
+        }
+        let candidate = RuntimeConfig::parse(&config.to_string()).unwrap();
+        let (applied, rejected) = tokio::join!(
+            handle.apply_runtime_config_and_wait(candidate, budget),
+            timeout(budget, &mut probe)
+        );
+        applied.expect("session cancellation must not reject DNS reload");
+        assert!(rejected.unwrap().is_err());
+        let addresses = DnsResolver::resolve(proxy.resolver.as_ref(), "lab.invalid")
+            .await
+            .unwrap();
+        if fake {
+            assert!(matches!(
+                addresses.as_slice(),
+                [IpAddress::V4([198, 18, 0, _])]
+            ));
+        } else {
+            assert_eq!(addresses, vec![IpAddress::V4([127, 0, 0, 2])]);
+        }
+        assert!(!handle.has_raw_pending_cleanup());
+        running.shutdown().await.unwrap();
+    }
+}
