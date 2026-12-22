@@ -121,7 +121,16 @@ impl RawIpTunnel for WireguardRawIpTunnel {
             .control
             .as_ref()
             .map(|grant| grant.defer_notifications());
-        owned_result(self.tunnel.tick_owned(control), convert)
+        let output = self.tunnel.tick_owned(control);
+        if let Some((failed_rounds, delay)) = self.tunnel.recovery_schedule() {
+            tracing::debug!(
+                failed_rounds,
+                silence_ms = delay.as_millis() as u64,
+                reason = "handshake_backoff",
+                "standalone peer next probe"
+            );
+        }
+        owned_result(output, convert)
     }
     fn quiescent(&self) -> bool {
         !self.tunnel.has_pending_packets()
@@ -211,7 +220,11 @@ fn owned_result<T, R>(
         result: output.result.map(map).map_err(|source| {
             let storage = source.storage;
             crate::runtime::raw_ip::OwnedWireFailure {
-                source: std::io::Error::other(source).into(),
+                source: if source.error == wireguard::runtime::TunnelError::PeerBackoff {
+                    std::io::Error::new(std::io::ErrorKind::WouldBlock, source).into()
+                } else {
+                    std::io::Error::other(source).into()
+                },
                 storage,
             }
         }),

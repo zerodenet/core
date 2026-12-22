@@ -133,12 +133,20 @@ impl RawIpInboundDevice for WireguardInboundDevice {
             .control
             .as_ref()
             .map(|grant| grant.defer_notifications());
-        let output = self
-            .0
-            .device
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .tick_peer_owned(peer, control);
+        let (output, schedule) = {
+            let mut device = self.0.device.lock().unwrap_or_else(|e| e.into_inner());
+            let output = device.tick_peer_owned(peer, control);
+            (output, device.recovery_schedule(peer))
+        };
+        if let Some((failed_rounds, delay)) = schedule {
+            tracing::debug!(
+                peer,
+                failed_rounds,
+                silence_ms = delay.as_millis() as u64,
+                reason = "handshake_backoff",
+                "shared peer next probe"
+            );
+        }
         inbound_owned(output, |actions| {
             actions.into_iter().map(map_action).collect()
         })
@@ -264,7 +272,11 @@ fn inbound_owned<T, R>(
         result: output.result.map(map).map_err(|source| {
             let storage = source.storage;
             crate::runtime::raw_ip::OwnedWireFailure {
-                source: std::io::Error::other(source).into(),
+                source: if source.error == wireguard::runtime::TunnelError::PeerBackoff {
+                    std::io::Error::new(std::io::ErrorKind::WouldBlock, source).into()
+                } else {
+                    std::io::Error::other(source).into()
+                },
                 storage,
             }
         }),

@@ -128,7 +128,7 @@ pub(super) async fn run(
         .map(|endpoint| endpoint.peers.borrow().network_generation)
         .unwrap_or(0);
     let mut timers = PeerTimers::default();
-    let mut peer_timer_phases: Vec<Option<&'static str>> = Vec::new();
+    let mut peer_timer_phases: Vec<timer::PeerRecovery> = Vec::new();
     let mut timer_revision = None;
     let mut pause_request = None;
     let mut pause_observed = None;
@@ -240,13 +240,12 @@ pub(super) async fn run(
             timers.rebuild(peer_count, |peer| {
                 operation.device.timer_schedule(peer)
             });
-            peer_timer_phases.resize(peer_count, None);
+            peer_timer_phases.resize(peer_count, timer::PeerRecovery::default());
             for (peer, slot) in peer_timer_phases.iter_mut().enumerate() {
-                if slot.is_none() {
-                    *slot = operation
-                        .device
-                        .peer_timer_phase(peer)
-                        .map(|(phase, _)| phase);
+                if slot.phase.is_none() {
+                    if let Some((phase, reason)) = operation.device.peer_timer_phase(peer) {
+                        slot.observe(phase, reason);
+                    }
                 }
             }
             timer_revision = Some((peer_revision, generation));
@@ -488,6 +487,12 @@ pub(super) async fn run(
                     drop(output.unused_control);
                     let actions = match output.result {
                         Ok(actions) => actions,
+                        Err(failure) if matches!(&failure.source, EngineError::Io(e) if e.kind() == std::io::ErrorKind::WouldBlock) => {
+                            timers.update(outgoing.peer, operation.device.timer_schedule(outgoing.peer));
+                            traffic.peer(Some(outgoing.peer)).dropped_reason(TrafficPlane::Inner, true, zero_api::TrafficDropReason::NoRoute);
+                            if let Some(observer) = &outgoing.observer { observer.dropped_reason(zero_traits::PacketDropReason::NoRoute); }
+                            continue;
+                        }
                         Err(failure) if matches!(
                             failure.storage,
                             Some(zero_traits::PacketDeriveError::Busy | zero_traits::PacketDeriveError::Capacity)
@@ -670,19 +675,19 @@ fn observe_peer_timer_transition(
     peer_device: Option<&crate::runtime::raw_ip::SharedRawIpDevice>,
     peer: usize,
     peer_endpoint: Option<SocketAddr>,
-    phases: &mut Vec<Option<&'static str>>,
+    phases: &mut Vec<timer::PeerRecovery>,
 ) {
     let Some((next_phase, reason)) = device.peer_timer_phase(peer) else {
         return;
     };
     if phases.len() <= peer {
-        phases.resize(peer + 1, None);
+        phases.resize(peer + 1, timer::PeerRecovery::default());
     }
-    let prev = phases[peer];
-    if prev == Some(next_phase) {
+    let prev = phases[peer].phase;
+    let recovered = phases[peer].observe(next_phase, reason);
+    if prev == Some(next_phase) && !recovered {
         return;
     }
-    phases[peer] = Some(next_phase);
     if prev.is_none() && next_phase == "active" {
         return;
     }
@@ -728,7 +733,7 @@ fn observe_peer_timer_transition(
             handshake_age_ms = ?handshake_age_ms,
             "raw-IP peer timer state transitioned"
         );
-        if matches!(prev, Some("parked_expired" | "keepalive_probing")) {
+        if recovered {
             if let Some(shared) = peer_device {
                 shared.report_transition(
                     zero_api::EndpointRuntimeState::Running,

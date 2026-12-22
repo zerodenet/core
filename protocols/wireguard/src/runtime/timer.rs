@@ -13,6 +13,11 @@ impl PeerTunnel {
         self.engine.next_timer_delay().is_some()
     }
 
+    /// Consecutive failed rounds and remaining silence for this peer.
+    pub fn recovery_schedule(&self) -> Option<(u32, std::time::Duration)> {
+        self.engine.recovery_schedule()
+    }
+
     pub fn tick(&mut self) -> Result<Vec<TunnelAction>, TunnelError> {
         let result = self.engine.update_timers();
         self.collect_timer_result(result)

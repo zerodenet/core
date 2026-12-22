@@ -175,6 +175,9 @@ impl Tunn {
         first_attempt: bool,
     ) -> Result<Option<WgHandshakeInit>, WireGuardError> {
         let now = self.timers.now();
+        if self.defer_outbound() {
+            return Ok(None);
+        }
         if self.handshake.is_expired() {
             self.handshake.clear_expired();
             self.timers.reset_for_revival(now);
@@ -186,9 +189,11 @@ impl Tunn {
                 }
             }
         }
+        let in_flight = self.handshake.timer().is_some();
         let control = self.owned_control.take();
         let init = self.handshake.format_handshake_initiation(control)?;
-        self.timers.handshake_started(now, first_attempt);
+        self.timers
+            .handshake_started(now, first_attempt && !in_flight);
         Ok(Some(init))
     }
 
@@ -215,7 +220,10 @@ impl Tunn {
     /// and initiate a WireGuard handshake.
     pub(crate) fn handle_outgoing_packet(&mut self, packet: Packet) -> Option<WgKind> {
         let now = self.timers.now();
-        let revived_from_expired = self.refresh_expiration_at(now);
+        if self.defer_outbound() {
+            return None;
+        }
+        let revived_from_expired = self.handshake.is_expired();
         if revived_from_expired {
             self.handshake.clear_expired();
             self.timers.reset_for_revival(now);
@@ -272,9 +280,6 @@ impl Tunn {
             WgKind::HandshakeInit(init) => {
                 let now = self.timers.now();
                 let was_expired = self.handshake.is_expired();
-                if was_expired {
-                    self.timers.reset_for_revival(now);
-                }
                 let (resp, session) = match self
                     .handshake
                     .receive_handshake_initiation(&init, &mut self.owned_control)
@@ -282,6 +287,9 @@ impl Tunn {
                     Ok(pair) => pair,
                     Err(err) => return TunnResult::Err(err),
                 };
+                if was_expired {
+                    self.timers.reset_for_revival(now);
+                }
                 let next_slot = (self.current + 1) % N_SESSIONS;
                 self.sessions[next_slot] = Some(Arc::new(session));
                 self.next = Some(next_slot);

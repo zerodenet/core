@@ -42,6 +42,10 @@ impl PeerTimerPhase {
 
 pub(crate) struct Timers {
     origin: Instant,
+    failures: u32,
+    idle_probe_started: Option<Duration>,
+    probe_at: Option<Duration>,
+    demand: bool,
     is_initiator: bool,
     pub(crate) time_current: Duration,
     pub(crate) time_session_established: Duration,
@@ -68,6 +72,10 @@ impl Timers {
             persistent_keepalive_secs.map(|s| Duration::from_secs(u64::from(s)));
         let mut timers = Self {
             origin: Instant::now(),
+            failures: 0,
+            idle_probe_started: None,
+            probe_at: None,
+            demand: false,
             is_initiator: false,
             time_current: Duration::ZERO,
             time_session_established: Duration::ZERO,
@@ -121,6 +129,10 @@ impl Timers {
 
     pub(crate) fn session_established(&mut self, slot: usize, now: Duration, as_initiator: bool) {
         self.time_current = now;
+        self.failures = 0;
+        self.idle_probe_started = None;
+        self.probe_at = None;
+        self.demand = false;
         self.is_initiator = as_initiator;
         self.time_session_established = now;
         self.session_timers[slot % N_SESSIONS] = now;
@@ -158,6 +170,7 @@ impl Timers {
     }
 
     pub(crate) fn reset_for_revival(&mut self, now: Duration) {
+        self.idle_probe_started = None;
         self.time_current = now;
         self.time_session_established = now;
         self.time_last_handshake_started = now;
@@ -181,7 +194,38 @@ impl Timers {
     }
 }
 
+impl Timers {
+    fn schedule_probe(&mut self, now: Duration) {
+        // Full first retry window, then one probe per jittered interval.
+        let seconds = (10u64 << self.failures.saturating_sub(2).min(3)).min(60);
+        let delay = Duration::from_millis(rand::rng().random_range(seconds * 900..=seconds * 1000));
+        // Idle probes must never speed up relative to the configured keepalive.
+        let floor = self
+            .idle_probe_started
+            .and(self.persistent_keepalive)
+            .unwrap_or_default();
+        self.probe_at = Some(now + delay.max(floor));
+        self.last_transition_reason = "handshake_backoff";
+    }
+}
+
 impl Tunn {
+    // Coalesce demand without retaining plaintext or spending a cipher grant.
+    pub(crate) fn defer_outbound(&mut self) -> bool {
+        self.refresh_expiration_at(self.timers.now());
+        if self.timers.probe_at.is_some() {
+            self.timers.demand = true;
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn recovery_schedule(&self) -> Option<(u32, Duration)> {
+        self.timers
+            .probe_at
+            .map(|at| (self.timers.failures, at.saturating_sub(self.timers.now())))
+    }
+
     pub(crate) fn prepared_data_session_live(&self, slot: usize, now: Duration) -> bool {
         !self.handshake.is_expired()
             && now.saturating_sub(self.timers.session_timers[slot % N_SESSIONS])
@@ -217,6 +261,12 @@ impl Tunn {
             } else {
                 "session_keys_expired"
             };
+            if attempts_exhausted {
+                self.timers.failures = self.timers.failures.saturating_add(1);
+                if self.timers.failures >= 2 {
+                    self.timers.schedule_probe(now);
+                }
+            }
             return true;
         }
         false
@@ -253,6 +303,10 @@ impl Tunn {
     pub(crate) fn next_timer_delay(&self) -> Option<Duration> {
         let now = self.timers.now();
         if self.handshake.is_expired() {
+            if let Some(at) = self.timers.probe_at {
+                return (self.timers.demand || self.timers.persistent_keepalive.is_some())
+                    .then(|| at.saturating_sub(now));
+            }
             let interval = self.timers.persistent_keepalive?;
             if self.timers.persistent_keepalive_due {
                 return Some(Duration::ZERO);
@@ -309,15 +363,32 @@ impl Tunn {
     pub(crate) fn update_timers(&mut self) -> Result<Option<WgKind>, WireGuardError> {
         let now = self.timers.now();
         if self.refresh_expiration_at(now) {
+            if let Some(at) = self.timers.probe_at {
+                if now < at || !(self.timers.demand || self.timers.persistent_keepalive.is_some()) {
+                    return Ok(None);
+                }
+                let probe = self.format_expired_keepalive_probe()?;
+                self.timers.demand = false;
+                self.timers.failures = self.timers.failures.saturating_add(1);
+                self.timers.schedule_probe(now);
+                return Ok(probe.map(WgKind::HandshakeInit));
+            }
             if let Some(interval) = self.timers.persistent_keepalive {
                 let due = self.timers.persistent_keepalive_due
                     || now.saturating_sub(self.timers.time_persistent_keepalive) >= interval;
                 if due {
                     self.timers.persistent_keepalive_due = false;
                     self.timers.time_persistent_keepalive = now;
-                    return self
-                        .format_expired_keepalive_probe()
-                        .map(|opt| opt.map(WgKind::HandshakeInit));
+                    let probe = self.format_expired_keepalive_probe()?;
+                    // While idle the handshake stays expired, so it cannot
+                    // exhaust a normal retry timer. Count a full unanswered
+                    // probe window before extending the quiet interval.
+                    let start = *self.timers.idle_probe_started.get_or_insert(now);
+                    if now.saturating_sub(start) >= REKEY_ATTEMPT_TIME {
+                        self.timers.failures = self.timers.failures.saturating_add(1);
+                        self.timers.schedule_probe(now);
+                    }
+                    return Ok(probe.map(WgKind::HandshakeInit));
                 }
                 return Ok(None);
             }

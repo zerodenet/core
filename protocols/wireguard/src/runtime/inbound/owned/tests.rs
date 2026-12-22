@@ -152,3 +152,68 @@ fn fallback_candidates_reuse_one_actual_decode_allocation_under_exact_global_lim
         }
     );
 }
+
+#[test]
+fn three_peers_preserve_silence_and_accept_authenticated_inbound_during_backoff() {
+    use crate::validation::{InboundInput, InboundPeerInput};
+    use std::time::Duration;
+    let make = |local, remote: [u8; 3]| {
+        let secret = key(local);
+        let keys = remote.map(public);
+        let networks = [["10.0.0.2/32"], ["10.0.0.3/32"], ["10.0.0.4/32"]];
+        let peers = [0, 1, 2].map(|i| InboundPeerInput {
+            public_key: &keys[i],
+            pre_shared_key: None,
+            allowed_ips: &networks[i],
+            keepalive_secs: if i == 2 { 0 } else { 20 },
+            reserved: &[],
+        });
+        PreparedInbound::from_input(InboundInput {
+            private_key: &secret,
+            addresses: &["10.0.0.1/32"],
+            mtu: 1420,
+            peers: &peers,
+        })
+        .unwrap()
+        .into_device()
+        .unwrap()
+    };
+    let mut device = make(41, [42, 43, 44]);
+    let mut other = make(43, [41, 42, 44]);
+    let mut remote = make(42, [41, 43, 44]);
+    let addr = "127.0.0.1:51820".parse().unwrap();
+    let packet = [
+        0x45, 0, 0, 20, 0, 0, 0, 0, 64, 1, 0, 0, 10, 0, 0, 2, 10, 0, 0, 3,
+    ];
+    for _ in 0..2 {
+        assert_eq!(network(device.send_ip_packet(0, &packet).unwrap()).len(), 1);
+        device.peers[0].advance_clock_for_test(Duration::from_secs(91));
+        assert!(device.tick_peer(0).unwrap().is_empty());
+    }
+    let (_, delay) = device.recovery_schedule(0).unwrap();
+    assert!(device.replace_preserving_peers(make(41, [42, 43, 44])));
+    assert_eq!(
+        device.send_ip_packet(0, &packet),
+        Err(TunnelError::PeerBackoff)
+    );
+    assert!(device.next_timer_delay(0).unwrap() <= delay);
+    assert!(device.quiescent());
+    // A second peer on this device can still complete a real handshake.
+    let init = network(device.tick_peer(1).unwrap()).pop().unwrap();
+    let reply = network(other.receive_datagram(addr, &init).unwrap().actions)
+        .pop()
+        .unwrap();
+    let accepted = device.receive_datagram(addr, &reply).unwrap();
+    assert_eq!(accepted.peer_index, Some(1));
+    assert!(accepted.authenticated);
+    assert!(device.recovery_schedule(1).is_none());
+    assert!(device.tick_peer(0).unwrap().is_empty());
+    assert!(device.tick_peer(2).unwrap().is_empty());
+    // An authenticated incoming initiation may break silence immediately.
+    let init = network(remote.tick_peer(0).unwrap()).pop().unwrap();
+    let accepted = device.receive_datagram(addr, &init).unwrap();
+    assert!(accepted.authenticated);
+    assert_eq!(accepted.peer_index, Some(0));
+    assert_eq!(network(accepted.actions).len(), 1);
+    assert!(device.recovery_schedule(0).is_none());
+}

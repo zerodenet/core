@@ -364,7 +364,7 @@ fn first_outbound_packet_revives_parked_and_probing_peers_immediately() {
 
 #[test]
 fn offline_peer_probes_at_bounded_keepalive_rate_and_parks_without_keepalive() {
-    // Offline peer with keepalive_secs = 20: strictly 1 probe per 20s after initial 90s exhaustion.
+    // Offline peer with keepalive_secs = 20: keep the initial cadence, then back off even without demand.
     let mut offline_ka = tunnel_with_keepalive(61, 62, 20);
     let _ = wire(offline_ka.initiate_handshake().unwrap());
     offline_ka.advance_clock_for_test(Duration::from_secs(91));
@@ -374,18 +374,21 @@ fn offline_peer_probes_at_bounded_keepalive_rate_and_parks_without_keepalive() {
         (PeerTimerPhase::KeepaliveProbing, "rekey_attempts_exhausted")
     );
 
-    let mut probes_in_10_min = 0usize;
-    for _ in 0..600 {
+    let mut probes = Vec::new();
+    for elapsed in 1..=600 {
         offline_ka.advance_clock_for_test(Duration::from_secs(1));
         if offline_ka.next_timer_delay() == Some(Duration::ZERO) {
             let actions = offline_ka.tick().unwrap();
-            probes_in_10_min += actions.len();
+            assert_eq!(actions.len(), 1);
+            probes.push(elapsed);
         }
     }
-    assert_eq!(
-        probes_in_10_min, 30,
-        "expected exactly 1 probe per 20s over 600s"
-    );
+    assert_eq!(&probes[..6], &[20, 40, 60, 80, 100, 120]);
+    assert!(probes
+        .windows(2)
+        .all(|p| (20..=60).contains(&(p[1] - p[0]))));
+    assert!(probes.windows(2).any(|p| p[1] - p[0] >= 54));
+    assert!(offline_ka.recovery_schedule().is_some());
     assert_eq!(offline_ka.timer_phase().0, PeerTimerPhase::KeepaliveProbing);
 
     // Offline peer with keepalive_secs = 0: parks completely after 90s with 0 probes.
@@ -422,4 +425,52 @@ fn unexpected_timer_failures_still_propagate_and_wire_errors_remain_rejected() {
         .unwrap()
         .iter()
         .all(|action| matches!(action, TunnelAction::SendNetwork(_))));
+}
+
+#[test]
+fn repeated_exhaustion_coalesces_busy_demand_until_one_authenticated_probe() {
+    let ip = sample_ipv4_packet();
+    for ka in [0, 20] {
+        let mut client = tunnel_with_keepalive(71, 72, ka);
+        let mut server = tunnel_with_keepalive(72, 71, ka);
+        let mut healthy = tunnel(73, 74);
+        let mut other = tunnel(74, 73);
+        let _ = wire(client.initiate_handshake().unwrap());
+        for round in 1..=2 {
+            client.advance_clock_for_test(Duration::from_secs(91));
+            assert!(client.tick().unwrap().is_empty());
+            if round == 1 {
+                let _ = wire(client.send_ip_packet(&ip).unwrap());
+            }
+        }
+        if ka == 0 {
+            assert!(!client.timer_enabled());
+        }
+        complete_handshake(&mut healthy, &mut other);
+        for (round, cap) in [10, 20, 40, 60, 60].into_iter().enumerate() {
+            let (failures, delay) = client.recovery_schedule().unwrap();
+            assert_eq!(failures, 2 + round as u32);
+            assert!(
+                delay <= Duration::from_secs(cap) && delay > Duration::from_secs(cap * 9 / 10 - 1)
+            );
+            for _ in 0..32 {
+                assert_eq!(client.send_ip_packet(&ip), Err(TunnelError::PeerBackoff));
+                assert!(client.reinitiate_handshake().unwrap().is_empty());
+                assert!(client.tick().unwrap().is_empty());
+            }
+            assert!(client.next_timer_delay().unwrap() <= delay);
+            client.advance_clock_for_test(delay + Duration::from_millis(1));
+            let probe = wire(client.tick().unwrap());
+            assert!(client.tick().unwrap().is_empty());
+            let _ = wire(healthy.send_ip_packet(&ip).unwrap());
+            if round == 4 {
+                let src = Some("127.0.0.1:51820".parse().unwrap());
+                let response = wire(server.receive_datagram(src, &probe).unwrap());
+                let _ = wire(client.receive_datagram(src, &response).unwrap());
+                assert_eq!(client.timer_phase().0, PeerTimerPhase::Active);
+                assert!(client.recovery_schedule().is_none());
+                let _ = wire(client.send_ip_packet(&ip).unwrap());
+            }
+        }
+    }
 }

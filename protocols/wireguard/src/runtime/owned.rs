@@ -81,6 +81,13 @@ impl PeerTunnel {
         packet: PacketBuffer,
         batch: bool,
     ) -> Result<Vec<TunnelAction>, OwnedTunnelFailure> {
+        if self.engine.defer_outbound() {
+            return Err(OwnedTunnelFailure {
+                error: TunnelError::PeerBackoff,
+                storage: None,
+                original: Some(packet),
+            });
+        }
         let lengths =
             self.transmit_buffer_lengths(packet.len())
                 .map_err(|error| OwnedTunnelFailure {

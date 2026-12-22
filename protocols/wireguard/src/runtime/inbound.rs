@@ -389,6 +389,10 @@ impl InboundDevice {
         self.peers.get(peer_index)?.time_since_last_handshake()
     }
 
+    pub fn recovery_schedule(&self, peer: usize) -> Option<(u32, std::time::Duration)> {
+        self.peers.get(peer)?.recovery_schedule()
+    }
+
     pub fn peer_timer_phase(
         &self,
         peer_index: usize,

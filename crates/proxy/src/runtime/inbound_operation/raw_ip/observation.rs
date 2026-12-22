@@ -11,6 +11,17 @@ pub(super) struct ObservedTraffic {
 #[cfg(feature = "peer-raw-ip-runtime")]
 impl ObservedTraffic {
     fn event(&self, plane: TrafficPlane, event: PacketEvent) {
+        if tracing::enabled!(tracing::Level::TRACE) && plane == TrafficPlane::Outer {
+            match &event {
+                PacketEvent::Sent { bytes } => {
+                    tracing::trace!(peer=?self.peer, wire_bytes=*bytes, direction="tx", "outer datagram submitted")
+                }
+                PacketEvent::PeerReceived { bytes } => {
+                    tracing::trace!(peer=?self.peer, wire_bytes=*bytes, direction="rx", authenticated=true, "outer datagram accepted")
+                }
+                _ => {}
+            }
+        }
         self.observer.event(
             match plane {
                 TrafficPlane::Inner => PacketPlane::Inner,

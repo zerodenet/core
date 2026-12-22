@@ -34,7 +34,7 @@ pub(super) struct Device {
     pub(super) closed: Arc<AtomicBool>,
     pub(super) health: Arc<Mutex<DeviceHealth>>,
     pub(super) stale_send_logged: bool,
-    pub(super) last_timer_phase: Option<&'static str>,
+    pub(super) last_timer_phase: super::super::timer::PeerRecovery,
 }
 
 pub(super) async fn run_device(
@@ -205,9 +205,9 @@ impl Device {
             }
         }
         if let Some((next_phase, reason)) = self.tunnel.timer_phase() {
-            let prev = self.last_timer_phase;
-            if prev != Some(next_phase) {
-                self.last_timer_phase = Some(next_phase);
+            let prev = self.last_timer_phase.phase;
+            let recovered = self.last_timer_phase.observe(next_phase, reason);
+            if prev != Some(next_phase) || recovered {
                 if !(prev.is_none() && next_phase == "active") {
                     let handshake_age_ms = handshake_age.map(|age| age.as_millis() as u64);
                     if matches!(next_phase, "parked_expired" | "keepalive_probing") {
@@ -240,7 +240,7 @@ impl Device {
                             handshake_age_ms = ?handshake_age_ms,
                             "raw-IP standalone peer timer state transitioned"
                         );
-                        if matches!(prev, Some("parked_expired" | "keepalive_probing")) {
+                        if recovered {
                             self.traffic.report_transition(
                                 zero_api::EndpointRuntimeState::Running,
                                 zero_api::EndpointHealthState::Healthy,
@@ -263,6 +263,11 @@ impl Device {
     pub(super) async fn send_outer_packet(&mut self, packet: &[u8]) -> Result<(), EngineError> {
         match self.carrier.send(packet, self.endpoint).await {
             Ok(()) => {
+                tracing::trace!(
+                    wire_bytes = packet.len(),
+                    direction = "tx",
+                    "standalone outer datagram submitted"
+                );
                 self.traffic.tx(TrafficPlane::Outer, packet.len());
                 Ok(())
             }

@@ -80,6 +80,7 @@ pub enum TunnelError {
     InvalidMtu,
     InvalidWirePacket,
     RateLimited,
+    PeerBackoff,
     MessageLimit,
     Engine,
     DrainLimit,
@@ -356,6 +357,9 @@ impl PeerTunnel {
         }
         if self.emitted_data_messages >= MAX_DATA_MESSAGES {
             return Err(TunnelError::MessageLimit);
+        }
+        if self.engine.defer_outbound() {
+            return Err(TunnelError::PeerBackoff);
         }
         let padded_len = packet.len().div_ceil(16) * 16;
         let mut padded = Packet::default();

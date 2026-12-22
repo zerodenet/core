@@ -156,6 +156,7 @@ pub(super) async fn run(
                     Err(failure) => return Err(failure.source),
                 };
                 let Some((actions,authenticated))=prepared::finish(device,received,sender,&reads.reads[0]).await? else {continue;};
+                tracing::trace!(wire_bytes=size, direction="rx", authenticated, "standalone outer datagram processed");
                 if authenticated { device.traffic.peer_rx(TrafficPlane::Outer, size); }
                 if let Some(sender) = sender.filter(|sender| *sender != device.endpoint) {
                     if !authenticated || sender.is_ipv4() != device.endpoint.is_ipv4() {
@@ -332,6 +333,20 @@ async fn send_inner(
                 ?source,
                 "wire outbound packet dropped: packet transmit capacity"
             );
+            return Ok(());
+        }
+        Err(ControlFailure::Fatal(EngineError::Io(error)))
+            if error.kind() == std::io::ErrorKind::WouldBlock =>
+        {
+            device.traffic.dropped_reason(
+                TrafficPlane::Inner,
+                true,
+                zero_api::TrafficDropReason::NoRoute,
+            );
+            if let Some(observer) = observer {
+                observer.dropped_reason(zero_traits::PacketDropReason::NoRoute);
+            }
+            device.refresh_handshake_health();
             return Ok(());
         }
         Err(ControlFailure::Fatal(source)) => {

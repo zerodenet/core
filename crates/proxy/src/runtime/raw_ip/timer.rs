@@ -145,3 +145,35 @@ pub(crate) async fn wait(deadline: Option<Instant>) {
 
 #[cfg(test)]
 mod tests;
+
+/// A retry is demand, not evidence that the peer answered.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PeerRecovery {
+    pub(crate) phase: Option<&'static str>,
+    degraded: bool,
+}
+impl PeerRecovery {
+    pub(crate) fn observe(&mut self, next: &'static str, reason: &str) -> bool {
+        self.phase = Some(next);
+        if matches!(next, "parked_expired" | "keepalive_probing") {
+            self.degraded = true;
+        }
+        if self.degraded
+            && next == "active"
+            && matches!(
+                reason,
+                "authenticated_handshake_init"
+                    | "authenticated_handshake_init_revived"
+                    | "authenticated_handshake_response"
+                    | "authenticated_handshake_response_revived"
+            )
+        {
+            self.degraded = false;
+            return true;
+        }
+        false
+    }
+}
+#[cfg(test)]
+#[path = "tests/recovery.rs"]
+mod recovery_tests;
