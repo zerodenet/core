@@ -1,6 +1,36 @@
 use super::*;
 
 #[test]
+fn carrier_expiry_restores_concurrent_eligibility_without_reserving_a_flow() {
+    let health = OutboundHealth::new();
+    for _ in 0..FAILURE_THRESHOLD {
+        health.record_failure("node");
+    }
+    let since = health.entries.lock().unwrap()["node"]
+        .carrier_quarantine
+        .unwrap();
+    let expiry = since + QUARANTINE_DURATION;
+    assert!(health
+        .check_with_clock("node", || expiry - Duration::from_millis(1))
+        .is_err());
+
+    let ready = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                ready.wait();
+                health.check_with_clock("node", || expiry).unwrap();
+            });
+        }
+    });
+    // Checking eligibility is observational. It cannot report a successful dial.
+    assert_eq!(
+        health.entries.lock().unwrap()["node"].carrier_quarantine,
+        Some(since)
+    );
+}
+
+#[test]
 fn relay_eof_requires_recent_failures_across_distinct_targets() {
     let mut evidence = RelayEofWindow::default();
     let first = Address::Domain("first.example".into());

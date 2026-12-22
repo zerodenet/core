@@ -71,6 +71,7 @@ fn proxy_exports_network_facts_and_stable_global_limitations() {
         "event_recovery",
         "principal_flow_observations_v1",
         "urltest_tolerance",
+        "shared_probes_v1",
         "diagnostic_probe_health_isolation_v1",
         "direct_tcp_dial_attempt_observability_v1",
         "direct_outbound_dial_policy_v1",

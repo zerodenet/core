@@ -18,6 +18,8 @@ IPC 与 gRPC 的 Command 使用同一份代理实例状态。先查询 `capabili
 
 列表、卡片和历史弹窗按 `actual_target` 关联同一条记录。使用 `latest.completed_at_unix_ms` 展示测量时间，`latest.outcome` 区分 `success`、`failed`、`inconclusive`。本地环境异常保留 `last_success` 的原始时间。每个路径与 URL 保存最近 20 次尝试，实例最多保留 2048 个组合。漏事件或重连时重读快照，重启、重载或网络代际切换后丢弃旧选路依据。
 
+业务连接触发出口冷却时，URLTest 优先选择其他可用成员。全部成员都在冷却时保留已配置的出口，避免流量意外直连。冷却到期后，并发选路均可再次选择该出口。针对特定目的地的被动中继健康检查仍只允许一条半开连接。`probes.run` 成功会记录延迟并触发重选，无法解除业务冷却。要主动检查出口是否恢复，可用 `policies.probe` 执行整组探测，成功收到有效响应后恢复对应出口的连接资格。
+
 旧内核缺少该能力时，`diagnostics.probe_outbound` 仍仅供只读诊断，客户端不能据此提示已重选。`policies.probe` 继续显式刷新整组。Rust 调用方若穷举 `CommandRequest` 或 `UrlTestSelectionReason`，需要处理新增命令与 `AwaitingCurrent`。
 
 ### Unreleased · 本地健康探测

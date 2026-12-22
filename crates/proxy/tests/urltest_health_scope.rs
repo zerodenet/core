@@ -70,6 +70,55 @@ async fn policy_probe_during_cooldown(respond: bool) {
 }
 
 #[tokio::test]
+async fn shared_speed_test_records_a_real_success_without_releasing_carrier_cooldown() {
+    use serde_json::json;
+    use zero_api::CommandService;
+    use zero_engine::EngineHandle;
+    use zero_proxy::ProxyHandle;
+
+    let (port, server) = probe_server(true).await;
+    let proxy = Proxy::new(config(port, None)).unwrap();
+    let engine = proxy.engine().clone();
+    cool_candidate(&engine);
+    let handle = ProxyHandle::new(EngineHandle::new(engine.clone()), proxy);
+    let params = json!({
+        "target_tags": ["node"],
+        "operation_id": "cooling-probe",
+        "url": "http://probe.example/generate_204"
+    });
+    let request =
+        |method: &str| serde_json::from_value(json!({"method": method, "params": params})).unwrap();
+    let result = handle
+        .execute_acknowledged(request("probes.run"))
+        .await
+        .unwrap();
+    assert_eq!(result.result.unwrap()["status"], "completed");
+    timeout(Duration::from_secs(1), server)
+        .await
+        .unwrap()
+        .unwrap();
+    let view = handle
+        .execute_acknowledged(request("probes.snapshot"))
+        .await
+        .unwrap()
+        .result
+        .unwrap();
+    let sample = &view["targets"][0]["latest"];
+    assert_eq!(sample["operation_id"], "cooling-probe");
+    assert_eq!(sample["outcome"], "success");
+    let decision = &view["decisions"][0];
+    assert_eq!(decision["operation_id"], "cooling-probe");
+    assert_eq!(decision["policy_tag"], "auto");
+    assert_eq!(
+        decision["excluded"],
+        json!([{"member":"node","reason":"unavailable"}])
+    );
+    engine
+        .check_outbound_health("node")
+        .expect_err("speed tests cannot release traffic cooldown");
+}
+
+#[tokio::test]
 async fn successful_manual_diagnostic_keeps_urltest_observations_read_only() {
     let (port, server) = probe_server(true).await;
     let proxy = Proxy::new(config(port, None)).unwrap();

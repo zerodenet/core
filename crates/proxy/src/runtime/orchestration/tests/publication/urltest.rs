@@ -125,12 +125,27 @@ async fn ready_urltest_candidate_waits_for_commit_then_accounts_its_first_real_2
             assert!(member.latency_ms.is_some());
             assert!(member.last_error.is_none());
             assert!(payload.members[0].error.is_none());
-            assert_eq!(
-                member.last_checked_unix_ms,
-                Some(payload.started_at_unix_ms)
+            // The member is stamped by the physical measurement, before the
+            // group settles. The startup event must identify that exact sample.
+            let observations = proxy.engine().probe_snapshot(
+                &snapshot,
+                proxy.egress_interface.generation(),
+                &payload.url,
+                &zero_api::command::ProbeSnapshot {
+                    target_tags: vec!["node".into()],
+                    operation_id: Some(payload.operation_id.clone()),
+                    url: None,
+                    history: false,
+                },
             );
+            let sample = &observations["targets"][0]["latest"];
+            assert_eq!(sample["operation_id"], payload.operation_id);
+            assert_eq!(sample["source"], "startup");
+            let completed_ms = sample["completed_at_unix_ms"].as_u64().unwrap();
+            assert_eq!(member.last_checked_unix_ms, Some(completed_ms));
             let checked = measured.last_checked_unix_ms.unwrap();
-            assert!(checked >= payload.started_at_unix_ms);
+            assert!(completed_ms >= payload.started_at_unix_ms);
+            assert!(checked >= completed_ms);
             assert!(checked <= payload.completed_at_unix_ms);
             assert_eq!(measured.selected, member.member_id);
             assert_eq!(measured.latency_ms, member.latency_ms);

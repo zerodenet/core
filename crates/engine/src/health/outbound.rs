@@ -96,11 +96,20 @@ impl OutboundHealth {
 
     /// Check whether automatic selection should currently avoid a carrier.
     ///
-    /// Returns `Ok(())` if healthy or the cooldown has expired. Dial executors
-    /// must not use this observation to reject fixed traffic or probes.
+    /// After expiry all concurrent readers regain eligibility. Only the
+    /// destination-specific passive relay guard reserves a half-open flow.
+    /// Dial executors must not reject fixed traffic or probes on this basis.
     pub fn check(&self, tag: &str) -> Result<(), EngineError> {
+        self.check_with_clock(tag, Instant::now)
+    }
+
+    fn check_with_clock(
+        &self,
+        tag: &str,
+        clock: impl FnOnce() -> Instant,
+    ) -> Result<(), EngineError> {
         let entries = self.entries.lock().expect("outbound health lock poisoned");
-        let now = Instant::now();
+        let now = clock();
         if entries.get(tag).is_some_and(|entry| {
             [entry.carrier_quarantine, entry.relay_eof.quarantined_at]
                 .into_iter()
