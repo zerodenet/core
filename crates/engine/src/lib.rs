@@ -7,6 +7,7 @@ mod health;
 mod observability;
 mod plan;
 mod principal;
+pub use runtime::shared_probe;
 mod runtime;
 pub(crate) mod runtime_query;
 pub use runtime_query::{

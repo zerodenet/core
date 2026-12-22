@@ -25,7 +25,9 @@ impl OutboundProbeRuntime {
                 "failed to resolve outbound probe target",
             ));
         };
-        if matches!(resolved, ResolvedOutbound::Relay { .. }) {
+        if intent == crate::runtime::tcp_dispatch::TcpDispatchIntent::DiagnosticProbe
+            && matches!(resolved, ResolvedOutbound::Relay { .. })
+        {
             return Err(OutboundProbeError::new(
                 "unsupported_target",
                 "relay chain cannot be used as an outbound latency probe target",
@@ -43,7 +45,7 @@ impl OutboundProbeRuntime {
                 "probe deadline elapsed",
             ));
         }
-        let purpose = if intent == crate::runtime::tcp_dispatch::TcpDispatchIntent::PolicyProbe {
+        let purpose = if intent.restores_probe_health() {
             zero_core::request::ServicePurpose::HealthProbe
         } else {
             zero_core::request::ServicePurpose::DiagnosticProbe
@@ -78,14 +80,8 @@ impl OutboundProbeRuntime {
         intent: crate::runtime::tcp_dispatch::TcpDispatchIntent,
         call: zero_runtime::ProbeCall,
     ) -> Result<u64, OutboundProbeError> {
-        if matches!(resolved, ResolvedOutbound::Relay { .. }) {
-            return Err(OutboundProbeError::new(
-                "unsupported_target",
-                "relay chain cannot be used as an outbound latency probe target",
-            ));
-        }
-
         let services = self.services.with_current_snapshot();
+        let network = self.services.upstream().egress_control().generation();
         let timeout_ms = self.probe_deadline().timeout_ms;
         match timeout_at(call.deadline(), async {
             let started_at = Instant::now();
@@ -101,9 +97,7 @@ impl OutboundProbeRuntime {
                     crate::component::direct_bridge::ServiceInvocation {
                         deadline: call.deadline(),
                         caller: Some(call),
-                        purpose: if intent
-                            == crate::runtime::tcp_dispatch::TcpDispatchIntent::PolicyProbe
-                        {
+                        purpose: if intent.restores_probe_health() {
                             zero_core::request::ServicePurpose::HealthProbe
                         } else {
                             zero_core::request::ServicePurpose::DiagnosticProbe
@@ -126,8 +120,9 @@ impl OutboundProbeRuntime {
             socket.flush().await.map_err(EngineError::from)?;
 
             let latency_ms = read_http_probe_response(&mut socket, started_at).await?;
-            if intent == crate::runtime::tcp_dispatch::TcpDispatchIntent::PolicyProbe
+            if intent.restores_probe_health()
                 && !result.is_direct
+                && self.services.upstream().egress_control().generation() == network
             {
                 self.services.engine().record_outbound_success_in_snapshot(
                     self.services.snapshot(),

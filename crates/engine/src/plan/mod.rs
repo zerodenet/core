@@ -33,6 +33,7 @@ pub struct EnginePlan {
     outbound_static: HashMap<String, std::sync::Arc<()>>,
     targets: Box<[TargetNode]>,
     targets_by_tag: HashMap<String, TargetId>,
+    pub(crate) probe_parents: HashMap<TargetId, Vec<TargetId>>,
     selector_groups: Box<[TargetId]>,
     urltest_groups: Box<[TargetId]>,
     loadbalance_groups: Box<[TargetId]>,
@@ -155,7 +156,19 @@ impl EnginePlan {
             });
         }
 
+        let mut probe_parents = HashMap::<TargetId, Vec<TargetId>>::new();
+        for &id in selector_groups.iter().chain(&urltest_groups) {
+            let members = match targets[id.index()].kind() {
+                TargetKind::Selector(group) => group.members(),
+                TargetKind::UrlTest(group) => group.members(),
+                _ => continue,
+            };
+            for &member in members {
+                probe_parents.entry(member).or_default().push(id);
+            }
+        }
         Ok(Self {
+            probe_parents,
             outbound_static: config
                 .outbounds
                 .iter()
@@ -404,6 +417,7 @@ pub enum UrlTestSelectionReason {
     Initial,
     CurrentUnhealthy,
     BetterBeyondTolerance,
+    AwaitingCurrent,
     WithinTolerance,
     NoHealthyMember,
 }
@@ -414,6 +428,7 @@ impl UrlTestSelectionReason {
             Self::Initial => "initial",
             Self::CurrentUnhealthy => "current_unhealthy",
             Self::BetterBeyondTolerance => "better_beyond_tolerance",
+            Self::AwaitingCurrent => "awaiting_current",
             Self::WithinTolerance => "within_tolerance",
             Self::NoHealthyMember => "no_healthy_member",
         }

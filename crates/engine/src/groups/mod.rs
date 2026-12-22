@@ -13,6 +13,7 @@ pub use selection::{GroupSelectionBinding, GroupSelectionChanged, SelectionChang
 
 #[derive(Debug, Default)]
 pub(crate) struct OutboundGroupStateStore {
+    pub(crate) probes: Mutex<crate::shared_probe::Book>,
     selector: Mutex<HashMap<TargetId, SelectorState>>,
     urltest: Mutex<HashMap<TargetId, UrlTestState>>,
     loadbalance: Mutex<HashMap<TargetId, u64>>,

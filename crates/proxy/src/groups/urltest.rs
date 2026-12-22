@@ -12,6 +12,7 @@ use crate::runtime::outbound_probe::{
 };
 use zero_engine::{EngineError, ProbeTrigger, ProbeTriggerAck, TargetId};
 
+mod manual;
 mod measure;
 mod refresh;
 
@@ -139,7 +140,7 @@ impl UrlTestRuntime {
 
         info!(
             group_tag = %group_tag,
-            url = probe.url.as_str(),
+
             interval_seconds,
             max_concurrent_probes = MAX_CONCURRENT_OUTBOUND_PROBES,
             concurrency_scope = "process",

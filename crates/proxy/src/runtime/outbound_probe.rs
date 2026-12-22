@@ -10,6 +10,32 @@ use zero_engine::{ResolvedOutbound, TargetId};
 use crate::protocol_registry::TcpRuntimeServices;
 
 mod execution;
+fn completed_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+#[derive(Clone)]
+pub(crate) struct Measurement {
+    pub invocation: zero_engine::shared_probe::Invocation,
+    pub completed: u64,
+    pub result: Result<u64, OutboundProbeError>,
+}
+impl Measurement {
+    pub(crate) fn outcome(&self) -> zero_engine::shared_probe::Outcome {
+        use zero_engine::shared_probe::Outcome;
+        match &self.result {
+            Ok(ms) => Outcome::Success(*ms),
+            Err(e) if e.is_environmental_failure() => {
+                Outcome::Inconclusive(e.code(), e.message().to_owned())
+            }
+            Err(e) => Outcome::Failure(e.code(), e.message().to_owned()),
+        }
+    }
+}
+
 mod model;
 
 pub(crate) use model::{OutboundProbeError, OutboundProbeRequest};
@@ -37,6 +63,7 @@ struct ProbeKey {
     config_identity: usize,
     egress_generation: u64,
     target_tag: String,
+    nested: Vec<TargetId>,
     url: String,
     intent: crate::runtime::tcp_dispatch::TcpDispatchIntent,
     deadline_cap: Option<tokio::time::Instant>,
@@ -102,6 +129,7 @@ impl OutboundProbeRuntime {
             crate::runtime::tcp_dispatch::TcpDispatchIntent::DiagnosticProbe,
             None,
             None,
+            None,
         )
         .await
     }
@@ -129,24 +157,29 @@ impl OutboundProbeRuntime {
             crate::runtime::tcp_dispatch::TcpDispatchIntent::DiagnosticProbe,
             Some(stop),
             None,
+            None,
         )
         .await
     }
 
-    pub(crate) async fn probe_target_shared(
+    pub(crate) async fn measure(
         &self,
         target_id: TargetId,
         request: &OutboundProbeRequest,
-        deadline_cap: Option<tokio::time::Instant>,
-    ) -> Result<u64, OutboundProbeError> {
-        self.probe_target_with_intent(
-            target_id,
-            request,
-            crate::runtime::tcp_dispatch::TcpDispatchIntent::PolicyProbe,
-            None,
-            deadline_cap,
-        )
-        .await
+        intent: crate::runtime::tcp_dispatch::TcpDispatchIntent,
+        stop: Option<&zero_platform_tokio::contract::CancellationToken>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Measurement {
+        let mut stamp = None;
+        let result = self
+            .probe_target_with_intent(target_id, request, intent, stop, deadline, Some(&mut stamp))
+            .await;
+        let (invocation, completed) = stamp.unwrap_or_else(|| (Default::default(), completed_ms()));
+        Measurement {
+            invocation,
+            completed,
+            result,
+        }
     }
 
     async fn probe_target_with_intent(
@@ -156,6 +189,7 @@ impl OutboundProbeRuntime {
         intent: crate::runtime::tcp_dispatch::TcpDispatchIntent,
         stop: Option<&zero_platform_tokio::contract::CancellationToken>,
         deadline_cap: Option<tokio::time::Instant>,
+        stamp: Option<&mut Option<(zero_engine::shared_probe::Invocation, u64)>>,
     ) -> Result<u64, OutboundProbeError> {
         let target_tag = self.target_tag(target_id).ok_or_else(|| {
             OutboundProbeError::new(
@@ -168,6 +202,12 @@ impl OutboundProbeRuntime {
             config_identity: Arc::as_ptr(self.services.snapshot().config()) as usize,
             egress_generation: self.services.upstream().egress_control().generation(),
             target_tag,
+            nested: self
+                .services
+                .snapshot()
+                .probe_path(target_id)
+                .map(|p| p.nested)
+                .unwrap_or_default(),
             url: request.url.clone(),
             intent,
             deadline_cap,
@@ -271,6 +311,12 @@ impl OutboundProbeRuntime {
             },
             None => waiter.future.clone().await,
         };
+        if let Some(stamp) = stamp {
+            *stamp = Some((
+                waiter.original.invocation,
+                *waiter.original.completed.get_or_init(completed_ms),
+            ));
+        }
         drop(waiter);
         result
     }

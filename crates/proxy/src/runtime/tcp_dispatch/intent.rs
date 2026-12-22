@@ -12,6 +12,10 @@ pub(crate) enum TcpDispatchIntent {
     /// Manual diagnostics actively test the outbound without consulting or
     /// mutating the shared traffic-health state.
     DiagnosticProbe,
+    /// Commits latency without releasing a traffic quarantine.
+    SharedProbe,
+    /// An explicit refresh cannot join an older periodic invocation.
+    ExplicitPolicyProbe,
     /// DNS outcomes belong to the resolver's fallback chain and do not alter
     /// business-traffic carrier observations.
     #[cfg(test)]
@@ -19,6 +23,10 @@ pub(crate) enum TcpDispatchIntent {
 }
 
 impl TcpDispatchIntent {
+    pub(crate) const fn restores_probe_health(self) -> bool {
+        matches!(self, Self::PolicyProbe | Self::ExplicitPolicyProbe)
+    }
+
     pub(super) const fn records_outbound_health(self) -> bool {
         matches!(self, Self::Traffic)
     }

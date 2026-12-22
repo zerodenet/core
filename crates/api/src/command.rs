@@ -21,6 +21,12 @@ pub enum CommandRequest {
     PrincipalRevoke(PrincipalRevokeCommand),
     #[serde(rename = "policies.select")]
     PolicySelect(PolicySelectCommand),
+    #[serde(rename = "probes.run")]
+    ProbesRun(ProbeRun),
+    #[serde(rename = "probes.snapshot")]
+    ProbesSnapshot(ProbeSnapshot),
+    #[serde(rename = "probes.cancel")]
+    ProbesCancel(ProbeCancel),
     #[serde(rename = "policies.probe")]
     PolicyProbe(PolicyProbeCommand),
     #[serde(rename = "diagnostics.probe_target")]
@@ -69,7 +75,10 @@ impl CommandRequest {
             | Self::PrincipalRevoke(_)
             | Self::PolicySelect(_)
             | Self::PolicyProbe(_) => Permission::Control,
-            Self::PacketRouteClose(_)
+            Self::ProbesRun(_)
+            | Self::ProbesSnapshot(_)
+            | Self::ProbesCancel(_)
+            | Self::PacketRouteClose(_)
             | Self::StatsReset(_)
             | Self::DiagnosticsProbeTarget(_)
             | Self::DiagnosticsProbeOutbound(_)
@@ -399,4 +408,28 @@ mod tests {
         assert_eq!(value["method"], "tun.stop");
         assert_eq!(value["params"], json!({}));
     }
+}
+
+/// shared_probes_v1. One target is a single probe, multiple targets form a batch.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProbeRun {
+    pub target_tags: Vec<String>,
+    pub url: Option<String>,
+    pub operation_id: Option<String>,
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProbeSnapshot {
+    #[serde(default)]
+    pub target_tags: Vec<String>,
+    pub url: Option<String>,
+    #[serde(default)]
+    pub history: bool,
+    pub operation_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProbeCancel {
+    pub operation_id: String,
 }

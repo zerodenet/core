@@ -35,6 +35,7 @@ pub(in crate::runtime::handle) fn visit_codes(
     mut limitation: impl FnMut(&'static str),
 ) {
     for code in [
+        "shared_probes_v1",
         "diagnostic_probe_health_isolation_v1",
         "network_endpoint_catalog_v1",
     ] {

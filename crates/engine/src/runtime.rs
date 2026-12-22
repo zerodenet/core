@@ -32,6 +32,7 @@ mod observability;
 pub(crate) mod packet_route;
 mod passive_health;
 mod policy;
+pub mod shared_probe;
 pub use packet_route::{PacketRouteControl, PacketRouteLease};
 pub use policy::OutboundHealthObservation;
 mod route;

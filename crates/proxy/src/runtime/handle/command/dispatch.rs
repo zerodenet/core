@@ -33,6 +33,16 @@ impl zero_api::CommandService for ProxyHandle {
             zero_api::CommandRequest::TunStart(cmd) => execute_tun_start(self, cmd),
             zero_api::CommandRequest::TunStop(_) => execute_tun_stop(self),
             zero_api::CommandRequest::TunRecover(_) => execute_tun_recover(self),
+            zero_api::CommandRequest::ProbesSnapshot(cmd) => self.probe_snapshot(cmd),
+            zero_api::CommandRequest::ProbesCancel(cmd) => Ok(zero_api::CommandResponse {
+                accepted: self.proxy.engine().cancel_probes(&cmd.operation_id),
+                result: None,
+            }),
+            zero_api::CommandRequest::ProbesRun(cmd) => {
+                super::runtime::with_current_runtime("probe command requires runtime", |rt| {
+                    rt.block_on(self.run_probes(cmd.clone()))
+                })
+            }
             zero_api::CommandRequest::DiagnosticsProbeOutbound(cmd) => {
                 execute_diagnostics_probe_outbound(self, cmd)
             }

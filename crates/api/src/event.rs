@@ -12,6 +12,9 @@ pub mod event_type {
     pub const FLOW_SNAPSHOT: &str = "flow.snapshot";
     pub const PRINCIPAL_REVOKED: &str = "principal.revoked";
 
+    pub const PROBE_CHANGED: &str = "probe.changed";
+    pub const PROBE_PROGRESS: &str = "probe.progress";
+    pub const POLICY_EVALUATED: &str = "policy.evaluated";
     pub const POLICY_SELECTED: &str = "policy.selected";
     pub const POLICY_PROBE_COMPLETED: &str = "policy.probe.completed";
     pub const POLICY_PASSIVE_RELAY_HEALTH_CHANGED: &str = "policy.passive_relay_health.changed";
@@ -41,6 +44,9 @@ pub mod event_type {
         FLOW_COMPLETED,
         FLOW_SNAPSHOT,
         PRINCIPAL_REVOKED,
+        PROBE_CHANGED,
+        PROBE_PROGRESS,
+        POLICY_EVALUATED,
         POLICY_SELECTED,
         POLICY_PROBE_COMPLETED,
         POLICY_PASSIVE_RELAY_HEALTH_CHANGED,

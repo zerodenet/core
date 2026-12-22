@@ -1,5 +1,25 @@
 # 控制面兼容性与破坏性变更
 
+### Unreleased · 共享测速（`zero.api.v2` / `zero.event.v2`）
+
+IPC 与 gRPC 的 Command 使用同一份代理实例状态。先查询 `capabilities.features` 中的 `shared_probes_v1`。以下新增命令要求 Admin，参数放在 `params` 中。
+
+| method | 参数 | 结果 |
+| --- | --- | --- |
+| `probes.run` | `target_tags` 为 1 到 1024 个目标，建议传唯一 `operation_id`（最多 128 字节），可选 `url` 和 `timeout_ms`（1 到 600000，默认 600000） | 等待批次结束，返回 `operation_id`、`core_instance_id`、`network_generation`、`total`、`completed`、`failed`、`status` 和 `completed_at_unix_ms`。总数按实际路径去重，包含可能需要补测的当前出口。 |
+| `probes.snapshot` | 可选 `target_tags`（最多 1024 个，`history=true` 时最多 32 个）、`url`、`history`、`operation_id` | 返回 `targets`、`operations`、`decisions`、实例和代际、`version`。操作 ID 只过滤任务，省略目标时仍可查询任务和决策。 |
+| `probes.cancel` | `operation_id` | 仅取消对应的共享任务。以原操作的终态为准，未执行的目标不记失败。 |
+
+例如，客户端发起 `{"method":"probes.run","params":{"operation_id":"click-42","target_tags":["a","b"]}}`，用相同目标和测速条件读取快照。显式 URL 优先，省略时取内核运行配置的默认 URL。使用 HTTP HEAD，只有 URL 和实际路径相同的样本可用于对应组。客户端收到以下事件后可合并刷新。
+
+- `probe.changed` 携带 `target_tag` 和 `sample`。按实例、配置、网络代际与样本 `version` 去重。事件不公开测速 URL，存在多种测速条件时按所需 URL 重读快照。
+- `probe.progress` 按操作 ID 更新计数。状态包括 `running`、`completed`、`partial_failure`、`failed`、`timed_out`、`cancelled`、`superseded`。
+- `policy.evaluated` 对应单个策略组的决策，含 `policy_tag`、`previous_selected`、`selected`、`best_candidate`、比较延迟、`tolerance_ms`、`switched`、`reason`、`excluded` 和决策时间。仅 `policy.probe.completed` 是旧整组测速回执。
+
+列表、卡片和历史弹窗按 `actual_target` 关联同一条记录。使用 `latest.completed_at_unix_ms` 展示测量时间，`latest.outcome` 区分 `success`、`failed`、`inconclusive`。本地环境异常保留 `last_success` 的原始时间。每个路径与 URL 保存最近 20 次尝试，实例最多保留 2048 个组合。漏事件或重连时重读快照，重启、重载或网络代际切换后丢弃旧选路依据。
+
+旧内核缺少该能力时，`diagnostics.probe_outbound` 仍仅供只读诊断，客户端不能据此提示已重选。`policies.probe` 继续显式刷新整组。Rust 调用方若穷举 `CommandRequest` 或 `UrlTestSelectionReason`，需要处理新增命令与 `AwaitingCurrent`。
+
 ### Unreleased · 本地健康探测
 
 `zero health --json --socket PATH` 通过现有 IPC 查询正在运行的实例，标准输出只包含 `result.health` 对象。命令省略 `--json` 时输出相同。原有 `status` 输出和 `maintenance.notify.v1` 保持兼容。

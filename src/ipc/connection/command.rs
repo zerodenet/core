@@ -1,7 +1,13 @@
 //! Existing acknowledged command dispatch and response wire format.
 use super::*;
 pub(super) fn command_can_run_concurrently(command: &CommandRequest) -> bool {
-    matches!(command, CommandRequest::DiagnosticsProbeOutbound(_))
+    matches!(
+        command,
+        CommandRequest::DiagnosticsProbeOutbound(_)
+            | CommandRequest::ProbesRun(_)
+            | CommandRequest::ProbesSnapshot(_)
+            | CommandRequest::ProbesCancel(_)
+    )
 }
 
 pub(super) fn execute_ipc_command(

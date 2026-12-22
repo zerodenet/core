@@ -10,3 +10,6 @@ mod principal_revocation;
 mod quota;
 #[path = "../session_cancellation.rs"]
 mod session_cancellation;
+
+#[path = "../shared_probe.rs"]
+mod shared_probe;

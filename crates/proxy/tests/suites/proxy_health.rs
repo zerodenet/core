@@ -9,3 +9,6 @@ mod inbound_failure_budget_recovery;
 mod probe_outbound;
 #[path = "../urltest_health_scope.rs"]
 mod urltest_health_scope;
+
+#[path = "../shared_probe.rs"]
+mod shared_probe;

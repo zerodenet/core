@@ -45,6 +45,9 @@ impl OutboundProbeError {
     /// provide evidence about that outbound's health.
     pub(crate) fn is_environmental_failure(&self) -> bool {
         use crate::transport::{failure_origin, TransportFailureOrigin};
+        if self.code == "probe_unavailable" || self.message == "probe admission timed out" {
+            return true;
+        }
 
         // Native admission errors (in particular local Capacity exhaustion)
         // retain their typed origin through the probe/engine/io wrappers. They

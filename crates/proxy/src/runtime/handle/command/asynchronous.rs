@@ -12,6 +12,7 @@ pub(super) fn prepare(
     command: CommandRequest,
 ) -> Result<BoxFuture<'static, ApiResult<CommandResponse>>, CommandRequest> {
     match command {
+        CommandRequest::ProbesRun(cmd) => Ok(Box::pin(async move { handle.run_probes(cmd).await })),
         CommandRequest::TunStart(request) => Ok(Box::pin(async move {
             super::tun::start(&handle, &request).await
         })),

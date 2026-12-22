@@ -10,6 +10,8 @@ pub(super) struct SharedProbeEntry {
 /// Publication of the same accepted host call, never an executor or IO grant.
 #[derive(Default)]
 pub(super) struct ProbeOriginal {
+    pub(super) invocation: zero_engine::shared_probe::Invocation,
+    pub(super) completed: OnceLock<u64>,
     pub(super) cancelled: AtomicBool,
     pub(super) call: Mutex<Option<zero_runtime::ProbeCall>>,
 }

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use tracing::{debug, info, warn};
-use zero_engine::{PolicyProbeCompletedPayload, PolicyProbeMember, TargetId, UrlTestMemberState};
+use zero_engine::{PolicyProbeCompletedPayload, PolicyProbeMember, TargetId};
 
 use crate::runtime::outbound_probe::OutboundProbeRequest;
 
@@ -47,105 +47,104 @@ impl UrlTestRuntime {
             })
             .unwrap_or_default();
 
-        let probe_results = self
-            .measure_members(urltest.members(), probe, runtime_snapshot)
-            .await;
-
-        let mut member_states = Vec::with_capacity(probe_results.len());
-        let mut probe_members = Vec::with_capacity(probe_results.len());
-        let mut inconclusive_members = 0_usize;
-        for (_, member_id, result) in probe_results {
-            let member = self
-                .target_tag(member_id)
-                .unwrap_or_else(|| "<unknown>".to_owned());
-            let effective_chains = self.resolve_target_chains(member_id);
-            let previous = previous_members.get(&member_id);
-
-            let (member_state, probe_member) = match result {
-                Ok(latency_ms) => (
-                    UrlTestMemberState {
-                        member_id,
-                        healthy: true,
-                        latency_ms: Some(latency_ms),
-                        last_checked_unix_ms: Some(started_at_unix_ms),
-                        last_error: None,
-                        effective_chains,
-                    },
-                    PolicyProbeMember {
-                        target_tag: member,
-                        healthy: true,
-                        latency_ms: Some(latency_ms),
-                        error_code: None,
-                        error: None,
-                    },
-                ),
-                Err(error) if error.is_environmental_failure() => {
-                    inconclusive_members += 1;
-                    let healthy = previous.is_some_and(|member| member.healthy);
-                    let latency_ms = previous.and_then(|member| member.latency_ms);
-                    debug!(
-                        group_tag,
-                        outbound_tag = member,
-                        error = %error,
-                        preserved_healthy = healthy,
-                        "urltest probe was inconclusive because local network prerequisites were unavailable"
-                    );
-                    (
-                        UrlTestMemberState {
-                            member_id,
-                            healthy,
-                            latency_ms,
-                            last_checked_unix_ms: previous
-                                .and_then(|member| member.last_checked_unix_ms),
-                            last_error: Some(format!("inconclusive: {}", error.message())),
-                            effective_chains,
-                        },
-                        PolicyProbeMember {
-                            target_tag: member,
-                            healthy,
-                            latency_ms,
-                            error_code: Some("environment_unavailable".to_owned()),
-                            error: Some(error.message().to_owned()),
-                        },
-                    )
-                }
-                Err(error) => {
-                    debug!(
-                        group_tag,
-                        outbound_tag = member,
-                        error = %error,
-                        "urltest probe failed"
-                    );
-                    (
-                        UrlTestMemberState {
-                            member_id,
-                            healthy: false,
-                            latency_ms: None,
-                            last_checked_unix_ms: Some(started_at_unix_ms),
-                            last_error: Some(error.message().to_owned()),
-                            effective_chains,
-                        },
-                        PolicyProbeMember {
-                            target_tag: member,
-                            healthy: false,
-                            latency_ms: None,
-                            error_code: Some(policy_probe_error_code(error.code()).to_owned()),
-                            error: Some(error.message().to_owned()),
-                        },
-                    )
-                }
+        use crate::runtime::tcp_dispatch::TcpDispatchIntent;
+        use zero_engine::shared_probe::ProbeTask;
+        let egress = self.services.upstream().egress_control();
+        let network = egress.generation();
+        let mut paths = Vec::new();
+        let mut mapped = Vec::new();
+        let mut unique = std::collections::HashSet::new();
+        for &member in urltest.members() {
+            let Some(path) = runtime_snapshot.probe_path(member) else {
+                return;
             };
-            member_states.push(member_state);
-            probe_members.push(probe_member);
+            mapped.push((member, path.target));
+            if unique.insert(path.target) {
+                paths.push(path);
+            }
         }
-
-        let healthy_members = member_states.iter().filter(|member| member.healthy).count();
-        let total_members = member_states.len();
-        let Some(state) = self.services.engine().apply_urltest_probe_result(
+        let mut cached = HashMap::new();
+        let engine = self.services.engine();
+        let Ok(mut batch) = engine.begin_probes(
             runtime_snapshot,
-            group_id,
-            member_states,
+            network,
+            &probe.url,
+            ProbeTask {
+                id: operation_id.to_owned(),
+                source: trigger,
+                total: paths.len(),
+                cancel: None,
+            },
         ) else {
+            return;
+        };
+        if trigger == "scheduled" {
+            paths.retain(|path| {
+                if let Some(ms) = batch.cached(path.target, urltest.interval()) {
+                    cached.insert(path.target, Ok(ms));
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        batch.count_reused(cached.len());
+        let intent = if trigger == "manual" {
+            TcpDispatchIntent::ExplicitPolicyProbe
+        } else {
+            TcpDispatchIntent::PolicyProbe
+        };
+        let stop = zero_platform_tokio::contract::CancellationToken::new();
+        let measured = self
+            .measure_members(&paths, probe, intent, &stop, &mut batch)
+            .await;
+        if network != egress.generation() || paths.len() != measured.len() {
+            batch.discard();
+            return;
+        }
+        let mut probe_members = Vec::with_capacity(mapped.len());
+        let mut inconclusive_members = 0;
+        for (member_id, actual) in mapped {
+            let Some(result) = measured
+                .get(&actual)
+                .map(|m| &m.result)
+                .or_else(|| cached.get(&actual))
+            else {
+                return;
+            };
+            let previous = previous_members.get(&member_id);
+            let (healthy, latency_ms, error_code, error) = match result {
+                Ok(ms) => (true, Some(*ms), None, None),
+                Err(e) if e.is_environmental_failure() => {
+                    inconclusive_members += 1;
+                    (
+                        previous.is_some_and(|m| m.healthy),
+                        previous.and_then(|m| m.latency_ms),
+                        Some("environment_unavailable".to_owned()),
+                        Some(e.message().to_owned()),
+                    )
+                }
+                Err(e) => (
+                    false,
+                    None,
+                    Some(policy_probe_error_code(e.code()).to_owned()),
+                    Some(e.message().to_owned()),
+                ),
+            };
+            probe_members.push(PolicyProbeMember {
+                target_tag: self.target_tag(member_id).unwrap_or_default(),
+                healthy,
+                latency_ms,
+                error_code,
+                error,
+            });
+        }
+        let healthy_members = probe_members.iter().filter(|m| m.healthy).count();
+        let total_members = probe_members.len();
+        if batch.finish("completed", Some(group_id)).is_none() {
+            return;
+        }
+        let Some(state) = self.urltest_state(group_id) else {
             return;
         };
         let selection = state.selection.expect("probe selection");
@@ -172,7 +171,12 @@ impl UrlTestRuntime {
             core_instance_id: self.services.engine().core_instance_id().to_owned(),
             policy_tag: group_tag.to_owned(),
             trigger: trigger.to_owned(),
-            url: probe.url.clone(),
+            url: probe
+                .url
+                .split(['?', '#'])
+                .next()
+                .unwrap_or_default()
+                .to_owned(),
             started_at_unix_ms,
             completed_at_unix_ms,
             duration_ms,
@@ -199,7 +203,7 @@ impl UrlTestRuntime {
             group_kind = "url_test",
             group_tag,
             trigger,
-            url = probe.url.as_str(),
+
             started_at_unix_ms,
             completed_at_unix_ms,
             duration_ms,
@@ -232,12 +236,6 @@ impl UrlTestRuntime {
                 "urltest probe found no healthy outbound; keeping current selection"
             );
         }
-    }
-
-    fn resolve_target_chains(&self, target_id: TargetId) -> Vec<Vec<TargetId>> {
-        self.services
-            .engine()
-            .resolve_target_chains_in_snapshot(self.services.snapshot(), target_id)
     }
 
     fn target_tag(&self, target_id: TargetId) -> Option<String> {
