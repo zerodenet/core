@@ -32,6 +32,8 @@ struct Shared {
     tun_info: Arc<Mutex<Option<crate::runtime::TunInfo>>>,
     route_memory: zero_tun::packet_memory::PacketDriverMetadataView,
     metadata: Arc<crate::inbound::tun::source::SystemTunSourceState>,
+    // A stop observer must not block the executor behind native route commands.
+    diagnostics: diagnostics::RouteDiagnostics,
     native: Mutex<native::Native>,
     observed: Mutex<Observed>,
     changed: Notify,
@@ -67,6 +69,21 @@ enum Job {
     Close,
 }
 impl OwnedRoutes {
+    pub(in crate::inbound::tun) fn pending_join(&self) -> Option<&'static str> {
+        [
+            ("route_monitor", &self.0.monitor),
+            ("route_worker", &self.0.worker),
+        ]
+        .into_iter()
+        .find_map(|(stage, task)| task.get().is_some_and(|w| !w.is_joined()).then_some(stage))
+    }
+
+    pub(in crate::inbound::tun) fn request_stop(&self) {
+        self.0.closing.store(true, Ordering::Release);
+        self.0.cancel.cancel();
+        let _ = self.0.jobs.try_send(Job::Close);
+    }
+
     pub(in crate::inbound::tun) fn resource(&self) -> Box<dyn DynResourceLifecycle> {
         erase_lifecycle(self.clone())
     }
@@ -207,21 +224,14 @@ impl ResourceLifecycle for OwnedRoutes {
         Ok(())
     }
     fn revoke(&self, _: CloseReason) {
-        self.0.closing.store(true, Ordering::Release);
-        self.0.cancel.cancel();
-        let _ = self.0.jobs.try_send(Job::Close);
+        self.request_stop();
     }
     async fn shutdown(
         &mut self,
         deadline: tokio::time::Instant,
     ) -> Result<CloseReport, ChannelError> {
         self.revoke(CloseReason::Shutdown);
-        let diagnostics = self
-            .0
-            .native
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .diagnostics();
+        let diagnostics = &self.0.diagnostics;
         if self.0.worker.get().is_none() {
             // No SDK job is submitted until its real worker witness is retained.
             // Close the same genuinely unused originals; the host still owes
@@ -243,14 +253,31 @@ impl ResourceLifecycle for OwnedRoutes {
                 .unwrap_or_else(|error| error.into_inner())
                 .physically_closed = true;
         }
-        for witness in [&self.0.monitor, &self.0.worker]
-            .into_iter()
-            .filter_map(OnceLock::get)
-        {
-            if tokio::time::timeout_at(deadline, witness.wait())
+        for (stage, task) in [
+            ("route_monitor", &self.0.monitor),
+            ("route_worker", &self.0.worker),
+        ] {
+            let Some(witness) = task.get() else { continue };
+            let start = tokio::time::Instant::now();
+            tracing::debug!(
+                stage,
+                remaining_ms = deadline.saturating_duration_since(start).as_millis() as u64,
+                "TUN route join started"
+            );
+            let joined = tokio::time::timeout_at(deadline, witness.wait())
                 .await
-                .is_err()
-            {
+                .is_ok();
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            tracing::debug!(
+                stage,
+                elapsed_ms,
+                joined,
+                remaining_ms = deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .as_millis() as u64,
+                "TUN route join observed"
+            );
+            if !joined {
                 // The real Source receiver can accept this exact stable fault
                 // while native cleanup remains pending. Its acknowledgement
                 // grants no native, driver, registration or replacement proof.
@@ -258,9 +285,9 @@ impl ResourceLifecycle for OwnedRoutes {
                     return Err(source);
                 }
                 return Ok(CloseReport {
-                    unfinished: vec![Unfinished::Resource(
-                        "same System TUN route responsibilities have not joined".into(),
-                    )],
+                    unfinished: vec![Unfinished::Resource(format!(
+                        "System TUN {stage} join pending after {elapsed_ms} ms"
+                    ))],
                     ..Default::default()
                 });
             }

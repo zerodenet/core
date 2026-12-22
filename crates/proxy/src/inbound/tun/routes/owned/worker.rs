@@ -196,6 +196,8 @@ pub(super) fn run(original: PacketMetadataArc<Shared>) -> Result<(), ChannelErro
     original.closing.store(true, Ordering::Release);
     original.cancel.cancel();
     received.close();
+    let started = std::time::Instant::now();
+    tracing::debug!(stage = "route_revoke", "TUN route cleanup started");
     let (close_fault, cleanup_panic) = cleanup::run(
         &original,
         &route_memory,
@@ -210,6 +212,11 @@ pub(super) fn run(original: PacketMetadataArc<Shared>) -> Result<(), ChannelErro
         drop(helper_context.take());
         drop(helper); // actual route responsibility ends, waking original actor
     }
+    tracing::debug!(
+        stage = "route_revoke",
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "TUN route cleanup finished"
+    );
     original
         .observed
         .lock()

@@ -76,6 +76,7 @@ impl OwnedRoutes {
                 tun_info: proxy.tun_info.clone(),
                 route_memory: native_memory.clone(),
                 metadata,
+                diagnostics: diagnostics.clone(),
                 native: Mutex::new(native::Native::from_prepaid(
                     spec,
                     family_credit,

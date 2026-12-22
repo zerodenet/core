@@ -154,11 +154,30 @@ async fn original_route_worker_unwind_retains_native_cleanup_across_cancelled_wa
             !actual.0.monitor_io.lock().await.is_closed(),
             "diagnostic reception cannot close native IO"
         );
+        // The blocking worker may hold native throughout a slow route command.
+        // The async observer must still honor its own deadline.
+        let shared = actual.0.clone();
+        let (locked, ready) = std::sync::mpsc::channel();
+        let (unlock, release_lock) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _guard = shared.native.lock().unwrap();
+            locked.send(()).unwrap();
+            let _ = release_lock.recv_timeout(Duration::from_secs(3));
+        });
+        ready.recv_timeout(Duration::from_secs(1)).unwrap();
+        let start = Instant::now();
         let pending = actual
             .shutdown(Instant::now() + Duration::from_millis(1))
             .await
             .unwrap();
+        assert!(start.elapsed() < Duration::from_secs(1));
+        unlock.send(()).unwrap();
+        holder.join().unwrap();
         assert!(!pending.is_complete());
+        assert!(
+            matches!(&pending.unfinished[0], Unfinished::Resource(s) if s.contains("route_worker"))
+        );
+        assert_eq!(actual.pending_join(), Some("route_worker"));
         assert!(!witness.is_joined());
         release.0.take().unwrap().send(()).unwrap();
         let exit = scope.next_exit().await.unwrap();

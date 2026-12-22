@@ -18,7 +18,18 @@ impl InboundOwner {
                 if resource.stopped.load(Ordering::Acquire) {
                     continue;
                 }
-                let mut owner = resource.owner.lock().await;
+                let Ok(mut owner) = timeout_at(deadline, resource.owner.lock()).await else {
+                    failure.get_or_insert_with(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!("{:?} native resource owner lock pending", resource.identity),
+                        )
+                    });
+                    continue;
+                };
+                if resource.stopped.load(Ordering::Acquire) {
+                    continue;
+                }
                 owner.revoke(CloseReason::Shutdown);
                 let mut report = match owner.shutdown(deadline).await {
                     Ok(report) => report,
@@ -92,14 +103,24 @@ impl InboundOwner {
                             }
                             None => "inbound carrier cleanup remains unconfirmed".into(),
                         };
-                        std::io::Error::new(std::io::ErrorKind::TimedOut, message)
+                        std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!("{:?} {message}", resource.identity),
+                        )
                     });
                 }
             }
             failure.map_or(Ok::<(), std::io::Error>(()), Err)
         };
         let close_tasks = async {
-            let mut scope = self.scope.lock().await;
+            let started = Instant::now();
+            tracing::debug!(instance=?self.identity, stage="task_scope", remaining_ms=deadline.saturating_duration_since(started).as_millis() as u64, "inbound task collection started");
+            let mut scope = timeout_at(deadline, self.scope.lock()).await.map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("{:?} task_scope collector busy", self.identity),
+                )
+            })?;
             scope.begin_shutdown();
             loop {
                 match timeout_at(deadline, scope.next_exit()).await {
@@ -107,15 +128,19 @@ impl InboundOwner {
                         self.record_scoped(&scope, exit);
                     }
                     Ok(None) => {
+                        tracing::debug!(instance=?self.identity, stage="task_scope", elapsed_ms=started.elapsed().as_millis() as u64, remaining_ms=deadline.saturating_duration_since(Instant::now()).as_millis() as u64, "inbound task collection complete");
                         self.scope_closed.store(true, Ordering::Release);
                         return Ok::<(), std::io::Error>(());
                     }
-                    Err(_) => {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            "inbound tasks remain unconfirmed",
-                        ))
-                    }
+                    Err(_) => return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!(
+                            "{:?} task_scope after {} ms: inbound tasks remain unconfirmed (driver {:?})",
+                            self.identity,
+                            started.elapsed().as_millis(),
+                            self.driver.get()
+                        ),
+                    )),
                 }
                 // Dispatch each actual receipt before the next await. Dynamic
                 // peer drivers may be waiting for precisely this joined exit;

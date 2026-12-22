@@ -35,6 +35,11 @@ impl TunCompletion {
     pub(in crate::inbound::tun) fn request_source_stop(&self) {
         if let Some(source) = &self.source {
             source.original.request_stop();
+            // The helper actor waits for the worker's route lease to return.
+            // Start draining it now, before awaiting any native driver joins.
+            if let Some(routes) = &source.routes {
+                routes.request_stop();
+            }
         }
     }
 
@@ -117,8 +122,12 @@ impl SourceCompletion {
         }
     }
     pub(super) async fn wait_closed(&self, deadline: Instant) -> io::Result<()> {
+        let started = Instant::now();
+        let instance = self.original.identity();
+        let mut stage = "source_collector";
         timeout_at(deadline, async {
             let _collecting = self.collecting.lock().await;
+            stage = "source_terminal";
             if self.terminal.get().is_none() {
                 if let Some(owner) = self.registry.owner(SYSTEM_TUN_OWNER) {
                     if Arc::ptr_eq(&owner, &self.original) {
@@ -171,6 +180,23 @@ impl SourceCompletion {
             }
         })
         .await
-        .map_err(|source| io::Error::new(io::ErrorKind::TimedOut, source))?
+        .map_err(|_| {
+            // The outer observer and the three close branches share a deadline.
+            // If this observer wins the race, retain the actual outstanding join.
+            let pending = self
+                .routes
+                .as_ref()
+                .and_then(|r| r.pending_join())
+                .unwrap_or(stage);
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "System TUN component {} generation {}: {pending} pending after {} ms",
+                    instance.component.0,
+                    instance.generation.0,
+                    started.elapsed().as_millis()
+                ),
+            )
+        })?
     }
 }

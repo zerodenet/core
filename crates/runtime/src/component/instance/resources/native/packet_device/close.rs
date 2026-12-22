@@ -60,8 +60,32 @@ impl PacketDeviceOwner {
         }
         #[cfg(feature = "raw-ip-runtime")]
         {
-            if !self.memory.join(deadline).await {
-                return self.unfinished("same SDK reader join is pending");
+            #[cfg(target_os = "macos")]
+            let stage = "macos_helper_join";
+            #[cfg(not(target_os = "macos"))]
+            let stage = "sdk_reader_join";
+            let started = Instant::now();
+            let instance = self.identity.instance();
+            tracing::debug!(
+                ?instance,
+                stage,
+                remaining_ms = deadline.saturating_duration_since(started).as_millis() as u64,
+                "Packet worker join started"
+            );
+            let joined = self.memory.join(deadline).await;
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            tracing::debug!(
+                ?instance,
+                stage,
+                elapsed_ms,
+                joined,
+                remaining_ms = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis() as u64,
+                "Packet worker join observed"
+            );
+            if !joined {
+                return self.unfinished(&format!("{stage} pending after {elapsed_ms} ms"));
             }
             let closed = tokio::time::timeout_at(deadline, self.original.close()).await;
             {
@@ -135,8 +159,9 @@ impl PacketDeviceOwner {
     fn unfinished_locked(&self, message: &str) -> CloseReport {
         CloseReport {
             unfinished: vec![Unfinished::Resource(format!(
-                "component {} Packet device {}: {message}",
+                "component {} generation {} Packet device {}: {message}",
                 self.identity.instance().component.0,
+                self.identity.instance().generation.0,
                 self.name
             ))],
             ..Default::default()
