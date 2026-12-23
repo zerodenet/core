@@ -106,6 +106,10 @@ where
         );
         #[cfg(not(feature = "raw-ip-runtime"))]
         let network_change = std::future::pending::<tokio::sync::OwnedMutexGuard<()>>();
+        let inbound_recovery_wait = super::inbound_recovery::wait(
+            proxy.host.apply_lock(),
+            state.inbound_recovery.next_deadline(),
+        );
 
         tokio::select! {
             failure = proxy.statistics.observe_failure() => {
@@ -115,7 +119,13 @@ where
                 super::supervision::component_failure(proxy, failure)?;
             }
             failure = proxy.inbound_owners.observe_listener_failure() => {
-                super::supervision::listener_failure(proxy, failure)?;
+                if let super::supervision::SourceFailureDisposition::Isolated {
+                    instance,
+                    tag: Some(tag),
+                } = super::supervision::listener_failure(proxy, failure)?
+                {
+                    state.inbound_recovery.enqueue(proxy, tag, instance);
+                }
             }
             _ = &mut shutdown => {
                 info!(
@@ -123,8 +133,40 @@ where
                     reason = "shutdown_signal",
                     "proxy orchestration shutdown requested"
                 );
+                state.inbound_recovery.clear_all();
                 state.preparing_inbounds.begin_shutdown();
                 return state.drain_configuration(proxy).await;
+            }
+            recovery_guard = inbound_recovery_wait => {
+                let _recovery_guard = recovery_guard;
+                let preparing = state.preparing_inbounds.clone();
+                let mut recovery_error = None;
+                let stopped = {
+                    let recovery = Box::pin(state.reconcile_isolated_inbounds(proxy));
+                    tokio::pin!(recovery);
+                    tokio::select! { biased;
+                        _ = &mut shutdown => {
+                            proxy.host.apply().begin_shutdown();
+                            proxy.protocols.stop_component_admission();
+                            preparing.begin_shutdown();
+                            let _ = recovery.await;
+                            true
+                        }
+                        result = &mut recovery => {
+                            if let Err(error) = result {
+                                recovery_error = Some(error);
+                            }
+                            false
+                        }
+                    }
+                };
+                if stopped {
+                    state.inbound_recovery.clear_all();
+                    return state.drain_configuration(proxy).await;
+                }
+                if let Some(error) = recovery_error {
+                    return Err(error);
+                }
             }
             Ok(()) = state.reload_changes.changed() => {
                 info!(
@@ -193,7 +235,13 @@ where
                         error = %listener_error,
                         "proxy orchestration observed unexpected inbound listener termination"
                     );
-                    super::supervision::listener_failure(proxy, listener_error)?;
+                    if let super::supervision::SourceFailureDisposition::Isolated {
+                        instance,
+                        tag: Some(tag),
+                    } = super::supervision::listener_failure(proxy, listener_error)?
+                    {
+                        state.inbound_recovery.enqueue(proxy, tag, instance);
+                    }
                 }
             }
             result = state.urltests.join_next(), if !state.urltests.is_empty() => {

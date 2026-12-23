@@ -44,7 +44,7 @@ impl InboundOwner {
         self.shutdown.subscribe()
     }
 
-    pub(in crate::runtime::inbound_owners) fn is_faulted(&self) -> bool {
+    pub(crate) fn is_faulted(&self) -> bool {
         self.failure
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

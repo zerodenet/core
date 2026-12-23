@@ -42,6 +42,7 @@ pub(super) struct OrchestrationState {
     pub(super) pending_dns_reload: Option<super::pending_dns::PendingDnsReload>,
     pub(super) configured_tun_failures:
         tokio::sync::broadcast::Receiver<crate::inbound::tun::completion::ConfiguredTunFailure>,
+    pub(super) inbound_recovery: super::inbound_recovery::InboundAutoRecovery,
 }
 
 impl OrchestrationState {

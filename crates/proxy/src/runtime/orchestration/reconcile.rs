@@ -831,6 +831,11 @@ impl OrchestrationState {
             self.preparing_inbounds = Default::default();
         }
         self.urltest_runtime = candidate_urltest_runtime;
+        self.inbound_recovery.reconcile_with_config(
+            proxy,
+            &new_config,
+            &self.inbound_runtime_factory,
+        );
         self.publish_removed_endpoints(proxy, &new_snapshot);
         self.applied_snapshot = new_snapshot;
         // Only successful DNS/resource confirmation can precede irreversible

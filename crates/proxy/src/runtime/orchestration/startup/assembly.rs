@@ -70,6 +70,7 @@ impl OrchestrationState {
             applied_snapshot,
             pending_dns_reload: None,
             configured_tun_failures: proxy.configured_tun_failures.subscribe(),
+            inbound_recovery: Default::default(),
         };
 
         Ok(state)

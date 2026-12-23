@@ -227,6 +227,10 @@ pub struct HealthSnapshot {
     /// Number of inbound sources currently isolated by supervision faults.
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub isolated_inbounds: usize,
+    /// Number of configured enabled inbound listeners currently absent from
+    /// the live runtime (e.g. awaiting or after failed automatic recovery).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub missing_inbounds: usize,
     /// True when components or inbound resources have unconfirmed cleanup or
     /// recovery work pending.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -275,12 +279,98 @@ pub struct MetadataBudgetHealthSnapshot {
     pub exhausted: bool,
 }
 
-/// Read-only snapshot of an inbound listener's admission capacity wait and
-/// accepted-task failure retention state.
+/// Lifecycle/health state of a configured or active inbound listener.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboundListenerState {
+    Starting,
+    Ready,
+    Isolated,
+    Recovering,
+    Missing,
+    CircuitOpen,
+}
+
+/// Automatic recovery phase for an isolated or missing inbound listener.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboundListenerRecoveryPhase {
+    Scheduled,
+    ClosingOld,
+    Rebuilding,
+    Recovered,
+    CircuitOpen,
+}
+
+/// Redacted structured summary of the latest supervision fault for an inbound listener.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboundListenerFailureSnapshot {
+    #[serde(default)]
+    pub operation: String,
+    #[serde(default)]
+    pub stage: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub impact: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_error: Option<i32>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+    #[serde(default)]
+    pub recorded_at_unix_ms: u64,
+}
+
+/// Bounded automatic recovery progress for an inbound listener.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboundListenerRecoverySnapshot {
+    pub phase: InboundListenerRecoveryPhase,
+    #[serde(default)]
+    pub attempts: u32,
+    #[serde(default)]
+    pub max_attempts: u32,
+    #[serde(default)]
+    pub recovery_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_retry_at_unix_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovered_at_unix_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+/// Read-only snapshot of an inbound listener's readiness, isolation, recovery,
+/// admission capacity wait and accepted-task failure retention state.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboundListenerHealthSnapshot {
     #[serde(default)]
     pub tag: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<InboundListenerState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub isolated: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub missing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_component: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failure: Option<InboundListenerFailureSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<InboundListenerRecoverySnapshot>,
     #[serde(default)]
     pub capacity_waiting: bool,
     #[serde(default)]

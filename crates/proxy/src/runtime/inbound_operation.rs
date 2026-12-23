@@ -2,6 +2,7 @@
 //! Protocol factories hand off real accepted channels; this facade owns no SPI.
 
 pub(crate) mod control;
+pub(in crate::runtime) mod diagnostics;
 #[cfg(feature = "raw-ip-runtime")]
 pub(crate) mod raw_ip;
 pub(in crate::runtime) mod source;

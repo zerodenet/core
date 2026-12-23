@@ -73,7 +73,6 @@ pub(crate) struct InboundOwner {
     #[cfg(all(feature = "raw-ip-runtime", feature = "datagram-route-runtime"))]
     pub(super) packet_native:
         OnceLock<std::sync::Weak<super::bind::native::udp::NativeDatagramGrant>>,
-    #[cfg(any(test, feature = "test-support"))]
     pub(crate) original_listener_address: Arc<OnceLock<std::net::SocketAddr>>,
     #[cfg(test)]
     last_accepted_join: Mutex<Option<zero_platform_tokio::contract::scope::TaskJoined>>,
@@ -280,8 +279,15 @@ impl InboundTaskAccess {
         self.registrar
             .spawn_tracked(TaskClass::Critical, async move {
                 work.await.map_err(|source| {
-                    ChannelError::new(Stage::Close, Reason::Io, Impact::Component)
-                        .with_source(source)
+                    let diag =
+                        crate::runtime::inbound_operation::diagnostics::extract_failure_diagnostics(
+                            &source,
+                            crate::runtime::inbound_operation::diagnostics::InboundOperation::ListenerExit,
+                        );
+                    let mut error = ChannelError::new(diag.stage, diag.reason, diag.impact)
+                        .with_source(source);
+                    error.delivery = diag.delivery;
+                    error
                 })
             })
     }
@@ -292,7 +298,15 @@ impl InboundTaskAccess {
     ) -> Result<TaskId, zero_platform_tokio::contract::scope::SpawnError> {
         self.registrar.spawn(TaskClass::Critical, async move {
             work.await.map_err(|source| {
-                ChannelError::new(Stage::Close, Reason::Io, Impact::Component).with_source(source)
+                let diag =
+                    crate::runtime::inbound_operation::diagnostics::extract_failure_diagnostics(
+                        &source,
+                        crate::runtime::inbound_operation::diagnostics::InboundOperation::ListenerExit,
+                    );
+                let mut error = ChannelError::new(diag.stage, diag.reason, diag.impact)
+                    .with_source(source);
+                error.delivery = diag.delivery;
+                error
             })
         })
     }
@@ -373,7 +387,6 @@ impl InboundOwner {
             task_failures: Mutex::default(),
             terminal: OnceLock::new(),
             observation: Arc::new(observation::ObservationDisposition::new(identity)),
-            #[cfg(any(test, feature = "test-support"))]
             original_listener_address: Arc::new(OnceLock::new()),
             #[cfg(test)]
             last_accepted_join: Mutex::new(None),
@@ -446,6 +459,9 @@ impl InboundOwner {
             .first()
             .expect("actual peer group installed")
             .clone()
+    }
+    pub(crate) fn bound_address(&self) -> Option<std::net::SocketAddr> {
+        self.original_listener_address.get().copied()
     }
     pub(crate) fn is_running(&self) -> bool {
         !self.cancel.is_cancelled()

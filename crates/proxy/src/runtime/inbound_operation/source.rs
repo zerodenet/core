@@ -1,4 +1,5 @@
 //! Execute a standard source using its original accepted entries and host Scope.
+use crate::runtime::inbound_operation::diagnostics::{InboundOperation, InboundOperationError};
 use crate::runtime::route_runtime::InboundListenerRuntime;
 #[cfg(feature = "managed-datagram-runtime")]
 mod peer;
@@ -8,6 +9,39 @@ use zero_platform_tokio::contract::{
     context::AcceptContext, inbound::DynInboundSource, lifecycle::TaskClass, CancellationToken,
     ChannelError, DeliveryState, Impact, Reason, Stage,
 };
+
+const DEFAULT_RECLAIM_CLOSE_BUDGET_MS: u64 = 5_000;
+
+#[cfg(test)]
+static TEST_RECLAIM_CLOSE_BUDGET_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(DEFAULT_RECLAIM_CLOSE_BUDGET_MS);
+
+fn reclaim_close_budget() -> std::time::Duration {
+    #[cfg(test)]
+    let ms = TEST_RECLAIM_CLOSE_BUDGET_MS.load(std::sync::atomic::Ordering::Acquire);
+    #[cfg(not(test))]
+    let ms = DEFAULT_RECLAIM_CLOSE_BUDGET_MS;
+    std::time::Duration::from_millis(ms.max(1))
+}
+
+#[cfg(test)]
+pub(crate) struct ReclaimCloseBudgetGuard(u64);
+
+#[cfg(test)]
+impl Drop for ReclaimCloseBudgetGuard {
+    fn drop(&mut self) {
+        TEST_RECLAIM_CLOSE_BUDGET_MS.store(self.0, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn override_reclaim_close_budget_for_test(
+    budget: std::time::Duration,
+) -> ReclaimCloseBudgetGuard {
+    let ms = (budget.as_millis() as u64).max(1);
+    let previous = TEST_RECLAIM_CLOSE_BUDGET_MS.swap(ms, std::sync::atomic::Ordering::AcqRel);
+    ReclaimCloseBudgetGuard(previous)
+}
 
 pub(in crate::runtime) async fn run(
     mut source: Box<dyn DynInboundSource>,
@@ -68,7 +102,13 @@ pub(in crate::runtime) async fn run(
                     let pending = match pending {
                         Ok(pending) => pending,
                         Err(source) if stopped_receive(&source, &cancel, &shutdown) => return Ok(()),
-                        Err(source) => return Err(std::io::Error::other(source).into()),
+                        Err(source) => {
+                            return Err(std::io::Error::other(InboundOperationError::new(
+                                InboundOperation::Accept,
+                                source,
+                            ))
+                            .into())
+                        }
                     };
                     let Some(pending) = pending else { return Ok(()); };
                     if cancel.is_cancelled() || *shutdown.borrow() {
@@ -131,25 +171,82 @@ pub(in crate::runtime) async fn run(
                     let (_, witness) = match spawned {
                         Ok(spawned) => spawned,
                         Err(source) if stopped_admission(&source, &cancel, &shutdown) => return Ok(()),
-                        Err(source) => return Err(std::io::Error::other(source).into()),
+                        Err(source) => {
+                            return Err(std::io::Error::other(InboundOperationError::new(
+                                InboundOperation::RegisterTask,
+                                source,
+                            ))
+                            .into())
+                        }
                     };
                     #[cfg(test)]
                     let accepted_original = acquisition.clone();
+                    let closing_cancel = cancel.clone();
+                    let mut closing_shutdown = shutdown.clone();
+                    let closing_tag = factory.inbound_tag().to_owned();
                     closing.push(async move {
                         let _original_join = witness.wait().await;
                         // Drop local TaskJoined/TaskJoinWitness clones before
                         // handoff & reap so exclusive header retirement can
                         // reclaim bounded historical failures immediately.
                         drop((_original_join, witness));
-                        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-                        let Some(closed) = receiver.close(&claim, deadline).await.map_err(std::io::Error::other)? else {
-                            return Err(EngineError::Io(std::io::Error::other("accepted users remain unconfirmed")));
+                        let mut warned = false;
+                        let started = tokio::time::Instant::now();
+                        let closed = loop {
+                            if closing_cancel.is_cancelled() || *closing_shutdown.borrow() {
+                                // Stopping the listener transfers remaining native
+                                // closure directly to the persistent Pool::shutdown
+                                // path without fabricating completion here.
+                                return Ok::<(), EngineError>(());
+                            }
+                            let deadline = tokio::time::Instant::now() + reclaim_close_budget();
+                            let outcome = tokio::select! { biased;
+                                _ = closing_cancel.cancelled() => return Ok::<(), EngineError>(()),
+                                changed = closing_shutdown.changed() => {
+                                    if changed.is_err() || *closing_shutdown.borrow() {
+                                        return Ok::<(), EngineError>(());
+                                    }
+                                    continue;
+                                }
+                                outcome = receiver.close(&claim, deadline) => outcome,
+                            };
+                            match outcome {
+                                Ok(Some(closed)) => break closed,
+                                Ok(None) => {
+                                    if !warned {
+                                        warned = true;
+                                        tracing::warn!(
+                                            inbound_tag = %closing_tag,
+                                            protocol,
+                                            operation = InboundOperation::ReclaimConnection.as_str(),
+                                            elapsed_ms = started.elapsed().as_millis() as u64,
+                                            "accepted connection reclaim exceeded single close budget; continuing to wait for original receipt without terminating listener or refunding capacity"
+                                        );
+                                    }
+                                }
+                                Err(source) => {
+                                    if (closing_cancel.is_cancelled() || *closing_shutdown.borrow())
+                                        && matches!(source.reason, Reason::Cancelled | Reason::Revoked)
+                                        && source.impact != Impact::Host
+                                    {
+                                        return Ok(());
+                                    }
+                                    return Err(std::io::Error::other(InboundOperationError::new(
+                                        InboundOperation::ReclaimConnection,
+                                        source,
+                                    ))
+                                    .into());
+                                }
+                            }
                         };
+                        let handoff_deadline = tokio::time::Instant::now() + reclaim_close_budget();
                         let _ = receiver
-                            .handoff_closed_failures(&claim, &closed, deadline)
+                            .handoff_closed_failures(&claim, &closed, handoff_deadline)
                             .await;
                         #[cfg(test)]
-                        if let Some(original) = accepted_original { original.record_accepted_closed(claim, closed); }
+                        if let Some(original) = accepted_original {
+                            original.record_accepted_closed(claim, closed);
+                        }
                         #[cfg(not(test))]
                         drop((claim, closed));
                         receiver.reap_task_failures();

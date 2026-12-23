@@ -47,7 +47,7 @@ pub(super) async fn bind_listener(
 
 /// Consume the same cold operation only after every affected old owner closed.
 /// None is an explicit legacy shape, never a retry through a different capability.
-pub(super) async fn bind_prepared_listener(
+pub(in crate::runtime) async fn bind_prepared_listener(
     protocols: &ProtocolInventory,
     runtime_factory: &InboundListenerRuntimeFactory,
     source_dir: Option<&Path>,

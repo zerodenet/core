@@ -8,6 +8,7 @@ mod completion;
 #[cfg(feature = "raw-ip-runtime")]
 mod devices;
 mod endpoint;
+pub(in crate::runtime) mod inbound_recovery;
 mod lifecycle;
 mod logging;
 #[cfg(feature = "raw-ip-runtime")]

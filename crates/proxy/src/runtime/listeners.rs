@@ -3,6 +3,7 @@ mod inbound;
 mod reservation;
 mod urltest;
 
+pub(in crate::runtime) use bind::bind_prepared_listener;
 #[cfg(test)]
 pub(super) use bind::PendingInbound;
 pub(super) use inbound::reconcile_inbounds_with_before_bind;

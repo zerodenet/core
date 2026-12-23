@@ -398,6 +398,11 @@ impl OrchestrationState {
                     &self.shutdown_rx,
                     &mut self.urltests,
                 );
+                self.inbound_recovery.reconcile_with_config(
+                    proxy,
+                    &previous_config,
+                    &self.inbound_runtime_factory,
+                );
             }
             self.publish_endpoint_facts(proxy);
             self.publish_rejected_endpoints(proxy, rejected, &acknowledgement);

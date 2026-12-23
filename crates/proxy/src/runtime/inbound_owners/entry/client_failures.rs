@@ -78,6 +78,7 @@ impl InboundOwner {
             total_received_failures: stats.total_received_failures,
             total_handed_off_failures: stats.total_handed_off_failures,
             total_reclaimed_failures: stats.total_reclaimed_failures,
+            ..Default::default()
         }
     }
 }

@@ -60,6 +60,7 @@ pub(in crate::runtime::handle) fn evaluate_runtime_health(
 ) -> RuntimeHealthEvaluation {
     let mut reasons = Vec::new();
     let mut rollback_impaired = false;
+    let missing_inbounds = inbound_listeners.iter().filter(|l| l.missing).count();
     if metadata_budget.exhausted {
         reasons.push("metadata_budget_exhausted".to_owned());
     }
@@ -68,6 +69,9 @@ pub(in crate::runtime::handle) fn evaluate_runtime_health(
     }
     if isolated_inbounds > 0 {
         reasons.push(format!("isolated_inbounds:{isolated_inbounds}"));
+    }
+    if missing_inbounds > 0 {
+        reasons.push(format!("missing_inbounds:{missing_inbounds}"));
     }
     if pending_cleanup {
         reasons.push("pending_resource_cleanup".to_owned());
@@ -91,12 +95,17 @@ pub(in crate::runtime::handle) fn evaluate_runtime_health(
         }
     }
     let healthy = reasons.is_empty();
-    let all_inbounds_isolated =
-        isolated_inbounds > 0 && isolated_inbounds >= inbound_listeners.len();
+    let unavailable_inbounds = inbound_listeners
+        .iter()
+        .filter(|l| l.isolated || l.missing)
+        .count()
+        .max(isolated_inbounds.saturating_add(missing_inbounds));
+    let all_inbounds_unavailable =
+        unavailable_inbounds > 0 && unavailable_inbounds >= inbound_listeners.len();
     let forwarding_ready = !metadata_budget.exhausted
         && !rollback_impaired
         && !any_capacity_waiting
-        && !all_inbounds_isolated;
+        && !all_inbounds_unavailable;
     RuntimeHealthEvaluation {
         healthy,
         forwarding_ready,
@@ -110,6 +119,26 @@ fn config_apply_workspace_bytes(apply: &ConfigApplyHealthSnapshot) -> usize {
         + apply.error.as_ref().map_or(0, String::len)
 }
 
+fn inbound_listener_dynamic_bytes(listener: &InboundListenerHealthSnapshot) -> usize {
+    let mut bytes = listener.tag.len()
+        + listener.protocol.as_ref().map_or(0, String::len)
+        + listener.transport.as_ref().map_or(0, String::len)
+        + listener.listen_address.as_ref().map_or(0, String::len);
+    if let Some(ref failure) = listener.last_failure {
+        bytes = bytes
+            .saturating_add(failure.operation.len())
+            .saturating_add(failure.stage.len())
+            .saturating_add(failure.reason.len())
+            .saturating_add(failure.impact.len())
+            .saturating_add(failure.io_kind.as_ref().map_or(0, String::len))
+            .saturating_add(failure.summary.len());
+    }
+    if let Some(ref recovery) = listener.recovery {
+        bytes = bytes.saturating_add(recovery.last_error.as_ref().map_or(0, String::len));
+    }
+    bytes
+}
+
 pub struct ProxyHealthQuery<'a> {
     engine: &'a zero_engine::Engine,
     snapshot: Arc<zero_engine::EngineRuntimeSnapshot>,
@@ -117,6 +146,7 @@ pub struct ProxyHealthQuery<'a> {
     inbound_listeners: Vec<InboundListenerHealthSnapshot>,
     isolated_components: usize,
     isolated_inbounds: usize,
+    missing_inbounds: usize,
     pending_cleanup: bool,
     cleanup_waits: Vec<zero_api::CleanupWait>,
     config_retryable_now: Option<bool>,
@@ -140,6 +170,7 @@ pub struct ProxyDiagnosticsQuery<'a> {
     inbound_listeners: Vec<InboundListenerHealthSnapshot>,
     isolated_components: usize,
     isolated_inbounds: usize,
+    missing_inbounds: usize,
     pending_cleanup: bool,
     cleanup_waits: Vec<zero_api::CleanupWait>,
     config_retryable_now: Option<bool>,
@@ -176,6 +207,8 @@ impl ProxyHandle {
     ) -> io::Result<ProxyHealthQuery<'_>> {
         let engine = self.proxy.engine();
         let snapshot = engine.runtime_snapshot();
+        let admission = zero_engine::EndpointAdmission::from_snapshot(&snapshot);
+        let orchestration_ready = *self.proxy.orchestration_ready.borrow();
         #[cfg(feature = "raw-ip-runtime")]
         let count = self
             .proxy
@@ -183,7 +216,10 @@ impl ProxyHandle {
             .device_health_row_count(snapshot.config())?;
         #[cfg(not(feature = "raw-ip-runtime"))]
         let count: usize = 0;
-        let listener_count = self.proxy.inbound_owners.listener_health_count();
+        let listener_count = self
+            .proxy
+            .inbound_owners
+            .listener_health_count_for_config(snapshot.config(), &admission);
         let row_bytes = count
             .checked_mul(std::mem::size_of::<HealthRow>())
             .ok_or_else(|| io::Error::other("device health workspace size overflow"))?;
@@ -204,12 +240,23 @@ impl ProxyHandle {
         inbound_listeners
             .try_reserve_exact(listener_count)
             .map_err(io::Error::other)?;
-        self.proxy
-            .inbound_owners
-            .fill_listener_health(&mut inbound_listeners);
+        self.proxy.inbound_owners.fill_listener_health_for_config(
+            snapshot.config(),
+            &admission,
+            orchestration_ready,
+            &mut inbound_listeners,
+        );
+        let listener_dynamic_bytes: usize = inbound_listeners
+            .iter()
+            .map(inbound_listener_dynamic_bytes)
+            .sum();
+        if listener_dynamic_bytes > 0 {
+            workspace.grow(listener_dynamic_bytes)?;
+        }
         let metadata_budget = metadata_budget_health(&self.proxy);
         let isolated_components = self.proxy.protocols.faulted_component_instances().len();
         let isolated_inbounds = self.proxy.inbound_owners.faulted_count();
+        let missing_inbounds = inbound_listeners.iter().filter(|l| l.missing).count();
         let (last_config_apply, rollback_impairment) = engine.config_apply_runtime_state();
         let (cleanup_waits, pending_cleanup, config_retryable_now) = self.cleanup_status(
             self.control_cleanup_waits(workspace)?,
@@ -246,6 +293,7 @@ impl ProxyHandle {
             inbound_listeners,
             isolated_components,
             isolated_inbounds,
+            missing_inbounds,
             pending_cleanup,
             cleanup_waits,
             config_retryable_now,
@@ -263,7 +311,13 @@ impl ProxyHandle {
         workspace: &mut ControlBudgetPermit,
     ) -> io::Result<ProxyDiagnosticsQuery<'_>> {
         let engine = self.proxy.engine();
-        let listener_count = self.proxy.inbound_owners.listener_health_count();
+        let snapshot = engine.runtime_snapshot();
+        let admission = zero_engine::EndpointAdmission::from_snapshot(&snapshot);
+        let orchestration_ready = *self.proxy.orchestration_ready.borrow();
+        let listener_count = self
+            .proxy
+            .inbound_owners
+            .listener_health_count_for_config(snapshot.config(), &admission);
         let listener_bytes = listener_count
             .checked_mul(std::mem::size_of::<InboundListenerHealthSnapshot>())
             .ok_or_else(|| io::Error::other("diagnostics listener workspace size overflow"))?;
@@ -272,12 +326,23 @@ impl ProxyHandle {
         inbound_listeners
             .try_reserve_exact(listener_count)
             .map_err(io::Error::other)?;
-        self.proxy
-            .inbound_owners
-            .fill_listener_health(&mut inbound_listeners);
+        self.proxy.inbound_owners.fill_listener_health_for_config(
+            snapshot.config(),
+            &admission,
+            orchestration_ready,
+            &mut inbound_listeners,
+        );
+        let listener_dynamic_bytes: usize = inbound_listeners
+            .iter()
+            .map(inbound_listener_dynamic_bytes)
+            .sum();
+        if listener_dynamic_bytes > 0 {
+            workspace.grow(listener_dynamic_bytes)?;
+        }
         let metadata_budget = metadata_budget_health(&self.proxy);
         let isolated_components = self.proxy.protocols.faulted_component_instances().len();
         let isolated_inbounds = self.proxy.inbound_owners.faulted_count();
+        let missing_inbounds = inbound_listeners.iter().filter(|l| l.missing).count();
         let (last_config_apply, rollback_impairment) = engine.config_apply_runtime_state();
         let (cleanup_waits, pending_cleanup, config_retryable_now) = self.cleanup_status(
             self.control_cleanup_waits(workspace)?,
@@ -311,6 +376,7 @@ impl ProxyHandle {
             inbound_listeners,
             isolated_components,
             isolated_inbounds,
+            missing_inbounds,
             pending_cleanup,
             cleanup_waits,
             config_retryable_now,
@@ -356,6 +422,7 @@ impl Serialize for Body<'_> {
             + usize::from(!view.degraded_reasons.is_empty())
             + usize::from(view.isolated_components > 0)
             + usize::from(view.isolated_inbounds > 0)
+            + usize::from(view.missing_inbounds > 0)
             + usize::from(view.pending_cleanup)
             + usize::from(!view.cleanup_waits.is_empty())
             + usize::from(view.config_retryable_now.is_some())
@@ -386,6 +453,9 @@ impl Serialize for Body<'_> {
         }
         if view.isolated_inbounds > 0 {
             out.serialize_field("isolated_inbounds", &view.isolated_inbounds)?;
+        }
+        if view.missing_inbounds > 0 {
+            out.serialize_field("missing_inbounds", &view.missing_inbounds)?;
         }
         if view.pending_cleanup {
             out.serialize_field("pending_cleanup", &view.pending_cleanup)?;
@@ -428,6 +498,9 @@ impl Serialize for DiagnosticsBody<'_> {
         }
         if view.isolated_inbounds > 0 {
             out.serialize_entry("isolated_inbounds", &view.isolated_inbounds)?;
+        }
+        if view.missing_inbounds > 0 {
+            out.serialize_entry("missing_inbounds", &view.missing_inbounds)?;
         }
         if view.pending_cleanup {
             out.serialize_entry("pending_cleanup", &view.pending_cleanup)?;

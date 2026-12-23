@@ -56,13 +56,20 @@ impl zero_api::QueryService for ProxyHandle {
             let zero_api::QueryResponse::Health(mut health) = response else {
                 return Ok(response);
             };
+            let snapshot = self.proxy.engine().runtime_snapshot();
+            let admission = zero_engine::EndpointAdmission::from_snapshot(&snapshot);
+            let orchestration_ready = *self.proxy.orchestration_ready.borrow();
             let metadata_budget = super::control_query::metadata_budget_health(&self.proxy);
             let mut inbound_listeners = Vec::new();
-            self.proxy
-                .inbound_owners
-                .fill_listener_health(&mut inbound_listeners);
+            self.proxy.inbound_owners.fill_listener_health_for_config(
+                snapshot.config(),
+                &admission,
+                orchestration_ready,
+                &mut inbound_listeners,
+            );
             let isolated_components = self.proxy.protocols.faulted_component_instances().len();
             let isolated_inbounds = self.proxy.inbound_owners.faulted_count();
+            let missing_inbounds = inbound_listeners.iter().filter(|l| l.missing).count();
             let (last_config_apply, rollback_impairment) =
                 self.proxy.engine().config_apply_runtime_state();
             let (cleanup_waits, pending_cleanup, config_retryable_now) = self.cleanup_status(
@@ -84,6 +91,7 @@ impl zero_api::QueryService for ProxyHandle {
             health.degraded_reasons = evaluation.degraded_reasons;
             health.isolated_components = isolated_components;
             health.isolated_inbounds = isolated_inbounds;
+            health.missing_inbounds = missing_inbounds;
             health.pending_cleanup = pending_cleanup;
             health.cleanup_waits = cleanup_waits;
             health.config_retryable_now = config_retryable_now;
@@ -92,7 +100,6 @@ impl zero_api::QueryService for ProxyHandle {
             health.inbound_listeners = inbound_listeners;
             #[cfg(feature = "raw-ip-runtime")]
             {
-                let snapshot = self.proxy.engine().runtime_snapshot();
                 health.outbound_devices = self
                     .proxy
                     .protocols
@@ -102,13 +109,20 @@ impl zero_api::QueryService for ProxyHandle {
         }
         if let zero_api::QueryRequest::Diagnostics(_) = &request {
             let stats = self.proxy.engine().stats_snapshot();
+            let snapshot = self.proxy.engine().runtime_snapshot();
+            let admission = zero_engine::EndpointAdmission::from_snapshot(&snapshot);
+            let orchestration_ready = *self.proxy.orchestration_ready.borrow();
             let metadata_budget = super::control_query::metadata_budget_health(&self.proxy);
             let mut inbound_listeners = Vec::new();
-            self.proxy
-                .inbound_owners
-                .fill_listener_health(&mut inbound_listeners);
+            self.proxy.inbound_owners.fill_listener_health_for_config(
+                snapshot.config(),
+                &admission,
+                orchestration_ready,
+                &mut inbound_listeners,
+            );
             let isolated_components = self.proxy.protocols.faulted_component_instances().len();
             let isolated_inbounds = self.proxy.inbound_owners.faulted_count();
+            let missing_inbounds = inbound_listeners.iter().filter(|l| l.missing).count();
             let (last_config_apply, rollback_impairment) =
                 self.proxy.engine().config_apply_runtime_state();
             let (cleanup_waits, pending_cleanup, config_retryable_now) = self.cleanup_status(
@@ -147,6 +161,12 @@ impl zero_api::QueryService for ProxyHandle {
                 body.insert(
                     "isolated_inbounds".into(),
                     serde_json::json!(isolated_inbounds),
+                );
+            }
+            if missing_inbounds > 0 {
+                body.insert(
+                    "missing_inbounds".into(),
+                    serde_json::json!(missing_inbounds),
                 );
             }
             if pending_cleanup {

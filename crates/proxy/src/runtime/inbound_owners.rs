@@ -6,6 +6,7 @@ pub(crate) use bind::tests::test_standard_datagram_listener;
 #[cfg(test)]
 pub(crate) use bind::tests::test_standard_native_listener;
 mod entry;
+mod health_state;
 #[cfg(all(
     test,
     feature = "managed-stream-runtime",
@@ -13,6 +14,7 @@ mod entry;
 ))]
 pub(in crate::runtime) use entry::Acquisition;
 pub(in crate::runtime) use entry::AcquisitionPause;
+pub(crate) use health_state::inbound_transport_label;
 mod isolation;
 mod observers;
 #[cfg(feature = "raw-ip-runtime")]
@@ -86,6 +88,7 @@ pub(crate) struct InboundOwnerRegistry {
     terminals: Mutex<HashMap<String, Arc<InboundTerminal>>>,
     reservations: Mutex<bind::BindReservations>,
     retained_states: Mutex<std::collections::BTreeMap<String, state_recovery::RetainedState>>,
+    health_states: Mutex<HashMap<String, health_state::InboundHealthRecord>>,
 }
 impl std::fmt::Debug for InboundOwnerRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -303,31 +306,6 @@ impl InboundOwnerRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
             .any(|owner| owner.is_closing_pending())
-    }
-    pub(crate) fn listener_health_count(&self) -> usize {
-        self.entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len()
-    }
-    pub(crate) fn fill_listener_health(
-        &self,
-        out: &mut Vec<zero_api::InboundListenerHealthSnapshot>,
-    ) {
-        let entries: Vec<(String, Arc<InboundOwner>)> = {
-            let guard = self
-                .entries
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard
-                .iter()
-                .map(|(tag, owner)| (tag.clone(), owner.clone()))
-                .collect()
-        };
-        for (tag, owner) in entries {
-            out.push(owner.listener_health(&tag));
-        }
-        out.sort_by(|a, b| a.tag.cmp(&b.tag));
     }
     #[cfg(test)]
     pub(crate) async fn shutdown(&self, tag: &str, deadline: Instant) -> Result<(), EngineError> {

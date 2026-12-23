@@ -61,9 +61,13 @@ impl InboundOwner {
                     work.await.map_err(|source| {
                         #[cfg(test)]
                         eprintln!("actual retained Source main {identity:?} returned original failure: {source:#?}");
-                        let mut error =
-                            ChannelError::new(Stage::Close, Reason::Io, Impact::Component)
-                                .with_source(source);
+                        let diag = crate::runtime::inbound_operation::diagnostics::extract_failure_diagnostics(
+                            &source,
+                            crate::runtime::inbound_operation::diagnostics::InboundOperation::ListenerExit,
+                        );
+                        let mut error = ChannelError::new(diag.stage, diag.reason, diag.impact)
+                            .with_source(source);
+                        error.delivery = diag.delivery;
                         error.component = Some(identity.component);
                         error
                     })

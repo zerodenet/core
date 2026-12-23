@@ -97,7 +97,6 @@ impl InboundBindLease {
                 .map_err(std::io::Error::other)?;
         }
         self.listener = Some(self.grant.bind()?);
-        #[cfg(any(test, feature = "test-support"))]
         if let Ok(address) = self.listener.as_ref().unwrap().local_addr() {
             let _ = self.owner.original_listener_address.set(address);
         }
