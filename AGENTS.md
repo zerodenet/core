@@ -84,21 +84,22 @@ Default build compiles all features (`full`, `status-api`, `connector`, `sink-js
 
 If a config references an uncompiled protocol, it fails early with a clear error.
 
-## Commands
+## Local verification
 
-Always use workspace-wide commands by default:
-- `cargo fmt --all`
-- `cargo check --workspace`
-- `RUST_MIN_STACK=16777216 cargo test --workspace --all-features` (full test suite; matches CI feature coverage and 16 MiB test-thread stack)
-- `cargo clippy --workspace --all-targets --features full`
-- `py scripts/check-test-layout.py` (verifies explicit integration test target registration)
-- `cargo build --release`
-- `cargo run -- run <config>` — run proxy with given config
-- `cargo run -- status [--json] <config>` — show current status
+Start with the smallest target that exercises the changed behavior. Expand for affected consumers and failure paths. Use `RUST_MIN_STACK=16777216` for tests and confirm the intended cases ran.
 
-Run a single test: `cargo test <test_name>`
+- For guidance or docs, check the diff, links and examples without building Rust.
+- For local code, run `cargo fmt -p <crate> --check` and select the relevant features and tests. Use `cargo test -p <crate> --lib <filter>` for unit tests or a named integration target such as `cargo test -p zero-proxy --test proxy_health inbound_failure_budget_recovery`. Zero matches do not count as a pass.
+- For protocol, config or routing changes, test the owner and the affected proxy path. Verify wire changes against the pinned peer and feature changes on the affected minimal build. For dependency or ownership changes include `cargo test -p zero --test workspace_architecture`.
+- For lifecycle and recovery, exercise the failure with real resources. When testing listener recovery, keep a sibling connection transferring, verify the old owner's close receipts and pass traffic through a new connection. A live control socket alone cannot prove forwarding.
 
-If you change protocol behavior, config parsing, routing, or runtime wiring, run the relevant protocol/proxy/architecture tests and full suite checks.
+For several integration targets, `bash scripts/test-workspace.sh --test proxy_health --test runtime_boundary` shares the CI feature graph. It still selects the workspace and all features. For test registration alone use `python3 scripts/check-test-layout.py`.
+
+Leave full verification to [CI](.github/workflows/ci.yml) and release workflows. Run `bash scripts/test-workspace.sh` locally when explicitly requested, when the impact cannot be bounded or when required workspace results are unavailable before release. External and privileged checks remain separate. Build with `cargo build --release` when the artifact or release profile matters.
+
+Reuse passing results only for unchanged relevant sources, tests, dependencies, features, target and environment. Report scope, failures and gaps, including skipped interop. For production defects add a regression at the lowest layer that reproduces them. Retire redundant checks only when equivalent coverage remains or the risk is gone.
+
+Run the proxy with `cargo run -- run <config>` and inspect it with `cargo run -- status --json <config>`.
 
 ## Style
 
