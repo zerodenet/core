@@ -23,6 +23,54 @@ pub struct InboundConfig {
     pub sniff_override_destination: bool,
 }
 
+impl InboundConfig {
+    /// Runtime-neutral transport label projected from this inbound's protocol
+    /// and UDP settings (`"tcp"`, `"udp"`, or `"tcp+udp"`).
+    ///
+    /// Runtime consumers use this surface instead of matching on concrete
+    /// [`InboundProtocolConfig`] variants.
+    pub fn transport_label(&self) -> &'static str {
+        match &self.protocol {
+            InboundProtocolConfig::Hysteria2 { .. }
+            | InboundProtocolConfig::Wireguard { .. }
+            | InboundProtocolConfig::Tuic { .. }
+            | InboundProtocolConfig::Masque { .. } => "udp",
+            InboundProtocolConfig::Mieru { transport, .. } => match transport {
+                MieruTransport::Tcp => "tcp",
+                MieruTransport::Udp => "udp",
+            },
+            InboundProtocolConfig::Vless {
+                quic,
+                hysteria,
+                mkcp,
+                ..
+            } if quic.is_some() || hysteria.is_some() || mkcp.is_some() => "udp",
+            InboundProtocolConfig::Tproxy { network } => match network {
+                TransparentNetwork::Both => "tcp+udp",
+                TransparentNetwork::Tcp => "tcp",
+                TransparentNetwork::Udp => "udp",
+            },
+            InboundProtocolConfig::Direct { .. }
+            | InboundProtocolConfig::Shadowsocks { .. }
+            | InboundProtocolConfig::Socks5 { .. }
+            | InboundProtocolConfig::Mixed { .. } => {
+                if self.udp.enabled {
+                    "tcp+udp"
+                } else {
+                    "tcp"
+                }
+            }
+            InboundProtocolConfig::HttpConnect
+            | InboundProtocolConfig::Vless { .. }
+            | InboundProtocolConfig::Trojan { .. }
+            | InboundProtocolConfig::Vmess { .. }
+            | InboundProtocolConfig::Redirect
+            | InboundProtocolConfig::Anytls { .. }
+            | InboundProtocolConfig::Shadowtls { .. } => "tcp",
+        }
+    }
+}
+
 const fn is_false(value: &bool) -> bool {
     !*value
 }

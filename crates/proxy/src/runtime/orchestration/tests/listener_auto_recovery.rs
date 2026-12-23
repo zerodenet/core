@@ -45,10 +45,98 @@ use crate::runtime::inbound_operation::diagnostics::{
     extract_failure_diagnostics, InboundOperation, InboundOperationError,
 };
 use crate::runtime::inbound_operation::source::override_reclaim_close_budget_for_test;
-use crate::runtime::orchestration::inbound_recovery::override_recovery_policy_for_test;
+use crate::runtime::orchestration::inbound_recovery::{
+    override_recovery_policy_for_test, override_recovery_policy_with_stability_for_test,
+};
 use crate::runtime::orchestration::state::OrchestrationState;
-use crate::runtime::orchestration::supervision::{listener_failure, SourceFailureDisposition};
+use crate::runtime::orchestration::supervision::{
+    component_failure, listener_failure, SourceFailureDisposition,
+};
 use crate::runtime::{Proxy, ProxyHandle};
+
+#[derive(Default)]
+struct CapturedEvent {
+    fields: Vec<(String, String)>,
+}
+
+impl CapturedEvent {
+    fn rendered(&self) -> String {
+        self.fields
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn field(&self, name: &str) -> Option<&str> {
+        self.fields
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+struct EventFieldVisitor<'a> {
+    fields: &'a mut Vec<(String, String)>,
+}
+
+impl tracing::field::Visit for EventFieldVisitor<'_> {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.fields
+            .push((field.name().to_owned(), format!("{value:?}")));
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.fields
+            .push((field.name().to_owned(), value.to_owned()));
+    }
+
+    fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+        self.fields
+            .push((field.name().to_owned(), value.to_string()));
+    }
+
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        self.fields
+            .push((field.name().to_owned(), value.to_string()));
+    }
+
+    fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+        self.fields
+            .push((field.name().to_owned(), value.to_string()));
+    }
+}
+
+#[derive(Clone, Default)]
+struct CapturingSubscriber {
+    events: Arc<Mutex<Vec<CapturedEvent>>>,
+}
+
+impl tracing::Subscriber for CapturingSubscriber {
+    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut fields = Vec::new();
+        event.record(&mut EventFieldVisitor {
+            fields: &mut fields,
+        });
+        self.events.lock().unwrap().push(CapturedEvent { fields });
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
 
 static RECLAIM_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -544,14 +632,62 @@ async fn structured_diagnostics_preserve_accept_register_reclaim_and_host_faults
         assert!(!diag.cause_chain.contains("superSecret"));
         assert!(!diag.cause_chain.contains("tok_999"));
 
-        let disposition = listener_failure(&proxy, observed).expect("component fault isolated");
+        let subscriber = CapturingSubscriber::default();
+        let captured = subscriber.events.clone();
+        let disposition =
+            tracing::subscriber::with_default(subscriber, || listener_failure(&proxy, observed))
+                .expect("component fault isolated");
         assert_eq!(
             disposition,
             SourceFailureDisposition::Isolated {
                 instance,
                 tag: Some("entry-a".to_owned()),
+                auto_recover: true,
             }
         );
+
+        {
+            let events = captured.lock().unwrap();
+            assert!(
+                !events.is_empty(),
+                "supervision must emit structured tracing events"
+            );
+            for event in events.iter() {
+                let rendered = event.rendered();
+                assert!(
+                    !rendered.contains("superSecret"),
+                    "tracing event leaked raw password: {rendered}"
+                );
+                assert!(
+                    !rendered.contains("tok_999"),
+                    "tracing event leaked raw query token: {rendered}"
+                );
+                assert!(
+                    !rendered.contains("alice:superSecret"),
+                    "tracing event leaked raw userinfo: {rendered}"
+                );
+                assert!(
+                    event.field("source").is_none(),
+                    "supervision tracing event must not emit unsanitized raw Debug `source` field: {rendered}"
+                );
+            }
+            let fault_event = events
+                .iter()
+                .find(|e| e.field("operation") == Some(expected_op))
+                .expect("captured supervision event with expected operation");
+            assert_eq!(fault_event.field("inbound_tag"), Some("entry-a"));
+            assert_eq!(fault_event.field("protocol"), Some("direct"));
+            assert_eq!(fault_event.field("transport"), Some("tcp"));
+            assert!(fault_event.field("stage").is_some());
+            assert!(fault_event.field("reason").is_some());
+            assert!(fault_event.field("cause_chain").is_some());
+            if let Some(code) = os_code {
+                assert_eq!(
+                    fault_event.field("os_error"),
+                    Some(code.to_string().as_str())
+                );
+            }
+        }
 
         let health = query_health_with_budget_parity(&handle);
         assert!(!health.healthy);
@@ -596,6 +732,72 @@ async fn structured_diagnostics_preserve_accept_register_reclaim_and_host_faults
             .inbound_owners
             .release_closed(receipt, |_| Ok(()))
             .unwrap();
+    }
+
+    // Unattributed listener failure and component_failure logs must also scrub
+    // raw URL credentials while retaining structured fields and OS error codes.
+    let unattributed_err: EngineError = std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "bind failed via https://bob:topSecret@panel.example/sub?token=tok_unattrib",
+    )
+    .into();
+    let unattrib_sub = CapturingSubscriber::default();
+    let unattrib_events = unattrib_sub.events.clone();
+    let unattrib_res = tracing::subscriber::with_default(unattrib_sub, || {
+        listener_failure(&proxy, unattributed_err)
+    });
+    assert!(unattrib_res.is_err());
+    for event in unattrib_events.lock().unwrap().iter() {
+        let rendered = event.rendered();
+        assert!(
+            !rendered.contains("topSecret"),
+            "leaked password: {rendered}"
+        );
+        assert!(
+            !rendered.contains("tok_unattrib"),
+            "leaked token: {rendered}"
+        );
+        assert!(
+            event.field("source").is_none(),
+            "raw Debug source field present: {rendered}"
+        );
+        assert!(event.field("cause_chain").is_some());
+    }
+
+    let comp_err = Arc::new(
+        ChannelError::new(Stage::Prepare, Reason::Io, Impact::Host).with_source(
+            std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "control https://carol:compSecret@panel.example/hook?token=tok_comp",
+            ),
+        ),
+    );
+    let comp_sub = CapturingSubscriber::default();
+    let comp_events = comp_sub.events.clone();
+    let comp_res = tracing::subscriber::with_default(comp_sub, || {
+        component_failure(
+            &proxy,
+            zero_runtime::component::catalog::supervision::SupervisionFailure {
+                instance: None,
+                kind: zero_runtime::component::catalog::supervision::SupervisionFailureKind::Host,
+                isolated: false,
+                source: comp_err,
+            },
+        )
+    });
+    assert!(comp_res.is_err());
+    for event in comp_events.lock().unwrap().iter() {
+        let rendered = event.rendered();
+        assert!(
+            !rendered.contains("compSecret"),
+            "leaked password: {rendered}"
+        );
+        assert!(!rendered.contains("tok_comp"), "leaked token: {rendered}");
+        assert!(
+            event.field("source").is_none(),
+            "raw Debug source field present: {rendered}"
+        );
+        assert!(event.field("cause_chain").is_some());
     }
 
     // Host-impact faults must never be demoted to `isolate_source`.
@@ -771,8 +973,12 @@ async fn isolated_tcp_listener_automatically_recovers_while_sibling_connection_s
 #[tokio::test]
 async fn recovery_backoff_missing_health_circuit_breaker_and_no_resurrection_after_removal() {
     let _guard = RECLAIM_TEST_LOCK.lock().await;
-    let _policy_guard =
-        override_recovery_policy_for_test(Duration::from_millis(20), Duration::from_millis(40), 3);
+    let _policy_guard = override_recovery_policy_with_stability_for_test(
+        Duration::from_millis(20),
+        Duration::from_millis(40),
+        3,
+        Duration::from_millis(60),
+    );
 
     let (upstream_a, echo_a) = spawn_echo_server().await;
     let (upstream_b, echo_b) = spawn_echo_server().await;
@@ -806,6 +1012,7 @@ async fn recovery_backoff_missing_health_circuit_breaker_and_no_resurrection_aft
         SourceFailureDisposition::Isolated {
             instance: old_a_id,
             tag: Some("entry-a".to_owned()),
+            auto_recover: true,
         }
     );
     state
@@ -880,6 +1087,10 @@ async fn recovery_backoff_missing_health_circuit_breaker_and_no_resurrection_aft
     let healthy = query_health_with_budget_parity(&handle);
     assert!(healthy.healthy);
     assert_eq!(healthy.missing_inbounds, 0);
+
+    // Wait beyond the stability window so the cross-generation flap counter
+    // resets before verifying single-generation circuit breaking across 3 bind failures.
+    tokio::time::sleep(Duration::from_millis(80)).await;
 
     // Circuit breaker test: isolate A again and keep port_a occupied across all 3 attempts.
     let second_a = proxy.inbound_owners.owner("entry-a").unwrap();
@@ -976,4 +1187,334 @@ async fn recovery_backoff_missing_health_circuit_breaker_and_no_resurrection_aft
     state.finish(&proxy, Ok(())).await.unwrap();
     echo_a.abort();
     echo_b.abort();
+}
+
+#[tokio::test]
+async fn rapid_cross_generation_exits_trip_circuit_breaker_and_reset_after_stable_uptime() {
+    let _guard = RECLAIM_TEST_LOCK.lock().await;
+    let _policy_guard = override_recovery_policy_with_stability_for_test(
+        Duration::from_millis(25),
+        Duration::from_millis(80),
+        3,
+        Duration::from_millis(160),
+    );
+
+    let (upstream_a, echo_a) = spawn_echo_server().await;
+    let (upstream_b, echo_b) = spawn_echo_server().await;
+    let port_a = free_tcp_port();
+    let port_b = free_tcp_port();
+
+    let proxy = Proxy::new(two_direct_tcp_config(
+        port_a, upstream_a, port_b, upstream_b,
+    ))
+    .unwrap();
+    let handle = ProxyHandle::new(EngineHandle::new(proxy.engine().clone()), proxy.clone());
+    let running = proxy.spawn();
+    let mut ready = proxy.orchestration_ready.subscribe();
+    timeout(Duration::from_secs(5), ready.wait_for(|is_ready| *is_ready))
+        .await
+        .expect("proxy ready")
+        .unwrap();
+
+    // Keep sibling B's long-lived TCP connection and control plane active throughout.
+    let mut sibling_b = TcpStream::connect(("127.0.0.1", port_b)).await.unwrap();
+    roundtrip_existing(&mut sibling_b, b"b-live-before-flap").await;
+    let initial_b_id = proxy.inbound_owners.owner("entry-b").unwrap().identity();
+
+    let inject_rapid_exit = |owner: &Arc<crate::runtime::inbound_owners::InboundOwner>| {
+        let mut accept_err = ChannelError::new(Stage::Receive, Reason::Io, Impact::Component)
+            .with_source(std::io::Error::from_raw_os_error(24));
+        accept_err.delivery = DeliveryState::NotSubmitted;
+        owner
+            .task_access()
+            .spawn(async move {
+                Err(std::io::Error::other(InboundOperationError::new(
+                    InboundOperation::Accept,
+                    accept_err,
+                ))
+                .into())
+            })
+            .expect("spawn rapid exit fault");
+    };
+
+    // Generations 1 -> 2 -> 3 -> 4 recover within the 160ms stability window (budget = 3).
+    let mut current_a = proxy.inbound_owners.owner("entry-a").unwrap();
+    for expected_recovery in 1u64..=3 {
+        let prev_id = current_a.identity();
+        inject_rapid_exit(&current_a);
+        current_a = timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(next) = proxy.inbound_owners.owner("entry-a") {
+                    if next.identity() != prev_id && next.is_running() && next.is_ready() {
+                        return next;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("entry-a should recover while within cross-generation budget");
+        let snap = query_health_with_budget_parity(&handle);
+        let row_a = snap
+            .inbound_listeners
+            .iter()
+            .find(|l| l.tag == "entry-a")
+            .unwrap();
+        assert_eq!(
+            row_a.recovery.as_ref().unwrap().recovery_count,
+            expected_recovery
+        );
+        assert_eq!(
+            row_a.recovery.as_ref().unwrap().attempts,
+            expected_recovery as u32
+        );
+        roundtrip_existing(&mut sibling_b, b"b-live-during-flap").await;
+    }
+
+    // Exiting immediately on generation 4 (still within stability window) must
+    // trip the cross-generation circuit breaker instead of looping forever.
+    let tripped_id = current_a.identity();
+    inject_rapid_exit(&current_a);
+
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let snap = query_health_with_budget_parity(&handle);
+            if let Some(row_a) = snap.inbound_listeners.iter().find(|l| l.tag == "entry-a") {
+                if row_a.state == Some(InboundListenerState::CircuitOpen) {
+                    assert_eq!(
+                        row_a.recovery.as_ref().unwrap().phase,
+                        InboundListenerRecoveryPhase::CircuitOpen
+                    );
+                    assert_eq!(row_a.recovery.as_ref().unwrap().attempts, 3);
+                    assert!(row_a
+                        .recovery
+                        .as_ref()
+                        .unwrap()
+                        .next_retry_at_unix_ms
+                        .is_none());
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("rapid cross-generation exits must trip circuit breaker");
+
+    // Wait well past max_delay and verify the faulted generation was cleanly
+    // retired and no 5th generation was spawned.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        current_a.terminal_for_test().is_some(),
+        "tripped generation must still confirm physical close receipt before opening circuit"
+    );
+    assert!(
+        proxy.inbound_owners.owner("entry-a").is_none(),
+        "circuit-open inbound must retire faulted owner and not spawn additional generations"
+    );
+    let _ = tripped_id;
+    assert_eq!(
+        proxy.inbound_owners.owner("entry-b").unwrap().identity(),
+        initial_b_id,
+        "sibling B must stay untouched across A's cross-generation circuit break"
+    );
+    roundtrip_existing(&mut sibling_b, b"b-live-while-a-circuit-open").await;
+
+    // Reload configuration to restore entry-a cleanly, then keep it healthy past
+    // the 160ms stability window and verify the flap counter resets.
+    let mut refreshed_cfg = two_direct_tcp_config(port_a, upstream_a, port_b, upstream_b);
+    refreshed_cfg.runtime.event_log_capacity += 1;
+    handle
+        .apply_runtime_config_and_wait(refreshed_cfg, Duration::from_secs(10))
+        .await
+        .expect("reload restores circuit-open inbound");
+    roundtrip_new(port_a, b"a-restored-after-reload").await;
+
+    // Trigger one recovery, let it stay healthy past stable_uptime (160ms), then
+    // trigger a second recovery and confirm attempts reset back to 1.
+    let post_reload = proxy.inbound_owners.owner("entry-a").unwrap();
+    let post_reload_id = post_reload.identity();
+    inject_rapid_exit(&post_reload);
+    let stable_gen = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(next) = proxy.inbound_owners.owner("entry-a") {
+                if next.identity() != post_reload_id && next.is_running() && next.is_ready() {
+                    return next;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("first post-reload recovery");
+
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    roundtrip_new(port_a, b"a-stable-window-passed").await;
+
+    let stable_gen_id = stable_gen.identity();
+    inject_rapid_exit(&stable_gen);
+    let reset_gen = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(next) = proxy.inbound_owners.owner("entry-a") {
+                if next.identity() != stable_gen_id && next.is_running() && next.is_ready() {
+                    return next;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("recovery after stable uptime must succeed with reset counter");
+    assert_ne!(reset_gen.identity(), stable_gen_id);
+    let reset_health = query_health_with_budget_parity(&handle);
+    let row_a = reset_health
+        .inbound_listeners
+        .iter()
+        .find(|l| l.tag == "entry-a")
+        .unwrap();
+    assert_eq!(row_a.state, Some(InboundListenerState::Ready));
+    assert_eq!(
+        row_a.recovery.as_ref().unwrap().attempts,
+        1,
+        "flap counter must reset to 0 -> 1 after stable uptime"
+    );
+    roundtrip_new(port_a, b"a-live-after-stable-reset").await;
+    roundtrip_existing(&mut sibling_b, b"b-live-at-end").await;
+
+    drop(sibling_b);
+    running.shutdown().await.unwrap();
+    echo_a.abort();
+    echo_b.abort();
+}
+
+#[tokio::test]
+async fn recovery_escalates_late_host_fault_after_initial_component_fault_in_close_receipt() {
+    use zero_platform_tokio::contract::lifecycle::{
+        CloseReport, DynResourceLifecycle, ResourceFailure, ResourceFailurePhase,
+    };
+
+    struct LateHostFaultResource {
+        instance: zero_core::component::ComponentInstanceId,
+    }
+    impl DynResourceLifecycle for LateHostFaultResource {
+        fn start(&mut self, _deadline: Instant) -> BoxFuture<'_, Result<(), ChannelError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn revoke(&self, _reason: zero_platform_tokio::contract::CloseReason) {}
+        fn shutdown(
+            &mut self,
+            _deadline: Instant,
+        ) -> BoxFuture<'_, Result<CloseReport, ChannelError>> {
+            let instance = self.instance;
+            Box::pin(async move {
+                let mut report = CloseReport::default();
+                report.resource_failures.push(Arc::new(ResourceFailure::new(
+                    instance,
+                    ResourceFailurePhase::DeclaredResources,
+                    Arc::new(
+                        ChannelError::new(Stage::Close, Reason::Io, Impact::Host)
+                            .with_source(std::io::Error::from_raw_os_error(5)),
+                    ),
+                )));
+                Ok(report)
+            })
+        }
+    }
+
+    let _guard = RECLAIM_TEST_LOCK.lock().await;
+    let _policy_guard =
+        override_recovery_policy_for_test(Duration::from_millis(20), Duration::from_millis(40), 3);
+
+    let (upstream_a, echo_a) = spawn_echo_server().await;
+    let port_a = free_tcp_port();
+    let proxy = Proxy::new(single_direct_tcp_config("entry-a", port_a, upstream_a)).unwrap();
+    let mut state = OrchestrationState::new(&proxy).await.unwrap();
+
+    // Replace entry-a with a fresh owner that has a native resource returning a
+    // completed CloseReport containing a late Impact::Host ResourceFailure after
+    // an initial Impact::Component fault already occupied `owner.failure`.
+    let old_receipt = proxy
+        .inbound_owners
+        .confirm_shutdown("entry-a", Instant::now() + Duration::from_secs(2))
+        .await
+        .unwrap()
+        .unwrap();
+    proxy
+        .inbound_owners
+        .release_closed(old_receipt, |_| Ok(()))
+        .unwrap();
+    state.listener_stops.remove("entry-a");
+    state.active_inbounds.remove("entry-a");
+
+    let (stop_tx, _) = watch::channel(false);
+    let installed = proxy
+        .inbound_owners
+        .install_listener("entry-a", &proxy.protocols, 1, stop_tx.clone())
+        .unwrap();
+    let owner = installed.owner();
+    let instance = owner.identity();
+    installed
+        .register(Box::new(LateHostFaultResource { instance }))
+        .expect("register late host fault resource");
+    owner.seal_listener_installation();
+    state.listener_stops.insert("entry-a".to_owned(), stop_tx);
+
+    // First fault is Component-scoped, which occupies `owner.failure`.
+    let comp_fault = ChannelError::new(Stage::Receive, Reason::Io, Impact::Component)
+        .with_source(std::io::Error::from_raw_os_error(24));
+    let observed = owner.observer_error(
+        std::io::Error::other(InboundOperationError::new(
+            InboundOperation::Accept,
+            comp_fault,
+        ))
+        .into(),
+    );
+    let disp = listener_failure(&proxy, observed).expect("first Component fault isolated");
+    assert_eq!(
+        disp,
+        SourceFailureDisposition::Isolated {
+            instance,
+            tag: Some("entry-a".to_owned()),
+            auto_recover: true,
+        }
+    );
+    state
+        .inbound_recovery
+        .enqueue(&proxy, "entry-a".to_owned(), instance);
+
+    // During automatic recovery's StopOld close receipt, the native resource
+    // produces a late Impact::Host error inside `terminal.native_bound_failures()`.
+    // Recovery must escalate that Host fault instead of releasing and rebuilding.
+    let recovery_res = state.reconcile_isolated_inbounds(&proxy).await;
+    let err = recovery_res.expect_err("late Host fault in close receipt must escalate stop_host");
+    assert!(
+        !zero_runtime::component::catalog::supervision::safe_component_source(&err),
+        "escalated error must preserve Host impact: {err:?}"
+    );
+    assert!(
+        proxy
+            .inbound_owners
+            .owner("entry-a")
+            .is_some_and(|current| current.identity() == instance),
+        "recovery must not replace entry-a with a new generation after late Host fault"
+    );
+    let terminal = owner
+        .terminal_for_test()
+        .expect("physical terminal sealed before escalating late Host fault");
+    assert!(
+        terminal.failure().is_some_and(|first| {
+            zero_runtime::component::catalog::supervision::safely_component_scoped(&first)
+        }),
+        "first retained failure remains the initial Component fault"
+    );
+    assert!(
+        terminal.native_bound_failures().iter().any(|late| {
+            !zero_runtime::component::catalog::supervision::safely_component_scoped(late)
+        }),
+        "late Host fault is retained in terminal.native_bound_failures()"
+    );
+
+    // Cleanly finish test state (shutdown surfaces the retained fault as expected).
+    let _ = state.finish(&proxy, Ok(())).await;
+    echo_a.abort();
 }

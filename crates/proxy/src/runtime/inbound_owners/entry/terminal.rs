@@ -150,7 +150,22 @@ impl InboundOwner {
         drop(joined);
         let failed = exit.result.is_err();
         let failure = if let Err(mut error) = exit.result {
-            tracing::debug!(component=?self.identity,task=?exit.id,?error,"actual inbound task failure retained");
+            let diag = crate::runtime::inbound_operation::diagnostics::extract_failure_diagnostics(
+                &error,
+                crate::runtime::inbound_operation::diagnostics::InboundOperation::ListenerExit,
+            );
+            tracing::debug!(
+                component = ?self.identity,
+                task = ?exit.id,
+                operation = diag.operation.as_str(),
+                stage = ?diag.stage,
+                reason = ?diag.reason,
+                impact = ?diag.impact,
+                io_kind = ?diag.io_kind,
+                os_error = diag.os_error,
+                cause_chain = %diag.cause_chain,
+                "actual inbound task failure retained"
+            );
             error.component.get_or_insert(self.identity.component);
             let error = Arc::new(error);
             self.task_failures

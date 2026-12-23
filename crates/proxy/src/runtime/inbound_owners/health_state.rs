@@ -10,7 +10,7 @@ use zero_api::{
     InboundListenerFailureSnapshot, InboundListenerHealthSnapshot, InboundListenerRecoveryPhase,
     InboundListenerRecoverySnapshot, InboundListenerState,
 };
-use zero_config::{InboundConfig, InboundProtocolConfig, RuntimeConfig, TransparentNetwork};
+use zero_config::{InboundConfig, RuntimeConfig};
 use zero_core::component::ComponentInstanceId;
 use zero_engine::EndpointAdmission;
 
@@ -20,47 +20,6 @@ use super::{InboundOwner, InboundOwnerRegistry};
 pub(super) struct InboundHealthRecord {
     pub(super) last_failure: Option<InboundListenerFailureSnapshot>,
     pub(super) recovery: Option<InboundListenerRecoverySnapshot>,
-}
-
-pub(crate) fn inbound_transport_label(inbound: &InboundConfig) -> &'static str {
-    match &inbound.protocol {
-        InboundProtocolConfig::Hysteria2 { .. }
-        | InboundProtocolConfig::Wireguard { .. }
-        | InboundProtocolConfig::Tuic { .. }
-        | InboundProtocolConfig::Masque { .. } => "udp",
-        InboundProtocolConfig::Mieru { transport, .. } => match transport {
-            zero_config::MieruTransport::Tcp => "tcp",
-            zero_config::MieruTransport::Udp => "udp",
-        },
-        InboundProtocolConfig::Vless {
-            quic,
-            hysteria,
-            mkcp,
-            ..
-        } if quic.is_some() || hysteria.is_some() || mkcp.is_some() => "udp",
-        InboundProtocolConfig::Tproxy { network } => match network {
-            TransparentNetwork::Both => "tcp+udp",
-            TransparentNetwork::Tcp => "tcp",
-            TransparentNetwork::Udp => "udp",
-        },
-        InboundProtocolConfig::Direct { .. }
-        | InboundProtocolConfig::Shadowsocks { .. }
-        | InboundProtocolConfig::Socks5 { .. }
-        | InboundProtocolConfig::Mixed { .. } => {
-            if inbound.udp.enabled {
-                "tcp+udp"
-            } else {
-                "tcp"
-            }
-        }
-        InboundProtocolConfig::HttpConnect
-        | InboundProtocolConfig::Vless { .. }
-        | InboundProtocolConfig::Trojan { .. }
-        | InboundProtocolConfig::Vmess { .. }
-        | InboundProtocolConfig::Redirect
-        | InboundProtocolConfig::Anytls { .. }
-        | InboundProtocolConfig::Shadowtls { .. } => "tcp",
-    }
 }
 
 impl InboundOwnerRegistry {
@@ -211,7 +170,7 @@ impl InboundOwnerRegistry {
 
             if let Some(cfg) = cfg {
                 snap.protocol = Some(cfg.protocol.protocol_name().to_owned());
-                snap.transport = Some(inbound_transport_label(cfg).to_owned());
+                snap.transport = Some(cfg.transport_label().to_owned());
                 snap.listen_address = Some(cfg.listen.address.clone());
                 snap.listen_port = Some(cfg.listen.port);
             }

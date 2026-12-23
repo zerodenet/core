@@ -14,7 +14,6 @@ mod health_state;
 ))]
 pub(in crate::runtime) use entry::Acquisition;
 pub(in crate::runtime) use entry::AcquisitionPause;
-pub(crate) use health_state::inbound_transport_label;
 mod isolation;
 mod observers;
 #[cfg(feature = "raw-ip-runtime")]

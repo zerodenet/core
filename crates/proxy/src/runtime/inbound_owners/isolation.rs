@@ -10,8 +10,27 @@ impl InboundOwnerRegistry {
         instance: ComponentInstanceId,
         source: Arc<ChannelError>,
     ) -> bool {
-        let owner = self
-            .entries
+        self.isolate_source_failure_inner(instance, source, true)
+    }
+
+    /// Fence an original owner after a runtime listener task exit observed by
+    /// supervision, preserving automatic recovery eligibility unless the owner
+    /// was already externally isolated.
+    pub(crate) fn isolate_runtime_source_failure(
+        &self,
+        instance: ComponentInstanceId,
+        source: Arc<ChannelError>,
+    ) -> bool {
+        self.isolate_source_failure_inner(instance, source, false)
+    }
+
+    pub(crate) fn is_externally_isolated(&self, instance: ComponentInstanceId) -> bool {
+        self.find_owner(instance)
+            .is_some_and(|owner| owner.is_externally_isolated())
+    }
+
+    fn find_owner(&self, instance: ComponentInstanceId) -> Option<Arc<InboundOwner>> {
+        self.entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
@@ -25,12 +44,20 @@ impl InboundOwnerRegistry {
                     .values()
                     .find(|owner| owner.identity() == instance)
                     .cloned()
-            });
-        let Some(owner) = owner else {
+            })
+    }
+
+    fn isolate_source_failure_inner(
+        &self,
+        instance: ComponentInstanceId,
+        source: Arc<ChannelError>,
+        external: bool,
+    ) -> bool {
+        let Some(owner) = self.find_owner(instance) else {
             return false;
         };
         // Original notifications must not wake drivers under a registry lock.
-        owner.isolate_failure(source)
+        owner.isolate_failure(source, external)
     }
 
     /// Propagate failures only along each original Source's frozen dependency

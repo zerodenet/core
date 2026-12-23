@@ -9,7 +9,6 @@ use zero_runtime::component::catalog::supervision::SupervisionFailure;
 use crate::runtime::inbound_operation::diagnostics::{
     extract_failure_diagnostics, FailureDiagnostics, InboundOperation,
 };
-use crate::runtime::inbound_owners::inbound_transport_label;
 use crate::runtime::Proxy;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,6 +17,7 @@ pub(super) enum SourceFailureDisposition {
     Isolated {
         instance: ComponentInstanceId,
         tag: Option<String>,
+        auto_recover: bool,
     },
 }
 
@@ -47,7 +47,7 @@ fn resolve_inbound_attribution(proxy: &Proxy, instance: ComponentInstanceId) -> 
         let config = proxy.engine.config();
         if let Some(cfg) = config.inbounds.iter().find(|i| &i.tag == tag) {
             protocol = Some(cfg.protocol.protocol_name().to_owned());
-            transport = Some(inbound_transport_label(cfg).to_owned());
+            transport = Some(cfg.transport_label().to_owned());
             listen_address = Some(cfg.listen.address.clone());
             listen_port = Some(cfg.listen.port);
         }
@@ -132,7 +132,6 @@ pub(in crate::runtime) fn component_failure(
                     os_error = diag.os_error,
                     decision = if isolated { "isolate_source" } else { "stop_host" },
                     cause_chain = %diag.cause_chain,
-                    source = ?failure.source,
                     "component supervision fault disposition"
                 );
                 if isolated {
@@ -159,7 +158,6 @@ pub(in crate::runtime) fn component_failure(
         os_error = diag.os_error,
         decision = if isolated { "isolate_component" } else { "stop_host" },
         cause_chain = %diag.cause_chain,
-        source = ?failure.source,
         "component supervision fault disposition"
     );
     if isolated {
@@ -187,7 +185,6 @@ pub(super) fn listener_failure(
                 os_error = diag.os_error,
                 decision = "stop_host",
                 cause_chain = %diag.cause_chain,
-                source = ?error,
                 "unattributed listener supervision failure"
             );
             Err(error)
@@ -225,6 +222,7 @@ fn source_failure(
         return Ok(SourceFailureDisposition::RetiredConfirmed);
     }
     let attribution = resolve_inbound_attribution(proxy, instance);
+    let externally_isolated = proxy.inbound_owners.is_externally_isolated(instance);
     if let Some(ref tag) = attribution.tag {
         proxy
             .inbound_owners
@@ -232,7 +230,7 @@ fn source_failure(
     }
     let isolated = proxy
         .inbound_owners
-        .isolate_source_failure(instance, error.clone())
+        .isolate_runtime_source_failure(instance, error.clone())
         && proxy
             .protocols
             .isolate_source_dependents(instance, error.clone())
@@ -255,15 +253,16 @@ fn source_failure(
         delivery = ?error.delivery,
         io_kind = ?diag.io_kind,
         os_error = diag.os_error,
+        externally_isolated,
         decision = if isolated { "isolate_source" } else { "stop_host" },
         cause_chain = %diag.cause_chain,
-        source = ?error,
         "Source supervision fault disposition"
     );
     if isolated {
         Ok(SourceFailureDisposition::Isolated {
             instance,
             tag: attribution.tag,
+            auto_recover: !externally_isolated,
         })
     } else {
         Err(std::io::Error::other(error).into())

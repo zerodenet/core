@@ -122,6 +122,7 @@ where
                 if let super::supervision::SourceFailureDisposition::Isolated {
                     instance,
                     tag: Some(tag),
+                    auto_recover: true,
                 } = super::supervision::listener_failure(proxy, failure)?
                 {
                     state.inbound_recovery.enqueue(proxy, tag, instance);
@@ -227,17 +228,27 @@ where
                     false,
                     &mut state.expected_listener_exits,
                 ) {
+                    let diag =
+                        crate::runtime::inbound_operation::diagnostics::extract_failure_diagnostics(
+                            &listener_error,
+                            crate::runtime::inbound_operation::diagnostics::InboundOperation::ListenerExit,
+                        );
                     error!(
                         core_instance_id = proxy.core_instance_id(),
                         expected_listener_exits = state.expected_listener_exits,
                         active_listener_tasks = state.listeners.len(),
+                        operation = diag.operation.as_str(),
+                        stage = ?diag.stage,
                         reason = "listener_task_exit",
-                        error = %listener_error,
+                        io_kind = ?diag.io_kind,
+                        os_error = diag.os_error,
+                        cause_chain = %diag.cause_chain,
                         "proxy orchestration observed unexpected inbound listener termination"
                     );
                     if let super::supervision::SourceFailureDisposition::Isolated {
                         instance,
                         tag: Some(tag),
+                        auto_recover: true,
                     } = super::supervision::listener_failure(proxy, listener_error)?
                     {
                         state.inbound_recovery.enqueue(proxy, tag, instance);
@@ -246,12 +257,14 @@ where
             }
             result = state.urltests.join_next(), if !state.urltests.is_empty() => {
                 if let Err(urltest_error) = handle_urltest_result(result, false) {
+                    let sanitized =
+                        zero_api::sanitize_diagnostic_summary(&urltest_error.to_string());
                     error!(
                         core_instance_id = proxy.core_instance_id(),
                         active_listener_tasks = state.listeners.len(),
                         active_urltest_tasks = state.urltests.len(),
                         reason = "urltest_task_exit",
-                        error = %urltest_error,
+                        error = %sanitized,
                         "proxy orchestration observed unexpected urltest termination"
                     );
                     return Err(urltest_error);

@@ -51,6 +51,10 @@ impl InboundOwner {
             .is_some()
     }
 
+    pub(crate) fn is_externally_isolated(&self) -> bool {
+        self.externally_isolated.load(Ordering::Acquire)
+    }
+
     /// True when shutdown or cancellation has been requested for this owner but
     /// physical closure has not yet produced a confirmed terminal receipt.
     pub(in crate::runtime::inbound_owners) fn is_closing_pending(&self) -> bool {
@@ -94,14 +98,19 @@ impl InboundOwner {
     pub(in crate::runtime::inbound_owners) fn isolate_failure(
         &self,
         source: Arc<ChannelError>,
+        external: bool,
     ) -> bool {
         if !zero_runtime::component::catalog::supervision::safely_component_scoped(&source) {
             return false;
         }
-        self.failure
-            .lock()
-            .expect("inbound failure poisoned")
-            .get_or_insert_with(|| source.into());
+        let mut slot = self.failure.lock().expect("inbound failure poisoned");
+        if slot.is_none() {
+            *slot = Some(source.into());
+            if external {
+                self.externally_isolated.store(true, Ordering::Release);
+            }
+        }
+        drop(slot);
         self.stop();
         true
     }
