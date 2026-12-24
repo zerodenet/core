@@ -275,7 +275,7 @@ async fn cancelled_controlled_authentication_closes_original_fd_without_inventin
         let server=tokio::spawn(async move {
             let (socket,_)=listener.accept().await.unwrap();
             let profile=crate::inbound::MieruInboundProfile::from_config(vec![("u".into(),"p".into())]);
-            let mut response=Box::pin(profile.accept_multiplexer(zero_platform_tokio::TcpRelayStream::new(WithheldResponse {socket,blocked})));
+            let mut response=std::pin::pin!(profile.accept_multiplexer(zero_platform_tokio::TcpRelayStream::new(WithheldResponse {socket,blocked})));
             tokio::select! {
                 _=response.as_mut()=>panic!("the real authenticated response is withheld"),
                 _=finished=>{},

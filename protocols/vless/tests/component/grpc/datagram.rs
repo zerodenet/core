@@ -153,7 +153,7 @@ async fn ordinary_and_borrowed_datagrams_keep_empty_packets_and_actual_logical_c
             }
             {
                 let mut bytes = [0; 16];
-                let mut receive = Box::pin(borrowed.io.receive(&mut bytes));
+                let mut receive = std::pin::pin!(borrowed.io.receive(&mut bytes));
                 let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
                 assert!(std::future::Future::poll(receive.as_mut(), &mut cx).is_pending());
                 borrowed.owner.cancel(CloseReason::Cancelled);

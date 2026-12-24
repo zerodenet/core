@@ -27,7 +27,7 @@ impl Wake for Reenter {
         assert_eq!(failed.reason, Reason::Revoked);
         // Exercise the real async shutdown entry while the same native close
         // call is flushing this callback. Its busy entry is never a close ACK.
-        let mut shutdown = Box::pin(host.shutdown_io(deadline()));
+        let mut shutdown = std::pin::pin!(host.shutdown_io(deadline()));
         let result = shutdown
             .as_mut()
             .poll(&mut Context::from_waker(Waker::noop()));

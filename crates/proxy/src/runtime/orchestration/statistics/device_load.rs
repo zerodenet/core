@@ -124,7 +124,10 @@ fn capacity(value: Capacity) -> DeviceCapacity {
 fn cpu_percent((old_idle, old_total): (u64, u64), (idle, total): (u64, u64)) -> Option<f64> {
     let elapsed = total.checked_sub(old_total)?;
     let busy = elapsed.checked_sub(idle.checked_sub(old_idle)?)?;
-    (elapsed > 0).then(|| busy as f64 * 100.0 / elapsed as f64)
+    if elapsed == 0 {
+        return None;
+    }
+    Some(busy as f64 * 100.0 / elapsed as f64)
 }
 
 fn rate(old: u64, new: u64, elapsed: Duration) -> Option<f64> {

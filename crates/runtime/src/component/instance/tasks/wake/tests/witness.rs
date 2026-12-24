@@ -85,7 +85,7 @@ fn callback_panic_retains_original_completed_credit_and_same_failure_for_retry()
                 monitor: Arc::downgrade(&monitor),
                 pending: AtomicBool::new(true),
             }));
-            let mut waiting = Box::pin(witness.wait());
+            let mut waiting = std::pin::pin!(witness.wait());
             assert!(waiting
                 .as_mut()
                 .poll(&mut Context::from_waker(&waker))

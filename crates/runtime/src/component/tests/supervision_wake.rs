@@ -31,7 +31,7 @@ async fn successive_host_scan_requests_rearm_the_driver_without_an_unrelated_wak
             Poll::Ready(())
         }
     });
-    let mut driving = Box::pin(driver.drive(&signal, |_| {}, work));
+    let mut driving = std::pin::pin!(driver.drive(&signal, |_| {}, work));
     let wake = Arc::new(DriverWake::default());
     let waker = Waker::from(wake.clone());
     let mut context = Context::from_waker(&waker);

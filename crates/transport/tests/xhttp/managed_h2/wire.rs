@@ -27,7 +27,7 @@ async fn original_h2_wire_runs_in_one_registered_aggregate_and_native_close_wait
             "registration does not poll the inline handshake"
         );
         {
-            let mut waiting = Box::pin(pending.ready());
+            let mut waiting = std::pin::pin!(pending.ready());
             pending_once(waiting.as_mut()).await;
         }
         assert_eq!(

@@ -60,7 +60,7 @@ async fn interrupted_standard_receive_keeps_real_socket_and_each_packet_envelope
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let endpoint = socket.local_addr().unwrap();
         let (pending, observed) = tokio::sync::oneshot::channel();
-        let mut receiver = Box::pin(InspectedRx::new(
+        let mut receiver = std::pin::pin!(InspectedRx::new(
             Box::pin(Native {
                 io: socket,
                 pending: Some(pending),

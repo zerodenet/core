@@ -390,14 +390,14 @@ impl DnsSystem {
                 )
             })
             .transpose()
-            .map_err(&retain_failure)?
+            .map_err(retain_failure)?
             .unwrap_or_default();
         let static_hosts = Arc::new(
             hosts
                 .or_else(|| config.map(|cfg| &cfg.hosts))
                 .map(hosts::StaticHosts::from_map)
                 .transpose()
-                .map_err(&retain_failure)?
+                .map_err(retain_failure)?
                 .unwrap_or_default(),
         );
         let inner = Self::build_inner(
@@ -410,11 +410,11 @@ impl DnsSystem {
             servers,
             None,
         )
-        .map_err(&retain_failure)?;
+        .map_err(retain_failure)?;
         if let DnsSystemInner::System { backend, .. } = &inner {
             backend
                 .register_owners(&transport_owners)
-                .map_err(&retain_failure)?;
+                .map_err(retain_failure)?;
         }
         let tasks = owned_root.as_ref().map(|root| root.tasks.clone());
         let query_coordinator = QueryCoordinator::with_graph_and_tasks(

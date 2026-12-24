@@ -81,7 +81,7 @@ async fn real_stream_loan_cancellation_returns_its_workers_and_preserves_same_po
         let witness = physical.witness.lock().unwrap().clone().unwrap();
         assert!(physical.adoption.retained_driver().is_some());
         {
-            let mut waiting = Box::pin(first.read_exact(&mut byte));
+            let mut waiting = std::pin::pin!(first.read_exact(&mut byte));
             let mut cx = Context::from_waker(std::task::Waker::noop());
             assert!(waiting.as_mut().poll(&mut cx).is_pending());
             first_control.cancel(zero_platform_tokio::contract::CloseReason::Cancelled);

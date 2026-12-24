@@ -123,7 +123,7 @@ async fn actual_ready_accept_wakes_after_queue_and_connection_locks_return() {
     });
     let wake = std::task::Waker::from(observer.clone());
     let mut context = Context::from_waker(&wake);
-    let mut accepting = Box::pin(stack.accept());
+    let mut accepting = std::pin::pin!(stack.accept());
     assert!(accepting.as_mut().poll(&mut context).is_pending());
     let client_ip = "10.0.0.2".parse().unwrap();
     let server_ip = "10.0.0.1".parse().unwrap();

@@ -53,7 +53,7 @@ fn cancellation_callback_panic_retains_unjoined_task_until_actual_io_exit_and_fa
                 .unwrap();
             observed.await.unwrap(); // Actual registered read was polled Pending.
             let cancellation = registrar.cancellation();
-            let mut cancelling = Box::pin(cancellation.cancelled());
+            let mut cancelling = std::pin::pin!(cancellation.cancelled());
             let waker = Waker::from(Arc::new(CancelPanic {
                 monitor: Arc::downgrade(&monitor),
                 pending: AtomicBool::new(true),

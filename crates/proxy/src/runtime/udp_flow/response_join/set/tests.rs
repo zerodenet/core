@@ -104,7 +104,7 @@ async fn cancelled_native_join_wait_removes_the_strong_caller_waker_before_nativ
     let waker = Waker::from(callback.clone());
     {
         let mut cx = Context::from_waker(&waker);
-        let mut joining = Box::pin(lease.join_next_with_id());
+        let mut joining = std::pin::pin!(lease.join_next_with_id());
         assert!(joining.as_mut().poll(&mut cx).is_pending());
     }
     drop(waker);

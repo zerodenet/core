@@ -45,7 +45,7 @@ async fn native_receipt_survives_cancelled_cleanup_while_actual_file_job_is_stil
         .next()
         .unwrap()
         .clone();
-    let mut read = Box::pin(grants.read_file(path, 4));
+    let mut read = std::pin::pin!(grants.read_file(path, 4));
     assert!(read
         .as_mut()
         .poll(&mut Context::from_waker(Waker::noop()))
@@ -94,7 +94,7 @@ async fn actual_file_join_receipt_survives_cancelled_cleanup_while_native_owner_
     let gate = Gate::new();
     let _release = gate.release_guard();
     grants.state.lock().unwrap().files.before_read = Some(gate.hook());
-    let mut read = Box::pin(grants.read_file(path, 4));
+    let mut read = std::pin::pin!(grants.read_file(path, 4));
     assert!(read
         .as_mut()
         .poll(&mut Context::from_waker(Waker::noop()))

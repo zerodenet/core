@@ -25,7 +25,7 @@ fn poll<F: Future<Output = ()>>(wait: Pin<&mut F>, wakes: &Arc<Wakes>) -> Poll<(
 fn publication_wait_stays_pending_until_publish_then_wakes() {
     let publication = ConfigurationPublication::pending();
     let wakes = Arc::new(Wakes::default());
-    let mut wait = Box::pin(publication.wait_committed());
+    let mut wait = std::pin::pin!(publication.wait_committed());
     assert!(!publication.is_committed());
     assert!(poll(wait.as_mut(), &wakes).is_pending());
     assert_eq!(wakes.0.load(Ordering::Acquire), 0);
@@ -62,12 +62,12 @@ fn publication_wakes_all_waiters_across_credential_clones() {
 fn publication_before_first_poll_and_initially_committed_return_immediately() {
     let publication = ConfigurationPublication::pending();
     let wakes = Arc::new(Wakes::default());
-    let mut wait = Box::pin(publication.wait_committed());
+    let mut wait = std::pin::pin!(publication.wait_committed());
     publication.publish();
     assert_eq!(poll(wait.as_mut(), &wakes), Poll::Ready(()));
 
     let committed = ConfigurationPublication::committed();
-    let mut wait = Box::pin(committed.wait_committed());
+    let mut wait = std::pin::pin!(committed.wait_committed());
     assert_eq!(poll(wait.as_mut(), &wakes), Poll::Ready(()));
     assert_eq!(wakes.0.load(Ordering::Acquire), 0);
 }
@@ -84,7 +84,7 @@ fn cancelled_publication_wait_releases_waker_and_can_be_replaced() {
     assert_eq!(Arc::strong_count(&cancelled), baseline);
 
     let live = Arc::new(Wakes::default());
-    let mut wait = Box::pin(publication.wait_committed());
+    let mut wait = std::pin::pin!(publication.wait_committed());
     assert!(poll(wait.as_mut(), &live).is_pending());
     publication.publish();
     assert_eq!(cancelled.0.load(Ordering::Acquire), 0);
@@ -150,7 +150,7 @@ fn real_snapshot_publication_wakes_only_after_install_and_allows_reentrant_read(
     });
     let waker = Waker::from(observed.clone());
     let mut context = Context::from_waker(&waker);
-    let mut wait = Box::pin(publication.wait_committed());
+    let mut wait = std::pin::pin!(publication.wait_committed());
     assert!(wait.as_mut().poll(&mut context).is_pending());
     assert_eq!(observed.wakes.load(Ordering::Acquire), 0);
 
