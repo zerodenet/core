@@ -132,7 +132,14 @@ async fn both_notification_orders_and_duplicates_recover_tcp_udp_once_per_genera
         );
     }
     drop(stream);
-    state.finish(&proxy, Ok(())).await.unwrap();
+    // As in the running host, keep original carrier retirement polled while
+    // listener observers wait for their last accepted users during shutdown.
+    proxy
+        .protocols
+        .drive_component_supervision(Box::pin(state.finish(&proxy, Ok(()))))
+        .await
+        .unwrap();
+    assert!(sibling.terminal_for_test().is_some());
     server.abort();
 }
 
@@ -225,6 +232,10 @@ async fn same_tag_new_port_does_not_inherit_exhausted_recovery_budget() {
         assert_ne!(owner.identity(), next.identity());
         roundtrip_new(port, b"after recovery").await;
     }
-    state.finish(&proxy, Ok(())).await.unwrap();
+    proxy
+        .protocols
+        .drive_component_supervision(Box::pin(state.finish(&proxy, Ok(()))))
+        .await
+        .unwrap();
     server.abort();
 }
