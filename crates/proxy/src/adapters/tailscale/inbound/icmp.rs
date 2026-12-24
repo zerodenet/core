@@ -132,7 +132,18 @@ impl InboundIcmpRelay {
             send_icmp_error(&self.outbound_tx, raw_packet, self.mtu, true);
             return;
         };
-        let egress = route.icmp_egress(request.destination);
+        let egress = match route.icmp_egress(request.destination) {
+            Ok(egress) => egress,
+            Err(err) => {
+                tracing::debug!(
+                    %err,
+                    destination = %request.destination,
+                    "tailscale inbound ICMP echo blocked: underlay egress unavailable"
+                );
+                send_icmp_error(&self.outbound_tx, raw_packet, self.mtu, true);
+                return;
+            }
+        };
         let packet_bytes = raw_packet.to_vec();
         let mtu = self.mtu;
         let outbound_tx = self.outbound_tx.clone();

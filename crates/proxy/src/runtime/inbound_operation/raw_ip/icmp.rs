@@ -94,7 +94,18 @@ impl IcmpEchoRelay {
             reject(&self.responses, &packet, mtu);
             return;
         };
-        let egress = self.route.icmp_egress(request.destination);
+        let egress = match self.route.icmp_egress(request.destination) {
+            Ok(egress) => egress,
+            Err(err) => {
+                tracing::debug!(
+                    %err,
+                    destination = %request.destination,
+                    "ICMP echo probe blocked: underlay egress unavailable"
+                );
+                reject(&self.responses, &packet, mtu);
+                return;
+            }
+        };
         let prepared = match probe::prepaid::prepare(&mut packet, mtu, &self.responses) {
             Ok(prepared) => prepared,
             Err(source) => {

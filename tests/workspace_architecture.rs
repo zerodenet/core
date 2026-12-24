@@ -127,6 +127,39 @@ fn dns_owned_udp_and_dot_sockets_follow_the_shared_egress_authority() {
     assert!(direct.contains("select_for_peer"));
     assert!(direct.contains("ensure_connectable"));
     assert!(datagram.contains("current_for_peer"));
+
+    let tailscale_transport =
+        read(&workspace_root().join("crates/proxy/src/adapters/tailscale/transport.rs"));
+    assert!(
+        tailscale_transport.contains("select_for_peer")
+            && tailscale_transport.contains("ensure_connectable"),
+        "tailscale outer TCP transport must select egress per peer and fail closed when TUN has no underlay"
+    );
+    assert!(
+        !tailscale_transport.contains("egress.current_for("),
+        "tailscale outer TCP transport must not bypass fail-closed peer egress selection via raw current_for"
+    );
+
+    let outer_io = read(&workspace_root().join("crates/proxy/src/runtime/raw_ip/outer_io.rs"));
+    assert!(
+        outer_io.contains("select_for_peer") && outer_io.contains("ensure_connectable"),
+        "shared raw-IP outer UDP socket must select egress per family/peer and fail closed when TUN has no underlay"
+    );
+    assert!(
+        !outer_io.contains("egress.current_for("),
+        "shared raw-IP outer UDP socket must not bind unprotected sockets via raw current_for"
+    );
+
+    let upstream_ctx =
+        read(&workspace_root().join("crates/proxy/src/protocol_registry/context/upstream.rs"));
+    assert!(
+        upstream_ctx.contains("select_for_peer") && upstream_ctx.contains("ensure_connectable"),
+        "upstream context raw-IP/ICMP egress helper must fail closed when TUN has no underlay"
+    );
+    assert!(
+        !upstream_ctx.contains("egress_interface.current_for("),
+        "upstream context must not bypass fail-closed peer egress selection via raw current_for"
+    );
 }
 
 #[test]

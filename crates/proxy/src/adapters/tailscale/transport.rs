@@ -51,18 +51,31 @@ impl HostNodeTransport {
     }
 
     async fn resolve_host_addrs(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+        self.resolve_host_addrs_inner(host, port, true).await
+    }
+
+    async fn resolve_host_addrs_inner(
+        &self,
+        host: &str,
+        port: u16,
+        honor_cancel: bool,
+    ) -> io::Result<Vec<SocketAddr>> {
         if let Ok(ip) = host.parse::<IpAddr>() {
             return Ok(vec![SocketAddr::new(ip, port)]);
         }
         if let Some(resolver) = self.network.as_ref().and_then(|net| net.node_resolver()) {
-            let resolved = tokio::select! {
-                _ = self.cancel.cancelled() => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Interrupted,
-                        "tailscale transport cancelled during node DNS lookup",
-                    ));
+            let resolved = if honor_cancel {
+                tokio::select! {
+                    _ = self.cancel.cancelled() => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "tailscale transport cancelled during node DNS lookup",
+                        ));
+                    }
+                    res = resolver.resolve_node(host) => res,
                 }
-                res = resolver.resolve_node(host) => res,
+            } else {
+                resolver.resolve_node(host).await
             };
             if let Ok(ips) = resolved {
                 let addrs: Vec<SocketAddr> = ips
@@ -81,14 +94,18 @@ impl HostNodeTransport {
                 }
             }
         }
-        let resolved = tokio::select! {
-            _ = self.cancel.cancelled() => {
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "tailscale transport cancelled during DNS lookup",
-                ));
+        let resolved = if honor_cancel {
+            tokio::select! {
+                _ = self.cancel.cancelled() => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "tailscale transport cancelled during DNS lookup",
+                    ));
+                }
+                res = tokio::net::lookup_host((host, port)) => res?,
             }
-            res = tokio::net::lookup_host((host, port)) => res?,
+        } else {
+            tokio::net::lookup_host((host, port)).await?
         };
         let addrs: Vec<SocketAddr> = resolved.collect();
         if addrs.is_empty() {
@@ -100,22 +117,46 @@ impl HostNodeTransport {
         Ok(addrs)
     }
 
-    async fn connect_tcp_socket(&self, host: &str, port: u16) -> io::Result<TokioSocket> {
-        let candidates = self.resolve_host_addrs(host, port).await?;
+    fn select_tcp_egress(
+        &self,
+        addr: SocketAddr,
+    ) -> io::Result<Option<zero_platform_tokio::EgressInterface>> {
+        let Some(net) = self.network.as_deref() else {
+            return Ok(None);
+        };
+        let selection = net.egress.select_for_peer(addr);
+        selection.ensure_connectable()?;
+        Ok(selection.interface().cloned())
+    }
+
+    async fn connect_tcp_candidates(
+        &self,
+        host: &str,
+        port: u16,
+        candidates: Vec<SocketAddr>,
+        honor_cancel: bool,
+    ) -> io::Result<TokioSocket> {
         let mut last_err = None;
         for addr in candidates {
-            let egress = self
-                .network
-                .as_ref()
-                .and_then(|net| net.egress.current_for(addr.is_ipv6()));
-            let attempt = tokio::select! {
-                _ = self.cancel.cancelled() => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Interrupted,
-                        "tailscale TCP connect cancelled",
-                    ));
+            let egress = match self.select_tcp_egress(addr) {
+                Ok(egress) => egress,
+                Err(err) => {
+                    last_err = Some(err);
+                    continue;
                 }
-                res = TokioSocket::connect_addr_on(addr, egress.as_ref()) => res,
+            };
+            let attempt = if honor_cancel {
+                tokio::select! {
+                    _ = self.cancel.cancelled() => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "tailscale TCP connect cancelled",
+                        ));
+                    }
+                    res = TokioSocket::connect_addr_on(addr, egress.as_ref()) => res,
+                }
+            } else {
+                TokioSocket::connect_addr_on(addr, egress.as_ref()).await
             };
             match attempt {
                 Ok(socket) => return Ok(socket),
@@ -129,37 +170,17 @@ impl HostNodeTransport {
             )
         }))
     }
+
+    async fn connect_tcp_socket(&self, host: &str, port: u16) -> io::Result<TokioSocket> {
+        let candidates = self.resolve_host_addrs(host, port).await?;
+        self.connect_tcp_candidates(host, port, candidates, true)
+            .await
+    }
+
     async fn connect_cleanup_tcp_socket(&self, host: &str, port: u16) -> io::Result<TokioSocket> {
-        let candidates: Vec<SocketAddr> = if let Ok(ip) = host.parse::<IpAddr>() {
-            vec![SocketAddr::new(ip, port)]
-        } else {
-            let resolved = tokio::net::lookup_host((host, port)).await?;
-            let addrs: Vec<SocketAddr> = resolved.collect();
-            if addrs.is_empty() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AddrNotAvailable,
-                    format!("no addresses resolved for {host}:{port}"),
-                ));
-            }
-            addrs
-        };
-        let mut last_err = None;
-        for addr in candidates {
-            let egress = self
-                .network
-                .as_ref()
-                .and_then(|net| net.egress.current_for(addr.is_ipv6()));
-            match TokioSocket::connect_addr_on(addr, egress.as_ref()).await {
-                Ok(socket) => return Ok(socket),
-                Err(err) => last_err = Some(err),
-            }
-        }
-        Err(last_err.unwrap_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::AddrNotAvailable,
-                format!("failed to connect to {host}:{port}"),
-            )
-        }))
+        let candidates = self.resolve_host_addrs_inner(host, port, false).await?;
+        self.connect_tcp_candidates(host, port, candidates, false)
+            .await
     }
 }
 
@@ -426,3 +447,6 @@ fn encode_base64(input: &[u8]) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests;

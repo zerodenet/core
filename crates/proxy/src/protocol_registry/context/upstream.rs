@@ -94,11 +94,15 @@ impl UpstreamConnectServices {
     }
 
     #[cfg(feature = "raw-ip-runtime")]
-    pub(crate) fn egress_for_ip(
+    pub(crate) fn select_egress_for_ip(
         &self,
         destination: std::net::IpAddr,
-    ) -> Option<zero_platform_tokio::EgressInterface> {
-        self.egress_interface.current_for(destination.is_ipv6())
+    ) -> std::io::Result<Option<zero_platform_tokio::EgressInterface>> {
+        let selection = self
+            .egress_interface
+            .select_for_peer(std::net::SocketAddr::new(destination, 0));
+        selection.ensure_connectable()?;
+        Ok(selection.interface().cloned())
     }
 
     pub(super) fn new(

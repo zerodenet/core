@@ -251,10 +251,10 @@ impl InboundRouteRuntimeFactory {
     pub(crate) fn icmp_egress(
         &self,
         destination: IpAddr,
-    ) -> Option<zero_platform_tokio::EgressInterface> {
+    ) -> std::io::Result<Option<zero_platform_tokio::EgressInterface>> {
         self.shared
             .tcp_services()
             .upstream()
-            .egress_for_ip(destination)
+            .select_egress_for_ip(destination)
     }
 }

@@ -97,3 +97,76 @@ async fn owned_echo_without_native_authority_is_rejected_before_any_socket_acqui
         .unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
 }
+
+#[test]
+fn icmp_egress_fails_closed_when_tun_active_without_underlay_and_allows_loopback() {
+    let config = zero_config::RuntimeConfig::parse(
+        r#"{"route": {"rules": [], "final": {"type": "direct"}}}"#,
+    )
+    .expect("parse direct config");
+    let proxy = crate::runtime::Proxy::new(config).expect("create proxy");
+    let egress = proxy.egress_interface_control();
+    egress.replace_tunnel_addresses(["10.0.0.1".parse().unwrap(), "fd00::1".parse().unwrap()]);
+    egress.mark_unavailable_for(false, "physical_link_lost");
+    egress.mark_unavailable_for(true, "no_default_route");
+
+    let route = crate::runtime::route_runtime::InboundRouteRuntimeFactory::new(
+        crate::runtime::route_runtime::SharedIngressRuntimeServices::new(
+            proxy.tcp_runtime_services(),
+        ),
+        "icmp-test".into(),
+    );
+
+    let v4_err = route
+        .icmp_egress(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)))
+        .expect_err("public IPv4 ICMP probe must fail closed when IPv4 underlay is unavailable");
+    assert_eq!(v4_err.kind(), std::io::ErrorKind::NotConnected);
+
+    let v6_err = route
+        .icmp_egress("2001:db8::1".parse().unwrap())
+        .expect_err("public IPv6 ICMP probe must fail closed when IPv6 underlay is unavailable");
+    assert_eq!(v6_err.kind(), std::io::ErrorKind::NotConnected);
+
+    assert!(
+        route
+            .icmp_egress(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .expect("IPv4 loopback ICMP probe must remain allowed")
+            .is_none(),
+        "loopback ICMP probe should stay unbound"
+    );
+    assert!(
+        route
+            .icmp_egress(IpAddr::V6(Ipv6Addr::LOCALHOST))
+            .expect("IPv6 loopback ICMP probe must remain allowed")
+            .is_none(),
+        "IPv6 loopback ICMP probe should stay unbound"
+    );
+
+    // Before TUN addresses are published, configured per-family physical
+    // underlay is selected fail-safely without depending on host IPv6 routes.
+    egress.clear();
+    egress.replace_for(
+        false,
+        Some(zero_platform_tokio::EgressInterface::new("eth-v4", 7).expect("valid v4 egress")),
+    );
+    egress.replace_for(
+        true,
+        Some(zero_platform_tokio::EgressInterface::new("eth-v6", 11).expect("valid v6 egress")),
+    );
+    assert_eq!(
+        route
+            .icmp_egress(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)))
+            .expect("configured IPv4 physical egress should be selected")
+            .as_ref()
+            .map(|iface| iface.name()),
+        Some("eth-v4")
+    );
+    assert_eq!(
+        route
+            .icmp_egress("2001:db8::1".parse().unwrap())
+            .expect("configured IPv6 physical egress should be selected")
+            .as_ref()
+            .map(|iface| iface.name()),
+        Some("eth-v6")
+    );
+}
