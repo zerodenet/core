@@ -67,6 +67,7 @@ impl InboundOwnerRegistry {
         let result = publish(&receipt.terminal)?;
         self.confirm_recovery_origin(&receipt.tag, &receipt.terminal);
         receipt.terminal.publish();
+        self.mark_failure_released(&receipt.tag, receipt.terminal.identity());
         pending.remove(&receipt.tag);
         entries.remove(&receipt.tag);
         Ok(result)

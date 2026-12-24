@@ -1518,3 +1518,6 @@ async fn recovery_escalates_late_host_fault_after_initial_component_fault_in_clo
     let _ = state.finish(&proxy, Ok(())).await;
     echo_a.abort();
 }
+
+#[cfg(feature = "managed-datagram-runtime")]
+mod notification_order;

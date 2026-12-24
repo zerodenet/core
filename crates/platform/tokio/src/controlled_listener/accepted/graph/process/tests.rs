@@ -7,7 +7,10 @@ use crate::{
     },
     ControlledTcpListenerOwner,
 };
-use tokio::{io::AsyncReadExt, net::TcpStream};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+};
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[tokio::test]
 async fn accepted_metadata_uses_real_same_entry_helper_and_keeps_original_until_native_join_and_ack(
@@ -71,7 +74,7 @@ async fn accepted_metadata_uses_real_same_entry_helper_and_keeps_original_until_
                 .unwrap()
         };
         let pressure = occupy_free_slots();
-        let peer = TcpStream::connect(endpoint).await.unwrap();
+        let mut peer = TcpStream::connect(endpoint).await.unwrap();
         let source = peer.local_addr().unwrap();
         let mut accept = Box::pin(listener.accept_routed());
         std::future::poll_fn(|cx| {
@@ -107,6 +110,10 @@ async fn accepted_metadata_uses_real_same_entry_helper_and_keeps_original_until_
                     .unwrap();
                 assert_eq!(process.pid, std::process::id());
                 sent.send(caller).ok().unwrap();
+                for _ in 0..2 {
+                    let byte = io.read_u8().await.unwrap();
+                    io.write_u8(byte).await.unwrap();
+                }
                 assert!(io
                     .read_u8()
                     .await
@@ -123,11 +130,32 @@ async fn accepted_metadata_uses_real_same_entry_helper_and_keeps_original_until_
         assert_ne!(worker.task_id(), Some(id));
         let receipt = scope.next_receipt().await.unwrap();
         assert_eq!(receipt.id(), worker.task_id().unwrap());
-        assert!(receiver
-            .observe_joined(receipt.id())
-            .unwrap()
-            .result()
-            .is_ok());
+        let receive_joined = |worker_id, host_first: bool| {
+            let receive = || assert!(receiver.observe_joined(worker_id).unwrap().result().is_ok());
+            #[cfg(target_os = "linux")]
+            users
+                .process_lookups()
+                .pop()
+                .unwrap()
+                .contend_with_host(host_first, receive);
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = host_first;
+                receive();
+            }
+            assert!(users.entry.upgrade().unwrap().state().failure.is_none());
+            assert!(users
+                .pool
+                .upgrade()
+                .unwrap()
+                .state()
+                .first_failure
+                .is_none());
+            assert!(roots.failures().is_empty());
+        };
+        receive_joined(receipt.id(), true);
+        peer.write_u8(1).await.unwrap();
+        assert_eq!(peer.read_u8().await.unwrap(), 1);
         assert!(!original.retired());
         assert_eq!(
             roots.snapshot().charged,
@@ -200,11 +228,9 @@ async fn accepted_metadata_uses_real_same_entry_helper_and_keeps_original_until_
             .unwrap();
         assert_eq!(info.pid, std::process::id());
         let receipt = scope.next_receipt().await.unwrap();
-        assert!(receiver
-            .observe_joined(receipt.id())
-            .unwrap()
-            .result()
-            .is_ok());
+        receive_joined(receipt.id(), false);
+        peer.write_u8(2).await.unwrap();
+        assert_eq!(peer.read_u8().await.unwrap(), 2);
         scope.acknowledge(&receipt).unwrap();
         drop(peer);
         let receipt = scope.next_receipt().await.unwrap();

@@ -165,6 +165,8 @@ struct PendingInboundRecovery {
 
 #[derive(Debug, Clone)]
 struct InboundFlapState {
+    // Only a replacement created by this recovery chain inherits its budget.
+    recovered_instance: ComponentInstanceId,
     recovered_at: Instant,
     consecutive_attempts: u32,
     next_delay: Duration,
@@ -177,12 +179,32 @@ pub(super) struct InboundAutoRecovery {
 }
 
 impl InboundAutoRecovery {
+    pub(super) fn schedule(
+        &mut self,
+        proxy: &Proxy,
+        disposition: super::supervision::SourceFailureDisposition,
+    ) {
+        if let super::supervision::SourceFailureDisposition::Isolated {
+            instance,
+            tag: Some(tag),
+            auto_recover: true,
+        } = disposition
+        {
+            self.enqueue(proxy, tag, instance);
+        }
+    }
+
     pub(super) fn enqueue(
         &mut self,
         proxy: &Proxy,
         tag: String,
         failed_instance: ComponentInstanceId,
     ) {
+        if !proxy.inbound_owners.owner(&tag).is_some_and(|owner| {
+            owner.identity() == failed_instance && !owner.is_externally_isolated()
+        }) {
+            return;
+        }
         if let Some(existing) = self.pending.get(&tag) {
             if existing.failed_instance == failed_instance {
                 return;
@@ -196,7 +218,8 @@ impl InboundAutoRecovery {
         let recovery_count = proxy.inbound_owners.recovery_count(&tag);
 
         let active_flap = self.flap_history.get(&tag).and_then(|flap| {
-            (now.saturating_duration_since(flap.recovered_at) < stable_window)
+            (flap.recovered_instance == failed_instance
+                && now.saturating_duration_since(flap.recovered_at) < stable_window)
                 .then_some(flap.clone())
         });
         if active_flap.is_none() {
@@ -316,10 +339,17 @@ impl InboundAutoRecovery {
         self.pending.insert(tag, entry);
     }
 
-    fn record_recovered(&mut self, tag: &str, used_attempts: u32, next_delay: Duration) {
+    fn record_recovered(
+        &mut self,
+        tag: &str,
+        recovered_instance: ComponentInstanceId,
+        used_attempts: u32,
+        next_delay: Duration,
+    ) {
         self.flap_history.insert(
             tag.to_owned(),
             InboundFlapState {
+                recovered_instance,
                 recovered_at: Instant::now(),
                 consecutive_attempts: used_attempts,
                 next_delay: next_delay.min(max_retry_delay()),
@@ -367,7 +397,7 @@ impl InboundAutoRecovery {
                 continue;
             }
             if let Some(owner) = proxy.inbound_owners.owner(tag) {
-                if owner.identity() != entry.failed_instance && owner.is_running() {
+                if owner.identity() != entry.failed_instance || owner.is_externally_isolated() {
                     drop_tags.push((tag.clone(), false));
                 }
             }
@@ -478,19 +508,30 @@ impl OrchestrationState {
                 .endpoint_admission()
                 .listener_enabled(tag);
 
+        let owner = proxy.inbound_owners.owner(tag);
+        if let Some(current) = &owner {
+            if current.identity() != entry.failed_instance || current.is_externally_isolated() {
+                self.inbound_recovery.pending.remove(tag);
+                self.inbound_recovery.flap_history.remove(tag);
+                proxy.inbound_owners.record_listener_recovery(tag, None);
+                info!(inbound_tag = %tag, failed_instance = ?entry.failed_instance,
+                    live_instance = ?current.identity(),
+                    reason = if current.is_externally_isolated() { "external_isolation" } else { "inbound_superseded" },
+                    "cancelled automatic inbound recovery");
+                return Ok(());
+            }
+        }
+
         // Step 1: If removed or disabled, never resurrect; only retire a still-present faulted owner cleanly.
         if !enabled {
-            if let Some(owner) = proxy.inbound_owners.owner(tag) {
-                if owner.identity() == entry.failed_instance || owner.is_faulted() {
-                    if let Err(error) = self.retire_faulted_owner(proxy, tag, None).await {
-                        if !zero_runtime::component::catalog::supervision::safe_component_source(
-                            &error,
-                        ) {
-                            return Err(error);
-                        }
-                        self.record_recovery_retry(proxy, tag, error.to_string());
-                        return Ok(());
+            if owner.is_some() {
+                if let Err(error) = self.retire_faulted_owner(proxy, tag, None).await {
+                    if !zero_runtime::component::catalog::supervision::safe_component_source(&error)
+                    {
+                        return Err(error);
                     }
+                    self.record_recovery_retry(proxy, tag, error.to_string());
+                    return Ok(());
                 }
             }
             self.inbound_recovery.pending.remove(tag);
@@ -508,26 +549,8 @@ impl OrchestrationState {
 
         let inbound = configured.expect("checked configured inbound");
 
-        // Step 2: Check current live owner. If superseded by a healthy newer generation, drop recovery.
-        if let Some(owner) = proxy.inbound_owners.owner(tag) {
-            if owner.identity() != entry.failed_instance
-                && owner.is_running()
-                && !owner.is_faulted()
-            {
-                self.inbound_recovery.pending.remove(tag);
-                self.inbound_recovery.flap_history.remove(tag);
-                proxy.inbound_owners.record_listener_recovery(tag, None);
-                info!(
-                    core_instance_id = proxy.core_instance_id(),
-                    inbound_tag = %tag,
-                    failed_instance = ?entry.failed_instance,
-                    live_instance = ?owner.identity(),
-                    reason = "inbound_superseded",
-                    "cancelled stale automatic inbound recovery after generation replacement"
-                );
-                return Ok(());
-            }
-
+        // Step 2: Recheck the exact generation under the apply gate.
+        if let Some(owner) = owner {
             // Old owner is still present: strictly confirm physical close receipts before rebuild.
             self.publish_recovery_phase(
                 proxy,
@@ -543,6 +566,12 @@ impl OrchestrationState {
                     return Err(error);
                 }
                 self.record_recovery_retry(proxy, tag, error.to_string());
+                return Ok(());
+            }
+            if owner.is_externally_isolated() {
+                self.inbound_recovery.pending.remove(tag);
+                self.inbound_recovery.flap_history.remove(tag);
+                proxy.inbound_owners.record_listener_recovery(tag, None);
                 return Ok(());
             }
         }
@@ -618,8 +647,12 @@ impl OrchestrationState {
             Ok(new_instance) => {
                 let used_attempts = entry.attempts.saturating_add(1);
                 self.inbound_recovery.pending.remove(tag);
-                self.inbound_recovery
-                    .record_recovered(tag, used_attempts, entry.next_delay);
+                self.inbound_recovery.record_recovered(
+                    tag,
+                    new_instance,
+                    used_attempts,
+                    entry.next_delay,
+                );
                 let recovery_count = proxy.inbound_owners.recovery_count(tag).saturating_add(1);
                 proxy.inbound_owners.record_listener_recovery(
                     tag,

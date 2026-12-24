@@ -12,7 +12,8 @@ use crate::runtime::inbound_operation::diagnostics::{
 use crate::runtime::Proxy;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum SourceFailureDisposition {
+pub(in crate::runtime) enum SourceFailureDisposition {
+    ComponentIsolated,
     RetiredConfirmed,
     Isolated {
         instance: ComponentInstanceId,
@@ -84,7 +85,7 @@ fn failure_snapshot(diag: &FailureDiagnostics) -> InboundListenerFailureSnapshot
 pub(in crate::runtime) fn component_failure(
     proxy: &Proxy,
     failure: SupervisionFailure,
-) -> Result<(), EngineError> {
+) -> Result<SourceFailureDisposition, EngineError> {
     let diag = extract_failure_diagnostics(&failure.source, InboundOperation::ListenerExit);
     if !failure.isolated
         && matches!(
@@ -98,15 +99,28 @@ pub(in crate::runtime) fn component_failure(
                 .source
                 .component
                 .is_none_or(|component| component == instance.component)
-                && proxy
-                    .inbound_owners
-                    .isolate_source_failure(instance, failure.source.clone())
             {
+                if proxy.inbound_owners.failure_released(instance) {
+                    tracing::debug!(
+                        ?instance,
+                        decision = "retired_source_confirmed",
+                        "ignoring delayed component notification"
+                    );
+                    return Ok(SourceFailureDisposition::RetiredConfirmed);
+                }
+                if !proxy
+                    .inbound_owners
+                    .isolate_runtime_source_failure(instance, failure.source.clone())
+                {
+                    return Err(std::io::Error::other(failure.source).into());
+                }
                 let attribution = resolve_inbound_attribution(proxy, instance);
                 if let Some(ref tag) = attribution.tag {
-                    proxy
-                        .inbound_owners
-                        .record_listener_failure(tag, failure_snapshot(&diag));
+                    proxy.inbound_owners.record_listener_failure(
+                        tag,
+                        instance,
+                        failure_snapshot(&diag),
+                    );
                 }
                 let isolated = proxy
                     .protocols
@@ -114,7 +128,9 @@ pub(in crate::runtime) fn component_failure(
                     && proxy
                         .inbound_owners
                         .stop_faulted_dependencies(&proxy.protocols);
+                let externally_isolated = proxy.inbound_owners.is_externally_isolated(instance);
                 tracing::error!(
+                    externally_isolated,
                     core_instance_id = proxy.core_instance_id(),
                     inbound_tag = attribution.tag.as_deref().unwrap_or("unknown"),
                     protocol = attribution.protocol.as_deref().unwrap_or("unknown"),
@@ -135,7 +151,11 @@ pub(in crate::runtime) fn component_failure(
                     "component supervision fault disposition"
                 );
                 if isolated {
-                    return Ok(());
+                    return Ok(SourceFailureDisposition::Isolated {
+                        instance,
+                        tag: attribution.tag,
+                        auto_recover: !externally_isolated,
+                    });
                 }
                 return Err(std::io::Error::other(failure.source).into());
             }
@@ -161,7 +181,7 @@ pub(in crate::runtime) fn component_failure(
         "component supervision fault disposition"
     );
     if isolated {
-        Ok(())
+        Ok(SourceFailureDisposition::ComponentIsolated)
     } else {
         Err(std::io::Error::other(failure.source).into())
     }
@@ -222,11 +242,10 @@ fn source_failure(
         return Ok(SourceFailureDisposition::RetiredConfirmed);
     }
     let attribution = resolve_inbound_attribution(proxy, instance);
-    let externally_isolated = proxy.inbound_owners.is_externally_isolated(instance);
     if let Some(ref tag) = attribution.tag {
         proxy
             .inbound_owners
-            .record_listener_failure(tag, failure_snapshot(&diag));
+            .record_listener_failure(tag, instance, failure_snapshot(&diag));
     }
     let isolated = proxy
         .inbound_owners
@@ -237,6 +256,7 @@ fn source_failure(
         && proxy
             .inbound_owners
             .stop_faulted_dependencies(&proxy.protocols);
+    let externally_isolated = proxy.inbound_owners.is_externally_isolated(instance);
     tracing::error!(
         core_instance_id = proxy.core_instance_id(),
         inbound_tag = attribution.tag.as_deref().unwrap_or("unknown"),

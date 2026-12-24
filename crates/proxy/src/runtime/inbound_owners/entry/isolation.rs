@@ -106,9 +106,11 @@ impl InboundOwner {
         let mut slot = self.failure.lock().expect("inbound failure poisoned");
         if slot.is_none() {
             *slot = Some(source.into());
-            if external {
-                self.externally_isolated.store(true, Ordering::Release);
-            }
+        }
+        // A later dependency/manual fence overrides queued recovery without
+        // replacing the first retained source.
+        if external {
+            self.externally_isolated.store(true, Ordering::Release);
         }
         drop(slot);
         self.stop();

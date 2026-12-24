@@ -131,3 +131,7 @@ impl std::error::Error for CloseFailure {
         Some(self.close.as_ref())
     }
 }
+
+#[cfg(test)]
+#[path = "slots/tests.rs"]
+mod tests;

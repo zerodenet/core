@@ -116,17 +116,12 @@ where
                 return Err(failure.into());
             }
             failure = proxy.protocols.component_failure() => {
-                super::supervision::component_failure(proxy, failure)?;
+                let disposition = super::supervision::component_failure(proxy, failure)?;
+                state.inbound_recovery.schedule(proxy, disposition);
             }
             failure = proxy.inbound_owners.observe_listener_failure() => {
-                if let super::supervision::SourceFailureDisposition::Isolated {
-                    instance,
-                    tag: Some(tag),
-                    auto_recover: true,
-                } = super::supervision::listener_failure(proxy, failure)?
-                {
-                    state.inbound_recovery.enqueue(proxy, tag, instance);
-                }
+                let disposition = super::supervision::listener_failure(proxy, failure)?;
+                state.inbound_recovery.schedule(proxy, disposition);
             }
             _ = &mut shutdown => {
                 info!(
@@ -245,14 +240,8 @@ where
                         cause_chain = %diag.cause_chain,
                         "proxy orchestration observed unexpected inbound listener termination"
                     );
-                    if let super::supervision::SourceFailureDisposition::Isolated {
-                        instance,
-                        tag: Some(tag),
-                        auto_recover: true,
-                    } = super::supervision::listener_failure(proxy, listener_error)?
-                    {
-                        state.inbound_recovery.enqueue(proxy, tag, instance);
-                    }
+                    let disposition = super::supervision::listener_failure(proxy, listener_error)?;
+                    state.inbound_recovery.schedule(proxy, disposition);
                 }
             }
             result = state.urltests.join_next(), if !state.urltests.is_empty() => {

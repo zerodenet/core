@@ -245,12 +245,9 @@ impl LocalProcessLookup {
                 return Err(retained(source));
             }
         }
-        if !self.native.confirmed() {
-            return Err(joined
-                .result()
-                .err()
-                .map_or_else(|| error(Stage::Close, Reason::Io), retained));
-        }
+        // collect_native_after_join already checked the original close
+        // outcome. A second nonblocking snapshot can race a sibling collector
+        // and only say "busy", never invalidate that receipt.
         Ok(())
     }
 }

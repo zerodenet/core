@@ -79,6 +79,14 @@ impl OriginalFile {
         self.outcome = Some(outcome.clone());
         outcome.map_err(|source| io::Error::new(source.kind(), RetainedIo(source)))
     }
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn inject_close_error(&mut self, error: io::Error) {
+        // Model a descriptor consumed with a late writeback error. Dispose
+        // the actual test file once, without ever reusing a raw descriptor.
+        native::close(self.file.take().unwrap()).unwrap();
+        self.outcome = Some(Err(Arc::new(error)));
+    }
+
     pub fn matches_closed(&self, receipt: &OriginalFileClosed) -> bool {
         Arc::ptr_eq(&self.identity, &receipt.0) && self.outcome.as_ref().is_some_and(Result::is_ok)
     }

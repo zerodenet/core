@@ -18,6 +18,8 @@ use super::{InboundOwner, InboundOwnerRegistry};
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct InboundHealthRecord {
+    failure_instance: Option<ComponentInstanceId>,
+    released_instance: Option<ComponentInstanceId>,
     pub(super) last_failure: Option<InboundListenerFailureSnapshot>,
     pub(super) recovery: Option<InboundListenerRecoverySnapshot>,
 }
@@ -51,13 +53,41 @@ impl InboundOwnerRegistry {
     pub(crate) fn record_listener_failure(
         &self,
         tag: &str,
+        instance: ComponentInstanceId,
         failure: InboundListenerFailureSnapshot,
     ) {
         let mut states = self
             .health_states
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        states.entry(tag.to_owned()).or_default().last_failure = Some(failure);
+        let record = states.entry(tag.to_owned()).or_default();
+        // The exit caused by fencing must not overwrite the triggering fault.
+        if record.failure_instance != Some(instance) {
+            record.failure_instance = Some(instance);
+            record.last_failure = Some(failure);
+        }
+    }
+
+    // Component notifications lack the listener observer's publication token.
+    // Keep only the last published faulted generation per tracked inbound.
+    pub(super) fn mark_failure_released(&self, tag: &str, instance: ComponentInstanceId) {
+        let mut states = self
+            .health_states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(record) = states.get_mut(tag) {
+            if record.failure_instance == Some(instance) {
+                record.released_instance = Some(instance);
+            }
+        }
+    }
+
+    pub(crate) fn failure_released(&self, instance: ComponentInstanceId) -> bool {
+        self.health_states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .any(|record| record.released_instance == Some(instance))
     }
 
     pub(crate) fn record_listener_recovery(
