@@ -29,7 +29,7 @@ fn close_once(shared: &Arc<Shared>) -> crate::contract::lifecycle::CloseReport {
         shared: shared.clone(),
         reported: false,
     };
-    let mut closing = Box::pin(control.wait_closed(end()));
+    let mut closing = std::pin::pin!(control.wait_closed(end()));
     match closing
         .as_mut()
         .poll(&mut Context::from_waker(Waker::noop()))

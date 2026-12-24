@@ -212,7 +212,7 @@ async fn owned_listener_facade_uses_cached_original_graph_without_a_strong_scope
     let listener = crate::TokioListener::from_controlled(view).unwrap();
     let receiver = listener.accepted_task_receiver().unwrap();
     {
-        let mut pending = Box::pin(listener.accept_owned());
+        let mut pending = std::pin::pin!(listener.accept_owned());
         assert!(pending
             .as_mut()
             .poll(&mut Context::from_waker(Waker::noop()))

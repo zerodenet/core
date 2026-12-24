@@ -233,7 +233,5 @@ pub(super) fn physical(state: &State) -> bool {
     }
     state.tree
         && state.conversation_valid
-        && state
-            .helper_status
-            .is_some_and(|status| libc::WIFEXITED(status))
+        && matches!(state.helper_status, Some(status) if libc::WIFEXITED(status))
 }

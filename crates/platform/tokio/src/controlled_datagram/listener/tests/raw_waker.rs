@@ -11,7 +11,7 @@ mod probe;
 use probe::*;
 fn exhaust() {
     for _ in 0..1024 {
-        let mut budget = Box::pin(tokio::task::coop::consume_budget());
+        let mut budget = std::pin::pin!(tokio::task::coop::consume_budget());
         if budget
             .as_mut()
             .poll(&mut Context::from_waker(Waker::noop()))

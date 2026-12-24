@@ -9,7 +9,7 @@ fn scope(limit: usize) -> TaskScope {
     TaskScope::new(Handle::current(), NonZeroUsize::new(limit).unwrap())
 }
 fn pending(witness: &TaskJoinWitness) {
-    let mut wait = Box::pin(witness.wait());
+    let mut wait = std::pin::pin!(witness.wait());
     assert!(wait
         .as_mut()
         .poll(&mut Context::from_waker(Waker::noop()))

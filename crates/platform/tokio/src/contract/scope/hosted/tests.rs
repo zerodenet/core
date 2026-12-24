@@ -210,7 +210,7 @@ async fn cancelling_a_real_pending_join_wait_keeps_the_native_task_and_its_recei
         .unwrap();
     entered_rx.await.unwrap(); // Actual read was polled Pending, not a timer.
     {
-        let mut waiting = Box::pin(owner.next_receipt());
+        let mut waiting = std::pin::pin!(owner.next_receipt());
         assert!(waiting
             .as_mut()
             .poll(&mut Context::from_waker(Waker::noop()))

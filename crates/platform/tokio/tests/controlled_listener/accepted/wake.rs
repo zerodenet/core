@@ -45,7 +45,7 @@ fn actual_pending_accept_with_zero_coop_credit_flushes_reentrant_getter_after_na
             .is_pending());
         let mut exhausted = false;
         for _ in 0..1024 {
-            let mut budget = Box::pin(tokio::task::coop::consume_budget());
+            let mut budget = std::pin::pin!(tokio::task::coop::consume_budget());
             if budget
                 .as_mut()
                 .poll(&mut Context::from_waker(Waker::noop()))

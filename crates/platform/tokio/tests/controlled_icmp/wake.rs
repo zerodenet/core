@@ -66,7 +66,7 @@ fn real_pending_io_cooperative_wake_reenters_original_getter_and_explicit_close(
         // Repoll the same actual native IO while its ownership gate is held.
         let mut exhausted = false;
         for _ in 0..1024 {
-            let mut budget = Box::pin(tokio::task::coop::consume_budget());
+            let mut budget = std::pin::pin!(tokio::task::coop::consume_budget());
             if budget
                 .as_mut()
                 .poll(&mut Context::from_waker(Waker::noop()))

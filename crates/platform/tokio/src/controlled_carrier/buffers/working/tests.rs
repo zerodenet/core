@@ -59,7 +59,7 @@ fn working_credit_return_progresses_when_the_same_root_has_no_unreserved_bytes()
     let waker = Waker::from(reenter.clone());
     let mut cx = Context::from_waker(&waker);
     let returned = {
-        let mut waiting = Box::pin(lane.reserve(2));
+        let mut waiting = std::pin::pin!(lane.reserve(2));
         assert!(waiting.as_mut().poll(&mut cx).is_pending());
         drop(original); // Vec is destroyed before the unique working ticket returns.
         assert_eq!(

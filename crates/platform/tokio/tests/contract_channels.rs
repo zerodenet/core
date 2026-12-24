@@ -162,7 +162,7 @@ async fn cancelling_a_pending_send_isolates_the_session_and_forbids_residual_fra
         payload: vec![1, 2, 3].into(),
     };
     {
-        let mut pending = Box::pin(require_send(send(
+        let mut pending = std::pin::pin!(require_send(send(
             session.tx.as_mut(),
             session.control.as_mut(),
             &frame,

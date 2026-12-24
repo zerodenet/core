@@ -26,7 +26,7 @@ impl Reentry {
                 .try_lock()
                 .expect("native gate held across external wake"),
         );
-        let mut send = Box::pin(self.tx.send_to_addr(b"reentry", address()));
+        let mut send = std::pin::pin!(self.tx.send_to_addr(b"reentry", address()));
         let waker = Waker::noop();
         match send.as_mut().poll(&mut Context::from_waker(waker)) {
             Poll::Ready(Err(error)) => assert_eq!(error.kind(), std_io::ErrorKind::NotConnected),

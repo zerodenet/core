@@ -63,7 +63,7 @@ async fn pending_cancel_releases_only_unused_reservation_and_legacy_accept_canno
         io::ErrorKind::Unsupported
     );
     {
-        let mut pending = Box::pin(view.accept_owned());
+        let mut pending = std::pin::pin!(view.accept_owned());
         assert!(pending
             .as_mut()
             .poll(&mut Context::from_waker(Waker::noop()))

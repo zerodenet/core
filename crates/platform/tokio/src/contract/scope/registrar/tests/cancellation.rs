@@ -106,8 +106,8 @@ async fn cancellation_callback_panic_does_not_poison_ancestor_or_skip_a_sibling_
     let mut scope = TaskScope::new(Handle::current(), NonZeroUsize::new(1).unwrap());
     let first = scope.registrar().cancellation();
     let sibling = scope.registrar().cancellation();
-    let mut first_wait = Box::pin(first.cancelled());
-    let mut sibling_wait = Box::pin(sibling.cancelled());
+    let mut first_wait = std::pin::pin!(first.cancelled());
+    let mut sibling_wait = std::pin::pin!(sibling.cancelled());
     let calls = Arc::new(AtomicUsize::new(0));
     let bad = Waker::from(Arc::new(ObservedWake {
         calls: calls.clone(),

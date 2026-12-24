@@ -52,7 +52,7 @@ async fn original_observer_destructor_reenters_only_after_durable_native_close()
             *observer.shared.lock().unwrap() = Arc::downgrade(&control.shared);
             drop(observer);
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut close = Box::pin(control.wait_closed(end()));
+                let mut close = std::pin::pin!(control.wait_closed(end()));
                 close.as_mut().poll(&mut Context::from_waker(Waker::noop()))
             }));
             assert_eq!(result.is_err(), panic);

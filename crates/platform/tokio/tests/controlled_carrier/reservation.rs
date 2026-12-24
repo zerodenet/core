@@ -67,7 +67,7 @@ async fn related_pair_waits_for_original_close_without_holding_half_or_revoking_
     );
     assert_eq!(fixture.owner.retained(), 2);
     drop(held);
-    let mut pending = Box::pin(fixture.grants.reserve_pair(deadline()));
+    let mut pending = std::pin::pin!(fixture.grants.reserve_pair(deadline()));
     fixture.owner.revoke();
     assert_eq!(
         pending.as_mut().await.err().unwrap().reason,

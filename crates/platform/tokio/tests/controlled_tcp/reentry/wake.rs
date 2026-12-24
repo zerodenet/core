@@ -145,7 +145,7 @@ fn real_pending_read_cooperative_self_wake_restores_socket_before_external_close
             }
             let mut exhausted = false;
             for _ in 0..1024 {
-                let mut budget = Box::pin(tokio::task::coop::consume_budget());
+                let mut budget = std::pin::pin!(tokio::task::coop::consume_budget());
                 if budget
                     .as_mut()
                     .poll(&mut Context::from_waker(Waker::noop()))
