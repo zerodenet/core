@@ -265,6 +265,8 @@ mod grant;
 
 #[cfg(feature = "udp-runtime")]
 mod native;
+#[cfg(all(test, feature = "udp-runtime"))]
+pub(crate) use native::test_fault;
 
 #[cfg(feature = "udp-runtime")]
 mod bound;

@@ -598,6 +598,280 @@ async fn failed_tun_udp_dispatch_triggers_backoff_instead_of_tight_recreate_loop
     task.shutdown().await;
 }
 
+async fn recv_udp_payload_for_port(
+    packets: &mut mpsc::Receiver<Vec<u8>>,
+    dst_port: u16,
+    timeout: std::time::Duration,
+) -> Option<Vec<u8>> {
+    tokio::time::timeout(timeout, async {
+        loop {
+            let raw = packets.recv().await?;
+            if let Some(udp_pkt) = packet::parse_udp(&raw) {
+                if udp_pkt.dst.port == dst_port {
+                    return Some(udp_pkt.payload.to_vec());
+                }
+            }
+        }
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn run_enobufs_global_backoff_scenario(
+    trigger_from_established_source: bool,
+    base_port: u16,
+) {
+    let config = RuntimeConfig::parse(
+        r#"{
+            "route": {"rules": [], "final": {"type": "direct"}}
+        }"#,
+    )
+    .expect("parse direct config");
+    let proxy = crate::runtime::Proxy::new(config).expect("create proxy");
+    let engine = proxy.engine().clone();
+
+    let peer_a = UdpSocket::bind("127.0.0.1:0").await.expect("bind peer A");
+    let peer_a_addr = peer_a.local_addr().expect("peer A address");
+    let peer_b = UdpSocket::bind("127.0.0.1:0").await.expect("bind peer B");
+    let peer_b_addr = peer_b.local_addr().expect("peer B address");
+
+    let observed_a = Arc::new(std::sync::Mutex::new(
+        Vec::<(std::net::SocketAddr, Vec<u8>)>::new(),
+    ));
+    let observed_a_task = Arc::clone(&observed_a);
+    let peer_a_task = tokio::spawn(async move {
+        let mut buffer = [0_u8; 256];
+        while let Ok((size, from)) = peer_a.recv_from(&mut buffer).await {
+            let data = buffer[..size].to_vec();
+            observed_a_task.lock().unwrap().push((from, data.clone()));
+            let _ = peer_a.send_to(&data, from).await;
+        }
+    });
+
+    let _enobufs_guard =
+        crate::runtime::udp_socket::test_fault::inject_buffer_exhausted(peer_b_addr, b"enobufs-");
+
+    let (outbound, mut packets) = mpsc::channel(64);
+    let stack = UserNetworkStack::new(outbound, 1440);
+    let (_tcp, udp) = stack.into_parts();
+    let task = run(
+        proxy,
+        Arc::clone(&udp),
+        "tun-test".to_owned(),
+        false,
+        Arc::new(AtomicU64::new(0)),
+    )
+    .await;
+
+    let source_ip = Ipv4Addr::new(10, 0, 0, 2);
+    let established_port = base_port;
+    let fresh_fail_port = base_port + 1;
+    let probe_ports = [base_port + 2, base_port + 3, base_port + 4, base_port + 5];
+
+    // 1. Establish healthy association `established_port -> peer_a` and record
+    //    its mapped direct socket address.
+    task.feed(&packet::build_udp(
+        IpAddr::V4(source_ip),
+        peer_a_addr.ip(),
+        established_port,
+        peer_a_addr.port(),
+        b"healthy-init",
+    ))
+    .await;
+    assert_eq!(
+        recv_udp_payload_for_port(
+            &mut packets,
+            established_port,
+            std::time::Duration::from_secs(2)
+        )
+        .await
+        .as_deref(),
+        Some(b"healthy-init".as_slice()),
+        "established source must receive initial echo from peer A"
+    );
+    let mapped_peer = observed_a
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(_, payload)| payload == b"healthy-init")
+        .map(|(addr, _)| *addr)
+        .expect("peer A must observe initial packet from established source");
+
+    // 2. Trigger real OS buffer exhaustion (`ENOBUFS` / `WSAENOBUFS`) through
+    //    the hosted Direct UDP send path: either from a brand-new source
+    //    (control) or from the already-established source sending to peer B
+    //    while keeping its existing mapping and queued datagrams alive.
+    let trigger_port = if trigger_from_established_source {
+        established_port
+    } else {
+        fresh_fail_port
+    };
+    task.feed(&packet::build_udp(
+        IpAddr::V4(source_ip),
+        peer_b_addr.ip(),
+        trigger_port,
+        peer_b_addr.port(),
+        b"enobufs-trigger",
+    ))
+    .await;
+    if trigger_from_established_source {
+        // Queue a healthy packet right behind the failing packet on the same
+        // live association to verify queued datagrams are preserved.
+        task.feed(&packet::build_udp(
+            IpAddr::V4(source_ip),
+            peer_a_addr.ip(),
+            established_port,
+            peer_a_addr.port(),
+            b"queued-after-enobufs",
+        ))
+        .await;
+    }
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if !engine.completed_sessions().is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("ENOBUFS dispatch session must complete");
+
+    if trigger_from_established_source {
+        assert_eq!(
+            recv_udp_payload_for_port(
+                &mut packets,
+                established_port,
+                std::time::Duration::from_secs(2)
+            )
+            .await
+            .as_deref(),
+            Some(b"queued-after-enobufs".as_slice()),
+            "queued healthy datagrams on the live association must be preserved"
+        );
+    }
+
+    // 3. Within the 250ms global backoff window, send 4 fresh sources to peer A
+    //    and one more packet on the established association. Fresh sources must
+    //    be suppressed (0/4 reaching peer A), while the healthy flow continues
+    //    using its original mapping.
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    for port in probe_ports {
+        let marker = format!("probe-{port}");
+        task.feed(&packet::build_udp(
+            IpAddr::V4(source_ip),
+            peer_a_addr.ip(),
+            port,
+            peer_a_addr.port(),
+            marker.as_bytes(),
+        ))
+        .await;
+    }
+    task.feed(&packet::build_udp(
+        IpAddr::V4(source_ip),
+        peer_a_addr.ip(),
+        established_port,
+        peer_a_addr.port(),
+        b"healthy-during-backoff",
+    ))
+    .await;
+
+    assert_eq!(
+        recv_udp_payload_for_port(
+            &mut packets,
+            established_port,
+            std::time::Duration::from_secs(2)
+        )
+        .await
+        .as_deref(),
+        Some(b"healthy-during-backoff".as_slice()),
+        "healthy established association must keep forwarding during global backoff"
+    );
+    // Give any mis-admitted fresh source time to reach peer A if global backoff failed.
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    {
+        let observed = observed_a.lock().unwrap();
+        let leaked_probes: Vec<_> = observed
+            .iter()
+            .filter(|(_, payload)| payload.starts_with(b"probe-"))
+            .collect();
+        assert!(
+            leaked_probes.is_empty(),
+            "0/4 fresh sources may reach peer A during the 250ms global backoff window, observed: {leaked_probes:?}"
+        );
+        let healthy_during_addr = observed
+            .iter()
+            .find(|(_, payload)| payload == b"healthy-during-backoff")
+            .map(|(addr, _)| *addr)
+            .expect("peer A must observe healthy-during-backoff");
+        assert_eq!(
+            healthy_during_addr, mapped_peer,
+            "established source must keep its original direct socket mapping"
+        );
+        if trigger_from_established_source {
+            let queued_addr = observed
+                .iter()
+                .find(|(_, payload)| payload == b"queued-after-enobufs")
+                .map(|(addr, _)| *addr)
+                .expect("peer A must observe queued-after-enobufs");
+            assert_eq!(queued_addr, mapped_peer);
+        }
+    }
+
+    // 4. After the 250ms global backoff window elapses, fresh sources recover
+    //    and can establish new associations and exchange datagrams cleanly.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    while packets.try_recv().is_ok() {}
+    let recovery_port = probe_ports[0];
+    task.feed(&packet::build_udp(
+        IpAddr::V4(source_ip),
+        peer_a_addr.ip(),
+        recovery_port,
+        peer_a_addr.port(),
+        b"recovered-after-window",
+    ))
+    .await;
+    assert_eq!(
+        recv_udp_payload_for_port(
+            &mut packets,
+            recovery_port,
+            std::time::Duration::from_secs(2)
+        )
+        .await
+        .as_deref(),
+        Some(b"recovered-after-window".as_slice()),
+        "fresh source must recover once the 250ms global backoff window expires"
+    );
+
+    // Ensure the ENOBUFS fault injector actually intercepted sends to peer B.
+    let mut b_buf = [0_u8; 64];
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            peer_b.recv_from(&mut b_buf)
+        )
+        .await
+        .is_err(),
+        "ENOBUFS-injected send must not reach peer B"
+    );
+
+    task.shutdown().await;
+    peer_a_task.abort();
+}
+
+#[tokio::test]
+async fn tun_udp_new_association_first_packet_enobufs_triggers_global_backoff_and_recovers() {
+    run_enobufs_global_backoff_scenario(false, 56_100).await;
+}
+
+#[tokio::test]
+async fn tun_udp_active_association_second_target_enobufs_triggers_immediate_global_backoff_and_recovers(
+) {
+    run_enobufs_global_backoff_scenario(true, 56_200).await;
+}
+
 #[path = "tests/dns_modes.rs"]
 mod dns_modes;
 

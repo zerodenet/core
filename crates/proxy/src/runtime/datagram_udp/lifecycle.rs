@@ -13,5 +13,5 @@ mod tests;
 mod with_upstream;
 mod without_upstream;
 
-pub(crate) use read::DatagramRelayOutcome;
+pub(crate) use read::{BufferExhaustionNotifier, DatagramRelayOutcome};
 pub(crate) use relay::run_protocol_datagram_udp_relay;

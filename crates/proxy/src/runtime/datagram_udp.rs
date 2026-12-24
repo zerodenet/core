@@ -6,4 +6,6 @@
 mod contract;
 mod lifecycle;
 
-pub(crate) use lifecycle::{run_protocol_datagram_udp_relay, DatagramRelayOutcome};
+pub(crate) use lifecycle::{
+    run_protocol_datagram_udp_relay, BufferExhaustionNotifier, DatagramRelayOutcome,
+};

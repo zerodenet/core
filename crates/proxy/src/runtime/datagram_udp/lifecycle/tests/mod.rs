@@ -62,6 +62,7 @@ async fn datagram_loop_reclaims_idle_upstream_without_new_traffic() {
                 &mut dispatch,
                 &mut direct_buf,
                 &mut upstream_buf,
+                None,
             );
             tokio::pin!(relay);
             assert!(futures_util::poll!(relay.as_mut()).is_pending());

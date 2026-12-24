@@ -13,23 +13,47 @@ const FAILURE_BACKOFF_INITIAL: Duration = Duration::from_millis(250);
 const FAILURE_BACKOFF_MAX: Duration = Duration::from_secs(10);
 const PRESSURE_LOG_INTERVAL: Duration = Duration::from_secs(1);
 
-pub(super) struct Association {
-    pub(super) id: u64,
-    sender: mpsc::Sender<TunDatagram>,
-}
-
 struct FailureBackoff {
     failures: u32,
     retry_at: Instant,
     updated_at: Instant,
 }
 
+struct GlobalExhaustion {
+    window_id: u64,
+    backoff: FailureBackoff,
+}
+
+#[derive(Default, Clone, Copy)]
+pub(super) struct ExhaustionTracking {
+    pub(super) last_seq: u64,
+    pub(super) last_window_id: Option<u64>,
+}
+
+pub(super) struct Association {
+    pub(super) id: u64,
+    sender: mpsc::Sender<TunDatagram>,
+    exhaustion: ExhaustionTracking,
+}
+
+struct ClosingAssociation {
+    id: u64,
+    exhaustion: ExhaustionTracking,
+}
+
+pub(super) struct ExitedAssociation {
+    pub(super) was_active: bool,
+    pub(super) exhaustion: ExhaustionTracking,
+}
+
 pub(super) struct AssociationRegistry {
     max_active: usize,
     active: HashMap<SocketAddress, Association>,
+    closing: HashMap<SocketAddress, ClosingAssociation>,
     recent_starts: VecDeque<Instant>,
     failures: HashMap<SocketAddress, FailureBackoff>,
-    global_exhaustion: Option<FailureBackoff>,
+    global_exhaustion: Option<GlobalExhaustion>,
+    next_exhaustion_window: u64,
     last_pressure_log: Option<Instant>,
 }
 
@@ -63,9 +87,11 @@ impl AssociationRegistry {
         Self {
             max_active,
             active: HashMap::new(),
+            closing: HashMap::new(),
             recent_starts: VecDeque::new(),
             failures: HashMap::new(),
             global_exhaustion: None,
+            next_exhaustion_window: 0,
             last_pressure_log: None,
         }
     }
@@ -89,10 +115,10 @@ impl AssociationRegistry {
         if let Some(exhaustion) = self
             .global_exhaustion
             .as_ref()
-            .filter(|exhaustion| exhaustion.retry_at > now)
+            .filter(|exhaustion| exhaustion.backoff.retry_at > now)
         {
             return Err(AdmissionRejection::ResourceExhausted(
-                exhaustion.retry_at - now,
+                exhaustion.backoff.retry_at - now,
             ));
         }
         if let Some(failure) = self.failures.get(&source) {
@@ -121,11 +147,30 @@ impl AssociationRegistry {
         id: u64,
         sender: mpsc::Sender<TunDatagram>,
     ) {
-        self.active.insert(source, Association { id, sender });
+        self.closing.remove(&source);
+        self.active.insert(
+            source,
+            Association {
+                id,
+                sender,
+                exhaustion: ExhaustionTracking::default(),
+            },
+        );
     }
 
-    pub(super) fn remove(&mut self, source: SocketAddress) -> bool {
-        self.active.remove(&source).is_some()
+    pub(super) fn mark_closed(&mut self, source: SocketAddress) -> bool {
+        if let Some(association) = self.active.remove(&source) {
+            self.closing.insert(
+                source,
+                ClosingAssociation {
+                    id: association.id,
+                    exhaustion: association.exhaustion,
+                },
+            );
+            true
+        } else {
+            false
+        }
     }
 
     pub(super) fn remove_matching(&mut self, source: SocketAddress, id: u64) -> bool {
@@ -141,23 +186,139 @@ impl AssociationRegistry {
         }
     }
 
+    pub(super) fn take_exiting(
+        &mut self,
+        source: SocketAddress,
+        id: u64,
+    ) -> Option<ExitedAssociation> {
+        if self
+            .active
+            .get(&source)
+            .is_some_and(|association| association.id == id)
+        {
+            let association = self.active.remove(&source)?;
+            return Some(ExitedAssociation {
+                was_active: true,
+                exhaustion: association.exhaustion,
+            });
+        }
+        if self
+            .closing
+            .get(&source)
+            .is_some_and(|closing| closing.id == id)
+        {
+            let closing = self.closing.remove(&source)?;
+            return Some(ExitedAssociation {
+                was_active: false,
+                exhaustion: closing.exhaustion,
+            });
+        }
+        None
+    }
+
     pub(super) fn clear_failure(&mut self, source: SocketAddress) {
         self.failures.remove(&source);
     }
 
+    pub(super) fn is_exhaustion_window_active(&self, window_id: Option<u64>, now: Instant) -> bool {
+        window_id.is_some()
+            && self.global_exhaustion.as_ref().is_some_and(|exhaustion| {
+                exhaustion.backoff.retry_at > now && Some(exhaustion.window_id) == window_id
+            })
+    }
+
+    pub(super) fn record_live_resource_exhaustion(
+        &mut self,
+        source: SocketAddress,
+        id: u64,
+        seq: u64,
+        now: Instant,
+    ) -> Option<Duration> {
+        if seq == 0 {
+            return None;
+        }
+        let active_window_id = self
+            .global_exhaustion
+            .as_ref()
+            .filter(|exhaustion| exhaustion.backoff.retry_at > now)
+            .map(|exhaustion| exhaustion.window_id);
+        let (is_active, prev_window_id) = if let Some(association) = self
+            .active
+            .get_mut(&source)
+            .filter(|association| association.id == id)
+        {
+            if seq <= association.exhaustion.last_seq {
+                return None;
+            }
+            association.exhaustion.last_seq = seq;
+            (true, association.exhaustion.last_window_id)
+        } else {
+            let closing = self
+                .closing
+                .get_mut(&source)
+                .filter(|closing| closing.id == id)?;
+            if seq <= closing.exhaustion.last_seq {
+                return None;
+            }
+            closing.exhaustion.last_seq = seq;
+            (false, closing.exhaustion.last_window_id)
+        };
+        if active_window_id.is_some() && active_window_id == prev_window_id {
+            return None;
+        }
+        let delay = self.record_resource_exhaustion(now);
+        let window_id = self
+            .global_exhaustion
+            .as_ref()
+            .map(|exhaustion| exhaustion.window_id);
+        if is_active {
+            if let Some(association) = self
+                .active
+                .get_mut(&source)
+                .filter(|association| association.id == id)
+            {
+                association.exhaustion.last_window_id = window_id;
+            }
+        } else if let Some(closing) = self
+            .closing
+            .get_mut(&source)
+            .filter(|closing| closing.id == id)
+        {
+            closing.exhaustion.last_window_id = window_id;
+        }
+        Some(delay)
+    }
+
     pub(super) fn record_resource_exhaustion(&mut self, now: Instant) -> Duration {
-        let exhaustion = self.global_exhaustion.get_or_insert(FailureBackoff {
-            failures: 0,
-            retry_at: now,
-            updated_at: now,
+        let starting_new_window = self
+            .global_exhaustion
+            .as_ref()
+            .is_none_or(|exhaustion| exhaustion.backoff.retry_at <= now);
+        let window_id = if starting_new_window {
+            self.next_exhaustion_window = self.next_exhaustion_window.wrapping_add(1).max(1);
+            self.next_exhaustion_window
+        } else {
+            self.global_exhaustion
+                .as_ref()
+                .expect("checked active exhaustion window above")
+                .window_id
+        };
+        let exhaustion = self.global_exhaustion.get_or_insert(GlobalExhaustion {
+            window_id,
+            backoff: FailureBackoff {
+                failures: 0,
+                retry_at: now,
+                updated_at: now,
+            },
         });
-        exhaustion.failures = exhaustion.failures.saturating_add(1);
-        let multiplier = 1_u32 << exhaustion.failures.saturating_sub(1).min(6);
+        exhaustion.window_id = window_id;
+        exhaustion.backoff.failures = exhaustion.backoff.failures.saturating_add(1);
+        let multiplier = 1_u32 << exhaustion.backoff.failures.saturating_sub(1).min(6);
         let delay = FAILURE_BACKOFF_INITIAL
             .saturating_mul(multiplier)
             .min(FAILURE_BACKOFF_MAX);
-        exhaustion.retry_at = now + delay;
-        exhaustion.updated_at = now;
+        exhaustion.backoff.retry_at = now + delay;
+        exhaustion.backoff.updated_at = now;
         delay
     }
 
@@ -165,7 +326,7 @@ impl AssociationRegistry {
         if self
             .global_exhaustion
             .as_ref()
-            .is_some_and(|exhaustion| exhaustion.retry_at <= now)
+            .is_some_and(|exhaustion| exhaustion.backoff.retry_at <= now)
         {
             self.global_exhaustion = None;
         }

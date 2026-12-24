@@ -1,8 +1,17 @@
+use std::sync::Arc;
+
 use zero_core::{DatagramUdpResponder, InboundUdpDispatch};
 use zero_engine::EngineError;
 
 use super::relay::DatagramUdpLoopContext;
 use crate::runtime::udp_dispatch::UdpDispatch;
+
+/// Non-blocking callback invoked immediately when a dedicated (non-shared)
+/// datagram UDP association hits OS socket buffer exhaustion (`ENOBUFS` /
+/// `WSAENOBUFS`), carrying the error and the association-local monotonic event
+/// sequence number so the supervisor can apply global admission backoff without
+/// waiting for a live association to exit and deduplicate against completion.
+pub(crate) type BufferExhaustionNotifier = Arc<dyn Fn(&EngineError, u64) + Send + Sync>;
 
 /// Outcome of per-packet dispatch inside a datagram UDP relay loop.
 ///
@@ -12,6 +21,8 @@ use crate::runtime::udp_dispatch::UdpDispatch;
 pub(crate) struct DatagramDispatchFailure {
     pub(crate) error: EngineError,
     pub(crate) resource_exhausted: bool,
+    pub(crate) established_any: bool,
+    pub(crate) exhaustion_seq: u64,
 }
 
 pub(crate) enum DatagramRelayOutcome {
@@ -21,16 +32,26 @@ pub(crate) enum DatagramRelayOutcome {
 
 /// Tracks dispatch outcomes for a dedicated (non-shared) UDP association so
 /// first-packet failures and OS socket buffer exhaustion (`WSAENOBUFS` /
-/// `ENOBUFS`) propagate to the association supervisor after the inbound queue
-/// drains instead of exiting as `Completed` and clearing recreate backoff.
+/// `ENOBUFS`) propagate to the association supervisor both immediately while
+/// the association stays live and upon exit after the inbound queue drains,
+/// instead of exiting as `Completed` and clearing recreate backoff.
 #[derive(Default)]
 pub(super) struct AssociationDispatchState {
     established_any: bool,
     last_error: Option<EngineError>,
     exhausted_error: Option<EngineError>,
+    exhaustion_seq: u64,
+    on_buffer_exhausted: Option<BufferExhaustionNotifier>,
 }
 
 impl AssociationDispatchState {
+    pub(super) fn new(on_buffer_exhausted: Option<BufferExhaustionNotifier>) -> Self {
+        Self {
+            on_buffer_exhausted,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn record_error(&mut self, error: EngineError) {
         if matches!(error, EngineError::AdmissionDenied { .. })
             || crate::runtime::udp_flow::result::packet_rejected_before_submission(&error)
@@ -38,6 +59,11 @@ impl AssociationDispatchState {
             return;
         }
         if zero_platform_tokio::is_buffer_exhausted_error(&error) {
+            self.exhaustion_seq = self.exhaustion_seq.saturating_add(1);
+            let seq = self.exhaustion_seq;
+            if let Some(notify) = &self.on_buffer_exhausted {
+                notify(&error, seq);
+            }
             // Preserve the first real OS buffer exhaustion error while draining
             // subsequent packets (e.g., AdmissionDenied or ordinary unreachable).
             self.exhausted_error.get_or_insert(error);
@@ -54,6 +80,8 @@ impl AssociationDispatchState {
             return DatagramRelayOutcome::DispatchFailed(DatagramDispatchFailure {
                 error,
                 resource_exhausted: true,
+                established_any: self.established_any,
+                exhaustion_seq: self.exhaustion_seq,
             });
         }
         if !self.established_any {
@@ -61,6 +89,8 @@ impl AssociationDispatchState {
                 return DatagramRelayOutcome::DispatchFailed(DatagramDispatchFailure {
                     error,
                     resource_exhausted: false,
+                    established_any: false,
+                    exhaustion_seq: 0,
                 });
             }
         }
@@ -143,12 +173,60 @@ mod tests {
         match state.into_outcome(false) {
             DatagramRelayOutcome::DispatchFailed(failure) => {
                 assert!(failure.resource_exhausted);
+                assert!(failure.established_any);
+                assert_eq!(failure.exhaustion_seq, 1);
                 assert!(zero_platform_tokio::is_buffer_exhausted_error(
                     &failure.error
                 ));
             }
             DatagramRelayOutcome::Completed => {
                 panic!("first OS buffer exhaustion error must survive queue drain");
+            }
+        }
+    }
+
+    #[test]
+    fn buffer_exhaustion_notifier_fires_immediately_only_for_os_buffer_exhaustion() {
+        use std::sync::Mutex;
+
+        let events = Arc::new(Mutex::new(Vec::<(u64, bool)>::new()));
+        let sink = Arc::clone(&events);
+        let notifier: BufferExhaustionNotifier = Arc::new(move |error, seq| {
+            sink.lock()
+                .unwrap()
+                .push((seq, zero_platform_tokio::is_buffer_exhausted_error(error)));
+        });
+        let mut state = AssociationDispatchState::new(Some(notifier));
+        state.established_any = true;
+
+        // Non-exhaustion errors must not invoke the live exhaustion notifier.
+        state.record_error(EngineError::AdmissionDenied {
+            reason: "cooldown".to_owned(),
+        });
+        state.record_error(EngineError::Io(std::io::Error::new(
+            std::io::ErrorKind::HostUnreachable,
+            "unreachable",
+        )));
+        assert!(events.lock().unwrap().is_empty());
+
+        // Real OS buffer exhaustion fires immediately with monotonic seq even
+        // while the association remains alive (`established_any = true`).
+        state.record_error(EngineError::Io(
+            zero_platform_tokio::buffer_exhausted_io_error(),
+        ));
+        state.record_error(EngineError::Io(std::io::Error::other(
+            zero_platform_tokio::buffer_exhausted_io_error(),
+        )));
+        assert_eq!(*events.lock().unwrap(), vec![(1, true), (2, true)]);
+
+        match state.into_outcome(false) {
+            DatagramRelayOutcome::DispatchFailed(failure) => {
+                assert!(failure.resource_exhausted);
+                assert!(failure.established_any);
+                assert_eq!(failure.exhaustion_seq, 2);
+            }
+            DatagramRelayOutcome::Completed => {
+                panic!("expected DispatchFailed carrying exhaustion_seq");
             }
         }
     }

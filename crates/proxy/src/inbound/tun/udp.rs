@@ -46,7 +46,73 @@ pub(super) enum AssociationOutcome {
     DispatchFailed {
         message: String,
         resource_exhausted: bool,
+        established_any: bool,
+        exhaustion_seq: u64,
     },
+}
+
+pub(super) struct LiveExhaustionSignal {
+    pub(super) source: SocketAddress,
+    pub(super) id: u64,
+    pub(super) message: String,
+    sync: Arc<AssociationExhaustionSync>,
+}
+
+struct AssociationExhaustionSync {
+    in_flight: std::sync::atomic::AtomicBool,
+    latest_seq: AtomicU64,
+}
+
+impl LiveExhaustionSignal {
+    pub(super) fn take_observed_seq(&self) -> u64 {
+        // SeqCst prevents StoreLoad reordering between clearing `in_flight`
+        // and reading `latest_seq`, guaranteeing no missed wakeups across
+        // weakly-ordered architectures.
+        self.sync.in_flight.store(false, Ordering::SeqCst);
+        self.sync.latest_seq.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test(source: SocketAddress, id: u64, seq: u64, message: &str) -> Self {
+        Self {
+            source,
+            id,
+            message: message.to_owned(),
+            sync: Arc::new(AssociationExhaustionSync {
+                in_flight: std::sync::atomic::AtomicBool::new(true),
+                latest_seq: AtomicU64::new(seq),
+            }),
+        }
+    }
+}
+
+fn make_exhaustion_notifier(
+    pressure_tx: mpsc::Sender<LiveExhaustionSignal>,
+    source: SocketAddress,
+    id: u64,
+) -> crate::runtime::datagram_udp::BufferExhaustionNotifier {
+    let sync = Arc::new(AssociationExhaustionSync {
+        in_flight: std::sync::atomic::AtomicBool::new(false),
+        latest_seq: AtomicU64::new(0),
+    });
+    Arc::new(move |error: &EngineError, seq: u64| {
+        sync.latest_seq.fetch_max(seq, Ordering::SeqCst);
+        if sync
+            .in_flight
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            let signal = LiveExhaustionSignal {
+                source,
+                id,
+                message: error.to_string(),
+                sync: Arc::clone(&sync),
+            };
+            if pressure_tx.try_send(signal).is_err() {
+                sync.in_flight.store(false, Ordering::SeqCst);
+            }
+        }
+    })
 }
 
 pub(super) struct TunDatagram {
@@ -76,6 +142,7 @@ struct AssociationStart {
     source: SocketAddress,
     id: u64,
     first: TunDatagram,
+    pressure_tx: mpsc::Sender<LiveExhaustionSignal>,
     #[cfg(feature = "raw-ip-runtime")]
     native: Option<crate::runtime::inbound_operation::raw_ip::native_obligations::NativePermit>,
 }
@@ -240,9 +307,11 @@ fn spawn_association(
         source,
         id,
         first,
+        pressure_tx,
         #[cfg(feature = "raw-ip-runtime")]
         mut native,
     } = start;
+    let on_buffer_exhausted = make_exhaustion_notifier(pressure_tx, source, id);
     let (sender, receiver) = mpsc::channel(ASSOCIATION_QUEUE_CAPACITY);
     sender
         .try_send(first)
@@ -323,6 +392,7 @@ fn spawn_association(
                 },
                 &inbound_tag,
                 true,
+                Some(on_buffer_exhausted),
             ),
         );
         #[cfg(feature = "raw-ip-runtime")]
@@ -360,6 +430,8 @@ fn spawn_association(
             Ok(crate::runtime::datagram_udp::DatagramRelayOutcome::DispatchFailed(failure)) => {
                 let message = failure.error.to_string();
                 let resource_exhausted = failure.resource_exhausted;
+                let established_any = failure.established_any;
+                let exhaustion_seq = failure.exhaustion_seq;
                 if let Some(native) = &native {
                     // Record ordinary per-flow dispatch failure in this child's
                     // bounded record without poisoning NativeObligations::first_source.
@@ -374,6 +446,8 @@ fn spawn_association(
                 Ok(AssociationOutcome::DispatchFailed {
                     message,
                     resource_exhausted,
+                    established_any,
+                    exhaustion_seq,
                 })
             }
             Err(error) => Err(match &native {
@@ -390,6 +464,8 @@ fn spawn_association(
                 Ok(AssociationOutcome::DispatchFailed {
                     message: failure.error.to_string(),
                     resource_exhausted: failure.resource_exhausted,
+                    established_any: failure.established_any,
+                    exhaustion_seq: failure.exhaustion_seq,
                 })
             }
             Err(error) => Err(error),

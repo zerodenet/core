@@ -39,6 +39,11 @@ pub(super) async fn run_inner(
         MAX_CONCURRENT_DNS_QUERIES,
     );
     let mut associations = AssociationRegistry::with_limit(max_associations);
+    // Bounded live exhaustion channel: each association holds at most one
+    // in-flight signal via its atomic guard, so capacity scales cleanly with
+    // `max_associations` without blocking producers or starving peers.
+    let (pressure_tx, mut pressure_rx) =
+        mpsc::channel::<LiveExhaustionSignal>(max_associations.saturating_mul(2).max(16));
     #[cfg(test)]
     let mut legacy_tasks = JoinSet::new();
     #[cfg(test)]
@@ -205,6 +210,7 @@ pub(super) async fn run_inner(
                 match associations.deliver(source, datagram) {
                     Delivery::Delivered => {}
                     Delivery::Missing(datagram) => {
+                        drain_live_exhaustion(&mut associations, &mut pressure_rx, now);
                         #[cfg(feature = "raw-ip-runtime")]
                         if owned.is_some() && tasks.len() >= max_associations {
                             log_pressure_drop(&mut associations, now, source, datagram.destination,
@@ -241,6 +247,7 @@ pub(super) async fn run_inner(
                                         source,
                                         id,
                                         first: datagram,
+                                        pressure_tx: pressure_tx.clone(),
                                         #[cfg(feature = "raw-ip-runtime")]
                                         native,
                                     },
@@ -308,7 +315,14 @@ pub(super) async fn run_inner(
                     }
                 }
             }
+            Some(signal) = pressure_rx.recv() => {
+                let now = Instant::now();
+                apply_live_exhaustion(&mut associations, signal, now);
+                drain_live_exhaustion(&mut associations, &mut pressure_rx, now);
+            }
             Some(completed) = tasks.next_completion(), if !tasks.is_empty() => {
+                let now = Instant::now();
+                drain_live_exhaustion(&mut associations, &mut pressure_rx, now);
                 match completed {
                     Ok((source, id, outcome)) => {
                         apply_association_exit(
@@ -316,7 +330,7 @@ pub(super) async fn run_inner(
                             source,
                             id,
                             outcome,
-                            Instant::now(),
+                            now,
                         );
                     }
                     Err(error) => {
@@ -346,12 +360,45 @@ pub(super) async fn run_inner(
     }
 }
 
+fn drain_live_exhaustion(
+    associations: &mut AssociationRegistry,
+    pressure_rx: &mut mpsc::Receiver<LiveExhaustionSignal>,
+    now: Instant,
+) {
+    while let Ok(signal) = pressure_rx.try_recv() {
+        apply_live_exhaustion(associations, signal, now);
+    }
+}
+
+fn apply_live_exhaustion(
+    associations: &mut AssociationRegistry,
+    signal: LiveExhaustionSignal,
+    now: Instant,
+) -> Option<Duration> {
+    let observed_seq = signal.take_observed_seq();
+    let backoff =
+        associations.record_live_resource_exhaustion(signal.source, signal.id, observed_seq, now);
+    if let Some(backoff) = backoff {
+        if associations.should_log_pressure(now) {
+            tracing::warn!(
+                error = %signal.message,
+                source = ?signal.source,
+                association_id = signal.id,
+                backoff_ms = backoff.as_millis() as u64,
+                active_associations = associations.active_count(),
+                "active TUN UDP association hit OS socket buffer exhaustion; applying global admission backoff"
+            );
+        }
+    }
+    backoff
+}
+
 fn apply_closed_delivery(
     associations: &mut AssociationRegistry,
     source: SocketAddress,
     now: Instant,
 ) -> bool {
-    if associations.remove(source) {
+    if associations.mark_closed(source) {
         associations.record_failure(source, now);
         true
     } else {
@@ -366,9 +413,14 @@ fn apply_association_exit(
     outcome: Result<AssociationOutcome, EngineError>,
     now: Instant,
 ) {
+    let Some(exited) = associations.take_exiting(source, id) else {
+        // Stale or superseded association completion; never clobber a
+        // replacement association or re-trigger global exhaustion.
+        return;
+    };
     match outcome {
         Ok(AssociationOutcome::Completed) => {
-            if associations.remove_matching(source, id) {
+            if exited.was_active {
                 associations.clear_failure(source);
                 associations.clear_resource_exhaustion(now);
             }
@@ -376,22 +428,30 @@ fn apply_association_exit(
         Ok(AssociationOutcome::DispatchFailed {
             message,
             resource_exhausted,
+            established_any,
+            exhaustion_seq,
         }) => {
-            let removed = associations.remove_matching(source, id);
-            let superseded = !removed && associations.association_id(source).is_some();
-            if removed {
+            if exited.was_active && !established_any {
                 associations.record_failure(source, now);
             }
-            if resource_exhausted && !superseded {
-                let backoff = associations.record_resource_exhaustion(now);
-                if associations.should_log_pressure(now) {
-                    tracing::warn!(
-                        error = %message,
-                        ?source,
-                        backoff_ms = backoff.as_millis() as u64,
-                        active_associations = associations.active_count(),
-                        "TUN UDP association hit OS socket buffer exhaustion; applying global admission backoff"
-                    );
+            if resource_exhausted {
+                let unreported = exhaustion_seq > exited.exhaustion.last_seq;
+                if unreported
+                    && !associations
+                        .is_exhaustion_window_active(exited.exhaustion.last_window_id, now)
+                {
+                    let backoff = associations.record_resource_exhaustion(now);
+                    if associations.should_log_pressure(now) {
+                        tracing::warn!(
+                            error = %message,
+                            ?source,
+                            backoff_ms = backoff.as_millis() as u64,
+                            active_associations = associations.active_count(),
+                            "TUN UDP association hit OS socket buffer exhaustion; applying global admission backoff"
+                        );
+                    }
+                } else if established_any {
+                    associations.clear_resource_exhaustion(now);
                 }
             } else {
                 tracing::debug!(
@@ -403,21 +463,22 @@ fn apply_association_exit(
         }
         Err(error) => {
             let resource_exhausted = association::is_resource_exhausted_error(&error);
-            let removed = associations.remove_matching(source, id);
-            let superseded = !removed && associations.association_id(source).is_some();
-            if removed {
+            if exited.was_active {
                 associations.record_failure(source, now);
             }
-            if resource_exhausted && !superseded {
-                let backoff = associations.record_resource_exhaustion(now);
-                if associations.should_log_pressure(now) {
-                    tracing::warn!(
-                        error = %error,
-                        ?source,
-                        backoff_ms = backoff.as_millis() as u64,
-                        active_associations = associations.active_count(),
-                        "TUN UDP association hit OS socket buffer exhaustion; applying global admission backoff"
-                    );
+            if resource_exhausted {
+                if !associations.is_exhaustion_window_active(exited.exhaustion.last_window_id, now)
+                {
+                    let backoff = associations.record_resource_exhaustion(now);
+                    if associations.should_log_pressure(now) {
+                        tracing::warn!(
+                            error = %error,
+                            ?source,
+                            backoff_ms = backoff.as_millis() as u64,
+                            active_associations = associations.active_count(),
+                            "TUN UDP association hit OS socket buffer exhaustion; applying global admission backoff"
+                        );
+                    }
                 }
             } else {
                 tracing::warn!(error = %error, ?source, "TUN UDP association failed");
@@ -468,6 +529,8 @@ mod tests {
             Ok(AssociationOutcome::DispatchFailed {
                 message: "WSAENOBUFS".to_owned(),
                 resource_exhausted: true,
+                established_any: false,
+                exhaustion_seq: 1,
             }),
             now,
         );
@@ -514,6 +577,8 @@ mod tests {
             Ok(AssociationOutcome::DispatchFailed {
                 message: "underlay unavailable".to_owned(),
                 resource_exhausted: false,
+                established_any: false,
+                exhaustion_seq: 0,
             }),
             now,
         );
@@ -531,8 +596,21 @@ mod tests {
         let (tx2, mut rx2) = mpsc::channel(2);
         associations.insert(src, 11, tx2);
 
-        // A delayed completion for stale id=10 (Completed, DispatchFailed, or Err)
-        // must neither remove id=11 nor record/clear failures for it.
+        // A delayed completion or live signal for stale id=10 must neither
+        // remove id=11 nor record/clear failures or global exhaustion.
+        assert!(apply_live_exhaustion(
+            &mut associations,
+            LiveExhaustionSignal::for_test(src, 10, 1, "stale live exhaustion"),
+            recovered + Duration::from_millis(1),
+        )
+        .is_none());
+        assert!(
+            associations
+                .admit(source(52_003), recovered + Duration::from_millis(1))
+                .is_ok(),
+            "stale live exhaustion signal must not block new sources"
+        );
+
         apply_association_exit(
             &mut associations,
             src,
@@ -549,6 +627,8 @@ mod tests {
             Ok(AssociationOutcome::DispatchFailed {
                 message: "stale failure".to_owned(),
                 resource_exhausted: true,
+                established_any: false,
+                exhaustion_seq: 1,
             }),
             recovered + Duration::from_millis(2),
         );
@@ -575,5 +655,193 @@ mod tests {
             Delivery::Delivered
         ));
         assert!(rx2.try_recv().is_ok());
+    }
+
+    #[test]
+    fn live_exhaustion_deduplicates_with_closed_and_completion_across_orderings() {
+        // Ordering 1: Live -> Closed -> Completion.
+        let mut associations = AssociationRegistry::new();
+        let now = Instant::now();
+        let src = source(53_100);
+        let fresh = source(53_101);
+        let (tx, _rx) = mpsc::channel(2);
+        associations.insert(src, 1, tx);
+
+        assert_eq!(
+            apply_live_exhaustion(
+                &mut associations,
+                LiveExhaustionSignal::for_test(src, 1, 1, "ENOBUFS"),
+                now,
+            ),
+            Some(Duration::from_millis(250))
+        );
+        assert!(apply_closed_delivery(&mut associations, src, now));
+        apply_association_exit(
+            &mut associations,
+            src,
+            1,
+            Ok(AssociationOutcome::DispatchFailed {
+                message: "ENOBUFS".to_owned(),
+                resource_exhausted: true,
+                established_any: false,
+                exhaustion_seq: 1,
+            }),
+            now,
+        );
+        assert!(matches!(
+            associations.admit(fresh, now + Duration::from_millis(200)),
+            Err(AdmissionRejection::ResourceExhausted(_))
+        ));
+        // Must NOT have escalated to 500ms; 250ms window must expire on time.
+        assert!(associations
+            .admit(fresh, now + Duration::from_millis(250))
+            .is_ok());
+        assert!(associations
+            .admit(src, now + Duration::from_millis(250))
+            .is_ok());
+
+        // Ordering 2: Closed -> Live -> Completion.
+        let mut associations = AssociationRegistry::new();
+        let (tx, _rx) = mpsc::channel(2);
+        associations.insert(src, 2, tx);
+        assert!(apply_closed_delivery(&mut associations, src, now));
+        assert_eq!(
+            apply_live_exhaustion(
+                &mut associations,
+                LiveExhaustionSignal::for_test(src, 2, 1, "ENOBUFS"),
+                now,
+            ),
+            Some(Duration::from_millis(250))
+        );
+        apply_association_exit(
+            &mut associations,
+            src,
+            2,
+            Ok(AssociationOutcome::DispatchFailed {
+                message: "ENOBUFS".to_owned(),
+                resource_exhausted: true,
+                established_any: false,
+                exhaustion_seq: 1,
+            }),
+            now,
+        );
+        assert!(associations
+            .admit(fresh, now + Duration::from_millis(250))
+            .is_ok());
+
+        // Ordering 3: Completion -> delayed Live signal.
+        let mut associations = AssociationRegistry::new();
+        let (tx, _rx) = mpsc::channel(2);
+        associations.insert(src, 3, tx);
+        apply_association_exit(
+            &mut associations,
+            src,
+            3,
+            Ok(AssociationOutcome::DispatchFailed {
+                message: "ENOBUFS".to_owned(),
+                resource_exhausted: true,
+                established_any: false,
+                exhaustion_seq: 1,
+            }),
+            now,
+        );
+        // Delayed live signal arriving after completion (even after recovery)
+        // must be ignored completely.
+        assert!(apply_live_exhaustion(
+            &mut associations,
+            LiveExhaustionSignal::for_test(src, 3, 1, "ENOBUFS"),
+            now + Duration::from_millis(300),
+        )
+        .is_none());
+        assert!(associations
+            .admit(fresh, now + Duration::from_millis(300))
+            .is_ok());
+    }
+
+    #[test]
+    fn active_association_burst_coalesces_and_later_exit_does_not_block_recovery() {
+        let mut associations = AssociationRegistry::new();
+        let now = Instant::now();
+        let active = source(53_200);
+        let fresh = source(53_201);
+        let (tx, mut rx) = mpsc::channel(4);
+        associations.insert(active, 7, tx);
+
+        // First live exhaustion triggers initial 250ms global backoff immediately.
+        assert_eq!(
+            apply_live_exhaustion(
+                &mut associations,
+                LiveExhaustionSignal::for_test(active, 7, 1, "ENOBUFS"),
+                now,
+            ),
+            Some(Duration::from_millis(250))
+        );
+        // Burst from the same live association within the active window is
+        // coalesced and does not escalate 250ms -> 500ms.
+        assert!(apply_live_exhaustion(
+            &mut associations,
+            LiveExhaustionSignal::for_test(active, 7, 2, "ENOBUFS"),
+            now + Duration::from_millis(10),
+        )
+        .is_none());
+        assert!(matches!(
+            associations.admit(fresh, now + Duration::from_millis(200)),
+            Err(AdmissionRejection::ResourceExhausted(_))
+        ));
+        // Existing active association still receives queued datagrams.
+        assert!(matches!(
+            associations.deliver(active, datagram()),
+            Delivery::Delivered
+        ));
+        assert!(rx.try_recv().is_ok());
+
+        // After the 250ms window expires, fresh sources recover.
+        let recovered = now + Duration::from_millis(300);
+        assert!(associations.admit(fresh, recovered).is_ok());
+
+        // If the established association later exits cleanly without any new
+        // exhaustion event, it must NOT re-trigger global backoff or block recovery.
+        apply_association_exit(
+            &mut associations,
+            active,
+            7,
+            Ok(AssociationOutcome::DispatchFailed {
+                message: "ENOBUFS".to_owned(),
+                resource_exhausted: true,
+                established_any: true,
+                exhaustion_seq: 2,
+            }),
+            recovered + Duration::from_millis(50),
+        );
+        assert!(associations
+            .admit(source(53_202), recovered + Duration::from_millis(50))
+            .is_ok());
+        assert!(associations
+            .admit(active, recovered + Duration::from_millis(50))
+            .is_ok());
+
+        // Conversely, a live association that encounters a fresh exhaustion
+        // after a prior window expired immediately opens a new backoff window.
+        let (tx2, _rx2) = mpsc::channel(4);
+        associations.insert(active, 8, tx2);
+        let t1 = recovered + Duration::from_millis(100);
+        assert_eq!(
+            apply_live_exhaustion(
+                &mut associations,
+                LiveExhaustionSignal::for_test(active, 8, 1, "ENOBUFS"),
+                t1,
+            ),
+            Some(Duration::from_millis(250))
+        );
+        let t2 = t1 + Duration::from_millis(300);
+        assert!(associations.admit(source(53_203), t2).is_ok());
+        assert_eq!(
+            apply_live_exhaustion(
+                &mut associations,
+                LiveExhaustionSignal::for_test(active, 8, 2, "ENOBUFS"),
+                t2 + Duration::from_millis(10),
+            ),
+            Some(Duration::from_millis(500))
+        );
     }
 }

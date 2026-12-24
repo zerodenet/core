@@ -58,6 +58,10 @@ impl DirectDatagramIo {
         }
     }
     pub(super) async fn send_to_addr(&self, bytes: &[u8], peer: SocketAddr) -> io::Result<usize> {
+        #[cfg(test)]
+        if test_fault::should_fail_buffer_exhausted(peer, bytes) {
+            return Err(zero_platform_tokio::buffer_exhausted_io_error());
+        }
         match self {
             Self::Raw(socket) => socket.send_to_addr(bytes, peer).await,
             Self::Controlled(socket) => socket.send_to_addr(bytes, peer).await,
@@ -74,5 +78,60 @@ impl DirectDatagramIo {
             Self::Controlled(socket) => socket.poll_recv_from_addr(cx, bytes),
             Self::Bound(socket) => socket.poll_recv_from_addr(cx, bytes),
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_fault {
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Mutex, OnceLock};
+
+    struct Rule {
+        id: u64,
+        peer: SocketAddr,
+        payload_prefix: Vec<u8>,
+    }
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    static RULES: OnceLock<Mutex<Vec<Rule>>> = OnceLock::new();
+
+    fn rules() -> &'static Mutex<Vec<Rule>> {
+        RULES.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    pub(crate) struct BufferExhaustedGuard {
+        id: u64,
+    }
+
+    impl Drop for BufferExhaustedGuard {
+        fn drop(&mut self) {
+            let mut guard = rules().lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|rule| rule.id != self.id);
+        }
+    }
+
+    pub(crate) fn inject_buffer_exhausted(
+        peer: SocketAddr,
+        payload_prefix: &[u8],
+    ) -> BufferExhaustedGuard {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let mut guard = rules().lock().unwrap_or_else(|e| e.into_inner());
+        guard.push(Rule {
+            id,
+            peer,
+            payload_prefix: payload_prefix.to_vec(),
+        });
+        BufferExhaustedGuard { id }
+    }
+
+    pub(super) fn should_fail_buffer_exhausted(peer: SocketAddr, bytes: &[u8]) -> bool {
+        let Some(lock) = RULES.get() else {
+            return false;
+        };
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .iter()
+            .any(|rule| rule.peer == peer && bytes.starts_with(&rule.payload_prefix))
     }
 }

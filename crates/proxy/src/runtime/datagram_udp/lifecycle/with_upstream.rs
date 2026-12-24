@@ -2,7 +2,9 @@ use tokio::select;
 use zero_core::DatagramUdpResponder;
 use zero_engine::EngineError;
 
-use super::read::{process_datagram_read, AssociationDispatchState, DatagramRelayOutcome};
+use super::read::{
+    process_datagram_read, AssociationDispatchState, BufferExhaustionNotifier, DatagramRelayOutcome,
+};
 use super::relay::DatagramUdpLoopContext;
 use super::response::{handle_chain_result, handle_direct_response};
 use crate::runtime::udp_delivery::write_optional_upstream_response;
@@ -16,12 +18,13 @@ pub(super) async fn run_loop<S, R>(
     dispatch: &mut UdpDispatch,
     direct_buf: &mut [u8],
     upstream_buf: &mut [u8],
+    on_buffer_exhausted: Option<BufferExhaustionNotifier>,
 ) -> Result<DatagramRelayOutcome, EngineError>
 where
     S: Send,
     R: DatagramUdpResponder<S>,
 {
-    let mut dispatch_state = AssociationDispatchState::default();
+    let mut dispatch_state = AssociationDispatchState::new(on_buffer_exhausted);
     loop {
         let (direct_sock, upstream_udp, upstream_idle_deadline, chain_tasks, cancel_rx) =
             dispatch.poll_refs();
