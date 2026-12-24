@@ -1,6 +1,7 @@
 use zero_core::{DatagramUdpResponder, InboundDatagramUdpRelay, SessionAuth};
 use zero_engine::EngineError;
 
+use super::read::DatagramRelayOutcome;
 use super::response::finish_dispatch;
 #[cfg(feature = "upstream-association-runtime")]
 use super::with_upstream::run_loop;
@@ -20,7 +21,7 @@ pub(crate) async fn run_protocol_datagram_udp_relay<S, R>(
     relay: R,
     inbound_tag: &str,
     poll_upstream: bool,
-) -> Result<(), EngineError>
+) -> Result<DatagramRelayOutcome, EngineError>
 where
     S: Send,
     R: InboundDatagramUdpRelay<S>,
@@ -36,7 +37,7 @@ pub(crate) async fn run_ready_protocol_datagram_udp_relay<S, R>(
     inbound_tag: &str,
     poll_upstream: bool,
     ready: Option<crate::runtime::inbound_owners::InboundReady>,
-) -> Result<(), EngineError>
+) -> Result<DatagramRelayOutcome, EngineError>
 where
     S: Send,
     R: InboundDatagramUdpRelay<S>,
@@ -60,7 +61,7 @@ async fn run_datagram_udp_relay<S, R>(
     runtime: UdpIngressRuntime,
     request: DatagramUdpRelayRequest<'_, S, R>,
     ready: Option<crate::runtime::inbound_owners::InboundReady>,
-) -> Result<(), EngineError>
+) -> Result<DatagramRelayOutcome, EngineError>
 where
     S: Send,
     R: DatagramUdpResponder<S>,
@@ -94,7 +95,7 @@ where
                     direct_buf.as_mut_slice(),
                     upstream_buf.as_mut_slice(),
                 )
-                .await?;
+                .await
             } else {
                 super::without_upstream::run_loop(
                     &context,
@@ -103,7 +104,7 @@ where
                     &mut dispatch,
                     direct_buf.as_mut_slice(),
                 )
-                .await?;
+                .await
             }
         }
 
@@ -117,10 +118,8 @@ where
                 &mut dispatch,
                 direct_buf.as_mut_slice(),
             )
-            .await?;
+            .await
         }
-
-        Ok::<(), EngineError>(())
     })
     .await;
 

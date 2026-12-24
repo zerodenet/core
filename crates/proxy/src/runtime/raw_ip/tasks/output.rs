@@ -69,9 +69,22 @@ impl std::error::Error for AssociationFailure {
         Some(&self.error)
     }
 }
-impl TaskOutput for (zero_traits::SocketAddress, u64, Result<(), EngineError>) {
+impl<T: Send + 'static> TaskOutput for (zero_traits::SocketAddress, u64, Result<T, EngineError>) {
     fn preserve_failure(&mut self) -> Option<Source> {
-        self.2.preserve_failure()
+        if self.2.is_ok() {
+            return None;
+        }
+        let placeholder = Err(EngineError::Io(std::io::Error::other(
+            "replacing retained association error",
+        )));
+        let Err(source) = std::mem::replace(&mut self.2, placeholder) else {
+            unreachable!("checked is_ok above");
+        };
+        let source: Source = Arc::new(source);
+        self.2 = Err(EngineError::Io(std::io::Error::other(RetainedOutput(
+            source.clone(),
+        ))));
+        Some(source)
     }
     fn into_failure(self) -> Option<Source> {
         self.2.err().map(|error| {

@@ -59,19 +59,21 @@ where
 }
 /// Raw-IP's original association result also drives its existing backoff and
 /// retained-source ledger. Do not turn that actual failure into success.
-pub(crate) fn run_peer_preserving<F>(
+pub(crate) fn run_peer_preserving<T, F>(
     consumer: F,
     job: DirectPeerDriverJob,
-) -> impl Future<Output = Result<(), EngineError>> + Send
+) -> impl Future<Output = Result<T, EngineError>> + Send
 where
-    F: Future<Output = Result<(), EngineError>> + Send,
+    T: Send,
+    F: Future<Output = Result<T, EngineError>> + Send,
 {
     // Allocate before constructing the pair future, so all existing callers
     // transfer this same pinned operation instead of embedding another copy.
     let consumer = Box::pin(consumer);
     async move {
         match run_pair(consumer, job).await {
-            (Ok(()), driver) => driver.map_err(critical),
+            (Ok(value), Ok(())) => Ok(value),
+            (Ok(_), Err(driver)) => Err(critical(driver)),
             (Err(consumer), Ok(())) => Err(consumer),
             (Err(consumer), Err(driver)) => {
                 Err(std::io::Error::other(PeerFailures { consumer, driver }).into())
@@ -98,12 +100,13 @@ impl std::error::Error for PeerFailures {
         Some(&self.driver)
     }
 }
-async fn run_pair<F>(
+async fn run_pair<T, F>(
     consumer: F,
     mut job: DirectPeerDriverJob,
-) -> (Result<(), EngineError>, Result<(), ChannelError>)
+) -> (Result<T, EngineError>, Result<(), ChannelError>)
 where
-    F: Future<Output = Result<(), EngineError>> + Send,
+    T: Send,
+    F: Future<Output = Result<T, EngineError>> + Send,
 {
     tokio::pin!(consumer);
     let mut driver = tokio::select! {

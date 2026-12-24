@@ -4,7 +4,7 @@ use crate::runtime::{
     inbound_owners::InboundInstallContext, raw_ip::tasks::scoped::ScopedSourceTasks,
 };
 
-type AssociationExit = (SocketAddress, u64, Result<(), EngineError>);
+type AssociationExit = (SocketAddress, u64, Result<AssociationOutcome, EngineError>);
 #[derive(Clone)]
 pub(crate) struct OwnedTunUdpTasks {
     pub(super) max_associations: usize,

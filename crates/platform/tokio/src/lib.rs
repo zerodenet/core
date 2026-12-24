@@ -50,7 +50,11 @@ pub mod controlled_datagram;
 mod controlled_pipe;
 mod controlled_tcp;
 mod datagram;
-pub use datagram::is_transient_datagram_io_error;
+#[cfg(any(test, feature = "test-support"))]
+pub use datagram::buffer_exhausted_io_error;
+pub use datagram::{
+    is_buffer_exhausted_error, is_buffer_exhausted_io_error, is_transient_datagram_io_error,
+};
 mod original_poll;
 mod original_protocol;
 #[cfg(windows)]

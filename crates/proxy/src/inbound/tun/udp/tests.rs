@@ -424,6 +424,180 @@ async fn tun_dns_hijack_answers_with_fake_ip_without_reaching_destination() {
     task.shutdown().await;
 }
 
+#[tokio::test]
+async fn failed_tun_udp_dispatch_triggers_backoff_instead_of_tight_recreate_loop() {
+    let config = RuntimeConfig::parse(
+        r#"{
+            "route": {"rules": [], "final": {"type": "direct"}}
+        }"#,
+    )
+    .expect("parse direct config");
+    let proxy = crate::runtime::Proxy::new(config).expect("create proxy");
+    let engine = proxy.engine().clone();
+    let egress = proxy.egress_interface_control();
+    // Simulate an active TUN whose IPv4 physical underlay is unavailable so
+    // non-loopback direct UDP dispatch fails closed on the first packet.
+    egress.replace_tunnel_addresses(["10.0.0.1".parse().unwrap()]);
+    egress.mark_unavailable_for(false, "physical_link_lost");
+
+    let (outbound, mut packets) = mpsc::channel(32);
+    let stack = UserNetworkStack::new(outbound, 1440);
+    let (_tcp, udp) = stack.into_parts();
+    let task = run(
+        proxy,
+        Arc::clone(&udp),
+        "tun-test".to_owned(),
+        false,
+        Arc::new(AtomicU64::new(0)),
+    )
+    .await;
+
+    let source_ip = Ipv4Addr::new(10, 0, 0, 2);
+    let source_port = 54_123;
+    let healthy_source_port = 54_124;
+    let public_dns = Ipv4Addr::new(203, 0, 113, 53);
+
+    // Establish an unrelated healthy loopback association before triggering
+    // per-source failure backoff so we can assert established flows stay alive.
+    let healthy_echo = UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind healthy echo");
+    let healthy_echo_addr = healthy_echo.local_addr().expect("healthy echo address");
+    tokio::spawn(async move {
+        let mut buffer = [0_u8; 64];
+        for _ in 0..2 {
+            if let Ok((size, peer)) = healthy_echo.recv_from(&mut buffer).await {
+                let _ = healthy_echo.send_to(&buffer[..size], peer).await;
+            }
+        }
+    });
+    task.feed(&packet::build_udp(
+        IpAddr::V4(source_ip),
+        healthy_echo_addr.ip(),
+        healthy_source_port,
+        healthy_echo_addr.port(),
+        b"healthy-1",
+    ))
+    .await;
+    let healthy_first = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let raw = packets.recv().await.expect("raw response channel closed");
+            if let Some(udp_pkt) = packet::parse_udp(&raw) {
+                if udp_pkt.dst.port == healthy_source_port {
+                    break udp_pkt.payload.to_vec();
+                }
+            }
+        }
+    })
+    .await
+    .expect("initial healthy TUN UDP response timed out");
+    assert_eq!(healthy_first, b"healthy-1");
+
+    // Send the first failing packet and wait for its failed session to finish
+    // so the association exits and records per-source backoff.
+    task.feed(&packet::build_udp(
+        IpAddr::V4(source_ip),
+        IpAddr::V4(public_dns),
+        source_port,
+        53,
+        b"probe-1",
+    ))
+    .await;
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if !engine.completed_sessions().is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("first failed TUN UDP dispatch should complete");
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    // A burst of subsequent packets within the 250ms backoff window must be
+    // suppressed instead of spinning up a fresh failed association per packet.
+    let baseline_completed = engine.completed_sessions().len();
+    for seq in 2_u8..=12 {
+        task.feed(&packet::build_udp(
+            IpAddr::V4(source_ip),
+            IpAddr::V4(public_dns),
+            source_port,
+            53,
+            &[seq; 8],
+        ))
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        engine.completed_sessions().len(),
+        baseline_completed,
+        "failed TUN UDP source must stay in backoff instead of recreating associations in a tight loop"
+    );
+
+    // The already-established healthy association continues forwarding packets
+    // while the failing source is suppressed in backoff.
+    task.feed(&packet::build_udp(
+        IpAddr::V4(source_ip),
+        healthy_echo_addr.ip(),
+        healthy_source_port,
+        healthy_echo_addr.port(),
+        b"healthy-2",
+    ))
+    .await;
+    let healthy_second = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let raw = packets.recv().await.expect("raw response channel closed");
+            if let Some(udp_pkt) = packet::parse_udp(&raw) {
+                if udp_pkt.dst.port == healthy_source_port {
+                    break udp_pkt.payload.to_vec();
+                }
+            }
+        }
+    })
+    .await
+    .expect("established healthy TUN UDP flow must keep receiving replies during another source's backoff");
+    assert_eq!(healthy_second, b"healthy-2");
+
+    // After egress recovers and the initial 250ms backoff window elapses, the
+    // same source port can establish a new association and receive responses.
+    egress.clear();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let echo = UdpSocket::bind("127.0.0.1:0").await.expect("bind echo");
+    let echo_addr = echo.local_addr().expect("echo address");
+    tokio::spawn(async move {
+        let mut buffer = [0_u8; 64];
+        if let Ok((size, peer)) = echo.recv_from(&mut buffer).await {
+            let _ = echo.send_to(&buffer[..size], peer).await;
+        }
+    });
+    // Drain any ICMP unreachable notifications emitted during pressure drops.
+    while packets.try_recv().is_ok() {}
+    task.feed(&packet::build_udp(
+        IpAddr::V4(source_ip),
+        echo_addr.ip(),
+        source_port,
+        echo_addr.port(),
+        b"recovered",
+    ))
+    .await;
+    let response = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let raw = packets.recv().await.expect("raw response channel closed");
+            if let Some(udp_pkt) = packet::parse_udp(&raw) {
+                if udp_pkt.dst.port == source_port {
+                    break udp_pkt.payload.to_vec();
+                }
+            }
+        }
+    })
+    .await
+    .expect("recovered TUN UDP response timed out");
+    assert_eq!(response, b"recovered");
+
+    task.shutdown().await;
+}
+
 #[path = "tests/dns_modes.rs"]
 mod dns_modes;
 

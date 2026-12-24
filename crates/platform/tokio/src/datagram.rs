@@ -101,6 +101,63 @@ impl crate::TokioDatagramSocket {
     }
 }
 
+/// Returns `true` when `error` indicates OS socket/buffer exhaustion
+/// (`ENOBUFS` on Unix, `WSAENOBUFS` / `10055` on Windows).
+pub fn is_buffer_exhausted_io_error(error: &io::Error) -> bool {
+    is_platform_buffer_exhausted_os_error(error.raw_os_error())
+}
+
+/// Walks the `std::error::Error::source` chain (including immediate
+/// `io::Error::get_ref()` custom payloads) and returns `true` if any
+/// underlying `io::Error` indicates OS socket/buffer exhaustion (`ENOBUFS` /
+/// `WSAENOBUFS`).
+pub fn is_buffer_exhausted_error(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(err) = current {
+        if let Some(io_err) = err.downcast_ref::<io::Error>() {
+            if is_buffer_exhausted_io_error(io_err) {
+                return true;
+            }
+            if let Some(inner) = io_err.get_ref() {
+                if is_buffer_exhausted_error(inner) {
+                    return true;
+                }
+            }
+        }
+        current = err.source();
+    }
+    false
+}
+
+#[cfg(unix)]
+fn is_platform_buffer_exhausted_os_error(raw: Option<i32>) -> bool {
+    matches!(raw, Some(libc::ENOBUFS))
+}
+
+#[cfg(windows)]
+fn is_platform_buffer_exhausted_os_error(raw: Option<i32>) -> bool {
+    use windows_sys::Win32::Networking::WinSock::WSAENOBUFS;
+    matches!(raw, Some(WSAENOBUFS))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn is_platform_buffer_exhausted_os_error(_raw: Option<i32>) -> bool {
+    false
+}
+
+/// Constructs a platform-native OS socket buffer exhaustion error (`ENOBUFS` on
+/// Unix, `WSAENOBUFS` on Windows) for cross-crate regression tests.
+#[cfg(any(test, feature = "test-support"))]
+pub fn buffer_exhausted_io_error() -> io::Error {
+    #[cfg(unix)]
+    let raw = libc::ENOBUFS;
+    #[cfg(windows)]
+    let raw = windows_sys::Win32::Networking::WinSock::WSAENOBUFS;
+    #[cfg(not(any(unix, windows)))]
+    let raw = 0;
+    io::Error::from_raw_os_error(raw)
+}
+
 /// Returns `true` for per-datagram OS network/route/ICMP errors commonly
 /// observed during interface, Wi-Fi, or route transitions that do not
 /// invalidate the underlying bound UDP socket descriptor.
@@ -220,5 +277,46 @@ pub(crate) fn native_close(socket: std::net::UdpSocket) -> io::Result<()> {
                 retained: std::sync::Mutex::new(retained),
             },
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn buffer_exhausted_detection_only_matches_enobufs_not_ordinary_transient_errors() {
+        #[cfg(unix)]
+        let enobufs = io::Error::from_raw_os_error(libc::ENOBUFS);
+        #[cfg(windows)]
+        let enobufs =
+            io::Error::from_raw_os_error(windows_sys::Win32::Networking::WinSock::WSAENOBUFS);
+
+        assert!(is_buffer_exhausted_io_error(&enobufs));
+        assert!(is_buffer_exhausted_error(&enobufs));
+
+        let wrapped = io::Error::other(enobufs);
+        assert!(is_buffer_exhausted_error(&wrapped));
+
+        for kind in [
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionRefused,
+            io::ErrorKind::NetworkDown,
+            io::ErrorKind::NetworkUnreachable,
+            io::ErrorKind::HostUnreachable,
+            io::ErrorKind::AddrNotAvailable,
+            io::ErrorKind::WouldBlock,
+        ] {
+            let err = io::Error::new(kind, "transient datagram error");
+            assert!(
+                !is_buffer_exhausted_io_error(&err),
+                "ordinary {kind:?} must not be classified as buffer exhaustion"
+            );
+            assert!(
+                !is_buffer_exhausted_error(&err),
+                "ordinary {kind:?} source chain must not be classified as buffer exhaustion"
+            );
+        }
     }
 }

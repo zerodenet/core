@@ -41,6 +41,14 @@ const ASSOCIATION_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const ASSOCIATION_QUEUE_CAPACITY: usize = 128;
 const MAX_CONCURRENT_DNS_QUERIES: usize = 256;
 
+pub(super) enum AssociationOutcome {
+    Completed,
+    DispatchFailed {
+        message: String,
+        resource_exhausted: bool,
+    },
+}
+
 pub(super) struct TunDatagram {
     pub(super) peer_identity: Option<Arc<str>>,
     pub(super) destination: SocketAddress,
@@ -218,7 +226,10 @@ fn pressure_log_due(last: &mut Option<Instant>, now: Instant) -> bool {
 }
 
 fn spawn_association(
-    tasks: &mut task_set::TunTasks<'_, (SocketAddress, u64, Result<(), EngineError>)>,
+    tasks: &mut task_set::TunTasks<
+        '_,
+        (SocketAddress, u64, Result<AssociationOutcome, EngineError>),
+    >,
     associations: &mut AssociationRegistry,
     start: AssociationStart,
 ) -> Result<(), EngineError> {
@@ -330,7 +341,7 @@ fn spawn_association(
             match stop {
                 Some(stop) => tokio::select! { biased;
                     result = work => result,
-                    _ = stop.cancelled() => Ok(()),
+                    _ = stop.cancelled() => Ok(crate::runtime::datagram_udp::DatagramRelayOutcome::Completed),
                 },
                 None => work.await,
             }
@@ -342,10 +353,47 @@ fn spawn_association(
             native.registration().note_no_gateway_opened();
         }
         #[cfg(feature = "raw-ip-runtime")]
-        let result = result.map_err(|error| match &native {
-            Some(native) => EngineError::Io(native.retain_error(error)),
-            None => error,
-        });
+        let result = match result {
+            Ok(crate::runtime::datagram_udp::DatagramRelayOutcome::Completed) => {
+                Ok(AssociationOutcome::Completed)
+            }
+            Ok(crate::runtime::datagram_udp::DatagramRelayOutcome::DispatchFailed(failure)) => {
+                let message = failure.error.to_string();
+                let resource_exhausted = failure.resource_exhausted;
+                if let Some(native) = &native {
+                    // Record ordinary per-flow dispatch failure in this child's
+                    // bounded record without poisoning NativeObligations::first_source.
+                    if let Err(meta_err) = native.consume_business_result(Err(failure.error)) {
+                        return (
+                            source,
+                            id,
+                            Err(EngineError::Io(native.retain_error(meta_err))),
+                        );
+                    }
+                }
+                Ok(AssociationOutcome::DispatchFailed {
+                    message,
+                    resource_exhausted,
+                })
+            }
+            Err(error) => Err(match &native {
+                Some(native) => EngineError::Io(native.retain_error(error)),
+                None => error,
+            }),
+        };
+        #[cfg(not(feature = "raw-ip-runtime"))]
+        let result = match result {
+            Ok(crate::runtime::datagram_udp::DatagramRelayOutcome::Completed) => {
+                Ok(AssociationOutcome::Completed)
+            }
+            Ok(crate::runtime::datagram_udp::DatagramRelayOutcome::DispatchFailed(failure)) => {
+                Ok(AssociationOutcome::DispatchFailed {
+                    message: failure.error.to_string(),
+                    resource_exhausted: failure.resource_exhausted,
+                })
+            }
+            Err(error) => Err(error),
+        };
         (source, id, result)
     });
     if registered.is_err() {

@@ -53,14 +53,23 @@ async fn blocked_datagram_finishes_without_publishing_a_live_response_mapping() 
             b"blocked input".to_vec(),
             None,
         );
+        let mut state = super::super::read::AssociationDispatchState::default();
         assert!(
             super::super::read::process_datagram_read::<(), _>(
                 &context,
                 &mut dispatch,
                 &mut Responder,
+                &mut state,
                 Ok(Some(packet)),
             )
             .await
+        );
+        assert!(
+            matches!(
+                state.into_outcome(false),
+                super::super::read::DatagramRelayOutcome::Completed
+            ),
+            "a policy-blocked flow is not a dispatch failure"
         );
         assert!(proxy.engine().active_sessions().is_empty());
         let completed = proxy.engine().completed_sessions();

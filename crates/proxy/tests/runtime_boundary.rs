@@ -408,6 +408,8 @@ fn tun_udp_admission_is_bounded_and_preserves_the_real_source() {
         "MAX_NEW_ASSOCIATIONS_PER_SECOND",
         "try_send",
         "record_failure",
+        "record_resource_exhaustion",
+        "is_resource_exhausted_error",
         "with_source_addr",
         "MAX_CONCURRENT_DNS_QUERIES",
     ] {

@@ -295,9 +295,7 @@ pub(super) async fn run_inner(
                             source,
                             datagram.destination,
                         );
-                        if associations.remove(source) {
-                            associations.record_failure(source, now);
-                        }
+                        apply_closed_delivery(&mut associations, source, now);
                         if associations.should_log_pressure(now) {
                             tracing::warn!(
                                 ?source,
@@ -312,16 +310,14 @@ pub(super) async fn run_inner(
             }
             Some(completed) = tasks.next_completion(), if !tasks.is_empty() => {
                 match completed {
-                    Ok((source, id, Ok(()))) => {
-                        if associations.remove_matching(source, id) {
-                            associations.clear_failure(source);
-                        }
-                    }
-                    Ok((source, id, Err(error))) => {
-                        if associations.remove_matching(source, id) {
-                            associations.record_failure(source, Instant::now());
-                        }
-                        tracing::warn!(error = %error, ?source, "TUN UDP association failed");
+                    Ok((source, id, outcome)) => {
+                        apply_association_exit(
+                            &mut associations,
+                            source,
+                            id,
+                            outcome,
+                            Instant::now(),
+                        );
                     }
                     Err(error) => {
                         #[cfg(feature = "raw-ip-runtime")]
@@ -347,5 +343,237 @@ pub(super) async fn run_inner(
                 }
             }
         }
+    }
+}
+
+fn apply_closed_delivery(
+    associations: &mut AssociationRegistry,
+    source: SocketAddress,
+    now: Instant,
+) -> bool {
+    if associations.remove(source) {
+        associations.record_failure(source, now);
+        true
+    } else {
+        false
+    }
+}
+
+fn apply_association_exit(
+    associations: &mut AssociationRegistry,
+    source: SocketAddress,
+    id: u64,
+    outcome: Result<AssociationOutcome, EngineError>,
+    now: Instant,
+) {
+    match outcome {
+        Ok(AssociationOutcome::Completed) => {
+            if associations.remove_matching(source, id) {
+                associations.clear_failure(source);
+                associations.clear_resource_exhaustion(now);
+            }
+        }
+        Ok(AssociationOutcome::DispatchFailed {
+            message,
+            resource_exhausted,
+        }) => {
+            let removed = associations.remove_matching(source, id);
+            let superseded = !removed && associations.association_id(source).is_some();
+            if removed {
+                associations.record_failure(source, now);
+            }
+            if resource_exhausted && !superseded {
+                let backoff = associations.record_resource_exhaustion(now);
+                if associations.should_log_pressure(now) {
+                    tracing::warn!(
+                        error = %message,
+                        ?source,
+                        backoff_ms = backoff.as_millis() as u64,
+                        active_associations = associations.active_count(),
+                        "TUN UDP association hit OS socket buffer exhaustion; applying global admission backoff"
+                    );
+                }
+            } else {
+                tracing::debug!(
+                    error = %message,
+                    ?source,
+                    "TUN UDP association dispatch failed; applying recreate backoff"
+                );
+            }
+        }
+        Err(error) => {
+            let resource_exhausted = association::is_resource_exhausted_error(&error);
+            let removed = associations.remove_matching(source, id);
+            let superseded = !removed && associations.association_id(source).is_some();
+            if removed {
+                associations.record_failure(source, now);
+            }
+            if resource_exhausted && !superseded {
+                let backoff = associations.record_resource_exhaustion(now);
+                if associations.should_log_pressure(now) {
+                    tracing::warn!(
+                        error = %error,
+                        ?source,
+                        backoff_ms = backoff.as_millis() as u64,
+                        active_associations = associations.active_count(),
+                        "TUN UDP association hit OS socket buffer exhaustion; applying global admission backoff"
+                    );
+                }
+            } else {
+                tracing::warn!(error = %error, ?source, "TUN UDP association failed");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zero_traits::IpAddress;
+
+    fn source(port: u16) -> SocketAddress {
+        SocketAddress::new(IpAddress::V4([10, 0, 0, 2]), port)
+    }
+
+    fn datagram() -> TunDatagram {
+        TunDatagram {
+            peer_identity: None,
+            destination: SocketAddress::new(IpAddress::V4([203, 0, 113, 53]), 53),
+            payload: vec![1].into(),
+        }
+    }
+
+    #[test]
+    fn closed_before_exhausted_completion_preserves_global_pressure_without_double_backoff() {
+        let mut associations = AssociationRegistry::new();
+        let now = Instant::now();
+        let failing = source(51_000);
+        let healthy = source(51_001);
+        let fresh = source(51_002);
+
+        let (failing_tx, _failing_rx) = mpsc::channel(2);
+        let (healthy_tx, mut healthy_rx) = mpsc::channel(2);
+        associations.insert(failing, 1, failing_tx);
+        associations.insert(healthy, 2, healthy_tx);
+
+        // Ordering A: Delivery::Closed arrives before tasks.next_completion().
+        assert!(apply_closed_delivery(&mut associations, failing, now));
+        assert_eq!(associations.association_id(failing), None);
+
+        // Subsequent completion carries resource_exhausted = true for the same id.
+        apply_association_exit(
+            &mut associations,
+            failing,
+            1,
+            Ok(AssociationOutcome::DispatchFailed {
+                message: "WSAENOBUFS".to_owned(),
+                resource_exhausted: true,
+            }),
+            now,
+        );
+
+        // Cross-source global exhaustion signal MUST NOT be lost even though
+        // Closed already removed the association before completion arrived.
+        assert!(matches!(
+            associations.admit(fresh, now),
+            Err(AdmissionRejection::ResourceExhausted(_))
+        ));
+
+        // Existing healthy association keeps delivering packets.
+        assert!(matches!(
+            associations.deliver(healthy, datagram()),
+            Delivery::Delivered
+        ));
+        assert!(healthy_rx.try_recv().is_ok());
+
+        // Per-source failure backoff must NOT have been double-counted (initial
+        // 250ms, not escalated to 500ms).
+        let after_initial = now + Duration::from_millis(250);
+        assert!(
+            associations.admit(failing, after_initial).is_ok(),
+            "Closed + matching DispatchFailed must not double-count per-source backoff"
+        );
+        assert!(associations.admit(fresh, after_initial).is_ok());
+    }
+
+    #[test]
+    fn completion_before_closed_and_stale_id_do_not_clobber_new_association() {
+        let mut associations = AssociationRegistry::new();
+        let now = Instant::now();
+        let src = source(52_000);
+        let other = source(52_001);
+
+        let (tx1, _rx1) = mpsc::channel(2);
+        associations.insert(src, 10, tx1);
+
+        // Ordering B: DispatchFailed completion arrives directly.
+        apply_association_exit(
+            &mut associations,
+            src,
+            10,
+            Ok(AssociationOutcome::DispatchFailed {
+                message: "underlay unavailable".to_owned(),
+                resource_exhausted: false,
+            }),
+            now,
+        );
+        assert_eq!(associations.association_id(src), None);
+        assert!(matches!(
+            associations.admit(src, now),
+            Err(AdmissionRejection::Backoff(_))
+        ));
+        // Non-exhausted per-source failure does not block unrelated sources.
+        assert!(associations.admit(other, now).is_ok());
+
+        // After backoff expires, a new association id=11 is admitted for the same source.
+        let recovered = now + Duration::from_millis(250);
+        assert!(associations.admit(src, recovered).is_ok());
+        let (tx2, mut rx2) = mpsc::channel(2);
+        associations.insert(src, 11, tx2);
+
+        // A delayed completion for stale id=10 (Completed, DispatchFailed, or Err)
+        // must neither remove id=11 nor record/clear failures for it.
+        apply_association_exit(
+            &mut associations,
+            src,
+            10,
+            Ok(AssociationOutcome::Completed),
+            recovered + Duration::from_millis(1),
+        );
+        assert_eq!(associations.association_id(src), Some(11));
+
+        apply_association_exit(
+            &mut associations,
+            src,
+            10,
+            Ok(AssociationOutcome::DispatchFailed {
+                message: "stale failure".to_owned(),
+                resource_exhausted: true,
+            }),
+            recovered + Duration::from_millis(2),
+        );
+        assert_eq!(associations.association_id(src), Some(11));
+        assert!(
+            associations
+                .admit(source(52_002), recovered + Duration::from_millis(2))
+                .is_ok(),
+            "stale superseded completion must not trigger global resource exhaustion"
+        );
+
+        apply_association_exit(
+            &mut associations,
+            src,
+            10,
+            Err(EngineError::Io(std::io::Error::other("stale driver error"))),
+            recovered + Duration::from_millis(3),
+        );
+        assert_eq!(associations.association_id(src), Some(11));
+
+        // New association id=11 continues receiving datagrams unaffected.
+        assert!(matches!(
+            associations.deliver(src, datagram()),
+            Delivery::Delivered
+        ));
+        assert!(rx2.try_recv().is_ok());
     }
 }

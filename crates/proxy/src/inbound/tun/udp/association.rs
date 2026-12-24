@@ -29,6 +29,7 @@ pub(super) struct AssociationRegistry {
     active: HashMap<SocketAddress, Association>,
     recent_starts: VecDeque<Instant>,
     failures: HashMap<SocketAddress, FailureBackoff>,
+    global_exhaustion: Option<FailureBackoff>,
     last_pressure_log: Option<Instant>,
 }
 
@@ -46,6 +47,11 @@ pub(super) enum AdmissionRejection {
     ScopeLimit,
     RateLimited,
     Backoff(Duration),
+    ResourceExhausted(Duration),
+}
+
+pub(super) fn is_resource_exhausted_error(error: &zero_engine::EngineError) -> bool {
+    zero_platform_tokio::is_buffer_exhausted_error(error)
 }
 
 impl AssociationRegistry {
@@ -59,6 +65,7 @@ impl AssociationRegistry {
             active: HashMap::new(),
             recent_starts: VecDeque::new(),
             failures: HashMap::new(),
+            global_exhaustion: None,
             last_pressure_log: None,
         }
     }
@@ -79,6 +86,15 @@ impl AssociationRegistry {
         source: SocketAddress,
         now: Instant,
     ) -> Result<(), AdmissionRejection> {
+        if let Some(exhaustion) = self
+            .global_exhaustion
+            .as_ref()
+            .filter(|exhaustion| exhaustion.retry_at > now)
+        {
+            return Err(AdmissionRejection::ResourceExhausted(
+                exhaustion.retry_at - now,
+            ));
+        }
         if let Some(failure) = self.failures.get(&source) {
             if failure.retry_at > now {
                 return Err(AdmissionRejection::Backoff(failure.retry_at - now));
@@ -127,6 +143,32 @@ impl AssociationRegistry {
 
     pub(super) fn clear_failure(&mut self, source: SocketAddress) {
         self.failures.remove(&source);
+    }
+
+    pub(super) fn record_resource_exhaustion(&mut self, now: Instant) -> Duration {
+        let exhaustion = self.global_exhaustion.get_or_insert(FailureBackoff {
+            failures: 0,
+            retry_at: now,
+            updated_at: now,
+        });
+        exhaustion.failures = exhaustion.failures.saturating_add(1);
+        let multiplier = 1_u32 << exhaustion.failures.saturating_sub(1).min(6);
+        let delay = FAILURE_BACKOFF_INITIAL
+            .saturating_mul(multiplier)
+            .min(FAILURE_BACKOFF_MAX);
+        exhaustion.retry_at = now + delay;
+        exhaustion.updated_at = now;
+        delay
+    }
+
+    pub(super) fn clear_resource_exhaustion(&mut self, now: Instant) {
+        if self
+            .global_exhaustion
+            .as_ref()
+            .is_some_and(|exhaustion| exhaustion.retry_at <= now)
+        {
+            self.global_exhaustion = None;
+        }
     }
 
     pub(super) fn record_failure(&mut self, source: SocketAddress, now: Instant) {
@@ -272,5 +314,68 @@ mod tests {
         assert!(registry
             .admit(source, now + FAILURE_BACKOFF_INITIAL)
             .is_ok());
+    }
+
+    #[test]
+    fn resource_exhaustion_blocks_source_port_churn_without_blocking_active_associations() {
+        let mut registry = AssociationRegistry::new();
+        let now = Instant::now();
+        let (sender, mut receiver) = mpsc::channel(2);
+        registry.insert(source(40_000), 1, sender);
+
+        let first_backoff = registry.record_resource_exhaustion(now);
+        assert_eq!(first_backoff, FAILURE_BACKOFF_INITIAL);
+
+        // Fresh source ports are rejected throughout the global exhaustion window.
+        for port in 50_000..50_032 {
+            assert!(matches!(
+                registry.admit(source(port), now),
+                Err(AdmissionRejection::ResourceExhausted(_))
+            ));
+        }
+
+        // Existing healthy associations continue forwarding packets uninterrupted.
+        assert!(matches!(
+            registry.deliver(source(40_000), datagram()),
+            Delivery::Delivered
+        ));
+        assert!(receiver.try_recv().is_ok());
+
+        // Repeated exhaustion backs off exponentially up to FAILURE_BACKOFF_MAX.
+        let mut current = now;
+        let mut last_delay = first_backoff;
+        for _ in 0..8 {
+            current += Duration::from_millis(1);
+            last_delay = registry.record_resource_exhaustion(current);
+        }
+        assert_eq!(last_delay, FAILURE_BACKOFF_MAX);
+        assert!(matches!(
+            registry.admit(source(55_000), current + Duration::from_secs(5)),
+            Err(AdmissionRejection::ResourceExhausted(_))
+        ));
+
+        // Once the backoff window elapses, new sources are admitted again and
+        // a successful completion resets the backoff schedule.
+        let recovered = current + FAILURE_BACKOFF_MAX;
+        assert!(registry.admit(source(55_000), recovered).is_ok());
+        registry.clear_resource_exhaustion(recovered);
+        assert_eq!(
+            registry.record_resource_exhaustion(recovered + Duration::from_secs(1)),
+            FAILURE_BACKOFF_INITIAL
+        );
+    }
+
+    #[test]
+    fn buffer_exhausted_os_error_is_detected_through_nested_engine_errors() {
+        let leaf = zero_platform_tokio::buffer_exhausted_io_error();
+        let wrapped = std::io::Error::other(leaf);
+        let engine_err = zero_engine::EngineError::Io(wrapped);
+        assert!(is_resource_exhausted_error(&engine_err));
+
+        let unrelated = zero_engine::EngineError::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "peer reset",
+        ));
+        assert!(!is_resource_exhausted_error(&unrelated));
     }
 }
