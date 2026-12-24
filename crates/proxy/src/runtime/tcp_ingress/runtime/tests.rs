@@ -408,3 +408,6 @@ async fn accepted_tcp_state_does_not_embed_the_complete_routing_and_dns_state() 
         std::mem::size_of_val(&future)
     );
 }
+
+#[cfg(feature = "socks5")]
+mod urltest;

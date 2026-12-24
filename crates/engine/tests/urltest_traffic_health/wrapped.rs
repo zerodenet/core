@@ -71,3 +71,82 @@ fn outer_fallback_retains_a_cooling_urltest_candidate_before_its_configured_back
     assert_eq!(selections.len(), 1);
     assert_eq!(selections[0].member_tag, "alternate");
 }
+
+#[test]
+fn retained_winner_resumes_selection_only_beyond_tolerance_after_recovery() {
+    use zero_engine::{UrlTestMemberState, UrlTestSelectionReason};
+    let engine = engine(&["primary", "alternate"], vec![]);
+    let snapshot = engine.runtime_snapshot();
+    let plan = snapshot.plan();
+    let group = plan.target_id("auto").unwrap();
+    let primary = plan.target_id("primary").unwrap();
+    let alternate = plan.target_id("alternate").unwrap();
+    let tolerance = plan
+        .target(group)
+        .unwrap()
+        .as_urltest()
+        .unwrap()
+        .tolerance_ms();
+    let measure = |delta| {
+        let members = [(primary, 10), (alternate, 10 + delta)]
+            .into_iter()
+            .map(|(member_id, latency)| UrlTestMemberState {
+                member_id,
+                healthy: true,
+                latency_ms: Some(latency),
+                last_checked_unix_ms: Some(123),
+                last_error: None,
+                effective_chains: vec![],
+            })
+            .collect();
+        engine
+            .apply_urltest_probe_result(&snapshot, group, members)
+            .unwrap()
+            .selection
+            .unwrap()
+    };
+    quarantine(&engine, "primary");
+    quarantine(&engine, "alternate");
+    let cold = measure(tolerance + 1);
+    assert_eq!(cold.reason, UrlTestSelectionReason::NoHealthyMember);
+    assert_eq!(cold.best, None);
+    assert_eq!(cold.selected, alternate);
+    engine.record_outbound_success("primary");
+    engine.record_outbound_success("alternate");
+    assert_eq!(measure(tolerance).selected, alternate);
+    assert_eq!(measure(tolerance + 1).selected, primary);
+}
+
+#[test]
+fn retained_selector_reports_its_carrier_without_claiming_the_outer_backup() {
+    let engine = engine(
+        &["choice", "alternate"],
+        vec![
+            json!({"tag":"choice","type":"selector","outbounds":["primary","direct"]}),
+            json!({"tag":"outer","type":"fallback","outbounds":["auto","direct"]}),
+        ],
+    );
+    quarantine(&engine, "alternate");
+    quarantine(&engine, "primary");
+    let mut retained = Vec::new();
+    let (outbound, _, _) = engine
+        .resolve_flow_with_retained_members(
+            &engine.runtime_snapshot(),
+            RouteDecision::Route("outer".into()),
+            &Address::Domain("application.example".into()),
+            443,
+            |selection, carrier| {
+                retained.push((
+                    selection.policy_tag.clone(),
+                    selection.member_tag.clone(),
+                    carrier.to_owned(),
+                ))
+            },
+        )
+        .unwrap();
+    assert!(matches!(outbound, ResolvedOutbound::Fallback { candidates } if candidates.len() == 2));
+    assert_eq!(
+        retained,
+        [("auto".to_owned(), "choice".to_owned(), "primary".to_owned())]
+    );
+}

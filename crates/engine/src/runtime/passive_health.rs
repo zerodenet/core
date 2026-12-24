@@ -17,6 +17,11 @@ type PassiveRelayResolution = (
     Vec<PassiveRelaySelection>,
 );
 
+enum FlowChoice {
+    Eligible { half_open: bool },
+    Retained,
+}
+
 impl Engine {
     pub fn resolve_route_decision_for_flow(
         &self,
@@ -35,6 +40,20 @@ impl Engine {
         target: &Address,
         port: u16,
     ) -> Result<PassiveRelayResolution, EngineError> {
+        self.resolve_flow_with_retained_members(snapshot, action, target, port, |_, _| {})
+    }
+
+    /// Report each retained URLTest selection and its resolved carrier tag
+    /// before dispatch. A failed dial can itself trigger cooldown. Only attach
+    /// this context to an error from the corresponding carrier.
+    pub fn resolve_flow_with_retained_members(
+        &self,
+        snapshot: &EngineRuntimeSnapshot,
+        action: RouteDecision,
+        target: &Address,
+        port: u16,
+        mut retained: impl FnMut(&PassiveRelaySelection, &str),
+    ) -> Result<PassiveRelayResolution, EngineError> {
         let RouteDecision::Route(tag) = action else {
             let (resolved, plan) = self.resolve_route_decision_in_snapshot(snapshot, action)?;
             return Ok((resolved, plan, Vec::new()));
@@ -45,16 +64,17 @@ impl Engine {
             .target_id(&tag)
             .ok_or_else(|| EngineError::MissingRouteTarget { tag: tag.clone() })?;
         let mut selections = Vec::new();
+        let mut carriers = Vec::new();
         let mut selector = |group_id: TargetId, selected: TargetId| {
-            let (member_id, half_open) =
+            let (member_id, admission) =
                 self.select_urltest_member_for_flow(snapshot, group_id, selected, target, port);
             if let (Some(group), Some(member)) = (plan.target(group_id), plan.target(member_id)) {
-                selections.push(PassiveRelaySelection {
+                let selection = PassiveRelaySelection {
                     policy_tag: group.tag().to_owned(),
                     member_tag: member.tag().to_owned(),
-                    half_open,
-                });
-                if half_open {
+                    half_open: matches!(admission, FlowChoice::Eligible { half_open: true }),
+                };
+                if selection.half_open {
                     self.event_log.push_passive_relay_health_changed(
                         group.tag(),
                         member.tag(),
@@ -64,17 +84,28 @@ impl Engine {
                         None,
                     );
                 }
+                let retained_index =
+                    matches!(admission, FlowChoice::Retained).then_some(selections.len());
+                selections.push(selection);
+                return (member_id, retained_index);
             }
-            member_id
+            (member_id, None)
         };
         let resolved = resolve_target_id_with_urltest_selector(
             &plan,
             &snapshot.outbound_group_state,
             target_id,
             &mut selector,
+            &mut carriers,
         )
         .ok_or(EngineError::MissingRouteTarget { tag })?;
         let resolved = snapshot.admit_endpoint_outbound(resolved)?;
+
+        for (index, identity) in carriers {
+            if let Some(outbound) = snapshot.config().outbounds.get(identity.config_index()) {
+                retained(&selections[index], &outbound.tag);
+            }
+        }
 
         // SAFETY: `plan` is returned alongside the resolved value and owns all
         // borrowed target data for at least as long as the caller holds it.
@@ -91,13 +122,13 @@ impl Engine {
         selected: TargetId,
         target: &Address,
         port: u16,
-    ) -> (TargetId, bool) {
+    ) -> (TargetId, FlowChoice) {
         let plan = snapshot.plan();
         let Some(group) = plan.target(group_id) else {
-            return (selected, false);
+            return (selected, FlowChoice::Eligible { half_open: false });
         };
         let Some(urltest) = group.as_urltest() else {
-            return (selected, false);
+            return (selected, FlowChoice::Eligible { half_open: false });
         };
         let selected = if self.urltest_member_available(snapshot, selected) {
             selected
@@ -107,11 +138,13 @@ impl Engine {
                 .urltest_selected_target(group_id)
                 .unwrap_or(selected)
         };
-        let member_allowed = |member_id: TargetId| {
+        let mut any_available = false;
+        let mut member_allowed = |member_id: TargetId| {
             let member = plan.target(member_id)?;
             if !self.urltest_member_available(snapshot, member_id) {
                 return None;
             }
+            any_available = true;
             self.passive_relay_health
                 .allow_flow(&PassiveRelayHealthKey {
                     policy_tag: group.tag().to_owned(),
@@ -122,7 +155,7 @@ impl Engine {
         };
 
         if let Some(half_open) = member_allowed(selected) {
-            return (selected, half_open);
+            return (selected, FlowChoice::Eligible { half_open });
         }
 
         if let Some(state) = snapshot.outbound_group_state.urltest_state(group_id) {
@@ -134,7 +167,7 @@ impl Engine {
             healthy.sort_by_key(|member| member.latency_ms.unwrap_or(u64::MAX));
             for member in healthy {
                 if let Some(half_open) = member_allowed(member.member_id) {
-                    return (member.member_id, half_open);
+                    return (member.member_id, FlowChoice::Eligible { half_open });
                 }
             }
         }
@@ -142,11 +175,18 @@ impl Engine {
         for member_id in urltest.members().iter().copied() {
             if member_id != selected {
                 if let Some(half_open) = member_allowed(member_id) {
-                    return (member_id, half_open);
+                    return (member_id, FlowChoice::Eligible { half_open });
                 }
             }
         }
-        (selected, false)
+        // No admitted flow. Only carrier exhaustion warrants a group dial
+        // diagnostic. A destination-specific passive guard alone does not.
+        let choice = if any_available {
+            FlowChoice::Eligible { half_open: false }
+        } else {
+            FlowChoice::Retained
+        };
+        (selected, choice)
     }
 
     pub fn record_passive_relay_outcome(

@@ -40,14 +40,16 @@ impl TcpIngressRuntime {
         &self,
         action: &RouteDecision,
         session: &Session,
+        retained: impl FnMut(&PassiveRelaySelection, &str),
     ) -> Result<(ResolvedOutbound<'static>, Vec<PassiveRelaySelection>), EngineError> {
         self.services
             .engine()
-            .resolve_route_decision_for_flow_in_snapshot(
+            .resolve_flow_with_retained_members(
                 self.services.snapshot(),
                 action.clone(),
                 &session.target,
                 session.port,
+                retained,
             )
             .map(|(resolved, _, selections)| (resolved, selections))
     }

@@ -50,6 +50,13 @@ pub enum EngineError {
     },
     #[error("outbound `{tag}` is temporarily unhealthy")]
     UnhealthyOutbound { tag: String },
+    #[error("URLTest group `{group}` has no usable candidate; retained member `{member}` failed: {source}")]
+    UrlTestRetainedDialFailed {
+        group: String,
+        member: String,
+        #[source]
+        source: Box<EngineError>,
+    },
     #[error("Fake-IP reverse mapping is missing for synthetic target `{address}`")]
     FakeIpReverseMissing { address: String },
     #[error("flow admission denied: {reason}")]
@@ -73,6 +80,7 @@ impl EngineError {
             Self::SelectorGroupTypeMismatch { .. } => "selector_group_type_mismatch",
             Self::SelectorTargetNotFound { .. } => "selector_target_not_found",
             Self::UnhealthyOutbound { .. } => "unhealthy_outbound",
+            Self::UrlTestRetainedDialFailed { .. } => "no_usable_urltest_member",
             Self::FakeIpReverseMissing { .. } => "fake_ip_reverse_missing",
             Self::AdmissionDenied { .. } => "admission_denied",
         }
@@ -93,6 +101,9 @@ impl From<EngineError> for RuntimeError {
         match error {
             EngineError::Io(error) => Self::Io(error),
             EngineError::Core(error) => Self::Core(error),
+            other @ EngineError::UrlTestRetainedDialFailed { .. } => {
+                Self::Io(io::Error::other(other))
+            }
             other => Self::Io(io::Error::other(other.to_string())),
         }
     }

@@ -3,7 +3,7 @@ use std::io;
 use crate::runtime::tcp_ingress::TcpIngressRuntime;
 use crate::transport::{extract_tcp_stream, TcpRouteResult};
 use zero_core::Session;
-use zero_engine::EngineError;
+use zero_engine::{EngineError, PassiveRelayOutcome};
 
 use crate::runtime::passive_relay_health::classify_outbound_establishment_failure;
 
@@ -17,7 +17,11 @@ pub(crate) async fn dispatch_tcp(
 ) -> Result<TcpRouteResult, EngineError> {
     let trace = runtime.route_trace(session).await;
     let action = trace.decision;
-    let (resolved, passive_relay_selections) = runtime.resolve_outbound(&action, session)?;
+    let mut retained = Vec::new();
+    let (resolved, passive_relay_selections) =
+        runtime.resolve_outbound(&action, session, |selection, tag| {
+            retained.push((tag.to_owned(), selection.clone()));
+        })?;
     let business_admitted = admitted.is_some();
     let services = match admitted {
         Some(demand) => runtime
@@ -47,9 +51,8 @@ pub(crate) async fn dispatch_tcp(
         Err(failure) => {
             let health_outcome =
                 classify_outbound_establishment_failure(&failure.error, failure.network.as_deref());
-            if let Some(context) =
-                crate::transport::establishment::establishment_failure(&failure.error)
-            {
+            let context = crate::transport::establishment::establishment_failure(&failure.error);
+            if let Some(context) = context {
                 session.outbound_tag = context.tag.clone();
                 runtime.set_session_outbound(session, context.endpoint.as_ref(), Vec::new(), None);
             }
@@ -61,6 +64,20 @@ pub(crate) async fn dispatch_tcp(
                 session,
                 health_outcome,
             );
+            // A later outer fallback may own the final error. Keep its
+            // attribution intact, as well as local admission and DNS errors.
+            if health_outcome == PassiveRelayOutcome::Failure {
+                if let Some((_, selection)) = retained
+                    .into_iter()
+                    .find(|(tag, _)| context.and_then(|failure| failure.tag.as_ref()) == Some(tag))
+                {
+                    return Err(EngineError::UrlTestRetainedDialFailed {
+                        group: selection.policy_tag,
+                        member: selection.member_tag,
+                        source: Box::new(failure.error),
+                    });
+                }
+            }
             return Err(EngineError::Io(io::Error::other(failure.error)));
         }
     };

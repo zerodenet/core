@@ -57,11 +57,19 @@ pub(crate) fn resolve_target_id<'a>(
     resolve_target_inner(plan, outbound_group_state, target_id, &mut stack, &mut None)
 }
 
+// The optional index identifies the passive selection retained when no
+// carrier is eligible. It is local to this resolution, including nested groups.
+struct FlowSelector<'a> {
+    select: &'a mut dyn FnMut(TargetId, TargetId) -> (TargetId, Option<usize>),
+    retained: &'a mut Vec<(usize, OutboundIdentity)>,
+}
+
 pub(crate) fn resolve_target_id_with_urltest_selector<'a>(
     plan: &'a EnginePlan,
     outbound_group_state: &OutboundGroupStateStore,
     target_id: TargetId,
-    selector: &mut dyn FnMut(TargetId, TargetId) -> TargetId,
+    select: &mut dyn FnMut(TargetId, TargetId) -> (TargetId, Option<usize>),
+    retained: &mut Vec<(usize, OutboundIdentity)>,
 ) -> Option<ResolvedOutbound<'a>> {
     let mut stack = Vec::new();
     resolve_target_inner(
@@ -69,7 +77,7 @@ pub(crate) fn resolve_target_id_with_urltest_selector<'a>(
         outbound_group_state,
         target_id,
         &mut stack,
-        &mut Some(selector),
+        &mut Some(FlowSelector { select, retained }),
     )
 }
 
@@ -87,7 +95,7 @@ fn resolve_target_inner<'a>(
     outbound_group_state: &OutboundGroupStateStore,
     target_id: TargetId,
     stack: &mut Vec<TargetId>,
-    urltest_selector: &mut Option<&mut dyn FnMut(TargetId, TargetId) -> TargetId>,
+    urltest_selector: &mut Option<FlowSelector<'_>>,
 ) -> Option<ResolvedOutbound<'a>> {
     if stack.contains(&target_id) {
         return None;
@@ -109,7 +117,7 @@ fn resolve_target_kind<'a>(
     outbound_group_state: &OutboundGroupStateStore,
     target_id: TargetId,
     stack: &mut Vec<TargetId>,
-    urltest_selector: &mut Option<&mut dyn FnMut(TargetId, TargetId) -> TargetId>,
+    urltest_selector: &mut Option<FlowSelector<'_>>,
 ) -> Option<ResolvedOutbound<'a>> {
     let target = plan.target(target_id)?;
     match target.kind() {
@@ -171,17 +179,34 @@ fn resolve_target_kind<'a>(
             let default_selected = outbound_group_state
                 .selected_target(target_id)
                 .unwrap_or_else(|| urltest.initial_member());
-            let selected = urltest_selector
-                .as_deref_mut()
-                .map(|selector| selector(target_id, default_selected))
-                .unwrap_or(default_selected);
-            resolve_target_inner(
+            let (selected, retained_index) = urltest_selector
+                .as_mut()
+                .map(|flow| (flow.select)(target_id, default_selected))
+                .unwrap_or((default_selected, None));
+            let resolved = resolve_target_inner(
                 plan,
                 outbound_group_state,
                 selected,
                 stack,
                 urltest_selector,
-            )
+            )?;
+            // Bind the retained selection to the actual resolved carrier(s).
+            // Re-resolving would race selector changes and rotate load balancers.
+            if let (Some(index), Some(flow)) = (retained_index, urltest_selector.as_mut()) {
+                let carriers = match &resolved {
+                    ResolvedOutbound::Single(leaf) => std::slice::from_ref(leaf),
+                    ResolvedOutbound::Fallback { candidates } => candidates.as_slice(),
+                    ResolvedOutbound::Relay { chain } => {
+                        chain.first().map(std::slice::from_ref).unwrap_or_default()
+                    }
+                };
+                for leaf in carriers {
+                    if let ResolvedLeafOutbound::Proxy { identity } = leaf {
+                        flow.retained.push((index, *identity));
+                    }
+                }
+            }
+            Some(resolved)
         }
         TargetKind::LoadBalance(lb) => {
             let member_count = lb.members().len();
