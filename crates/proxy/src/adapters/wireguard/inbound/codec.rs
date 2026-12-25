@@ -238,13 +238,38 @@ impl RawIpInboundDevice for WireguardInboundDevice {
             .time_since_last_handshake(peer)
     }
 
-    fn peer_timer_phase(&self, peer: usize) -> Option<(&'static str, &'static str)> {
-        self.0
+    fn observe_peer_timer(
+        &self,
+        peer: usize,
+        slots: &mut [(u64, crate::runtime::raw_ip::timer::PeerRecovery)],
+        seed: bool,
+    ) -> Option<crate::runtime::raw_ip::timer::PeerTransition> {
+        use crate::runtime::raw_ip::timer::{observe_shared, PeerTransition};
+        let device = self
+            .0
             .device
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .peer_timer_phase(peer)
-            .map(|(phase, reason)| (phase.as_str(), reason))
+            .unwrap_or_else(|error| error.into_inner());
+        let (phase, reason) = device.peer_timer_phase(peer)?;
+        let next_phase = phase.as_str();
+        let (prev, recovery_health) = observe_shared(
+            slots,
+            peer,
+            |i| device.peer_timer_instance(i),
+            next_phase,
+            reason,
+            seed,
+        )?;
+        Some(PeerTransition {
+            prev,
+            next_phase,
+            reason,
+            recovery_health,
+            handshake_age_ms: device
+                .time_since_last_handshake(peer)
+                .map(|age| age.as_millis() as u64),
+            peer_id: device.public_peer_id(peer),
+        })
     }
 
     fn timer_schedule(&self, peer: usize) -> crate::runtime::raw_ip::timer::TimerSchedule {

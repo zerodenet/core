@@ -174,6 +174,55 @@ impl PeerRecovery {
         false
     }
 }
+pub(crate) struct PeerTransition {
+    pub prev: Option<&'static str>,
+    pub next_phase: &'static str,
+    pub reason: &'static str,
+    pub recovery_health: Option<zero_api::EndpointHealthState>,
+    pub handshake_age_ms: Option<u64>,
+    pub peer_id: Option<String>,
+}
+
+#[cfg(feature = "wireguard")]
+pub(crate) fn observe_shared(
+    slots: &mut [(u64, PeerRecovery)],
+    peer: usize,
+    instance: impl Fn(usize) -> Option<u64>,
+    next: &'static str,
+    reason: &'static str,
+    seed: bool,
+) -> Option<(Option<&'static str>, Option<zero_api::EndpointHealthState>)> {
+    use zero_api::EndpointHealthState;
+    let current = instance(peer)?;
+    let (id, state) = slots.get_mut(peer)?;
+    if *id != current {
+        *id = current;
+        *state = PeerRecovery::default();
+    }
+    let prev = state.phase;
+    if seed && prev.is_some() {
+        return None;
+    }
+    let recovered = state.observe(next, reason);
+    if seed || (prev == Some(next) && !recovered) || (prev.is_none() && next == "active") {
+        return None;
+    }
+    // A peer recovery is local. Only live, retained siblings can keep the
+    // endpoint degraded, even before the next timer rebuild after a reload.
+    let health = recovered.then(|| {
+        if slots
+            .iter()
+            .enumerate()
+            .any(|(i, (id, state))| state.degraded && instance(i) == Some(*id))
+        {
+            EndpointHealthState::Degraded
+        } else {
+            EndpointHealthState::Healthy
+        }
+    });
+    Some((prev, health))
+}
+
 #[cfg(test)]
 #[path = "tests/recovery.rs"]
 mod recovery_tests;

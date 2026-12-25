@@ -182,6 +182,7 @@ pub struct PeerConfig<'a> {
 /// One authenticated WireGuard peer. The caller owns UDP I/O and periodic ticks.
 /// No Tokio socket, task, endpoint, or private configuration string is retained.
 pub struct PeerTunnel {
+    timer_instance: u64,
     engine: Tunn,
     prepared_data: Option<prepared::PendingData>,
     rate_limiter: Arc<RateLimiter>,
@@ -324,6 +325,11 @@ impl PeerTunnel {
             rate_limiter,
             mtu: usize::from(mtu),
             reserved,
+            timer_instance: {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static NEXT: AtomicU64 = AtomicU64::new(1);
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            },
             emitted_data_messages: 0,
             prepared_data: None,
             unknown_source_handshakes: UnknownSourceHandshakeLimiter::new(),

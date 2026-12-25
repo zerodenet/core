@@ -159,7 +159,12 @@ pub(crate) trait RawIpInboundDevice: Send {
     fn handshake_age(&self, _peer: usize) -> Option<Duration> {
         None
     }
-    fn peer_timer_phase(&self, _peer: usize) -> Option<(&'static str, &'static str)> {
+    fn observe_peer_timer(
+        &self,
+        _peer: usize,
+        _slots: &mut [(u64, crate::runtime::raw_ip::timer::PeerRecovery)],
+        _seed: bool,
+    ) -> Option<crate::runtime::raw_ip::timer::PeerTransition> {
         None
     }
 }

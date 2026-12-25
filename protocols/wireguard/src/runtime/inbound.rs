@@ -393,6 +393,11 @@ impl InboundDevice {
         self.peers.get(peer)?.recovery_schedule()
     }
 
+    /// Process-local timer identity follows the retained tunnel across replacements.
+    pub fn peer_timer_instance(&self, peer: usize) -> Option<u64> {
+        Some(self.peers.get(peer)?.timer_instance)
+    }
+
     pub fn peer_timer_phase(
         &self,
         peer_index: usize,

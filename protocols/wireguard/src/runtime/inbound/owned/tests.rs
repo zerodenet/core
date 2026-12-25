@@ -153,31 +153,34 @@ fn fallback_candidates_reuse_one_actual_decode_allocation_under_exact_global_lim
     );
 }
 
+fn three_peer_device(local: u8, remote: [u8; 3], keepalive_secs: u16, mtu: u16) -> InboundDevice {
+    use crate::validation::{InboundInput, InboundPeerInput};
+
+    let secret = key(local);
+    let keys = remote.map(public);
+    let networks = [["10.0.0.2/32"], ["10.0.0.3/32"], ["10.0.0.4/32"]];
+    let peers = [0, 1, 2].map(|i| InboundPeerInput {
+        public_key: &keys[i],
+        pre_shared_key: None,
+        allowed_ips: &networks[i],
+        keepalive_secs: [keepalive_secs, 20, 0][i],
+        reserved: &[],
+    });
+    PreparedInbound::from_input(InboundInput {
+        private_key: &secret,
+        addresses: &["10.0.0.1/32"],
+        mtu,
+        peers: &peers,
+    })
+    .unwrap()
+    .into_device()
+    .unwrap()
+}
+
 #[test]
 fn three_peers_preserve_silence_and_accept_authenticated_inbound_during_backoff() {
-    use crate::validation::{InboundInput, InboundPeerInput};
     use std::time::Duration;
-    let make = |local, remote: [u8; 3]| {
-        let secret = key(local);
-        let keys = remote.map(public);
-        let networks = [["10.0.0.2/32"], ["10.0.0.3/32"], ["10.0.0.4/32"]];
-        let peers = [0, 1, 2].map(|i| InboundPeerInput {
-            public_key: &keys[i],
-            pre_shared_key: None,
-            allowed_ips: &networks[i],
-            keepalive_secs: if i == 2 { 0 } else { 20 },
-            reserved: &[],
-        });
-        PreparedInbound::from_input(InboundInput {
-            private_key: &secret,
-            addresses: &["10.0.0.1/32"],
-            mtu: 1420,
-            peers: &peers,
-        })
-        .unwrap()
-        .into_device()
-        .unwrap()
-    };
+    let make = |local, remote| three_peer_device(local, remote, 20, 1420);
     let mut device = make(41, [42, 43, 44]);
     let mut other = make(43, [41, 42, 44]);
     let mut remote = make(42, [41, 43, 44]);
@@ -216,4 +219,21 @@ fn three_peers_preserve_silence_and_accept_authenticated_inbound_during_backoff(
     assert_eq!(accepted.peer_index, Some(0));
     assert_eq!(network(accepted.actions).len(), 1);
     assert!(device.recovery_schedule(0).is_none());
+}
+
+#[test]
+fn timer_identity_tracks_only_retained_tunnels() {
+    let mut device = three_peer_device(41, [42, 43, 44], 20, 1420);
+    let ids = |device: &InboundDevice| [0, 1, 2].map(|i| device.peer_timer_instance(i).unwrap());
+    let before = ids(&device);
+    assert!(device.replace_preserving_peers(three_peer_device(41, [42, 43, 44], 20, 1380)));
+    assert_eq!(before, ids(&device));
+    assert!(!device.replace_preserving_peers(three_peer_device(41, [42, 43, 44], 25, 1380)));
+    let after = ids(&device);
+    assert_ne!(before[0], after[0]);
+    assert_eq!(before[1..], after[1..]);
+    assert!(!device.replace_preserving_peers(three_peer_device(41, [45, 43, 44], 25, 1380)));
+    assert!(!device.replace_preserving_peers(three_peer_device(41, [42, 43, 44], 25, 1380)));
+    assert_ne!(after[0], ids(&device)[0]);
+    assert_eq!(after[1..], ids(&device)[1..]);
 }
