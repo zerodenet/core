@@ -9,14 +9,16 @@ use tokio::io::AsyncWriteExt as _;
 use zero_api::{event_type, ApiEvent, EventFilter, EventSource, EventStream, RawApiEvent};
 use zero_config::{ApiConfig, EventDispatcherConfig, EventSinkConfig};
 use zero_connector::{
-    spawn_event_dispatcher_with_network, DetourConnectFailureKind, EventDispatcherNetwork,
-    EventDispatcherOptions, EventSinkDetourConnectFuture, EventSinkDetourError,
-    EventSinkDetourStream, EventSinkTcpConnectFuture, EventSinkTcpDialer, EventSinkTcpStream,
+    resume_event_dispatcher_with_network, spawn_event_dispatcher_with_network,
+    DetourConnectFailureKind, EventDispatcherNetwork, EventDispatcherOptions,
+    EventSinkDetourConnectFuture, EventSinkDetourError, EventSinkDetourStream,
+    EventSinkTcpConnectFuture, EventSinkTcpDialer, EventSinkTcpStream,
 };
 
 use super::{
-    read_async_http_request, request_body, sequenced_event, unreserved_dispatcher_config,
-    wait_for_sink_failures, wait_for_sink_pending, wait_for_sink_status, StaticEventSource,
+    read_async_http_request, request_body, sequenced_event, temp_path,
+    unreserved_dispatcher_config, wait_for_sink_failures, wait_for_sink_pending,
+    wait_for_sink_status, StaticEventSource,
 };
 
 #[derive(Clone)]
@@ -1075,6 +1077,17 @@ async fn unattempted_task_admission_and_prepare_failures_report_unknown_egress()
         eg_first.fallback_active, None,
         "unattempted task admission failure must report unknown fallback_active"
     );
+    assert!(
+        st_first.last_delivery_duration_ms.is_some(),
+        "whole-attempt duration must be recorded on task admission failure (may be 0 ms)"
+    );
+    let serialized_first = serde_json::to_value(&st_first).expect("serialize admission failure");
+    assert!(
+        serialized_first.get("last_delivery_duration_ms").is_some(),
+        "serialized admission failure must include last_delivery_duration_ms"
+    );
+    assert!(serialized_first["egress"].get("actual_egress").is_none());
+    assert!(serialized_first["egress"].get("fallback_active").is_none());
 
     // 2. Prior successful delivery followed by spawn_event_task / prepare_request failures
     //    must clear actual_egress & fallback_active to None instead of carrying over stale egress.
@@ -1167,4 +1180,344 @@ async fn unattempted_task_admission_and_prepare_failures_report_unknown_egress()
 
     second_dispatcher.shutdown().await;
     let _ = ok_srv.await.unwrap().unwrap();
+}
+
+async fn spawn_gated_http_server(
+    expected_requests: usize,
+) -> (
+    SocketAddr,
+    tokio::sync::mpsc::UnboundedReceiver<String>,
+    tokio::sync::mpsc::UnboundedSender<&'static [u8]>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind gated HTTP server");
+    let addr = listener.local_addr().expect("gated HTTP addr");
+    let (seen_tx, seen_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel::<&'static [u8]>();
+    let task = tokio::spawn(async move {
+        for _ in 0..expected_requests {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let Ok(request) = read_async_http_request(&mut stream).await else {
+                continue;
+            };
+            let body = request_body(&request).to_owned();
+            let _ = seen_tx.send(body);
+            if let Some(response) = reply_rx.recv().await {
+                if !response.is_empty() {
+                    let _ = stream.write_all(response).await;
+                    let _ = stream.shutdown().await;
+                }
+            }
+        }
+    });
+    (addr, seen_rx, reply_tx, task)
+}
+
+#[tokio::test]
+async fn outbox_enabled_backlog_merges_volatile_continuation_and_samples_without_double_counting() {
+    const OK_204: &[u8] =
+        b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const ERR_500: &[u8] =
+        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+    let outbox_path = temp_path("zero-connector-r3-backlog-merge.jsonl");
+    let _ = std::fs::remove_file(&outbox_path);
+
+    let make_event = |id: &str, kind: &str, seq: u64, ts: u64| {
+        let mut ev = sequenced_event(id, kind, seq);
+        ev.occurred_at_unix_ms = ts;
+        ev
+    };
+
+    // 1. Hot-reload transition from no-outbox -> empty outbox with an in-flight flow.completed:
+    //    continuation carries the !uses_outbox delivery across reload; while in-flight before 204,
+    //    backlog must remain (1, 1760000000001) while durable_pending stays 0.
+    let (addr1, mut seen1, reply1, srv1) = spawn_gated_http_server(1).await;
+    let source = LiveEventSource::new();
+    let api_no_outbox = ApiConfig {
+        event_sinks: vec![EventSinkConfig::Webhook {
+            tag: "receiver".to_owned(),
+            url: format!("http://{addr1}/events"),
+            events: vec![
+                event_type::FLOW_COMPLETED.to_owned(),
+                event_type::DEVICE_LOAD_SAMPLED.to_owned(),
+            ],
+            source_id: None,
+            headers: BTreeMap::new(),
+            allow_insecure: true,
+            detour: None,
+            fallback_direct: false,
+        }],
+        outbox_path: None,
+        dispatcher: unreserved_dispatcher_config(),
+        ..Default::default()
+    };
+
+    let first = spawn_event_dispatcher_with_network(
+        source.clone(),
+        api_no_outbox,
+        None,
+        EventDispatcherOptions {
+            poll_interval: Duration::from_millis(10),
+            max_retry_attempts: 3,
+        },
+        EventDispatcherNetwork::system(),
+    )
+    .expect("spawn no-outbox dispatcher")
+    .expect("first handle");
+
+    source.push(make_event(
+        "r3-fact",
+        event_type::FLOW_COMPLETED,
+        1,
+        1_760_000_000_001,
+    ));
+    let body1 = tokio::time::timeout(Duration::from_secs(3), seen1.recv())
+        .await
+        .expect("receive first POST")
+        .expect("first POST body");
+    let ev1: RawApiEvent = serde_json::from_str(&body1).expect("parse first POST");
+    assert_eq!(ev1.event_id, "r3-fact");
+
+    let st_before =
+        wait_for_sink_status(&first.status_handle(), "receiver", |s| s.delivery.in_flight).await;
+    assert_eq!(st_before.pending, 1);
+    assert_eq!(st_before.total_delivered, 0);
+    assert_eq!(st_before.delivery.durable_pending, 0);
+    let bl_before = st_before.backlog.expect("backlog before reload");
+    assert_eq!(bl_before.unacked_count, 1);
+    assert_eq!(bl_before.oldest_unacked_at_unix_ms, Some(1_760_000_000_001));
+
+    let continuation = tokio::time::timeout(Duration::from_secs(2), first.shutdown_for_reload())
+        .await
+        .expect("shutdown_for_reload timeout")
+        .expect("continuation");
+    let _ = reply1.send(b"");
+    let _ = srv1.await;
+
+    // Resume with an empty outbox enabled on a second gated server (handles 5 total requests across parts 1, 2, 3, 4).
+    let (addr2, mut seen2, reply2, srv2) = spawn_gated_http_server(5).await;
+    let api_with_outbox = ApiConfig {
+        event_sinks: vec![EventSinkConfig::Webhook {
+            tag: "receiver".to_owned(),
+            url: format!("http://{addr2}/events"),
+            events: vec![
+                event_type::FLOW_COMPLETED.to_owned(),
+                event_type::DEVICE_LOAD_SAMPLED.to_owned(),
+            ],
+            source_id: None,
+            headers: BTreeMap::new(),
+            allow_insecure: true,
+            detour: None,
+            fallback_direct: false,
+        }],
+        outbox_path: Some(outbox_path.display().to_string()),
+        dispatcher: EventDispatcherConfig {
+            retry_initial_delay_ms: 80,
+            retry_max_delay_ms: 80,
+            ..unreserved_dispatcher_config()
+        },
+        ..Default::default()
+    };
+
+    let second = resume_event_dispatcher_with_network(
+        source.clone(),
+        api_with_outbox,
+        None,
+        EventDispatcherOptions {
+            poll_interval: Duration::from_millis(10),
+            max_retry_attempts: 3,
+        },
+        EventDispatcherNetwork::system(),
+        continuation,
+    )
+    .expect("resume with outbox")
+    .expect("second handle");
+    let status = second.status_handle();
+
+    let body2 = tokio::time::timeout(Duration::from_secs(3), seen2.recv())
+        .await
+        .expect("receive redelivered POST")
+        .expect("redelivered POST body");
+    let ev2: RawApiEvent = serde_json::from_str(&body2).expect("parse redelivered POST");
+    assert_eq!(ev2.event_id, "r3-fact");
+
+    let st_after_reload = wait_for_sink_status(&status, "receiver", |s| {
+        s.delivery.in_flight
+            && s.backlog
+                .is_some_and(|b| b.unacked_count == 1 && b.oldest_unacked_at_unix_ms.is_some())
+    })
+    .await;
+    assert_eq!(st_after_reload.total_delivered, 0);
+    assert_eq!(
+        st_after_reload.delivery.durable_pending, 0,
+        "inherited non-outbox fact must not inflate durable_pending"
+    );
+    assert_eq!(
+        st_after_reload.pending, 0,
+        "legacy outbox pending keeps durable-only semantics while backlog merges volatile continuation"
+    );
+    let bl_after_reload = st_after_reload.backlog.expect("backlog after reload");
+    assert_eq!(bl_after_reload.unacked_count, 1);
+    assert_eq!(
+        bl_after_reload.oldest_unacked_at_unix_ms,
+        Some(1_760_000_000_001)
+    );
+
+    reply2.send(OK_204).expect("release r3-fact 204");
+    let st_cleared = wait_for_sink_status(&status, "receiver", |s| {
+        s.total_delivered == 1 && s.backlog.is_some_and(|b| b.unacked_count == 0)
+    })
+    .await;
+    let bl_cleared = st_cleared.backlog.expect("backlog cleared");
+    assert_eq!(bl_cleared.unacked_count, 0);
+    assert_eq!(bl_cleared.oldest_unacked_at_unix_ms, None);
+    assert_eq!(st_cleared.delivery.durable_pending, 0);
+
+    // 2. Discardable sample (`stats.device_load_sampled`) with outbox enabled:
+    //    must remain unpersisted (durable_pending == 0) while reporting backlog=(1, ts) in-flight.
+    source.push(make_event(
+        "r3-sample-1",
+        event_type::DEVICE_LOAD_SAMPLED,
+        2,
+        1_760_000_000_001,
+    ));
+    let body_sample = tokio::time::timeout(Duration::from_secs(3), seen2.recv())
+        .await
+        .expect("receive sample POST")
+        .expect("sample POST body");
+    let ev_sample: RawApiEvent = serde_json::from_str(&body_sample).expect("parse sample POST");
+    assert_eq!(ev_sample.event_id, "r3-sample-1");
+
+    let st_sample = wait_for_sink_status(&status, "receiver", |s| s.delivery.in_flight).await;
+    assert_eq!(
+        st_sample.delivery.durable_pending, 0,
+        "discardable sample must not be persisted to outbox"
+    );
+    assert_eq!(
+        st_sample.pending, 0,
+        "legacy outbox pending stays durable-only while backlog includes volatile in-flight sample"
+    );
+    let bl_sample = st_sample.backlog.expect("sample backlog");
+    assert_eq!(bl_sample.unacked_count, 1);
+    assert_eq!(bl_sample.oldest_unacked_at_unix_ms, Some(1_760_000_000_001));
+
+    reply2.send(OK_204).expect("release sample 204");
+    wait_for_sink_status(&status, "receiver", |s| {
+        s.total_delivered == 2 && s.backlog.is_some_and(|b| b.unacked_count == 0)
+    })
+    .await;
+
+    // 3. Combined durable in-flight (uses_outbox=true, ts=50) + queued volatile sample
+    //    (uses_outbox=false, ts=10): total backlog must be 2 (no double-counting of the
+    //    in-flight durable item), oldest must be min(50, 10) = 10, and durable_pending must be 1.
+    source.push(make_event(
+        "r3-durable-3",
+        event_type::FLOW_COMPLETED,
+        3,
+        1_760_000_000_050,
+    ));
+    let body_durable = tokio::time::timeout(Duration::from_secs(3), seen2.recv())
+        .await
+        .expect("receive durable POST")
+        .expect("durable POST body");
+    let ev_durable: RawApiEvent = serde_json::from_str(&body_durable).expect("parse durable POST");
+    assert_eq!(ev_durable.event_id, "r3-durable-3");
+
+    let st_durable_only = wait_for_sink_status(&status, "receiver", |s| {
+        s.delivery.in_flight && s.delivery.durable_pending == 1
+    })
+    .await;
+    assert_eq!(
+        st_durable_only.pending, 1,
+        "in-flight durable record must not be double counted"
+    );
+    assert_eq!(
+        st_durable_only
+            .backlog
+            .expect("durable backlog")
+            .unacked_count,
+        1
+    );
+
+    // Emit older volatile sample while durable item occupies the single sink worker.
+    source.push(make_event(
+        "r3-sample-queued",
+        event_type::DEVICE_LOAD_SAMPLED,
+        4,
+        1_760_000_000_010,
+    ));
+    let st_mixed = wait_for_sink_status(&status, "receiver", |s| {
+        s.backlog.is_some_and(|b| b.unacked_count == 2)
+    })
+    .await;
+    assert!(st_mixed.delivery.in_flight);
+    assert_eq!(
+        st_mixed.delivery.durable_pending, 1,
+        "durable_pending must report pure disk index count"
+    );
+    assert_eq!(
+        st_mixed.pending, 1,
+        "legacy outbox pending stays durable-only"
+    );
+    let bl_mixed = st_mixed.backlog.expect("mixed backlog");
+    assert_eq!(bl_mixed.unacked_count, 2);
+    assert_eq!(
+        bl_mixed.oldest_unacked_at_unix_ms,
+        Some(1_760_000_000_010),
+        "oldest_unacked_at_unix_ms must take minimum across disk outbox and volatile memory items"
+    );
+
+    // Fail the durable item once with HTTP 500 so it enters pending retry queue (uses_outbox=true,
+    // retry_pending=1) while the queued sample moves into in_flight -> still no double counting!
+    reply2.send(ERR_500).expect("return 500 for durable item");
+    let body_sample2 = tokio::time::timeout(Duration::from_secs(3), seen2.recv())
+        .await
+        .expect("receive queued sample POST")
+        .expect("queued sample POST body");
+    let ev_sample2: RawApiEvent =
+        serde_json::from_str(&body_sample2).expect("parse queued sample POST");
+    assert_eq!(ev_sample2.event_id, "r3-sample-queued");
+
+    let st_retry_and_sample = wait_for_sink_status(&status, "receiver", |s| {
+        s.delivery.in_flight && s.delivery.retry_pending == 1
+    })
+    .await;
+    assert_eq!(st_retry_and_sample.delivery.durable_pending, 1);
+    assert_eq!(st_retry_and_sample.pending, 1);
+    assert_eq!(
+        st_retry_and_sample
+            .backlog
+            .expect("retry+sample backlog")
+            .unacked_count,
+        2,
+        "retry-pending durable record plus in-flight volatile sample must count as 2 without double counting"
+    );
+
+    // Acknowledge queued sample, then acknowledge retried durable item.
+    reply2.send(OK_204).expect("release queued sample 204");
+    let body_retry = tokio::time::timeout(Duration::from_secs(3), seen2.recv())
+        .await
+        .expect("receive retried durable POST")
+        .expect("retried durable POST body");
+    let ev_retry: RawApiEvent = serde_json::from_str(&body_retry).expect("parse retried POST");
+    assert_eq!(ev_retry.event_id, "r3-durable-3");
+    reply2.send(OK_204).expect("release retried durable 204");
+
+    let st_done = wait_for_sink_status(&status, "receiver", |s| {
+        s.total_delivered == 4 && s.pending == 0 && s.backlog.is_some_and(|b| b.unacked_count == 0)
+    })
+    .await;
+    let bl_done = st_done.backlog.expect("final backlog");
+    assert_eq!(bl_done.unacked_count, 0);
+    assert_eq!(bl_done.oldest_unacked_at_unix_ms, None);
+    assert_eq!(st_done.delivery.durable_pending, 0);
+
+    second.shutdown().await;
+    let _ = srv2.await;
+    let _ = std::fs::remove_file(&outbox_path);
 }

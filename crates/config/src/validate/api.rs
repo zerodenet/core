@@ -274,7 +274,8 @@ fn validate_webhook_detour(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum WebhookDetourContext {
     Any,
-    InsideRelay,
+    InsideRelayFirst,
+    InsideRelayNonFirst,
     InsideCandidatePool,
 }
 
@@ -323,7 +324,7 @@ fn validate_webhook_tcp_target<'a>(
         .iter()
         .find(|outbound| outbound.tag == target)
     {
-        validate_webhook_outbound_tcp(sink_tag, &outbound.tag, &outbound.protocol)?;
+        validate_webhook_outbound_tcp(sink_tag, &outbound.tag, &outbound.protocol, context)?;
         visited.insert((target, context));
         return Ok(());
     }
@@ -333,13 +334,19 @@ fn validate_webhook_tcp_target<'a>(
         .iter()
         .find(|group| group.tag == target)
     {
-        let child_context = match (context, &group.group) {
-            (WebhookDetourContext::InsideRelay, OutboundGroupKind::Fallback { .. }) => {
+        match (context, &group.group) {
+            (
+                WebhookDetourContext::InsideRelayFirst | WebhookDetourContext::InsideRelayNonFirst,
+                OutboundGroupKind::Fallback { .. },
+            ) => {
                 return Err(ConfigError::InvalidApi(format!(
                     "webhook event sink `{sink_tag}` detour cannot execute `fallback` group `{target}` inside a `relay` chain"
                 )));
             }
-            (WebhookDetourContext::InsideRelay, OutboundGroupKind::LoadBalance { .. }) => {
+            (
+                WebhookDetourContext::InsideRelayFirst | WebhookDetourContext::InsideRelayNonFirst,
+                OutboundGroupKind::LoadBalance { .. },
+            ) => {
                 return Err(ConfigError::InvalidApi(format!(
                     "webhook event sink `{sink_tag}` detour cannot execute `load_balance` group `{target}` inside a `relay` chain"
                 )));
@@ -349,24 +356,63 @@ fn validate_webhook_tcp_target<'a>(
                     "webhook event sink `{sink_tag}` detour cannot execute `relay` group `{target}` inside a `fallback` or `load_balance` group"
                 )));
             }
-            (_, OutboundGroupKind::Relay { .. }) => WebhookDetourContext::InsideRelay,
-            (_, OutboundGroupKind::Fallback { .. } | OutboundGroupKind::LoadBalance { .. }) => {
-                WebhookDetourContext::InsideCandidatePool
+            (_, OutboundGroupKind::Relay { proxies }) => {
+                let first_context = match context {
+                    WebhookDetourContext::InsideRelayNonFirst => {
+                        WebhookDetourContext::InsideRelayNonFirst
+                    }
+                    WebhookDetourContext::Any | WebhookDetourContext::InsideRelayFirst => {
+                        WebhookDetourContext::InsideRelayFirst
+                    }
+                    WebhookDetourContext::InsideCandidatePool => unreachable!(),
+                };
+                stack.push(target);
+                for (index, member) in proxies.iter().enumerate() {
+                    let member_context = if index == 0 {
+                        first_context
+                    } else {
+                        WebhookDetourContext::InsideRelayNonFirst
+                    };
+                    validate_webhook_tcp_target(
+                        sink_tag,
+                        member.as_str(),
+                        member_context,
+                        config,
+                        visited,
+                        stack,
+                    )?;
+                }
+                stack.pop();
             }
-            (_, OutboundGroupKind::Selector { .. } | OutboundGroupKind::UrlTest { .. }) => context,
-        };
-        stack.push(target);
-        for member in group.group.members() {
-            validate_webhook_tcp_target(
-                sink_tag,
-                member.as_str(),
-                child_context,
-                config,
-                visited,
-                stack,
-            )?;
+            (_, OutboundGroupKind::Fallback { .. } | OutboundGroupKind::LoadBalance { .. }) => {
+                stack.push(target);
+                for member in group.group.members() {
+                    validate_webhook_tcp_target(
+                        sink_tag,
+                        member.as_str(),
+                        WebhookDetourContext::InsideCandidatePool,
+                        config,
+                        visited,
+                        stack,
+                    )?;
+                }
+                stack.pop();
+            }
+            (_, OutboundGroupKind::Selector { .. } | OutboundGroupKind::UrlTest { .. }) => {
+                stack.push(target);
+                for member in group.group.members() {
+                    validate_webhook_tcp_target(
+                        sink_tag,
+                        member.as_str(),
+                        context,
+                        config,
+                        visited,
+                        stack,
+                    )?;
+                }
+                stack.pop();
+            }
         }
-        stack.pop();
         visited.insert((target, context));
         return Ok(());
     }
@@ -380,8 +426,16 @@ fn validate_webhook_outbound_tcp(
     sink_tag: &str,
     outbound_tag: &str,
     protocol: &OutboundProtocolConfig,
+    context: WebhookDetourContext,
 ) -> Result<(), ConfigError> {
     match protocol {
+        OutboundProtocolConfig::Direct
+            if context == WebhookDetourContext::InsideRelayNonFirst =>
+        {
+            Err(ConfigError::InvalidApi(format!(
+                "webhook event sink `{sink_tag}` detour cannot use `direct` outbound `{outbound_tag}` as a non-first hop inside a `relay` chain"
+            )))
+        }
         OutboundProtocolConfig::Block => Err(ConfigError::InvalidApi(format!(
             "webhook event sink `{sink_tag}` detour target `{outbound_tag}` cannot provide TCP (`block` outbound)"
         ))),

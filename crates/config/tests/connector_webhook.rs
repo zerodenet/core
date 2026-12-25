@@ -498,3 +498,152 @@ fn webhook_detour_rejects_unexecutable_group_nesting_while_allowing_executable_c
     ))
     .expect("unrelated unreferenced groups must not affect webhook validation");
 }
+
+#[test]
+fn webhook_detour_validates_relay_direct_hop_position_across_all_branches() {
+    let base_outbounds = serde_json::json!([
+        { "tag": "a", "protocol": { "type": "socks5", "server": "127.0.0.1", "port": 1081 } },
+        { "tag": "b", "protocol": { "type": "socks5", "server": "127.0.0.1", "port": 1082 } },
+        { "tag": "c", "protocol": { "type": "socks5", "server": "127.0.0.1", "port": 1083 } },
+        { "tag": "d", "protocol": { "type": "direct" } }
+    ]);
+
+    let make_cfg = |groups: serde_json::Value, detour: &str| {
+        serde_json::json!({
+            "outbounds": base_outbounds,
+            "outbound_groups": groups,
+            "route": { "rules": [], "final": { "type": "direct" } },
+            "api": {
+                "event_sinks": [{
+                    "type": "webhook",
+                    "tag": "telemetry",
+                    "url": "https://collector.example.org/events",
+                    "detour": detour
+                }]
+            }
+        })
+        .to_string()
+    };
+
+    // 1. Direct at non-first hop: relay=[a, d] and relay=[d, d] must be rejected.
+    for proxies in [serde_json::json!(["a", "d"]), serde_json::json!(["d", "d"])] {
+        let err = RuntimeConfig::parse(&make_cfg(
+            serde_json::json!([{ "tag": "bad-rl", "type": "relay", "proxies": proxies }]),
+            "bad-rl",
+        ))
+        .expect_err("non-first direct hop in relay must be rejected");
+        assert!(err.to_string().contains("non-first hop"), "{err}");
+    }
+
+    // 2. Direct reachable at non-first hop via selector: relay=[a, selector(b, d)] (even with default b).
+    let err = RuntimeConfig::parse(&make_cfg(
+        serde_json::json!([
+            { "tag": "tail", "type": "selector", "outbounds": ["b", "d"], "default": "b" },
+            { "tag": "bad-rl", "type": "relay", "proxies": ["a", "tail"] }
+        ]),
+        "bad-rl",
+    ))
+    .expect_err("selector branch with direct at non-first relay hop must be rejected");
+    assert!(err.to_string().contains("non-first hop"), "{err}");
+
+    // 3. Direct reachable at non-first hop via url_test: relay=[a, url_test(b, d)].
+    let err = RuntimeConfig::parse(&make_cfg(
+        serde_json::json!([
+            { "tag": "tail-ut", "type": "url_test", "outbounds": ["b", "d"], "interval_seconds": 60 },
+            { "tag": "bad-rl", "type": "relay", "proxies": ["a", "tail-ut"] }
+        ]),
+        "bad-rl",
+    ))
+    .expect_err("url_test branch with direct at non-first relay hop must be rejected");
+    assert!(err.to_string().contains("non-first hop"), "{err}");
+
+    // 4. Nested relay with direct at its own non-first hop: relay=[relay(a, d), c].
+    let err = RuntimeConfig::parse(&make_cfg(
+        serde_json::json!([
+            { "tag": "inner-bad", "type": "relay", "proxies": ["a", "d"] },
+            { "tag": "outer", "type": "relay", "proxies": ["inner-bad", "c"] }
+        ]),
+        "outer",
+    ))
+    .expect_err("nested relay with non-first direct hop must be rejected");
+    assert!(err.to_string().contains("non-first hop"), "{err}");
+
+    // 5. Nested relay whose first hop is direct, placed at a non-first hop of outer relay:
+    //    relay=[a, relay(d, b)] expands to [a, d, b] where d is index 1 -> must be rejected.
+    let err = RuntimeConfig::parse(&make_cfg(
+        serde_json::json!([
+            { "tag": "inner-prefix", "type": "relay", "proxies": ["d", "b"] },
+            { "tag": "outer", "type": "relay", "proxies": ["a", "inner-prefix"] }
+        ]),
+        "outer",
+    ))
+    .expect_err("nested direct-prefix relay placed at non-first outer hop must be rejected");
+    assert!(err.to_string().contains("non-first hop"), "{err}");
+
+    // 6. Indirect nested direct-prefix relay placed at non-first hop via selector:
+    //    relay=[a, selector(relay(d, b), c)].
+    let err = RuntimeConfig::parse(&make_cfg(
+        serde_json::json!([
+            { "tag": "inner-prefix", "type": "relay", "proxies": ["d", "b"] },
+            { "tag": "tail-sel", "type": "selector", "outbounds": ["c", "inner-prefix"], "default": "c" },
+            { "tag": "outer", "type": "relay", "proxies": ["a", "tail-sel"] }
+        ]),
+        "outer",
+    ))
+    .expect_err("selector pointing to direct-prefix relay at non-first hop must be rejected");
+    assert!(err.to_string().contains("non-first hop"), "{err}");
+
+    // 7. Shared selector visited under Any and InsideRelayFirst before InsideRelayNonFirst
+    //    must not poison the visited cache and allow non-first direct.
+    let err = RuntimeConfig::parse(&make_cfg(
+        serde_json::json!([
+            { "tag": "shared", "type": "selector", "outbounds": ["d", "a"], "default": "a" },
+            { "tag": "good-rl", "type": "relay", "proxies": ["shared", "b"] },
+            { "tag": "bad-rl", "type": "relay", "proxies": ["b", "shared"] },
+            { "tag": "top", "type": "selector", "outbounds": ["shared", "good-rl", "bad-rl"], "default": "shared" }
+        ]),
+        "top",
+    ))
+    .expect_err("shared subgroup reused at non-first relay hop must still reject direct");
+    assert!(err.to_string().contains("non-first hop"), "{err}");
+
+    // 8. Shared direct-prefix relay visited under Any and InsideRelayFirst before InsideRelayNonFirst.
+    let err = RuntimeConfig::parse(&make_cfg(
+        serde_json::json!([
+            { "tag": "prefix-rl", "type": "relay", "proxies": ["d", "a"] },
+            { "tag": "good-outer", "type": "relay", "proxies": ["prefix-rl", "b"] },
+            { "tag": "bad-outer", "type": "relay", "proxies": ["b", "prefix-rl"] },
+            { "tag": "top", "type": "selector", "outbounds": ["prefix-rl", "good-outer", "bad-outer"], "default": "prefix-rl" }
+        ]),
+        "top",
+    ))
+    .expect_err("shared direct-prefix relay reused at non-first outer hop must be rejected");
+    assert!(err.to_string().contains("non-first hop"), "{err}");
+
+    // 9. Valid direct prefixes and unrelated business route groups must remain accepted:
+    //    - relay=[d, a]
+    //    - relay=[selector(d, a), b]
+    //    - relay=[url_test(d, a), b]
+    //    - relay=[relay(d, a), b]
+    //    - relay=[selector(relay(d, a), d), c]
+    //    - fallback=[a, d] and load_balance=[a, d]
+    //    - unrelated unused relay=[a, d] in business routing
+    RuntimeConfig::parse(&make_cfg(
+        serde_json::json!([
+            { "tag": "prefix-sel", "type": "selector", "outbounds": ["d", "a"], "default": "d" },
+            { "tag": "prefix-ut", "type": "url_test", "outbounds": ["d", "a"], "interval_seconds": 60 },
+            { "tag": "rl-direct", "type": "relay", "proxies": ["d", "a"] },
+            { "tag": "rl-sel", "type": "relay", "proxies": ["prefix-sel", "b"] },
+            { "tag": "rl-ut", "type": "relay", "proxies": ["prefix-ut", "b"] },
+            { "tag": "rl-nested", "type": "relay", "proxies": ["rl-direct", "c"] },
+            { "tag": "prefix-or-nested", "type": "selector", "outbounds": ["rl-direct", "d"], "default": "d" },
+            { "tag": "rl-branch-nested", "type": "relay", "proxies": ["prefix-or-nested", "c"] },
+            { "tag": "fb-direct", "type": "fallback", "outbounds": ["a", "d"] },
+            { "tag": "lb-direct", "type": "load_balance", "outbounds": ["a", "d"] },
+            { "tag": "top", "type": "selector", "outbounds": ["d", "rl-direct", "rl-sel", "rl-ut", "rl-nested", "rl-branch-nested", "fb-direct", "lb-direct"], "default": "rl-direct" },
+            { "tag": "unused-business-relay", "type": "relay", "proxies": ["a", "d"] }
+        ]),
+        "top",
+    ))
+    .expect("valid direct prefixes, candidate pools, and unrelated business routes must remain accepted");
+}

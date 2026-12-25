@@ -117,6 +117,7 @@ pub(in crate::dispatcher) fn refresh_pending_stats(
     let storage_status = outbox.map(DeliveryOutbox::storage_status);
     let recovery_status = outbox.and_then(DeliveryOutbox::recovery_status);
     let mut pending_counts = BTreeMap::<String, usize>::new();
+    let mut backlog_counts = BTreeMap::<String, usize>::new();
     let mut oldest_timestamps = BTreeMap::<String, u64>::new();
     if let Some(outbox) = outbox {
         let tags = stats
@@ -133,7 +134,8 @@ pub(in crate::dispatcher) fn refresh_pending_stats(
                     .map(|oldest| (counts, oldest))
             }) {
             Ok((counts, oldest)) => {
-                pending_counts = counts;
+                pending_counts = counts.clone();
+                backlog_counts = counts;
                 oldest_timestamps = oldest;
             }
             Err(error) => {
@@ -144,17 +146,26 @@ pub(in crate::dispatcher) fn refresh_pending_stats(
                 return;
             }
         }
-    } else {
-        for delivery in pending {
-            *pending_counts.entry(delivery.sink_tag.clone()).or_default() += 1;
+    }
+    for delivery in pending {
+        if outbox.is_none() || !delivery.uses_outbox {
+            if outbox.is_none() {
+                *pending_counts.entry(delivery.sink_tag.clone()).or_default() += 1;
+            }
+            *backlog_counts.entry(delivery.sink_tag.clone()).or_default() += 1;
             oldest_timestamps
                 .entry(delivery.sink_tag.clone())
                 .and_modify(|ts| *ts = (*ts).min(delivery.event.occurred_at_unix_ms))
                 .or_insert(delivery.event.occurred_at_unix_ms);
         }
-        for worker in workers {
-            if let Some(delivery) = &worker.in_flight {
-                *pending_counts.entry(worker.tag.clone()).or_default() += 1;
+    }
+    for worker in workers {
+        if let Some(delivery) = &worker.in_flight {
+            if outbox.is_none() || !delivery.uses_outbox {
+                if outbox.is_none() {
+                    *pending_counts.entry(worker.tag.clone()).or_default() += 1;
+                }
+                *backlog_counts.entry(worker.tag.clone()).or_default() += 1;
                 oldest_timestamps
                     .entry(worker.tag.clone())
                     .and_modify(|ts| *ts = (*ts).min(delivery.event.occurred_at_unix_ms))
@@ -164,11 +175,15 @@ pub(in crate::dispatcher) fn refresh_pending_stats(
     }
     let shared = stats.lock().expect("sink stats");
     for (tag, stat) in shared.iter() {
-        let count = *pending_counts.get(tag).unwrap_or(&0);
-        stat.set_pending(count);
+        // Legacy V1 `pending` keeps durable-only counting when an outbox is
+        // enabled, while `backlog` reports all observed unacked items across
+        // both the durable index and volatile (`!uses_outbox`) in-memory work.
+        let pending_count = *pending_counts.get(tag).unwrap_or(&0);
+        let backlog_count = *backlog_counts.get(tag).unwrap_or(&0);
+        stat.set_pending(pending_count);
         *stat.backlog.lock().expect("sink stats") = Some(SinkBacklogStatus {
-            unacked_count: count as u64,
-            oldest_unacked_at_unix_ms: if count > 0 {
+            unacked_count: backlog_count as u64,
+            oldest_unacked_at_unix_ms: if backlog_count > 0 {
                 oldest_timestamps.get(tag).copied()
             } else {
                 None

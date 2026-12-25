@@ -1756,3 +1756,121 @@ async fn webhook_detour_nested_relay_delimiter_tags_switch_without_collision_and
     socks_c_task.abort();
     receiver_task.abort();
 }
+
+#[tokio::test]
+async fn webhook_detour_relay_direct_prefix_delivers_while_non_first_direct_configs_fail_parse() {
+    let (socks_a_addr, socks_a, socks_a_task) = spawn_tracked_socks5_proxy().await;
+    let (socks_b_addr, _socks_b, socks_b_task) = spawn_tracked_socks5_proxy().await;
+    let (receiver_addr, receiver_posts, receiver_task) =
+        spawn_keep_alive_https_webhook_receiver().await;
+
+    let base_outbounds = serde_json::json!([
+        {
+            "tag": "d",
+            "protocol": { "type": "direct" }
+        },
+        {
+            "tag": "a",
+            "protocol": { "type": "socks5", "server": "127.0.0.1", "port": socks_a_addr.port() }
+        },
+        {
+            "tag": "b",
+            "protocol": { "type": "socks5", "server": "127.0.0.1", "port": socks_b_addr.port() }
+        }
+    ]);
+
+    // 1. relay=[a, d] and relay=[a, selector(b, d)] must be rejected before runtime activation.
+    for (label, groups, detour) in [
+        (
+            "relay=[a,d]",
+            serde_json::json!([{ "tag": "bad-direct-tail", "type": "relay", "proxies": ["a", "d"] }]),
+            "bad-direct-tail",
+        ),
+        (
+            "relay=[a,selector(b,d)]",
+            serde_json::json!([
+                { "tag": "tail", "type": "selector", "outbounds": ["b", "d"], "default": "b" },
+                { "tag": "bad-sel-tail", "type": "relay", "proxies": ["a", "tail"] }
+            ]),
+            "bad-sel-tail",
+        ),
+    ] {
+        let invalid = serde_json::json!({
+            "outbounds": base_outbounds,
+            "outbound_groups": groups,
+            "route": { "rules": [], "final": { "type": "direct" } },
+            "api": {
+                "event_sinks": [{
+                    "type": "webhook",
+                    "tag": "bad-relay-sink",
+                    "url": format!("https://127.0.0.1:{}/events", receiver_addr.port()),
+                    "events": ["engine.warning"],
+                    "allow_insecure": true,
+                    "detour": detour,
+                    "fallback_direct": true
+                }]
+            }
+        })
+        .to_string();
+        let err = RuntimeConfig::parse(&invalid)
+            .expect_err(&format!("{label} must be rejected at config validation"));
+        assert!(err.to_string().contains("non-first hop"), "{label}: {err}");
+    }
+
+    // 2. relay=[d, a] (valid direct prefix) parses and delivers real HTTPS POST over proxy `a`.
+    let valid = serde_json::json!({
+        "outbounds": base_outbounds,
+        "outbound_groups": [
+            { "tag": "relay-prefix", "type": "relay", "proxies": ["d", "a"] },
+            { "tag": "unused-business-relay", "type": "relay", "proxies": ["a", "d"] }
+        ],
+        "route": { "rules": [], "final": { "type": "direct" } },
+        "api": {
+            "dispatcher": {
+                "webhook_timeout_ms": 3000,
+                "retry_initial_delay_ms": 100,
+                "retry_max_delay_ms": 200
+            },
+            "event_sinks": [{
+                "type": "webhook",
+                "tag": "direct-prefix-sink",
+                "url": format!("https://127.0.0.1:{}/events", receiver_addr.port()),
+                "events": ["engine.warning"],
+                "allow_insecure": true,
+                "detour": "relay-prefix",
+                "fallback_direct": true
+            }]
+        }
+    })
+    .to_string();
+
+    let config =
+        RuntimeConfig::parse(&valid).expect("relay=[d,a] with unused business relay must parse");
+    let engine = Engine::new(config).unwrap();
+    let proxy = Proxy::from_engine(engine.clone()).unwrap();
+    let services = ApplicationServices::start_with_proxy_isolated(&proxy, None)
+        .await
+        .unwrap();
+    let running = proxy.spawn();
+    running
+        .wait_ready(tokio::time::Instant::now() + Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    engine.emit_warning("direct-prefix-1", "first over relay=[d,a]");
+    let st1 =
+        wait_for_sink_status(&services, "direct-prefix-sink", |s| s.total_delivered == 1).await;
+    assert_eq!(socks_a.connects.load(Ordering::Acquire), 1);
+    assert_eq!(receiver_posts.load(Ordering::Acquire), 1);
+    let eg1 = st1.egress.as_ref().expect("egress status");
+    assert_eq!(eg1.actual_egress.as_deref(), Some("a"));
+    assert_eq!(eg1.fallback_active, Some(false));
+
+    running.shutdown().await.unwrap();
+    services.shutdown_status_monitor().await.unwrap();
+    services.shutdown_dispatcher().await.unwrap();
+    assert!(services.service_retirement_complete().await);
+    socks_a_task.abort();
+    socks_b_task.abort();
+    receiver_task.abort();
+}

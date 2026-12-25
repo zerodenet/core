@@ -87,23 +87,23 @@ fn sink_status_separates_unknown_from_actual_zero_and_exports_egress_and_backlog
         .get("oldest_unacked_at_unix_ms")
         .is_none());
 
-    // Unknown actual_egress/fallback_active and absent duration are omitted in JSON.
-    let unknown_egress = SinkStatus {
+    // Before the first delivery attempt, duration and actual egress/fallback are all unknown (omitted).
+    let never_attempted = SinkStatus {
         name: "telemetry".to_owned(),
         pending: 1,
         delivery: SinkDeliveryStatus::default(),
         source_buffer: None,
         delivery_buffer: None,
         total_delivered: 0,
-        total_failed: 1,
+        total_failed: 0,
         replay_gaps: 0,
         last_success_at_unix_ms: None,
-        last_failure_at_unix_ms: Some(1_760_000_001_500),
-        last_error: Some("webhook task admission: event task budget exhausted".to_owned()),
+        last_failure_at_unix_ms: None,
+        last_error: None,
         last_delivery_duration_ms: None,
         backlog: Some(SinkBacklogStatus {
             unacked_count: 1,
-            oldest_unacked_at_unix_ms: Some(1_760_000_001_000),
+            oldest_unacked_at_unix_ms: Some(1_760_000_000_001),
             sampled_at_unix_ms: 1_760_000_001_600,
         }),
         egress: Some(SinkEgressStatus {
@@ -115,21 +115,62 @@ fn sink_status_separates_unknown_from_actual_zero_and_exports_egress_and_backlog
         outbox_storage: None,
         outbox_recovery: None,
     };
-    let serialized_unknown =
-        serde_json::to_value(&unknown_egress).expect("serialize unknown egress status");
-    assert!(serialized_unknown
+    let serialized_never_attempted =
+        serde_json::to_value(&never_attempted).expect("serialize never-attempted status");
+    assert!(serialized_never_attempted
         .get("last_delivery_duration_ms")
         .is_none());
-    assert!(serialized_unknown["egress"].get("actual_egress").is_none());
-    assert!(serialized_unknown["egress"]
+    assert!(serialized_never_attempted["egress"]
+        .get("actual_egress")
+        .is_none());
+    assert!(serialized_never_attempted["egress"]
+        .get("fallback_active")
+        .is_none());
+
+    // After a task admission failure, whole-attempt duration is present (may be 0 ms),
+    // while actual_egress and fallback_active remain omitted because no dial occurred.
+    let admission_failed = SinkStatus {
+        name: "telemetry".to_owned(),
+        pending: 1,
+        delivery: SinkDeliveryStatus::default(),
+        source_buffer: None,
+        delivery_buffer: None,
+        total_delivered: 0,
+        total_failed: 1,
+        replay_gaps: 0,
+        last_success_at_unix_ms: None,
+        last_failure_at_unix_ms: Some(1_760_000_001_500),
+        last_error: Some("webhook task admission: event task budget exhausted".to_owned()),
+        last_delivery_duration_ms: Some(0),
+        backlog: Some(SinkBacklogStatus {
+            unacked_count: 1,
+            oldest_unacked_at_unix_ms: Some(1_760_000_000_001),
+            sampled_at_unix_ms: 1_760_000_001_600,
+        }),
+        egress: Some(SinkEgressStatus {
+            configured_target: Some("management-pool".to_owned()),
+            fallback_direct: true,
+            actual_egress: None,
+            fallback_active: None,
+        }),
+        outbox_storage: None,
+        outbox_recovery: None,
+    };
+    let serialized_admission =
+        serde_json::to_value(&admission_failed).expect("serialize admission failure status");
+    assert_eq!(serialized_admission["last_delivery_duration_ms"], 0);
+    assert!(serialized_admission["egress"]
+        .get("actual_egress")
+        .is_none());
+    assert!(serialized_admission["egress"]
         .get("fallback_active")
         .is_none());
     assert_eq!(
-        serialized_unknown["backlog"]["oldest_unacked_at_unix_ms"],
-        1_760_000_001_000_u64
+        serialized_admission["backlog"]["oldest_unacked_at_unix_ms"],
+        1_760_000_000_001_u64
     );
     assert_eq!(
-        serialized_unknown["backlog"]["sampled_at_unix_ms"],
+        serialized_admission["backlog"]["sampled_at_unix_ms"],
         1_760_000_001_600_u64
     );
 }
