@@ -264,3 +264,79 @@ fn principals_query_response_roundtrips_with_principals_key() {
         serde_json::from_value(value).expect("deserialize principals response");
     assert_eq!(decoded, response);
 }
+
+#[test]
+fn flow_observation_examples_preserve_units_and_wire_presence() {
+    let examples: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/flow_observations.json")).unwrap();
+    for name in ["active_flows_limit_1", "counts", "after_close", "shared_ip"] {
+        let response: QueryResponse = serde_json::from_value(examples[name].clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(response).unwrap(),
+            examples[name],
+            "{name}"
+        );
+    }
+    let row = &examples["active_flows_limit_1"]["active_flows"][0];
+    let rates = &row["record"]["throughput"];
+    assert_eq!(rates["upload_bps"], 1200);
+    assert_eq!(rates["download_bps"], 2400);
+    assert_eq!(rates["upload_bps"], row["throughput_up_bps"]);
+    assert_eq!(rates["download_bps"], row["throughput_down_bps"]);
+    assert_eq!(rates["sampled_at_unix_ms"], 13500);
+    assert_eq!(row["record"]["traffic"]["bytes_up"], 4001);
+
+    let legacy = &examples["legacy_without_rates"];
+    let QueryResponse::ActiveFlows(rows) = serde_json::from_value(legacy.clone()).unwrap() else {
+        panic!("expected legacy flows")
+    };
+    assert!(rows[0].record.is_none());
+    // The typed default cannot establish that a zero was observed.
+    assert_eq!(rows[0].throughput_up_bps, 0);
+    assert!(legacy["active_flows"][0].get("throughput_up_bps").is_none());
+    assert!(legacy["active_flows"][0]
+        .get("throughput_down_bps")
+        .is_none());
+}
+
+#[test]
+fn only_complete_success_can_clear_omitted_principals() {
+    let examples: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/flow_observations.json")).unwrap();
+    let failed: zero_api::RawResponse =
+        serde_json::from_value(examples["failed_request"].clone()).unwrap();
+    assert!(!failed.ok);
+    assert!(failed.result.is_none());
+    assert_eq!(failed.error.unwrap().code, "unsupported");
+    let snapshot = |name: &str| {
+        let QueryResponse::PrincipalFlows(value) =
+            serde_json::from_value(examples[name].clone()).unwrap()
+        else {
+            panic!("expected counts")
+        };
+        value
+    };
+    let before = snapshot("counts");
+    let after = snapshot("after_close");
+    assert_eq!(before.principals[0].active_flows, 2);
+    assert_eq!(before.core_instance_id, after.core_instance_id);
+    assert!(after.session_registry_revision > before.session_registry_revision);
+    assert!(after.principals.is_empty());
+
+    let sync: zero_api::RawApiEvent =
+        serde_json::from_value(examples["sync_after_close"].clone()).unwrap();
+    assert_eq!(sync.event_type, zero_api::event_type::FLOW_SNAPSHOT);
+    assert_eq!(
+        sync.core_instance_id.as_deref(),
+        Some(after.core_instance_id.as_str())
+    );
+    assert_eq!(
+        sync.payload["session_registry_revision"],
+        after.session_registry_revision
+    );
+    assert_eq!(
+        sync.payload["principal_flows"],
+        examples["after_close"]["principal_flows"]["principals"]
+    );
+    assert_eq!(sync.payload["watermark"].as_u64(), sync.sequence);
+}

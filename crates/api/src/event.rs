@@ -9,6 +9,10 @@ pub mod event_type {
     pub const FLOW_ROUTED: &str = "flow.routed";
     pub const FLOW_UPDATED: &str = "flow.updated";
     pub const FLOW_COMPLETED: &str = "flow.completed";
+    /// Synchronization event. Its envelope scopes the payload to one core
+    /// instance. `payload.principal_flows` is the complete count list at
+    /// `session_registry_revision`, like [crate::PrincipalFlowsSnapshot].
+    /// `watermark` is a replay cursor, not a registry revision.
     pub const FLOW_SNAPSHOT: &str = "flow.snapshot";
     pub const PRINCIPAL_REVOKED: &str = "principal.revoked";
 

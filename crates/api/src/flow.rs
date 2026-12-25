@@ -17,6 +17,8 @@ pub struct FlowEventPayload {
     pub outcome: FlowOutcome,
     /// Authoritative active-flow count for this event's principal after the
     /// lifecycle transition. Present only when `principal_key` is known.
+    /// This replaces one count, never the whole snapshot. Missing means
+    /// unknown. Lifecycle events do not periodically refresh idle records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub principal_active_flows: Option<u64>,
     /// Monotonic ordering of principal flow state transitions inside the
@@ -221,10 +223,21 @@ pub struct FlowSocketBinding {
     pub interface_bound: bool,
 }
 
+/// Per-flow bytes per second (despite the historical bps suffix), not
+/// cumulative [TrafficStats] or interface rates. Reading a session refreshes
+/// both rates after at least 1000 ms since start or the last refresh, using
+/// integer byte deltas times 1000 divided by actual elapsed milliseconds.
+/// Earlier reads reuse the previous rates. Initial zeros before the first
+/// window closes do not establish inactivity. A later zero can also reflect
+/// rounding. Missing legacy fields mean unavailable, never measured zero.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlowThroughput {
+    /// From client toward destination.
     pub upload_bps: u64,
+    /// From destination toward client.
     pub download_bps: u64,
+    /// Observation time (finish time for completed flows). Cached rates can
+    /// predate this timestamp. It does not identify the exact window.
     pub sampled_at_unix_ms: u64,
 }
 
@@ -273,6 +286,8 @@ pub struct EndpointRef {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthInfo {
     pub scheme: String,
+    /// Opaque identity mapped by the consumer. Neither a source address
+    /// nor a credential scheme alone identifies this principal.
     pub principal_key: Option<String>,
     pub attributes: BTreeMap<String, String>,
 }

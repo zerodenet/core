@@ -22,8 +22,12 @@ pub enum QueryRequest {
     RecentDnsQueries(crate::DnsQueryFilter),
     TrafficStat(crate::TrafficGetQuery),
     TrafficStats(crate::TrafficListQuery),
+    /// Complete per-instance counts. See [crate::PrincipalFlowsSnapshot].
     PrincipalFlows(PrincipalFlowsQuery),
     Principals(PrincipalsQuery),
+    /// Filtered detail capped by the requested limit. There is no total
+    /// or truncation marker. A full page may omit flows or entire principals.
+    /// Summing its rates describes only the returned sample.
     ActiveFlows(FlowListQuery),
     RecentFlows(FlowListQuery),
     Flow(FlowGetQuery),
