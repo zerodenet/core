@@ -7,6 +7,13 @@ use zero_config::EventDispatcherConfig;
 
 use super::*;
 
+#[derive(Default)]
+pub(in crate::dispatcher) struct SubmitPendingOutcome {
+    pub(in crate::dispatcher) unready_sinks:
+        Vec<std::sync::Arc<dyn crate::registry::AsyncDeliverySink>>,
+    pub(in crate::dispatcher) freed_budget: bool,
+}
+
 pub(in crate::dispatcher) fn submit_pending(
     workers: &mut [SinkWorker],
     stats: &SharedSinkStats,
@@ -15,11 +22,12 @@ pub(in crate::dispatcher) fn submit_pending(
     outbox: &mut Option<DeliveryOutbox>,
     dispatcher_config: EventDispatcherConfig,
     allow_durable: bool,
-) -> Vec<std::sync::Arc<dyn crate::registry::AsyncDeliverySink>> {
+) -> SubmitPendingOutcome {
     let now = Instant::now();
     let len = pending.len();
     let mut deferred_unready = Vec::new();
     let mut deferred_tags = Vec::new();
+    let mut freed_budget = false;
 
     for _ in 0..len {
         let Some(delivery) = pending.pop_front() else {
@@ -27,6 +35,7 @@ pub(in crate::dispatcher) fn submit_pending(
         };
 
         if !allow_durable && !delivery.uses_outbox && is_discardable_sample(&delivery.event) {
+            freed_budget = true;
             continue;
         }
 
@@ -35,13 +44,12 @@ pub(in crate::dispatcher) fn submit_pending(
             continue;
         }
 
-        if delivery.next_due > now {
-            pending.push_back(delivery);
-            continue;
-        }
-
         if delivery.awaiting_ack {
-            retry_ack(stats, pending, outbox, delivery, dispatcher_config);
+            if delivery.next_due > now {
+                pending.push_back(delivery);
+            } else {
+                retry_ack(stats, pending, outbox, delivery, dispatcher_config);
+            }
             continue;
         }
 
@@ -49,6 +57,10 @@ pub(in crate::dispatcher) fn submit_pending(
             .iter_mut()
             .find(|worker| worker.tag == delivery.sink_tag)
         else {
+            if delivery.next_due > now && allow_durable {
+                pending.push_back(delivery);
+                continue;
+            }
             warn!(
                 sink = %delivery.sink_tag,
                 event_id = %delivery.event.event_id,
@@ -58,14 +70,60 @@ pub(in crate::dispatcher) fn submit_pending(
                 let _ = dl.publish(&delivery.event);
             }
             finish_delivery(stats, pending, outbox, delivery, dispatcher_config);
+            freed_budget = true;
             continue;
         };
 
         if !worker.is_delivery_ready() {
+            if !allow_durable {
+                if worker.in_flight.is_some() {
+                    pending.push_back(delivery);
+                    continue;
+                }
+                // Final shutdown drain (never startup waiting, reload handoff,
+                // or durable outbox retention): the backing detour runtime is
+                // no longer ready and will not publish again in this process.
+                // Terminate this non-durable delivery without bypassing detour
+                // or holding memory reservations that block sibling sinks.
+                let result = zero_api::PublishResult {
+                    delivered: false,
+                    retryable: false,
+                    message: Some(
+                        "event sink detour runtime is unavailable during shutdown".to_owned(),
+                    ),
+                };
+                let egress = worker.egress_status().map(|mut status| {
+                    status.actual_egress = None;
+                    status.fallback_active = None;
+                    status
+                });
+                record_delivery(stats, &worker.tag, &Ok(result.clone()), 0, egress);
+                handle_publish_result(
+                    stats,
+                    pending,
+                    0,
+                    dead_letter,
+                    outbox,
+                    dispatcher_config,
+                    delivery,
+                    Ok(result),
+                );
+                freed_budget = true;
+                continue;
+            }
+            if delivery.next_due > now {
+                pending.push_back(delivery);
+                continue;
+            }
             if !deferred_tags.iter().any(|tag| tag == &worker.tag) {
                 deferred_tags.push(worker.tag.clone());
                 deferred_unready.push(worker.sink_handle());
             }
+            pending.push_back(delivery);
+            continue;
+        }
+
+        if delivery.next_due > now {
             pending.push_back(delivery);
             continue;
         }
@@ -75,7 +133,10 @@ pub(in crate::dispatcher) fn submit_pending(
         }
     }
 
-    deferred_unready
+    SubmitPendingOutcome {
+        unready_sinks: deferred_unready,
+        freed_budget,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -161,10 +222,22 @@ pub(in crate::dispatcher) fn next_wait_interval(
                     || workers.iter().any(|worker| {
                         worker.tag == delivery.sink_tag
                             && worker.in_flight.is_none()
-                            && worker.is_delivery_ready()
+                            && (!allow_durable || worker.is_delivery_ready())
                     }))
         })
-        .map(|delivery| delivery.next_due.saturating_duration_since(now))
+        .map(|delivery| {
+            if !allow_durable
+                && !delivery.uses_outbox
+                && !delivery.awaiting_ack
+                && workers
+                    .iter()
+                    .any(|worker| worker.tag == delivery.sink_tag && !worker.is_delivery_ready())
+            {
+                Duration::ZERO
+            } else {
+                delivery.next_due.saturating_duration_since(now)
+            }
+        })
         .min();
     let persistence_due = blocked_events
         .front()

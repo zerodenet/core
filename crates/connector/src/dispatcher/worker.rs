@@ -91,6 +91,10 @@ impl SinkWorker {
         self.sink.is_delivery_ready()
     }
 
+    pub(super) fn egress_status(&self) -> Option<zero_api::SinkEgressStatus> {
+        self.sink.egress_status()
+    }
+
     pub(super) fn sink_handle(&self) -> Arc<dyn AsyncDeliverySink> {
         self.sink.clone()
     }

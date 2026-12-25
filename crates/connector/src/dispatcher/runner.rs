@@ -117,7 +117,7 @@ where
                 &delivery_budget,
             );
         }
-        let unready_sinks = if activated && !handing_off {
+        let submit_outcome = if activated && !handing_off {
             drain_event_source(
                 &source,
                 &mut source_rx,
@@ -143,8 +143,11 @@ where
                 !shutting_down,
             )
         } else {
-            Vec::new()
+            SubmitPendingOutcome::default()
         };
+        if submit_outcome.freed_budget && !blocked_events.is_empty() {
+            continue;
+        }
         refresh_pending_stats(stats, &pending, &workers, outbox.as_ref());
         source_budget.set_paused(!blocked_events.is_empty());
 
@@ -152,11 +155,11 @@ where
             let has_in_flight = workers.iter().any(|worker| worker.in_flight.is_some());
             let has_ready = pending.iter().any(|delivery| {
                 !delivery.uses_outbox
-                    && delivery.next_due <= Instant::now()
-                    && (delivery.awaiting_ack
-                        || workers.iter().any(|worker| {
-                            worker.tag == delivery.sink_tag && worker.is_delivery_ready()
-                        }))
+                    && (delivery.next_due <= Instant::now()
+                        || (!delivery.awaiting_ack
+                            && workers.iter().any(|worker| {
+                                worker.tag == delivery.sink_tag && !worker.is_delivery_ready()
+                            })))
             });
             if source_closed
                 && !has_in_flight
@@ -177,7 +180,8 @@ where
                 !shutting_down,
             )
         };
-        let wait_for_readiness = activated && !shutting_down && !unready_sinks.is_empty();
+        let wait_for_readiness =
+            activated && !shutting_down && !submit_outcome.unready_sinks.is_empty();
         tokio::select! {
             biased;
             ready = async { activation.as_mut().expect("pending publication receiver").await }, if activation.is_some() && !shutting_down => {
@@ -224,7 +228,7 @@ where
                 Some(event) => source_events.push_back(event),
                 None => source_closed = true,
             },
-            _ = wait_any_sink_ready(&unready_sinks), if wait_for_readiness => {}
+            _ = wait_any_sink_ready(&submit_outcome.unready_sinks), if wait_for_readiness => {}
             _ = tokio::time::sleep(wait_interval) => {}
         }
     }

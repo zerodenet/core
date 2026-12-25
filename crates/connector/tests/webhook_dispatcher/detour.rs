@@ -2054,3 +2054,264 @@ async fn detour_readiness_waits_without_burning_finite_retries_blocking_direct_o
         "real proxy failure after readiness must still obey max_retry_attempts=1 dead-letter: {dead_letter}"
     );
 }
+
+#[cfg(feature = "sink-jsonl")]
+#[tokio::test]
+async fn no_outbox_tight_budget_dual_sink_shutdown_and_reload_handoff_preserve_semantics() {
+    const OK_CLOSE: &[u8] =
+        b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+    // Part 1: Final shutdown drain with no outbox, tight 512B budget, both sink orders.
+    // Once proxy readiness transitions false (proxy stopped), the unready detour webhook
+    // must terminally fail into dead_letter without bypassing detour or starving JSONL.
+    for webhook_first in [true, false] {
+        let (proxy_addr, _proxy_srv) = spawn_multi_tls_https_server(vec![]).await;
+        let (direct_addr, _direct_srv) = spawn_multi_tls_https_server(vec![]).await;
+        let dialer = Arc::new(ControllableDialer::new(direct_addr));
+        dialer.set_route("pick", "primary", proxy_addr, true);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let jsonl_path = dir.path().join("audit.jsonl");
+        let dead_letter_path = dir.path().join("dead-letter.jsonl");
+
+        let webhook_sink = EventSinkConfig::Webhook {
+            tag: "detour-stop".to_owned(),
+            url: format!("https://localhost:{}/api/zero/events", proxy_addr.port()),
+            events: vec![event_type::ENGINE_STOPPED.to_owned()],
+            source_id: None,
+            headers: BTreeMap::new(),
+            allow_insecure: true,
+            detour: Some("pick".to_owned()),
+            fallback_direct: false,
+        };
+        let jsonl_sink = EventSinkConfig::JsonLines {
+            tag: "audit-stop".to_owned(),
+            path: jsonl_path.display().to_string(),
+            events: vec![event_type::ENGINE_STOPPED.to_owned()],
+            source_id: None,
+            max_bytes: None,
+            max_files: None,
+        };
+        let sinks = if webhook_first {
+            vec![webhook_sink, jsonl_sink]
+        } else {
+            vec![jsonl_sink, webhook_sink]
+        };
+
+        let api = ApiConfig {
+            event_sinks: sinks,
+            outbox_path: None,
+            dead_letter_path: Some(dead_letter_path.display().to_string()),
+            dispatcher: EventDispatcherConfig {
+                max_in_memory_delivery_bytes: 512,
+                max_retry_attempts: 1,
+                exhausted_delivery_policy: zero_config::ExhaustedDeliveryPolicy::DeadLetter,
+                retry_initial_delay_ms: 100,
+                retry_max_delay_ms: 100,
+                webhook_timeout_ms: 3_000,
+                ..unreserved_dispatcher_config()
+            },
+            ..Default::default()
+        };
+
+        let source = LiveEventSource::new();
+        let dispatcher = spawn_event_dispatcher_with_network(
+            source.clone(),
+            api,
+            None,
+            EventDispatcherOptions {
+                poll_interval: Duration::from_millis(20),
+                max_retry_attempts: 0,
+            },
+            EventDispatcherNetwork::new(dialer.clone()),
+        )
+        .expect("spawn dual-sink dispatcher")
+        .expect("dual-sink handle");
+
+        // Simulate proxy shutdown: orchestration_ready -> false, then terminal engine.stopped.
+        // Pad the event to ~460 serialized bytes so 1 sink fits in the 512B budget while
+        // the 2nd sink is guaranteed to block in `blocked_events` (`admission.rs:117-122`).
+        dialer.set_detour_ready(false);
+        let event_id = if webhook_first {
+            "stop-wh-first"
+        } else {
+            "stop-jsonl-first"
+        };
+        let mut terminal = sequenced_event(event_id, event_type::ENGINE_STOPPED, 1);
+        terminal.payload = serde_json::json!({ "padding": "x".repeat(320) });
+        source.push(terminal);
+
+        if webhook_first {
+            // Confirm webhook actually reserved the 512B budget and blocked JSONL before shutdown.
+            let _ = wait_for_sink_status(&dispatcher.status_handle(), "detour-stop", |s| {
+                s.backlog.is_some_and(|b| b.unacked_count == 1)
+            })
+            .await;
+            assert!(
+                std::fs::read_to_string(&jsonl_path)
+                    .unwrap_or_default()
+                    .trim()
+                    .is_empty(),
+                "before shutdown, unready webhook must hold the 512B budget so JSONL stays blocked"
+            );
+        }
+
+        tokio::time::timeout(Duration::from_secs(3), dispatcher.shutdown())
+            .await
+            .expect("no-outbox dual-sink shutdown must not hang");
+
+        assert_eq!(
+            dialer.direct_count(),
+            0,
+            "shutdown drain must never bypass detour via direct (webhook_first={webhook_first})"
+        );
+        assert!(
+            dialer.detour_history().is_empty(),
+            "stopped detour must not attempt dials (webhook_first={webhook_first})"
+        );
+
+        let audit_lines: Vec<serde_json::Value> = std::fs::read_to_string(&jsonl_path)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).expect("valid audit json"))
+            .collect();
+        let dl_lines: Vec<serde_json::Value> = std::fs::read_to_string(&dead_letter_path)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).expect("valid dead letter json"))
+            .collect();
+        assert_eq!(audit_lines.len(), 1);
+        assert_eq!(dl_lines.len(), 1);
+        assert_eq!(audit_lines[0]["event_id"], event_id);
+        assert_eq!(dl_lines[0]["original_event"]["event_id"], event_id);
+    }
+
+    // Part 2: Reload handoff with no outbox, tight 512B budget, and unready detour
+    // must NOT dead-letter; replacement dispatcher delivers both sinks once ready.
+    let (proxy_addr, proxy_srv) = spawn_multi_tls_https_server(vec![Some(OK_CLOSE)]).await;
+    let (direct_addr, _direct_srv) = spawn_multi_tls_https_server(vec![]).await;
+    let dialer = Arc::new(ControllableDialer::new(direct_addr));
+    dialer.set_route("pick", "primary", proxy_addr, true);
+    dialer.set_detour_ready(false);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let jsonl_path = dir.path().join("handoff-audit.jsonl");
+    let dead_letter_path = dir.path().join("handoff-dead-letter.jsonl");
+
+    let api = ApiConfig {
+        event_sinks: vec![
+            EventSinkConfig::Webhook {
+                tag: "detour-handoff".to_owned(),
+                url: format!("https://localhost:{}/api/zero/events", proxy_addr.port()),
+                events: vec![event_type::FLOW_COMPLETED.to_owned()],
+                source_id: None,
+                headers: BTreeMap::new(),
+                allow_insecure: true,
+                detour: Some("pick".to_owned()),
+                fallback_direct: false,
+            },
+            EventSinkConfig::JsonLines {
+                tag: "audit-handoff".to_owned(),
+                path: jsonl_path.display().to_string(),
+                events: vec![event_type::FLOW_COMPLETED.to_owned()],
+                source_id: None,
+                max_bytes: None,
+                max_files: None,
+            },
+        ],
+        outbox_path: None,
+        dead_letter_path: Some(dead_letter_path.display().to_string()),
+        dispatcher: EventDispatcherConfig {
+            max_in_memory_delivery_bytes: 512,
+            max_retry_attempts: 1,
+            exhausted_delivery_policy: zero_config::ExhaustedDeliveryPolicy::DeadLetter,
+            retry_initial_delay_ms: 100,
+            retry_max_delay_ms: 100,
+            webhook_timeout_ms: 3_000,
+            ..unreserved_dispatcher_config()
+        },
+        ..Default::default()
+    };
+
+    let source = LiveEventSource::new();
+    let first = spawn_event_dispatcher_with_network(
+        source.clone(),
+        api.clone(),
+        None,
+        EventDispatcherOptions {
+            poll_interval: Duration::from_millis(20),
+            max_retry_attempts: 0,
+        },
+        EventDispatcherNetwork::new(dialer.clone()),
+    )
+    .expect("spawn handoff dispatcher")
+    .expect("handoff handle");
+
+    let mut handoff_event =
+        sequenced_event("handoff-tight-budget-1", event_type::FLOW_COMPLETED, 1);
+    handoff_event.payload = serde_json::json!({ "padding": "y".repeat(320) });
+    source.push(handoff_event);
+    let _ = wait_for_sink_status(&first.status_handle(), "detour-handoff", |s| {
+        s.backlog.is_some_and(|b| b.unacked_count == 1)
+    })
+    .await;
+    assert!(
+        std::fs::read_to_string(&jsonl_path)
+            .unwrap_or_default()
+            .trim()
+            .is_empty(),
+        "tight 512B budget must keep audit-handoff in blocked_events across reload handoff"
+    );
+
+    let continuation = tokio::time::timeout(Duration::from_secs(3), first.shutdown_for_reload())
+        .await
+        .expect("reload handoff must not hang")
+        .expect("reload continuation");
+    assert!(
+        std::fs::read_to_string(&dead_letter_path)
+            .unwrap_or_default()
+            .trim()
+            .is_empty(),
+        "reload handoff must never dead-letter deferred unready deliveries"
+    );
+
+    let second = resume_event_dispatcher_with_network(
+        source,
+        api,
+        None,
+        EventDispatcherOptions {
+            poll_interval: Duration::from_millis(20),
+            max_retry_attempts: 0,
+        },
+        EventDispatcherNetwork::new(dialer.clone()),
+        continuation,
+    )
+    .expect("resume handoff dispatcher")
+    .expect("resumed handle");
+
+    dialer.set_detour_ready(true);
+    let _ = wait_for_sink_status(&second.status_handle(), "detour-handoff", |s| {
+        s.total_delivered == 1
+    })
+    .await;
+    let _ = wait_for_sink_status(&second.status_handle(), "audit-handoff", |s| {
+        s.total_delivered == 1
+    })
+    .await;
+    second.shutdown().await;
+
+    let proxy_reqs = proxy_srv.await.unwrap().unwrap();
+    assert_eq!(proxy_reqs.len(), 1);
+    let posted: serde_json::Value =
+        serde_json::from_str(request_body(&proxy_reqs[0])).expect("valid posted json");
+    assert_eq!(posted["event_id"], "handoff-tight-budget-1");
+
+    let audit = std::fs::read_to_string(&jsonl_path).unwrap_or_default();
+    assert!(audit.contains("handoff-tight-budget-1"));
+    assert!(std::fs::read_to_string(&dead_letter_path)
+        .unwrap_or_default()
+        .trim()
+        .is_empty());
+}

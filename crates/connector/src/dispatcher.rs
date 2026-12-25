@@ -38,7 +38,7 @@ use admission::{dispatch_event, fill_pending_from_outbox, is_discardable_sample}
 use children::DispatcherChildren;
 pub use continuation::{resume_event_dispatcher_with_network, EventDispatcherContinuation};
 use continuation::{ContinuationState, ShutdownMode};
-use delivery::{drain_worker_results, next_wait_interval, submit_pending};
+use delivery::{drain_worker_results, next_wait_interval, submit_pending, SubmitPendingOutcome};
 pub use failure::DispatcherRetirementFailure;
 use initialization::InitSignal;
 use outbox::{DeliveryOutbox, OutboxDelivery};
