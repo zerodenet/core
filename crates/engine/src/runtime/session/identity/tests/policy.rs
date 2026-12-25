@@ -86,7 +86,7 @@ pub(super) fn principal(id: SessionId, source: u8) -> Session {
 }
 
 #[test]
-fn native_admission_uses_the_same_device_registry_as_the_legacy_wrapper() {
+fn native_admission_uses_the_same_source_ip_registry_as_the_legacy_wrapper() {
     let engine = new_engine();
     let mut legacy = principal(SessionId(0), 1);
     legacy.auth.as_mut().unwrap().device_limit = Some(1);
@@ -96,7 +96,7 @@ fn native_admission_uses_the_same_device_registry_as_the_legacy_wrapper() {
     other.auth.as_mut().unwrap().device_limit = Some(1);
     refused(
         engine.prepare_session_with_identity(&identity, &mut other, "native"),
-        "device limit",
+        "source IP limit",
     );
     assert_eq!(engine.active_sessions().len(), 1);
     engine

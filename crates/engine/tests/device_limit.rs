@@ -61,14 +61,33 @@ fn device_limit_counts_unique_source_ips_across_concurrent_flows() {
 }
 
 #[test]
-fn device_limited_session_requires_an_observable_source_ip() {
+fn device_limit_requires_an_observable_source_ip() {
     let engine = engine();
 
-    assert!(matches!(
-        admit(&engine, "account:1", None, 1),
-        Err(EngineError::AdmissionDenied { .. })
-    ));
+    for source in [None, Some(Address::Domain("phone.invalid".into()))] {
+        assert!(matches!(
+            admit(&engine, "opaque/key", source, 1),
+            Err(EngineError::AdmissionDenied { reason }) if reason.contains("no observable source IP")
+        ));
+    }
     assert!(engine.active_sessions().is_empty());
+}
+
+#[test]
+fn device_limit_uses_ip_values_and_the_entire_opaque_key() {
+    let engine = engine();
+    let ip = Address::Ipv6(std::net::Ipv6Addr::LOCALHOST.octets());
+    let other = Address::Ipv4([192, 0, 2, 2]);
+    let mut first = admit(&engine, "a/b:1", Some(ip), 1).unwrap();
+    let mut same = admit(&engine, "a/b:1", Some(Address::Domain("[::1]".into())), 1).unwrap();
+    let mut independent = admit(&engine, "a/b:2", Some(other.clone()), 1).unwrap();
+    assert!(matches!(
+        admit(&engine, "a/b:1", Some(other), 1),
+        Err(EngineError::AdmissionDenied { reason }) if reason.contains("source IP limit")
+    ));
+    for handle in [&mut first, &mut same, &mut independent] {
+        handle.finish(SessionOutcome::DirectRelayed).unwrap();
+    }
 }
 
 #[test]

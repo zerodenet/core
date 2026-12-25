@@ -1,32 +1,31 @@
-//! Principal-scoped concurrent device accounting.
+//! Principal-scoped concurrent source IP accounting. Each carrier or flow holds one reference.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex, Weak};
 
-use zero_core::Address;
-
-type DeviceCounts = HashMap<String, HashMap<Address, usize>>;
+type SourceIpCounts = HashMap<String, HashMap<IpAddr, usize>>;
 
 #[derive(Debug, Default)]
-pub(crate) struct PrincipalDeviceRegistry {
-    inner: Arc<Mutex<DeviceCounts>>,
+pub(crate) struct PrincipalSourceIpRegistry {
+    inner: Arc<Mutex<SourceIpCounts>>,
 }
 
-impl PrincipalDeviceRegistry {
+impl PrincipalSourceIpRegistry {
     pub(crate) fn acquire(
         &self,
         principal_key: &str,
-        source_ip: Address,
+        source_ip: IpAddr,
         limit: u32,
     ) -> Option<PrincipalDeviceRegistration> {
         debug_assert!(limit > 0);
 
         let mut principals = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-        let devices = principals.entry(principal_key.to_owned()).or_default();
-        if !devices.contains_key(&source_ip) && devices.len() >= limit as usize {
+        let sources = principals.entry(principal_key.to_owned()).or_default();
+        if !sources.contains_key(&source_ip) && sources.len() >= limit as usize {
             return None;
         }
-        *devices.entry(source_ip.clone()).or_default() += 1;
+        *sources.entry(source_ip).or_default() += 1;
 
         Some(PrincipalDeviceRegistration {
             registry: Arc::downgrade(&self.inner),
@@ -36,7 +35,7 @@ impl PrincipalDeviceRegistry {
     }
 
     #[cfg(test)]
-    pub(crate) fn active_device_count(&self, principal_key: &str) -> usize {
+    pub(crate) fn active_source_ip_count(&self, principal_key: &str) -> usize {
         self.inner
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -47,9 +46,9 @@ impl PrincipalDeviceRegistry {
 
 #[derive(Debug)]
 pub struct PrincipalDeviceRegistration {
-    registry: Weak<Mutex<DeviceCounts>>,
+    registry: Weak<Mutex<SourceIpCounts>>,
     principal_key: String,
-    source_ip: Address,
+    source_ip: IpAddr,
 }
 
 impl Drop for PrincipalDeviceRegistration {
@@ -58,17 +57,17 @@ impl Drop for PrincipalDeviceRegistration {
             return;
         };
         let mut principals = registry.lock().unwrap_or_else(|error| error.into_inner());
-        let Some(devices) = principals.get_mut(&self.principal_key) else {
+        let Some(sources) = principals.get_mut(&self.principal_key) else {
             return;
         };
-        let Some(references) = devices.get_mut(&self.source_ip) else {
+        let Some(references) = sources.get_mut(&self.source_ip) else {
             return;
         };
         *references -= 1;
         if *references == 0 {
-            devices.remove(&self.source_ip);
+            sources.remove(&self.source_ip);
         }
-        if devices.is_empty() {
+        if sources.is_empty() {
             principals.remove(&self.principal_key);
         }
     }

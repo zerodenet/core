@@ -74,13 +74,13 @@ impl SessionRegistry {
         &self,
         session: &Session,
         mode: &str,
-        device_registration: Option<PrincipalDeviceRegistration>,
+        source_ip_registration: Option<PrincipalDeviceRegistration>,
         quota_registration: Option<PrincipalQuotaRegistration>,
     ) -> InsertedSession {
         let active = Arc::new(ActiveSessionEntry::new(
             session,
             mode,
-            device_registration,
+            source_ip_registration,
             quota_registration,
         ));
         let mut state = self.inner.lock().expect("session registry lock poisoned");
@@ -389,7 +389,7 @@ struct ActiveSessionEntry {
     cancelled: AtomicBool,
     cancellation_reason: Mutex<Option<String>>,
     cancellation: CancellationSlot,
-    _device_registration: Option<PrincipalDeviceRegistration>,
+    _source_ip_registration: Option<PrincipalDeviceRegistration>,
     quota_registration: Option<PrincipalQuotaRegistration>,
 }
 
@@ -405,7 +405,7 @@ impl ActiveSessionEntry {
     fn new(
         session: &Session,
         mode: &str,
-        device_registration: Option<PrincipalDeviceRegistration>,
+        source_ip_registration: Option<PrincipalDeviceRegistration>,
         quota_registration: Option<PrincipalQuotaRegistration>,
     ) -> Self {
         let started_at_unix_ms = unix_timestamp_ms();
@@ -453,7 +453,7 @@ impl ActiveSessionEntry {
             cancelled: AtomicBool::new(false),
             cancellation_reason: Mutex::new(None),
             cancellation: CancellationSlot(Mutex::new(None)),
-            _device_registration: device_registration,
+            _source_ip_registration: source_ip_registration,
             quota_registration,
         }
     }

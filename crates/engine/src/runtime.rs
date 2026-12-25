@@ -19,8 +19,8 @@ use super::plan::{
     TargetId,
 };
 use super::principal::{
-    PrincipalCancellationRegistry, PrincipalDeviceRegistry, PrincipalPolicyRegistry,
-    PrincipalQuotaRegistry,
+    PrincipalCancellationRegistry, PrincipalPolicyRegistry, PrincipalQuotaRegistry,
+    PrincipalSourceIpRegistry,
 };
 use super::session::{CompletedSessionHistory, FlowHook, FlowHookChain, SessionRegistry};
 
@@ -59,7 +59,7 @@ pub struct Engine {
     endpoint_facts: Arc<endpoint::EndpointFacts>,
     packet_routes: Arc<packet_route::PacketRoutes>,
     principal_cancellations: Arc<PrincipalCancellationRegistry>,
-    principal_devices: Arc<PrincipalDeviceRegistry>,
+    principal_source_ips: Arc<PrincipalSourceIpRegistry>,
     principal_policies: Arc<PrincipalPolicyRegistry>,
     principal_quotas: Arc<PrincipalQuotaRegistry>,
     completed_sessions: Arc<CompletedSessionHistory>,
@@ -278,7 +278,7 @@ impl Engine {
             endpoint_facts: Arc::new(endpoint::EndpointFacts::default()),
             packet_routes: Arc::new(packet_route::PacketRoutes::new(packet_route_limit)),
             principal_cancellations: Arc::new(PrincipalCancellationRegistry::default()),
-            principal_devices: Arc::new(PrincipalDeviceRegistry::default()),
+            principal_source_ips: Arc::new(PrincipalSourceIpRegistry::default()),
             principal_policies,
             principal_quotas,
             completed_sessions: CompletedSessionHistory::shared(),

@@ -1,4 +1,4 @@
-//! One authoritative policy/hook/device/quota and registry admission path.
+//! One authoritative policy/hook/source IP/quota and registry admission path.
 use super::*;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -68,13 +68,13 @@ impl Engine {
                 });
             }
         }
-        let device_registration =
+        let source_ip_registration =
             self.acquire_principal_device(session.auth.as_ref(), session.source_ip.as_ref())?;
         let quota_registration = self.principal_quotas.acquire(session.auth.as_ref())?;
         let inserted = self.session_registry.insert(
             session,
             mode.kind(),
-            device_registration,
+            source_ip_registration,
             quota_registration,
         );
         self.session_registry.bind_traffic(
