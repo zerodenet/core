@@ -90,6 +90,92 @@ pub(crate) fn resolve_target_chains(
     resolve_target_chains_inner(plan, outbound_group_state, target_id, &mut stack)
 }
 
+/// Resolve `target_id` without side effects when its effective execution path
+/// is completely determined by the current snapshot and group state.
+///
+/// Returns `None` when resolution depends on per-connection rotation or
+/// runtime candidate probing (`load_balance`, `fallback`), hits a cycle, or
+/// encounters a missing target.
+pub(crate) fn resolve_deterministic_target_path(
+    plan: &EnginePlan,
+    outbound_group_state: &OutboundGroupStateStore,
+    target_id: TargetId,
+) -> Option<Vec<TargetId>> {
+    let mut visiting = Vec::new();
+    let mut path = Vec::new();
+    resolve_deterministic_target_path_inner(
+        plan,
+        outbound_group_state,
+        target_id,
+        &mut visiting,
+        &mut path,
+    )?;
+    Some(path)
+}
+
+fn resolve_deterministic_target_path_inner(
+    plan: &EnginePlan,
+    outbound_group_state: &OutboundGroupStateStore,
+    target_id: TargetId,
+    visiting: &mut Vec<TargetId>,
+    path: &mut Vec<TargetId>,
+) -> Option<()> {
+    if visiting.contains(&target_id) {
+        return None;
+    }
+    let target = plan.target(target_id)?;
+    visiting.push(target_id);
+    path.push(target_id);
+    let resolved = match target.kind() {
+        TargetKind::Outbound(_) => Some(()),
+        TargetKind::Selector(selector) => {
+            let selected = outbound_group_state
+                .selector_selected_target(target_id)
+                .unwrap_or_else(|| selector.initial_member());
+            resolve_deterministic_target_path_inner(
+                plan,
+                outbound_group_state,
+                selected,
+                visiting,
+                path,
+            )
+        }
+        TargetKind::UrlTest(urltest) => {
+            let selected = outbound_group_state
+                .selected_target(target_id)
+                .unwrap_or_else(|| urltest.initial_member());
+            resolve_deterministic_target_path_inner(
+                plan,
+                outbound_group_state,
+                selected,
+                visiting,
+                path,
+            )
+        }
+        TargetKind::Relay(relay) => {
+            let mut ok = Some(());
+            for &member_id in relay.chain() {
+                if resolve_deterministic_target_path_inner(
+                    plan,
+                    outbound_group_state,
+                    member_id,
+                    visiting,
+                    path,
+                )
+                .is_none()
+                {
+                    ok = None;
+                    break;
+                }
+            }
+            ok
+        }
+        TargetKind::Fallback(_) | TargetKind::LoadBalance(_) => None,
+    };
+    visiting.pop();
+    resolved
+}
+
 fn resolve_target_inner<'a>(
     plan: &'a EnginePlan,
     outbound_group_state: &OutboundGroupStateStore,
@@ -308,12 +394,33 @@ fn resolve_target_chains_inner(
             })
             .collect(),
         TargetKind::Relay(relay) => {
-            // Relay chains go through all proxies in order.
+            // Relay chains go through every hop in order; expand nested groups
+            // so the reported chain reflects each hop's active selection.
             let mut full_chain = stack.clone();
+            let mut valid = true;
             for &member_id in relay.chain() {
-                full_chain.push(member_id);
+                let mut visiting = stack.clone();
+                let mut hop_path = Vec::new();
+                if resolve_deterministic_target_path_inner(
+                    plan,
+                    outbound_group_state,
+                    member_id,
+                    &mut visiting,
+                    &mut hop_path,
+                )
+                .is_some()
+                {
+                    full_chain.extend(hop_path);
+                } else {
+                    valid = false;
+                    break;
+                }
             }
-            vec![full_chain]
+            if valid {
+                vec![full_chain]
+            } else {
+                Vec::new()
+            }
         }
         TargetKind::UrlTest(urltest) => {
             let selected = outbound_group_state

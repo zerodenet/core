@@ -255,6 +255,26 @@ impl WebhookEventSink {
         )
     }
 
+    fn record_unattempted_failure(&self) {
+        let mut state = self.routing.lock().expect("webhook routing state");
+        state.actual_egress = None;
+        state.fallback_active = None;
+    }
+
+    fn abort_unstarted_attempt(&self, selection: AttemptSelection) {
+        let mut state = self.routing.lock().expect("webhook routing state");
+        state.actual_egress = None;
+        state.fallback_active = None;
+        match selection {
+            AttemptSelection::Direct { .. } | AttemptSelection::Detour { .. } => {
+                state.primary_client = None;
+            }
+            AttemptSelection::FallbackCooldown { .. } => {
+                state.fallback_client = None;
+            }
+        }
+    }
+
     fn finish_attempt(
         &self,
         selection: AttemptSelection,
@@ -267,28 +287,36 @@ impl WebhookEventSink {
             AttemptSelection::Direct { prior_egress } => {
                 if obs.dial_called {
                     state.actual_egress = obs.actual_egress.clone();
-                    if let Some(cached) = state.primary_client.as_mut() {
+                    state.fallback_active = Some(false);
+                    if transport_error {
+                        state.primary_client = None;
+                    } else if let Some(cached) = state.primary_client.as_mut() {
                         cached.actual_egress = obs.actual_egress.clone();
                     }
+                } else if !transport_error && prior_egress.is_some() {
+                    state.actual_egress = prior_egress;
+                    state.fallback_active = Some(false);
                 } else {
-                    state.actual_egress = prior_egress.or_else(|| Some("direct".to_owned()));
-                }
-                state.fallback_active = Some(false);
-                if transport_error {
+                    state.actual_egress = None;
+                    state.fallback_active = None;
                     state.primary_client = None;
                 }
             }
             AttemptSelection::FallbackCooldown { prior_egress } => {
                 if obs.dial_called {
                     state.actual_egress = obs.actual_egress.clone();
-                    if let Some(cached) = state.fallback_client.as_mut() {
+                    state.fallback_active = Some(true);
+                    if transport_error {
+                        state.fallback_client = None;
+                    } else if let Some(cached) = state.fallback_client.as_mut() {
                         cached.actual_egress = obs.actual_egress.clone();
                     }
+                } else if !transport_error && prior_egress.is_some() {
+                    state.actual_egress = prior_egress;
+                    state.fallback_active = Some(true);
                 } else {
-                    state.actual_egress = prior_egress.or_else(|| Some("direct".to_owned()));
-                }
-                state.fallback_active = Some(true);
-                if transport_error {
+                    state.actual_egress = None;
+                    state.fallback_active = None;
                     state.fallback_client = None;
                 }
             }
@@ -323,13 +351,17 @@ impl WebhookEventSink {
                         state.actual_egress = None;
                         state.fallback_active = Some(false);
                     }
-                } else {
+                } else if !transport_error && prior_egress.is_some() {
                     state.clear_fallback_cooldown();
                     state.actual_egress = prior_egress;
                     state.fallback_active = Some(false);
-                    if !poolable || transport_error {
+                    if !poolable {
                         state.primary_client = None;
                     }
+                } else {
+                    state.actual_egress = None;
+                    state.fallback_active = None;
+                    state.primary_client = None;
                 }
             }
         }
@@ -354,12 +386,16 @@ impl AsyncDeliverySink for WebhookEventSink {
     async fn publish(&self, event: Arc<RawApiEvent>) -> ApiResult<PublishResult> {
         let request = match self.request(&event) {
             Ok(request) => request,
-            Err(error) => return Ok(request_failure(error)),
+            Err(error) => {
+                self.record_unattempted_failure();
+                return Ok(request_failure(error));
+            }
         };
 
         let now = tokio::time::Instant::now();
         let deadline = now + self.timeout;
         if let Err(error) = self.dialer.prepare_request(deadline).await {
+            self.record_unattempted_failure();
             return Ok(request_failure(format!(
                 "webhook network preparation: {error}"
             )));
@@ -406,7 +442,7 @@ impl AsyncDeliverySink for WebhookEventSink {
             }
         });
         if let Err(error) = self.dialer.spawn_event_task(task) {
-            self.finish_attempt(selection, &observation, true);
+            self.abort_unstarted_attempt(selection);
             return Ok(request_failure(format!("webhook task admission: {error}")));
         }
         let (result, transport_error) = tokio::select! {
@@ -548,13 +584,16 @@ impl Service<Uri> for EgressHttpConnector {
                             Ok(EventSinkConnection::new(connected.stream))
                         }
                         Ok(Err(detour_error)) => {
-                            if !fallback_direct || tokio::time::Instant::now() >= deadline {
+                            if !fallback_direct
+                                || !detour_error.allows_direct_fallback()
+                                || tokio::time::Instant::now() >= deadline
+                            {
                                 if let Some(obs) = &observation {
                                     obs.lock()
                                         .expect("attempt observation")
                                         .record_dial_failed(false);
                                 }
-                                return Err(detour_error);
+                                return Err(detour_error.into_io_error());
                             }
                             fallback_connect_direct(
                                 &dialer,
@@ -562,7 +601,7 @@ impl Service<Uri> for EgressHttpConnector {
                                 host,
                                 port,
                                 &target,
-                                detour_error,
+                                detour_error.into_io_error(),
                                 deadline,
                             )
                             .await

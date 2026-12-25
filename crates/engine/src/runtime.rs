@@ -15,8 +15,8 @@ use super::health::{OutboundHealth, PassiveRelayHealth, ProbeTriggerRegistry};
 use super::observability::EngineEventLog;
 use super::observability::EngineStats;
 use super::plan::{
-    resolve_target_chains, resolve_target_id, EnginePlan, ResolvedLeafOutbound, ResolvedOutbound,
-    TargetId,
+    resolve_deterministic_target_path, resolve_target_chains, resolve_target_id, EnginePlan,
+    ResolvedLeafOutbound, ResolvedOutbound, TargetId,
 };
 use super::principal::{
     PrincipalCancellationRegistry, PrincipalDeviceRegistry, PrincipalPolicyRegistry,
@@ -747,6 +747,14 @@ impl Engine {
         target_id: TargetId,
     ) -> Vec<Vec<TargetId>> {
         resolve_target_chains(&snapshot.plan, &snapshot.outbound_group_state, target_id)
+    }
+
+    pub fn resolve_deterministic_target_path_in_snapshot(
+        &self,
+        snapshot: &EngineRuntimeSnapshot,
+        target_id: TargetId,
+    ) -> Option<Vec<TargetId>> {
+        resolve_deterministic_target_path(&snapshot.plan, &snapshot.outbound_group_state, target_id)
     }
 
     pub fn target_tag(&self, target_id: TargetId) -> Option<String> {

@@ -1,3 +1,5 @@
+use std::error::Error;
+use std::fmt;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -22,8 +24,83 @@ pub struct EventSinkDetourStream {
     pub is_direct: bool,
 }
 
-pub type EventSinkDetourConnectFuture =
-    Pin<Box<dyn Future<Output = io::Result<EventSinkDetourStream>> + Send + 'static>>;
+/// Structured failure stage/class for dialing a webhook through a detour.
+///
+/// Only explicit network-level establishment failures (`NetworkConnect`) may
+/// trigger `fallback_direct = true`. Proxy authentication, TLS certificate
+/// verification, protocol/policy rejections, and local/config failures must
+/// never silently bypass the detour via direct egress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetourConnectFailureKind {
+    /// Network-level connect failure to the detour proxy/tunnel (DNS/TCP dial
+    /// failure or proxy connect/handshake stall timeout).
+    NetworkConnect,
+    /// Proxy authentication, TLS certificate verification, protocol/policy
+    /// rejection, or `block` outbound.
+    Rejected,
+    /// Configuration, missing target, stale plan, cancellation, capacity, or
+    /// local runtime preparation failure.
+    LocalOrConfig,
+}
+
+/// Structured detour dial error preserving failure classification across
+/// [`EventSinkTcpDialer::connect_detour`].
+#[derive(Debug)]
+pub struct EventSinkDetourError {
+    kind: DetourConnectFailureKind,
+    error: io::Error,
+}
+
+impl EventSinkDetourError {
+    pub fn network_connect(error: io::Error) -> Self {
+        Self {
+            kind: DetourConnectFailureKind::NetworkConnect,
+            error,
+        }
+    }
+
+    pub fn rejected(error: io::Error) -> Self {
+        Self {
+            kind: DetourConnectFailureKind::Rejected,
+            error,
+        }
+    }
+
+    pub fn local_or_config(error: io::Error) -> Self {
+        Self {
+            kind: DetourConnectFailureKind::LocalOrConfig,
+            error,
+        }
+    }
+
+    pub fn kind(&self) -> DetourConnectFailureKind {
+        self.kind
+    }
+
+    pub fn allows_direct_fallback(&self) -> bool {
+        matches!(self.kind, DetourConnectFailureKind::NetworkConnect)
+    }
+
+    pub fn into_io_error(self) -> io::Error {
+        self.error
+    }
+}
+
+impl fmt::Display for EventSinkDetourError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.error, f)
+    }
+}
+
+impl Error for EventSinkDetourError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+pub type EventSinkDetourConnectFuture = Pin<
+    Box<dyn Future<Output = Result<EventSinkDetourStream, EventSinkDetourError>> + Send + 'static>,
+>;
 
 /// Narrow network boundary used by event delivery transports.
 ///
@@ -43,10 +120,10 @@ pub trait EventSinkTcpDialer: Send + Sync + 'static {
         _deadline: tokio::time::Instant,
     ) -> EventSinkDetourConnectFuture {
         Box::pin(async move {
-            Err(io::Error::new(
+            Err(EventSinkDetourError::local_or_config(io::Error::new(
                 io::ErrorKind::Unsupported,
                 format!("event sink dialer does not support detour `{detour}`"),
-            ))
+            )))
         })
     }
 

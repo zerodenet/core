@@ -5,13 +5,15 @@
 
 mod command;
 pub(in crate::runtime) mod configuration;
+mod detour;
 mod event;
 mod model;
 mod query;
 mod util;
 
 pub use configuration::{ConfigApplyReconciler, ConfigReconcileResult};
-pub use model::{ConnectedOutboundTcp, ProxyHandle};
+pub use detour::{ConnectedOutboundTcp, OutboundTcpConnectError, OutboundTcpFailureKind};
+pub use model::ProxyHandle;
 
 mod control_query;
 pub use control_query::{

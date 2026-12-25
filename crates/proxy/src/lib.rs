@@ -19,9 +19,9 @@ pub use adapters::wireguard::inbound::test_support::WgCleanupFence;
 pub use inbound::{TunInterfaceOptions, TunRuntimeOptions};
 pub use inventory::ProtocolInventory;
 pub use runtime::{
-    ConfigApplyReconciler, ConfigReconcileResult, ConnectedOutboundTcp, Proxy,
-    ProxyCapabilitiesQuery, ProxyControlQuery, ProxyDiagnosticsQuery, ProxyHandle,
-    ProxyHealthQuery, ProxyPreparation, RunningProxy,
+    ConfigApplyReconciler, ConfigReconcileResult, ConnectedOutboundTcp, OutboundTcpConnectError,
+    OutboundTcpFailureKind, Proxy, ProxyCapabilitiesQuery, ProxyControlQuery,
+    ProxyDiagnosticsQuery, ProxyHandle, ProxyHealthQuery, ProxyPreparation, RunningProxy,
 };
 pub use validation::{validate_config, validate_prepared_configuration};
 

@@ -10,8 +10,8 @@ use std::{
 use tokio::time::Instant;
 #[cfg(feature = "event-dispatcher")]
 use zero_connector::{
-    EventSinkDetourConnectFuture, EventSinkDetourStream, EventSinkTcpConnectFuture,
-    EventSinkTcpDialer,
+    EventSinkDetourConnectFuture, EventSinkDetourError, EventSinkDetourStream,
+    EventSinkTcpConnectFuture, EventSinkTcpDialer,
 };
 use zero_core::component::{ComponentInstanceId, ResourceGeneration};
 use zero_platform_tokio::controlled_carrier::CarrierOriginalTotals;
@@ -258,16 +258,27 @@ impl EventSinkTcpDialer for ApplicationEventSinkTcpDialer {
         let epoch = self.current();
         let proxy = self.proxy.clone();
         Box::pin(async move {
-            let _epoch = epoch?;
+            let _epoch = epoch.map_err(EventSinkDetourError::local_or_config)?;
             let proxy = proxy.ok_or_else(|| {
-                io::Error::new(
+                EventSinkDetourError::local_or_config(io::Error::new(
                     io::ErrorKind::Unsupported,
                     format!("event sink dialer has no proxy runtime for detour `{detour}`"),
-                )
+                ))
             })?;
             let connected = proxy
                 .connect_outbound_tcp_with_deadline(Some(&detour), &host, port, deadline)
-                .await?;
+                .await
+                .map_err(|error| match error.kind() {
+                    zero_proxy::OutboundTcpFailureKind::NetworkConnect => {
+                        EventSinkDetourError::network_connect(error.into_io_error())
+                    }
+                    zero_proxy::OutboundTcpFailureKind::Rejected => {
+                        EventSinkDetourError::rejected(error.into_io_error())
+                    }
+                    zero_proxy::OutboundTcpFailureKind::LocalOrConfig => {
+                        EventSinkDetourError::local_or_config(error.into_io_error())
+                    }
+                })?;
             Ok(EventSinkDetourStream {
                 stream: Box::new(connected.stream) as Box<dyn zero_connector::EventSinkTcpStream>,
                 actual_egress: connected.outbound_tag,

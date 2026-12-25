@@ -290,3 +290,125 @@ fn explicit_embedded_restore_keeps_the_original_choices_after_staged_selector_ac
         Some("b")
     );
 }
+
+#[test]
+fn deterministic_target_path_expands_nested_relay_and_rejects_dynamic_groups() {
+    let cfg = config(
+        &["a", "b", "c", "d"],
+        json!([
+            {
+                "tag": "choice",
+                "type": "selector",
+                "outbounds": ["a", "b"],
+                "default": "a"
+            },
+            {
+                "tag": "inner-relay",
+                "type": "relay",
+                "proxies": ["choice", "d"]
+            },
+            {
+                "tag": "outer-relay",
+                "type": "relay",
+                "proxies": ["inner-relay", "c"]
+            },
+            {
+                "tag": "fb",
+                "type": "fallback",
+                "outbounds": ["a", "b"]
+            },
+            {
+                "tag": "lb",
+                "type": "load_balance",
+                "outbounds": ["a", "b"],
+                "strategy": "round_robin"
+            },
+            {
+                "tag": "select-lb",
+                "type": "selector",
+                "outbounds": ["lb", "a"],
+                "default": "lb"
+            }
+        ]),
+    );
+    let engine = Engine::new(cfg).unwrap();
+    let render = |snap: &zero_engine::EngineRuntimeSnapshot, tag: &str| {
+        let id = snap.plan().target_id(tag).unwrap();
+        engine
+            .resolve_deterministic_target_path_in_snapshot(snap, id)
+            .map(|path| {
+                path.into_iter()
+                    .map(|tid| engine.target_tag_in_snapshot(snap, tid).unwrap())
+                    .collect::<Vec<_>>()
+            })
+    };
+
+    let snap = engine.runtime_snapshot();
+    assert_eq!(
+        render(&snap, "outer-relay"),
+        Some(vec![
+            "outer-relay".to_owned(),
+            "inner-relay".to_owned(),
+            "choice".to_owned(),
+            "a".to_owned(),
+            "d".to_owned(),
+            "c".to_owned(),
+        ])
+    );
+    let chains_before: Vec<Vec<String>> = engine
+        .resolve_target_chains_in_snapshot(&snap, snap.plan().target_id("outer-relay").unwrap())
+        .into_iter()
+        .map(|chain| {
+            chain
+                .into_iter()
+                .map(|tid| engine.target_tag_in_snapshot(&snap, tid).unwrap())
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        chains_before,
+        vec![vec!["outer-relay", "inner-relay", "choice", "a", "d", "c",]]
+    );
+
+    // Dynamic groups cannot reliably guarantee a pooled connection's active egress.
+    assert_eq!(render(&snap, "fb"), None);
+    assert_eq!(render(&snap, "lb"), None);
+    assert_eq!(render(&snap, "select-lb"), None);
+
+    // Switching the nested selector updates both the deterministic path and effective chains.
+    engine.set_selector_target("choice", "b").unwrap();
+    let snap2 = engine.runtime_snapshot();
+    assert_eq!(
+        render(&snap2, "outer-relay"),
+        Some(vec![
+            "outer-relay".to_owned(),
+            "inner-relay".to_owned(),
+            "choice".to_owned(),
+            "b".to_owned(),
+            "d".to_owned(),
+            "c".to_owned(),
+        ])
+    );
+    let chains_after: Vec<Vec<String>> = engine
+        .resolve_target_chains_in_snapshot(&snap2, snap2.plan().target_id("outer-relay").unwrap())
+        .into_iter()
+        .map(|chain| {
+            chain
+                .into_iter()
+                .map(|tid| engine.target_tag_in_snapshot(&snap2, tid).unwrap())
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        chains_after,
+        vec![vec!["outer-relay", "inner-relay", "choice", "b", "d", "c",]]
+    );
+
+    // Switching select-lb away from lb to deterministic leaf `a` restores a deterministic key.
+    engine.set_selector_target("select-lb", "a").unwrap();
+    let snap3 = engine.runtime_snapshot();
+    assert_eq!(
+        render(&snap3, "select-lb"),
+        Some(vec!["select-lb".to_owned(), "a".to_owned()])
+    );
+}

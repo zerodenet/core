@@ -6,7 +6,8 @@ mod static_identity;
 pub use static_identity::OutboundStaticBinding;
 
 pub(crate) use resolve::{
-    resolve_target_chains, resolve_target_id, resolve_target_id_with_urltest_selector,
+    resolve_deterministic_target_path, resolve_target_chains, resolve_target_id,
+    resolve_target_id_with_urltest_selector,
 };
 pub use resolve::{OutboundIdentity, ResolvedLeafOutbound, ResolvedOutbound};
 

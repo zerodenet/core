@@ -9,9 +9,9 @@ use tokio::io::AsyncWriteExt as _;
 use zero_api::{event_type, ApiEvent, EventFilter, EventSource, EventStream, RawApiEvent};
 use zero_config::{ApiConfig, EventDispatcherConfig, EventSinkConfig};
 use zero_connector::{
-    spawn_event_dispatcher_with_network, EventDispatcherNetwork, EventDispatcherOptions,
-    EventSinkDetourConnectFuture, EventSinkDetourStream, EventSinkTcpConnectFuture,
-    EventSinkTcpDialer, EventSinkTcpStream,
+    spawn_event_dispatcher_with_network, DetourConnectFailureKind, EventDispatcherNetwork,
+    EventDispatcherOptions, EventSinkDetourConnectFuture, EventSinkDetourError,
+    EventSinkDetourStream, EventSinkTcpConnectFuture, EventSinkTcpDialer, EventSinkTcpStream,
 };
 
 use super::{
@@ -107,6 +107,7 @@ struct RouteEntry {
     leaf: String,
     target: SocketAddr,
     online: bool,
+    failure_kind: DetourConnectFailureKind,
 }
 
 /// Controllable dialer that records direct vs detour dials, supports live
@@ -117,6 +118,8 @@ struct ControllableDialer {
     detour_calls: Arc<Mutex<Vec<(String, String)>>>,
     routes: Arc<Mutex<BTreeMap<String, RouteEntry>>>,
     fail_direct: Arc<AtomicBool>,
+    fail_spawn_event_task: Arc<AtomicBool>,
+    fail_prepare_request: Arc<AtomicBool>,
 }
 
 impl ControllableDialer {
@@ -127,16 +130,36 @@ impl ControllableDialer {
             detour_calls: Arc::new(Mutex::new(Vec::new())),
             routes: Arc::new(Mutex::new(BTreeMap::new())),
             fail_direct: Arc::new(AtomicBool::new(false)),
+            fail_spawn_event_task: Arc::new(AtomicBool::new(false)),
+            fail_prepare_request: Arc::new(AtomicBool::new(false)),
         }
     }
 
     fn set_route(&self, detour: &str, leaf: &str, target: SocketAddr, online: bool) {
+        self.set_route_with_failure(
+            detour,
+            leaf,
+            target,
+            online,
+            DetourConnectFailureKind::NetworkConnect,
+        );
+    }
+
+    fn set_route_with_failure(
+        &self,
+        detour: &str,
+        leaf: &str,
+        target: SocketAddr,
+        online: bool,
+        failure_kind: DetourConnectFailureKind,
+    ) {
         self.routes.lock().expect("routes").insert(
             detour.to_owned(),
             RouteEntry {
                 leaf: leaf.to_owned(),
                 target,
                 online,
+                failure_kind,
             },
         );
     }
@@ -151,6 +174,36 @@ impl ControllableDialer {
 }
 
 impl EventSinkTcpDialer for ControllableDialer {
+    fn prepare_request(
+        &self,
+        _deadline: tokio::time::Instant,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send + '_>> {
+        let fail = self.fail_prepare_request.load(Ordering::Acquire);
+        Box::pin(async move {
+            if fail {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "event network preparation rejected",
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    fn spawn_event_task(
+        &self,
+        task: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>>,
+    ) -> io::Result<()> {
+        if self.fail_spawn_event_task.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "event task budget exhausted",
+            ));
+        }
+        tokio::spawn(task);
+        Ok(())
+    }
+
     fn connect(&self, _host: String, _port: u16) -> EventSinkTcpConnectFuture {
         let target = self.direct_target;
         let calls = self.direct_calls.clone();
@@ -182,24 +235,36 @@ impl EventSinkTcpDialer for ControllableDialer {
                 leaf,
                 target,
                 online,
+                failure_kind,
             }) = route
             else {
-                return Err(io::Error::new(
+                return Err(EventSinkDetourError::local_or_config(io::Error::new(
                     io::ErrorKind::NotFound,
                     format!("unknown detour `{detour}`"),
-                ));
+                )));
             };
             calls
                 .lock()
                 .expect("detour calls")
                 .push((detour, leaf.clone()));
             if !online {
-                return Err(io::Error::new(
+                let err = io::Error::new(
                     io::ErrorKind::ConnectionRefused,
                     format!("proxy `{leaf}` unreachable with Bearer top-secret-proxy-token-999"),
-                ));
+                );
+                return Err(match failure_kind {
+                    DetourConnectFailureKind::NetworkConnect => {
+                        EventSinkDetourError::network_connect(err)
+                    }
+                    DetourConnectFailureKind::Rejected => EventSinkDetourError::rejected(err),
+                    DetourConnectFailureKind::LocalOrConfig => {
+                        EventSinkDetourError::local_or_config(err)
+                    }
+                });
             }
-            let stream = tokio::net::TcpStream::connect(target).await?;
+            let stream = tokio::net::TcpStream::connect(target)
+                .await
+                .map_err(EventSinkDetourError::network_connect)?;
             Ok(EventSinkDetourStream {
                 stream: Box::new(stream) as Box<dyn EventSinkTcpStream>,
                 actual_egress: leaf,
@@ -850,4 +915,256 @@ async fn lost_ack_retries_with_same_event_id_and_preserves_oldest_backlog_across
         dead_letter.trim().is_empty(),
         "no events should be dead-lettered: {dead_letter}"
     );
+}
+
+#[tokio::test]
+async fn rejected_and_local_detour_failures_never_fallback_direct() {
+    let (direct_addr, _direct_srv) = spawn_multi_tls_https_server(vec![]).await;
+    let dialer = Arc::new(ControllableDialer::new(direct_addr));
+    dialer.set_route_with_failure(
+        "auth-rejected-proxy",
+        "hk-auth",
+        direct_addr,
+        false,
+        DetourConnectFailureKind::Rejected,
+    );
+    dialer.set_route_with_failure(
+        "local-config-proxy",
+        "hk-local",
+        direct_addr,
+        false,
+        DetourConnectFailureKind::LocalOrConfig,
+    );
+
+    let api = ApiConfig {
+        event_sinks: vec![
+            EventSinkConfig::Webhook {
+                tag: "rejected-sink".to_owned(),
+                url: format!("https://localhost:{}/events", direct_addr.port()),
+                events: vec![event_type::FLOW_COMPLETED.to_owned()],
+                source_id: None,
+                headers: BTreeMap::new(),
+                allow_insecure: true,
+                detour: Some("auth-rejected-proxy".to_owned()),
+                fallback_direct: true,
+            },
+            EventSinkConfig::Webhook {
+                tag: "local-sink".to_owned(),
+                url: format!("https://localhost:{}/events", direct_addr.port()),
+                events: vec![event_type::FLOW_COMPLETED.to_owned()],
+                source_id: None,
+                headers: BTreeMap::new(),
+                allow_insecure: true,
+                detour: Some("local-config-proxy".to_owned()),
+                fallback_direct: true,
+            },
+        ],
+        dispatcher: EventDispatcherConfig {
+            retry_initial_delay_ms: 50,
+            retry_max_delay_ms: 100,
+            ..unreserved_dispatcher_config()
+        },
+        ..Default::default()
+    };
+
+    let dispatcher = spawn_event_dispatcher_with_network(
+        StaticEventSource {
+            events: Arc::new(Mutex::new(vec![sequenced_event(
+                "ev-no-bypass",
+                event_type::FLOW_COMPLETED,
+                1,
+            )])),
+        },
+        api,
+        None,
+        EventDispatcherOptions {
+            poll_interval: Duration::from_millis(10),
+            max_retry_attempts: 2,
+        },
+        EventDispatcherNetwork::new(dialer.clone()),
+    )
+    .expect("spawn dispatcher")
+    .expect("dispatcher handle");
+
+    wait_for_sink_failures(&dispatcher.status_handle(), "rejected-sink", 2).await;
+    wait_for_sink_failures(&dispatcher.status_handle(), "local-sink", 2).await;
+    let statuses = dispatcher.sink_status();
+    dispatcher.shutdown().await;
+
+    assert_eq!(
+        dialer.direct_count(),
+        0,
+        "Rejected and LocalOrConfig detour failures must never trigger direct fallback"
+    );
+    for sink_name in ["rejected-sink", "local-sink"] {
+        let st = statuses
+            .iter()
+            .find(|s| s.name == sink_name)
+            .expect("sink status");
+        assert_eq!(st.total_delivered, 0);
+        let egress = st.egress.as_ref().expect("egress status");
+        assert_eq!(egress.actual_egress, None);
+        assert_eq!(egress.fallback_active, Some(false));
+    }
+}
+
+#[tokio::test]
+async fn unattempted_task_admission_and_prepare_failures_report_unknown_egress() {
+    const OK_CLOSE: &[u8] =
+        b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+    // 1. First attempt fails in spawn_event_task (budget exhausted): connect never runs,
+    //    and actual_egress / fallback_active must stay None (never fabricated as "direct").
+    let (direct_addr, _direct_srv) = spawn_multi_tls_https_server(vec![]).await;
+    let first_dialer = Arc::new(ControllableDialer::new(direct_addr));
+    first_dialer
+        .fail_spawn_event_task
+        .store(true, Ordering::Release);
+
+    let first_dispatcher = spawn_event_dispatcher_with_network(
+        StaticEventSource {
+            events: Arc::new(Mutex::new(vec![sequenced_event(
+                "ev-budget-first",
+                event_type::FLOW_COMPLETED,
+                1,
+            )])),
+        },
+        ApiConfig {
+            event_sinks: vec![EventSinkConfig::Webhook {
+                tag: "direct-budget".to_owned(),
+                url: format!("https://localhost:{}/events", direct_addr.port()),
+                events: vec![event_type::FLOW_COMPLETED.to_owned()],
+                source_id: None,
+                headers: BTreeMap::new(),
+                allow_insecure: true,
+                detour: None,
+                fallback_direct: false,
+            }],
+            dispatcher: unreserved_dispatcher_config(),
+            ..Default::default()
+        },
+        None,
+        EventDispatcherOptions {
+            poll_interval: Duration::from_millis(10),
+            max_retry_attempts: 1,
+        },
+        EventDispatcherNetwork::new(first_dialer.clone()),
+    )
+    .expect("spawn budget dispatcher")
+    .expect("dispatcher handle");
+
+    wait_for_sink_failures(&first_dispatcher.status_handle(), "direct-budget", 1).await;
+    let st_first = first_dispatcher
+        .sink_status()
+        .into_iter()
+        .find(|s| s.name == "direct-budget")
+        .expect("direct-budget status");
+    first_dispatcher.shutdown().await;
+
+    assert_eq!(
+        first_dialer.direct_count(),
+        0,
+        "connect must never be invoked when spawn_event_task fails"
+    );
+    let eg_first = st_first.egress.as_ref().expect("egress status");
+    assert_eq!(
+        eg_first.actual_egress, None,
+        "unattempted task admission failure must report unknown actual_egress, not direct"
+    );
+    assert_eq!(
+        eg_first.fallback_active, None,
+        "unattempted task admission failure must report unknown fallback_active"
+    );
+
+    // 2. Prior successful delivery followed by spawn_event_task / prepare_request failures
+    //    must clear actual_egress & fallback_active to None instead of carrying over stale egress.
+    let (ok_addr, ok_srv) = spawn_multi_tls_https_server(vec![Some(OK_CLOSE)]).await;
+    let second_dialer = Arc::new(ControllableDialer::new(ok_addr));
+    second_dialer.set_route("hk-proxy", "hk-1", ok_addr, true);
+    let source = LiveEventSource::new();
+
+    let second_dispatcher = spawn_event_dispatcher_with_network(
+        source.clone(),
+        ApiConfig {
+            event_sinks: vec![EventSinkConfig::Webhook {
+                tag: "detour-prep".to_owned(),
+                url: format!("https://localhost:{}/events", ok_addr.port()),
+                events: vec![event_type::FLOW_COMPLETED.to_owned()],
+                source_id: None,
+                headers: BTreeMap::new(),
+                allow_insecure: true,
+                detour: Some("hk-proxy".to_owned()),
+                fallback_direct: false,
+            }],
+            dispatcher: unreserved_dispatcher_config(),
+            ..Default::default()
+        },
+        None,
+        EventDispatcherOptions {
+            poll_interval: Duration::from_millis(10),
+            max_retry_attempts: 1,
+        },
+        EventDispatcherNetwork::new(second_dialer.clone()),
+    )
+    .expect("spawn prep dispatcher")
+    .expect("dispatcher handle");
+    let status = second_dispatcher.status_handle();
+
+    source.push(sequenced_event("ev-ok-1", event_type::FLOW_COMPLETED, 1));
+    let st_ok = wait_for_sink_status(&status, "detour-prep", |s| s.total_delivered == 1).await;
+    assert_eq!(
+        st_ok
+            .egress
+            .as_ref()
+            .and_then(|e| e.actual_egress.as_deref()),
+        Some("hk-1")
+    );
+
+    second_dialer
+        .fail_prepare_request
+        .store(true, Ordering::Release);
+    source.push(sequenced_event(
+        "ev-prep-fail-2",
+        event_type::FLOW_COMPLETED,
+        2,
+    ));
+    wait_for_sink_failures(&status, "detour-prep", 1).await;
+    let st_prep = second_dispatcher
+        .sink_status()
+        .into_iter()
+        .find(|s| s.name == "detour-prep")
+        .expect("detour-prep status");
+    let eg_prep = st_prep.egress.as_ref().expect("egress after prep failure");
+    assert_eq!(
+        eg_prep.actual_egress, None,
+        "prepare_request failure must report unknown actual_egress, not stale hk-1"
+    );
+    assert_eq!(eg_prep.fallback_active, None);
+
+    second_dialer
+        .fail_prepare_request
+        .store(false, Ordering::Release);
+    second_dialer
+        .fail_spawn_event_task
+        .store(true, Ordering::Release);
+    source.push(sequenced_event(
+        "ev-spawn-fail-3",
+        event_type::FLOW_COMPLETED,
+        3,
+    ));
+    wait_for_sink_failures(&status, "detour-prep", 2).await;
+    let st_spawn = second_dispatcher
+        .sink_status()
+        .into_iter()
+        .find(|s| s.name == "detour-prep")
+        .expect("detour-prep status");
+    let eg_spawn = st_spawn
+        .egress
+        .as_ref()
+        .expect("egress after spawn failure");
+    assert_eq!(eg_spawn.actual_egress, None);
+    assert_eq!(eg_spawn.fallback_active, None);
+
+    second_dispatcher.shutdown().await;
+    let _ = ok_srv.await.unwrap().unwrap();
 }
