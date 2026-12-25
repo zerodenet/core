@@ -15,6 +15,7 @@ pub(super) async fn run_ipc_server(
     let work = super::super::owner::catch_work(async {
     loop {
         tokio::select! {
+            biased;
             _ = &mut shutdown => break,
             accept_result = listener.accept_with_admission(|| originals.before(&budget), || originals.no_native()) => {
                 let (mut pending, control) = match accept_result {

@@ -2326,3 +2326,226 @@ async fn webhook_detour_nested_urltest_and_loadbalance_switches_reset_backoff_an
     good_b_task.abort();
     receiver_task.abort();
 }
+
+#[tokio::test]
+async fn webhook_detour_cold_start_and_lost_ack_restart_wait_for_proxy_readiness() {
+    let (socks_addr, socks_connects, socks_task) = spawn_socks5_proxy().await;
+
+    // Self-signed HTTPS receiver: drops POST #1 without ACK, then returns 204 for all later POSTs.
+    let certified =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
+            .unwrap();
+    let cert = certified.cert.der().clone();
+    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der());
+    let server_tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert], key.into())
+    .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_tls));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let receiver_addr = listener.local_addr().unwrap();
+    let received_bodies: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let received_bodies_clone = received_bodies.clone();
+    let receiver_task = tokio::spawn(async move {
+        let mut seen = 0usize;
+        while let Ok((tcp, _)) = listener.accept().await {
+            let Ok(mut tls) = acceptor.accept(tcp).await else {
+                continue;
+            };
+            if let Some(req) = read_https_request(&mut tls).await {
+                seen += 1;
+                if let Some((_, body)) = req.split_once("\r\n\r\n") {
+                    received_bodies_clone.lock().unwrap().push(body.to_owned());
+                }
+                if seen > 1 {
+                    let _ = tls
+                        .write_all(
+                            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                }
+            }
+        }
+    });
+
+    let directory = tempfile::tempdir().unwrap();
+    let config_path = directory.path().join("config.json");
+    let outbox_path = directory.path().join("outbox.jsonl");
+    let dead_letter_path = directory.path().join("dead-letter.jsonl");
+
+    let cfg = serde_json::json!({
+        "outbounds": [{
+            "tag": "primary",
+            "protocol": { "type": "socks5", "server": "127.0.0.1", "port": socks_addr.port() }
+        }],
+        "outbound_groups": [{
+            "tag": "pick",
+            "type": "selector",
+            "outbounds": ["primary"],
+            "default": "primary"
+        }],
+        "route": { "rules": [], "final": { "type": "direct" } },
+        "api": {
+            "outbox_path": outbox_path.display().to_string(),
+            "dead_letter_path": dead_letter_path.display().to_string(),
+            "dispatcher": {
+                "max_retry_attempts": 1,
+                "exhausted_delivery_policy": "dead_letter",
+                "retry_initial_delay_ms": 15000,
+                "retry_max_delay_ms": 15000,
+                "webhook_timeout_ms": 3000,
+                "outbox_min_free_bytes": 1,
+                "outbox_min_free_percent": 1
+            },
+            "event_sinks": [{
+                "type": "webhook",
+                "tag": "zboard-telemetry",
+                "url": format!("https://127.0.0.1:{}/api/zero/events", receiver_addr.port()),
+                "events": ["engine.warning"],
+                "allow_insecure": true,
+                "detour": "pick",
+                "fallback_direct": false
+            }]
+        }
+    });
+    std::fs::write(&config_path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+
+    // Process 1: cold-start emits warning BEFORE proxy.spawn(); must wait for proxy readiness,
+    // then attempt once through SOCKS5 -> receiver drops ACK -> total_failed=1, unacked_count=1.
+    let initial_1 =
+        zero_runtime::configuration::ConfigurationSource::load_document(&config_path).unwrap();
+    let engine_1 = Engine::new_with_config_path(initial_1, &config_path).unwrap();
+    let proxy_1 = Proxy::from_engine(engine_1.clone()).unwrap();
+    let services_1 = ApplicationServices::start_with_proxy_isolated(&proxy_1, None)
+        .await
+        .unwrap();
+    engine_1.emit_warning("cold-start-1", "emitted before proxy startup");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    {
+        let state = services_1.state.lock().await;
+        let st = state
+            .dispatcher
+            .as_ref()
+            .unwrap()
+            .sink_status()
+            .into_iter()
+            .find(|s| s.name == "zboard-telemetry")
+            .unwrap();
+        assert_eq!(
+            st.total_failed, 0,
+            "cold-start wait before proxy.spawn() must not count as a failed delivery"
+        );
+        assert_eq!(st.backlog.map(|b| b.unacked_count), Some(1));
+    }
+    let running_1 = proxy_1.spawn();
+    running_1
+        .wait_ready(tokio::time::Instant::now() + Duration::from_secs(5))
+        .await
+        .unwrap();
+    let st1 = wait_for_sink_status(&services_1, "zboard-telemetry", |s| {
+        s.total_failed == 1 && s.backlog.is_some_and(|b| b.unacked_count == 1)
+    })
+    .await;
+    assert_eq!(st1.total_delivered, 0);
+    assert_eq!(socks_connects.load(Ordering::Acquire), 1);
+
+    // Shut down Process 1 during its 15s retry backoff.
+    running_1.shutdown().await.unwrap();
+    services_1.shutdown_status_monitor().await.unwrap();
+    services_1.shutdown_dispatcher().await.unwrap();
+    assert!(services_1.service_retirement_complete().await);
+    assert!(
+        std::fs::read_to_string(&dead_letter_path)
+            .unwrap_or_default()
+            .trim()
+            .is_empty(),
+        "Process 1 must not dead-letter before retry is attempted"
+    );
+
+    // Process 2: starts ApplicationServices BEFORE proxy.spawn() (just like run.rs:151 vs :284).
+    // Even if proxy startup is delayed 150ms, Process 2 must wait instead of failing with
+    // StalePlan and dead-lettering the recovered attempts=1 event.
+    let initial_2 =
+        zero_runtime::configuration::ConfigurationSource::load_document(&config_path).unwrap();
+    let engine_2 = Engine::new_with_config_path(initial_2, &config_path).unwrap();
+    let proxy_2 = Proxy::from_engine(engine_2.clone()).unwrap();
+    let services_2 = ApplicationServices::start_with_proxy_isolated(&proxy_2, None)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    {
+        let state = services_2.state.lock().await;
+        let st = state
+            .dispatcher
+            .as_ref()
+            .unwrap()
+            .sink_status()
+            .into_iter()
+            .find(|s| s.name == "zboard-telemetry")
+            .unwrap();
+        assert_eq!(
+            st.total_failed, 0,
+            "restarted dispatcher must wait for proxy readiness without burning attempts"
+        );
+        assert_eq!(st.backlog.map(|b| b.unacked_count), Some(1));
+    }
+    assert!(
+        std::fs::read_to_string(&dead_letter_path)
+            .unwrap_or_default()
+            .trim()
+            .is_empty(),
+        "dead-letter must remain empty while waiting for proxy startup"
+    );
+
+    let running_2 = proxy_2.spawn();
+    running_2
+        .wait_ready(tokio::time::Instant::now() + Duration::from_secs(5))
+        .await
+        .unwrap();
+    let st2 = wait_for_sink_status(&services_2, "zboard-telemetry", |s| {
+        s.total_delivered == 1 && s.backlog.is_some_and(|b| b.unacked_count == 0)
+    })
+    .await;
+    assert_eq!(st2.total_failed, 0);
+    assert_eq!(
+        st2.egress.as_ref().and_then(|e| e.actual_egress.as_deref()),
+        Some("primary")
+    );
+    assert_eq!(
+        st2.egress.as_ref().and_then(|e| e.fallback_active),
+        Some(false)
+    );
+    assert_eq!(socks_connects.load(Ordering::Acquire), 2);
+    assert!(
+        std::fs::read_to_string(&dead_letter_path)
+            .unwrap_or_default()
+            .trim()
+            .is_empty(),
+        "dead-letter must remain empty after recovered delivery succeeds"
+    );
+
+    let bodies = received_bodies.lock().unwrap().clone();
+    assert_eq!(
+        bodies.len(),
+        2,
+        "receiver must observe original POST + retry POST"
+    );
+    let first_event: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+    let retry_event: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
+    assert_eq!(
+        first_event["event_id"], retry_event["event_id"],
+        "restarted delivery must resend the exact original event_id"
+    );
+
+    running_2.shutdown().await.unwrap();
+    services_2.shutdown_status_monitor().await.unwrap();
+    services_2.shutdown_dispatcher().await.unwrap();
+    assert!(services_2.service_retirement_complete().await);
+    socks_task.abort();
+    receiver_task.abort();
+}

@@ -290,6 +290,18 @@ impl ProxyHandle {
         Some(encode_detour_route_key(engine.config_generation(), &tags))
     }
 
+    /// Returns `true` after proxy startup publication has committed outbound
+    /// components and devices, and returns `false` before startup completes or
+    /// once shutdown has begun.
+    pub fn is_orchestration_ready(&self) -> bool {
+        *self.proxy.orchestration_ready.borrow()
+    }
+
+    /// Subscribe to proxy orchestration readiness transitions.
+    pub fn subscribe_orchestration_ready(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.proxy.orchestration_ready.subscribe()
+    }
+
     async fn connect_direct_underlay_tcp(
         &self,
         host: &str,

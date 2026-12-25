@@ -117,7 +117,7 @@ where
                 &delivery_budget,
             );
         }
-        if activated && !handing_off {
+        let unready_sinks = if activated && !handing_off {
             drain_event_source(
                 &source,
                 &mut source_rx,
@@ -141,16 +141,23 @@ where
                 outbox,
                 dispatcher_config,
                 !shutting_down,
-            );
-        }
+            )
+        } else {
+            Vec::new()
+        };
         refresh_pending_stats(stats, &pending, &workers, outbox.as_ref());
         source_budget.set_paused(!blocked_events.is_empty());
 
         if shutting_down {
             let has_in_flight = workers.iter().any(|worker| worker.in_flight.is_some());
-            let has_ready = pending
-                .iter()
-                .any(|delivery| !delivery.uses_outbox && delivery.next_due <= Instant::now());
+            let has_ready = pending.iter().any(|delivery| {
+                !delivery.uses_outbox
+                    && delivery.next_due <= Instant::now()
+                    && (delivery.awaiting_ack
+                        || workers.iter().any(|worker| {
+                            worker.tag == delivery.sink_tag && worker.is_delivery_ready()
+                        }))
+            });
             if source_closed
                 && !has_in_flight
                 && (handing_off || (!has_ready && (outbox.is_some() || blocked_events.is_empty())))
@@ -170,6 +177,7 @@ where
                 !shutting_down,
             )
         };
+        let wait_for_readiness = activated && !shutting_down && !unready_sinks.is_empty();
         tokio::select! {
             biased;
             ready = async { activation.as_mut().expect("pending publication receiver").await }, if activation.is_some() && !shutting_down => {
@@ -216,6 +224,7 @@ where
                 Some(event) => source_events.push_back(event),
                 None => source_closed = true,
             },
+            _ = wait_any_sink_ready(&unready_sinks), if wait_for_readiness => {}
             _ = tokio::time::sleep(wait_interval) => {}
         }
     }
@@ -262,4 +271,21 @@ where
             .filter(|delivery| !is_discardable_sample(&delivery.event))
             .collect(),
     })
+}
+
+async fn wait_any_sink_ready(sinks: &[Arc<dyn crate::registry::AsyncDeliverySink>]) {
+    let mut futures: Vec<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>>> =
+        sinks
+            .iter()
+            .map(|sink| Box::pin(sink.wait_delivery_ready()) as _)
+            .collect();
+    std::future::poll_fn(|cx| {
+        for future in &mut futures {
+            if future.as_mut().poll(cx).is_ready() {
+                return std::task::Poll::Ready(());
+            }
+        }
+        std::task::Poll::Pending
+    })
+    .await;
 }

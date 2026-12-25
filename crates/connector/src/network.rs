@@ -179,6 +179,20 @@ pub trait EventSinkTcpDialer: Send + Sync + 'static {
         None
     }
 
+    /// Returns `true` when the backing proxy runtime is currently ready to
+    /// accept detour dials (outbound components and devices committed).
+    /// Standalone or mock dialers without a separate proxy startup phase
+    /// default to `true`.
+    fn detour_ready(&self) -> bool {
+        true
+    }
+
+    /// Resolves once [`Self::detour_ready`] becomes `true` (or its readiness
+    /// channel closes). Standalone or mock dialers default to immediately ready.
+    fn wait_detour_ready(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(std::future::ready(()))
+    }
+
     /// Concrete application owners install only cold metadata after their
     /// previous actual Epoch retired. Bounds grant no native IO or task rights.
     fn configure_limits(&self, _limits: EventNetworkLimits) -> io::Result<()> {

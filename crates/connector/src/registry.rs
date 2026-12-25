@@ -45,6 +45,10 @@ impl ConfiguredEventSink {
     pub(crate) fn egress_status(&self) -> Option<zero_api::SinkEgressStatus> {
         self.sink.egress_status()
     }
+
+    pub(crate) fn sink_handle(&self) -> Arc<dyn AsyncDeliverySink> {
+        self.sink.clone()
+    }
 }
 
 /// Connector-local asynchronous delivery boundary.
@@ -67,6 +71,17 @@ pub(crate) trait AsyncDeliverySink: Send + Sync {
     fn egress_status(&self) -> Option<zero_api::SinkEgressStatus> {
         None
     }
+
+    /// Returns `true` when this sink's underlying transport is ready to attempt
+    /// deliveries. Proxy-routed sinks return `false` until proxy startup
+    /// publication completes so cold-start or restart deliveries wait instead
+    /// of burning retry attempts before outbounds are installed.
+    fn is_delivery_ready(&self) -> bool {
+        true
+    }
+
+    /// Resolves once [`Self::is_delivery_ready`] becomes `true`.
+    async fn wait_delivery_ready(&self) {}
 }
 
 #[cfg(feature = "sink-jsonl")]

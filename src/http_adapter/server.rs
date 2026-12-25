@@ -31,6 +31,7 @@ pub(super) async fn run_server(
     let work = crate::ipc::owner::catch_work(async {
         loop {
             tokio::select! {
+                biased;
                 _ = &mut shutdown => break,
                 accept_result = listener.accept_owned_with_admission(|| connections.before(&budget), || connections.no_native()) => {
                     let (accepted, remote_addr) = match accept_result {

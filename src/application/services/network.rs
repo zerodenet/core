@@ -298,6 +298,28 @@ impl EventSinkTcpDialer for ApplicationEventSinkTcpDialer {
     fn detour_route_key(&self, detour: &str) -> Option<String> {
         self.proxy.as_ref()?.detour_route_key(detour)
     }
+
+    fn detour_ready(&self) -> bool {
+        self.proxy
+            .as_ref()
+            .is_none_or(zero_proxy::ProxyHandle::is_orchestration_ready)
+    }
+
+    fn wait_detour_ready(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            let Some(proxy) = self.proxy.as_ref() else {
+                return;
+            };
+            let mut ready = proxy.subscribe_orchestration_ready();
+            while !*ready.borrow_and_update() {
+                if ready.changed().await.is_err() {
+                    return;
+                }
+            }
+        })
+    }
 }
 pub(crate) mod download;
 fn unique_candidates(values: impl Iterator<Item = SocketAddr>) -> Vec<SocketAddr> {

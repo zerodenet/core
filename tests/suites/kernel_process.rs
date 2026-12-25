@@ -28,3 +28,5 @@ mod phase1_port_conflict;
 mod proxy_smoke;
 #[path = "../status.rs"]
 mod status;
+#[path = "../webhook_detour_restart.rs"]
+mod webhook_detour_restart;

@@ -5,7 +5,7 @@ use tokio::sync::mpsc;
 use zero_api::RawApiEvent;
 
 use super::{is_discardable_sample, outbox, PendingDelivery};
-use crate::registry::ConfiguredEventSink;
+use crate::registry::{AsyncDeliverySink, ConfiguredEventSink};
 
 pub(super) type SinkPublishResult = Result<zero_api::PublishResult, zero_api::ApiError>;
 
@@ -21,6 +21,7 @@ pub(super) struct SinkWorker {
     pub(super) tag: String,
     event_types: Vec<String>,
     source_id: Option<String>,
+    sink: Arc<dyn AsyncDeliverySink>,
     sender: Option<mpsc::Sender<Arc<RawApiEvent>>>,
     task: Arc<AsyncChild>,
     children: Arc<DispatcherChildren>,
@@ -42,6 +43,7 @@ impl SinkWorker {
         let tag = sink.tag.clone();
         let event_types = sink.event_types.clone();
         let source_id = sink.source_id.clone();
+        let sink_handle = sink.sink_handle();
         let supports_cancellation = sink.supports_cancellation();
         let worker_tag = tag.clone();
         let (sender, mut receiver) = mpsc::channel::<Arc<RawApiEvent>>(1);
@@ -76,12 +78,21 @@ impl SinkWorker {
             tag,
             event_types,
             source_id,
+            sink: sink_handle,
             sender: Some(sender),
             task,
             children,
             supports_cancellation,
             in_flight: None,
         }
+    }
+
+    pub(super) fn is_delivery_ready(&self) -> bool {
+        self.sink.is_delivery_ready()
+    }
+
+    pub(super) fn sink_handle(&self) -> Arc<dyn AsyncDeliverySink> {
+        self.sink.clone()
     }
 
     pub(super) fn accepts(&self, event: &RawApiEvent) -> bool {

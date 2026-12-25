@@ -15,9 +15,11 @@ pub(in crate::dispatcher) fn submit_pending(
     outbox: &mut Option<DeliveryOutbox>,
     dispatcher_config: EventDispatcherConfig,
     allow_durable: bool,
-) {
+) -> Vec<std::sync::Arc<dyn crate::registry::AsyncDeliverySink>> {
     let now = Instant::now();
     let len = pending.len();
+    let mut deferred_unready = Vec::new();
+    let mut deferred_tags = Vec::new();
 
     for _ in 0..len {
         let Some(delivery) = pending.pop_front() else {
@@ -59,10 +61,21 @@ pub(in crate::dispatcher) fn submit_pending(
             continue;
         };
 
+        if !worker.is_delivery_ready() {
+            if !deferred_tags.iter().any(|tag| tag == &worker.tag) {
+                deferred_tags.push(worker.tag.clone());
+                deferred_unready.push(worker.sink_handle());
+            }
+            pending.push_back(delivery);
+            continue;
+        }
+
         if let Some(delivery) = worker.try_submit(delivery) {
             pending.push_back(delivery);
         }
     }
+
+    deferred_unready
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -146,7 +159,9 @@ pub(in crate::dispatcher) fn next_wait_interval(
             (!delivery.uses_outbox || allow_durable)
                 && (delivery.awaiting_ack
                     || workers.iter().any(|worker| {
-                        worker.tag == delivery.sink_tag && worker.in_flight.is_none()
+                        worker.tag == delivery.sink_tag
+                            && worker.in_flight.is_none()
+                            && worker.is_delivery_ready()
                     }))
         })
         .map(|delivery| delivery.next_due.saturating_duration_since(now))

@@ -123,10 +123,12 @@ struct ControllableDialer {
     fail_direct: Arc<AtomicBool>,
     fail_spawn_event_task: Arc<AtomicBool>,
     fail_prepare_request: Arc<AtomicBool>,
+    detour_ready: tokio::sync::watch::Sender<bool>,
 }
 
 impl ControllableDialer {
     fn new(direct_target: SocketAddr) -> Self {
+        let (detour_ready, _) = tokio::sync::watch::channel(true);
         Self {
             direct_target,
             direct_calls: Arc::new(AtomicUsize::new(0)),
@@ -135,7 +137,12 @@ impl ControllableDialer {
             fail_direct: Arc::new(AtomicBool::new(false)),
             fail_spawn_event_task: Arc::new(AtomicBool::new(false)),
             fail_prepare_request: Arc::new(AtomicBool::new(false)),
+            detour_ready,
         }
+    }
+
+    fn set_detour_ready(&self, ready: bool) {
+        self.detour_ready.send_replace(ready);
     }
 
     fn set_route(&self, detour: &str, leaf: &str, target: SocketAddr, online: bool) {
@@ -324,6 +331,23 @@ impl EventSinkTcpDialer for ControllableDialer {
             .get(detour)
             .filter(|entry| entry.poolable)
             .map(|entry| format!("leaf:{}@{}", entry.leaf, entry.target))
+    }
+
+    fn detour_ready(&self) -> bool {
+        *self.detour_ready.borrow()
+    }
+
+    fn wait_detour_ready(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        let mut rx = self.detour_ready.subscribe();
+        Box::pin(async move {
+            while !*rx.borrow_and_update() {
+                if rx.changed().await.is_err() {
+                    return;
+                }
+            }
+        })
     }
 }
 
@@ -1719,4 +1743,314 @@ async fn non_poolable_route_switch_resets_fallback_cooldown_while_same_route_pre
         .expect("proxy reqs");
     assert_eq!(direct_reqs.len(), 2);
     assert_eq!(proxy_reqs.len(), 2);
+}
+
+#[tokio::test]
+async fn detour_readiness_waits_without_burning_finite_retries_blocking_direct_or_hanging_shutdown()
+{
+    const OK_CLOSE: &[u8] =
+        b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+    // Proxy HTTPS receiver drops connection on POST #1 (lost ACK) and returns 204 on POST #2.
+    let (proxy_addr, proxy_srv) = spawn_multi_tls_https_server(vec![None, Some(OK_CLOSE)]).await;
+    let (direct_addr, direct_srv) = spawn_multi_tls_https_server(vec![Some(OK_CLOSE)]).await;
+    let dialer = Arc::new(ControllableDialer::new(direct_addr));
+    dialer.set_route("pick", "primary", proxy_addr, true);
+
+    let outbox_path = temp_path("detour-ready-outbox.jsonl");
+    let dead_letter_path = temp_path("detour-ready-deadletter.jsonl");
+
+    let api = ApiConfig {
+        event_sinks: vec![
+            EventSinkConfig::Webhook {
+                tag: "detour-finite".to_owned(),
+                url: format!("https://localhost:{}/api/zero/events", proxy_addr.port()),
+                events: vec![event_type::FLOW_COMPLETED.to_owned()],
+                source_id: None,
+                headers: BTreeMap::new(),
+                allow_insecure: true,
+                detour: Some("pick".to_owned()),
+                fallback_direct: false,
+            },
+            EventSinkConfig::Webhook {
+                tag: "direct-unblocked".to_owned(),
+                url: format!("https://localhost:{}/api/zero/events", direct_addr.port()),
+                events: vec![event_type::ENGINE_WARNING.to_owned()],
+                source_id: None,
+                headers: BTreeMap::new(),
+                allow_insecure: true,
+                detour: None,
+                fallback_direct: false,
+            },
+        ],
+        outbox_path: Some(outbox_path.display().to_string()),
+        dead_letter_path: Some(dead_letter_path.display().to_string()),
+        dispatcher: EventDispatcherConfig {
+            max_retry_attempts: 1,
+            exhausted_delivery_policy: zero_config::ExhaustedDeliveryPolicy::DeadLetter,
+            retry_initial_delay_ms: 15_000,
+            retry_max_delay_ms: 15_000,
+            webhook_timeout_ms: 3_000,
+            ..unreserved_dispatcher_config()
+        },
+        ..Default::default()
+    };
+
+    // Process 1: first flow.completed POST reaches receiver, ACK is lost, backlog=1, attempts=1.
+    let first = spawn_event_dispatcher_with_network(
+        StaticEventSource {
+            events: Arc::new(Mutex::new(vec![sequenced_event(
+                "same-id-finite-1",
+                event_type::FLOW_COMPLETED,
+                1,
+            )])),
+        },
+        api.clone(),
+        None,
+        EventDispatcherOptions {
+            poll_interval: Duration::from_millis(20),
+            max_retry_attempts: 0,
+        },
+        EventDispatcherNetwork::new(dialer.clone()),
+    )
+    .expect("spawn first dispatcher")
+    .expect("first handle");
+
+    let st1 = wait_for_sink_status(&first.status_handle(), "detour-finite", |s| {
+        s.total_failed == 1 && s.backlog.is_some_and(|b| b.unacked_count == 1)
+    })
+    .await;
+    assert_eq!(st1.total_delivered, 0);
+    first.shutdown().await;
+    assert_eq!(dialer.detour_history().len(), 1);
+
+    // Process 2 starts while proxy components are NOT ready yet (`detour_ready = false`).
+    dialer.set_detour_ready(false);
+    let second = spawn_event_dispatcher_with_network(
+        StaticEventSource {
+            events: Arc::new(Mutex::new(vec![sequenced_event(
+                "direct-while-unready",
+                event_type::ENGINE_WARNING,
+                2,
+            )])),
+        },
+        api.clone(),
+        None,
+        EventDispatcherOptions {
+            poll_interval: Duration::from_millis(20),
+            max_retry_attempts: 0,
+        },
+        EventDispatcherNetwork::new(dialer.clone()),
+    )
+    .expect("spawn second dispatcher")
+    .expect("second handle");
+
+    // Direct webhook delivers immediately even while detour readiness is false.
+    let direct_st = wait_for_sink_status(&second.status_handle(), "direct-unblocked", |s| {
+        s.total_delivered == 1
+    })
+    .await;
+    assert_eq!(direct_st.total_failed, 0);
+
+    // Hold unready for 150ms: detour must NOT attempt, fail, or dead-letter the recovered item.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let waiting_st = second
+        .sink_status()
+        .into_iter()
+        .find(|s| s.name == "detour-finite")
+        .expect("detour-finite status");
+    assert_eq!(waiting_st.total_failed, 0);
+    assert_eq!(waiting_st.total_delivered, 0);
+    assert_eq!(waiting_st.backlog.map(|b| b.unacked_count), Some(1));
+    assert_eq!(dialer.detour_history().len(), 1);
+    assert!(std::fs::read_to_string(&dead_letter_path)
+        .unwrap_or_default()
+        .trim()
+        .is_empty());
+
+    // Proxy startup publication completes -> recovered original ID delivers immediately.
+    dialer.set_detour_ready(true);
+    let delivered_st = wait_for_sink_status(&second.status_handle(), "detour-finite", |s| {
+        s.total_delivered == 1 && s.backlog.is_some_and(|b| b.unacked_count == 0)
+    })
+    .await;
+    assert_eq!(delivered_st.total_failed, 0);
+    assert_eq!(
+        delivered_st
+            .egress
+            .as_ref()
+            .and_then(|e| e.actual_egress.as_deref()),
+        Some("primary")
+    );
+    assert_eq!(
+        delivered_st.egress.as_ref().and_then(|e| e.fallback_active),
+        Some(false)
+    );
+    second.shutdown().await;
+
+    let proxy_reqs = proxy_srv.await.unwrap().unwrap();
+    assert_eq!(proxy_reqs.len(), 2);
+    for req in &proxy_reqs {
+        let body: serde_json::Value =
+            serde_json::from_str(request_body(req)).expect("valid webhook JSON");
+        assert_eq!(body["event_id"], "same-id-finite-1");
+    }
+    let direct_reqs = direct_srv.await.unwrap().unwrap();
+    assert_eq!(direct_reqs.len(), 1);
+    assert!(std::fs::read_to_string(&dead_letter_path)
+        .unwrap_or_default()
+        .trim()
+        .is_empty());
+
+    // Phase 3: Shutdown while detour is still unready exits promptly without dead-lettering
+    // and preserves outbox durable items; volatile (no-outbox) detour shutdown also does not hang.
+    dialer.set_detour_ready(false);
+    let third = spawn_event_dispatcher_with_network(
+        StaticEventSource {
+            events: Arc::new(Mutex::new(vec![sequenced_event(
+                "unready-shutdown-durable",
+                event_type::FLOW_COMPLETED,
+                3,
+            )])),
+        },
+        api.clone(),
+        None,
+        EventDispatcherOptions {
+            poll_interval: Duration::from_millis(20),
+            max_retry_attempts: 0,
+        },
+        EventDispatcherNetwork::new(dialer.clone()),
+    )
+    .expect("spawn third dispatcher")
+    .expect("third handle");
+    let _ = wait_for_sink_status(&third.status_handle(), "detour-finite", |s| {
+        s.backlog.is_some_and(|b| b.unacked_count == 1)
+    })
+    .await;
+    tokio::time::timeout(Duration::from_secs(3), third.shutdown())
+        .await
+        .expect("shutdown while detour unready must not hang");
+    assert!(std::fs::read_to_string(&dead_letter_path)
+        .unwrap_or_default()
+        .trim()
+        .is_empty());
+
+    let volatile_api = ApiConfig {
+        event_sinks: vec![EventSinkConfig::Webhook {
+            tag: "detour-volatile".to_owned(),
+            url: format!("https://localhost:{}/api/zero/events", proxy_addr.port()),
+            events: vec![event_type::FLOW_COMPLETED.to_owned()],
+            source_id: None,
+            headers: BTreeMap::new(),
+            allow_insecure: true,
+            detour: Some("pick".to_owned()),
+            fallback_direct: false,
+        }],
+        outbox_path: None,
+        dead_letter_path: None,
+        dispatcher: unreserved_dispatcher_config(),
+        ..Default::default()
+    };
+    let volatile = spawn_event_dispatcher_with_network(
+        StaticEventSource {
+            events: Arc::new(Mutex::new(vec![sequenced_event(
+                "unready-shutdown-volatile",
+                event_type::FLOW_COMPLETED,
+                4,
+            )])),
+        },
+        volatile_api,
+        None,
+        EventDispatcherOptions {
+            poll_interval: Duration::from_millis(20),
+            max_retry_attempts: 1,
+        },
+        EventDispatcherNetwork::new(dialer.clone()),
+    )
+    .expect("spawn volatile dispatcher")
+    .expect("volatile handle");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::timeout(Duration::from_secs(3), volatile.shutdown())
+        .await
+        .expect("volatile detour shutdown while unready must not hang");
+
+    // Phase 4: Once detour_ready is true, real proxy connect failures still strictly enforce
+    // max_retry_attempts=1 + dead_letter with zero retry relaxation and zero direct bypass.
+    dialer.set_route("pick", "primary", proxy_addr, false);
+    dialer.set_detour_ready(true);
+    let fourth = spawn_event_dispatcher_with_network(
+        StaticEventSource {
+            events: Arc::new(Mutex::new(Vec::new())),
+        },
+        api,
+        None,
+        EventDispatcherOptions {
+            poll_interval: Duration::from_millis(20),
+            max_retry_attempts: 0,
+        },
+        EventDispatcherNetwork::new(dialer.clone()),
+    )
+    .expect("spawn fourth dispatcher")
+    .expect("fourth handle");
+    // Outbox has "unready-shutdown-durable" with attempts=0: attempt 1 fails (attempts=1),
+    // wait 15s? Use a fresh 1-attempt event with fast retry to verify terminal dead-letter.
+    let _ = wait_for_sink_status(&fourth.status_handle(), "detour-finite", |s| {
+        s.total_failed == 1
+    })
+    .await;
+    fourth.shutdown().await;
+
+    // Restart with the now-attempts=1 item while proxy is truly offline: must dead-letter immediately!
+    let fifth = spawn_event_dispatcher_with_network(
+        StaticEventSource {
+            events: Arc::new(Mutex::new(Vec::new())),
+        },
+        ApiConfig {
+            event_sinks: vec![EventSinkConfig::Webhook {
+                tag: "detour-finite".to_owned(),
+                url: format!("https://localhost:{}/api/zero/events", proxy_addr.port()),
+                events: vec![event_type::FLOW_COMPLETED.to_owned()],
+                source_id: None,
+                headers: BTreeMap::new(),
+                allow_insecure: true,
+                detour: Some("pick".to_owned()),
+                fallback_direct: false,
+            }],
+            outbox_path: Some(outbox_path.display().to_string()),
+            dead_letter_path: Some(dead_letter_path.display().to_string()),
+            dispatcher: EventDispatcherConfig {
+                max_retry_attempts: 1,
+                exhausted_delivery_policy: zero_config::ExhaustedDeliveryPolicy::DeadLetter,
+                retry_initial_delay_ms: 15_000,
+                retry_max_delay_ms: 15_000,
+                webhook_timeout_ms: 3_000,
+                ..unreserved_dispatcher_config()
+            },
+            ..Default::default()
+        },
+        None,
+        EventDispatcherOptions {
+            poll_interval: Duration::from_millis(20),
+            max_retry_attempts: 0,
+        },
+        EventDispatcherNetwork::new(dialer.clone()),
+    )
+    .expect("spawn fifth dispatcher")
+    .expect("fifth handle");
+    let exhausted_st = wait_for_sink_status(&fifth.status_handle(), "detour-finite", |s| {
+        s.total_failed == 1 && s.backlog.is_some_and(|b| b.unacked_count == 0)
+    })
+    .await;
+    assert_eq!(exhausted_st.total_delivered, 0);
+    fifth.shutdown().await;
+    assert_eq!(
+        dialer.direct_count(),
+        1,
+        "only the direct-unblocked sink may dial direct; detour must never bypass"
+    );
+    let dead_letter = std::fs::read_to_string(&dead_letter_path).unwrap_or_default();
+    assert!(
+        dead_letter.contains("unready-shutdown-durable"),
+        "real proxy failure after readiness must still obey max_retry_attempts=1 dead-letter: {dead_letter}"
+    );
 }

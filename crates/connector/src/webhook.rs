@@ -471,6 +471,16 @@ impl AsyncDeliverySink for WebhookEventSink {
                 .status(self.detour.as_deref(), self.fallback_direct),
         )
     }
+
+    fn is_delivery_ready(&self) -> bool {
+        self.detour.is_none() || self.dialer.detour_ready()
+    }
+
+    async fn wait_delivery_ready(&self) {
+        if self.detour.is_some() {
+            self.dialer.wait_detour_ready().await;
+        }
+    }
 }
 
 #[derive(Clone)]
