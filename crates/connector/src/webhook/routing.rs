@@ -4,6 +4,8 @@ use std::time::Duration;
 use tokio::time::Instant;
 use zero_api::SinkEgressStatus;
 
+use crate::network::EventSinkDetourRoute;
+
 use super::WebhookHttpClient;
 
 #[derive(Debug, Clone)]
@@ -61,7 +63,7 @@ pub(super) struct WebhookRoutingState {
     pub(super) fallback_client: Option<CachedHttpClient>,
     pub(super) fallback_streak: u32,
     pub(super) detour_retry_after: Option<Instant>,
-    pub(super) last_route_key: Option<String>,
+    pub(super) last_route: Option<EventSinkDetourRoute>,
     pub(super) actual_egress: Option<String>,
     pub(super) fallback_active: Option<bool>,
 }
@@ -73,7 +75,7 @@ impl WebhookRoutingState {
             fallback_client: None,
             fallback_streak: 0,
             detour_retry_after: None,
-            last_route_key: None,
+            last_route: None,
             actual_egress: None,
             fallback_active: None,
         }
@@ -92,12 +94,12 @@ impl WebhookRoutingState {
         fallback_direct && self.detour_retry_after.is_some_and(|until| now < until)
     }
 
-    pub(super) fn reset_for_route_change(&mut self, next_route_key: Option<String>) {
+    pub(super) fn reset_for_route_change(&mut self, next_route: Option<EventSinkDetourRoute>) {
         self.primary_client = None;
         self.fallback_client = None;
         self.fallback_streak = 0;
         self.detour_retry_after = None;
-        self.last_route_key = next_route_key;
+        self.last_route = next_route;
     }
 
     pub(super) fn enter_fallback_cooldown(

@@ -18,6 +18,14 @@ pub struct ConnectedOutboundTcp {
     pub is_direct: bool,
 }
 
+/// Side-effect-free detour route identity separating route-change detection
+/// from HTTP keep-alive connection pooling eligibility.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetourRouteState {
+    pub route_key: String,
+    pub poolable: bool,
+}
+
 /// Structured failure classification for [`ProxyHandle::connect_outbound_tcp_with_deadline`].
 ///
 /// Only explicit network-level establishment failures (`NetworkConnect`) are
@@ -241,6 +249,29 @@ impl ProxyHandle {
         })
     }
 
+    /// Return a side-effect-free route identity for `target_tag`, separating
+    /// route-change detection (`route_key`) from HTTP keep-alive reuse
+    /// (`poolable`).
+    ///
+    /// Unlike [`Self::detour_route_key`], this also fingerprints `fallback`
+    /// and `load_balance` candidate pools (and any `selector` / `url_test`
+    /// groups switching into, out of, or nested inside them) with
+    /// `poolable = false` and without advancing round-robin cursors or
+    /// consuming randomness.
+    pub fn detour_route_state(&self, target_tag: &str) -> Option<DetourRouteState> {
+        let engine = self.proxy.engine();
+        let snapshot = engine.runtime_snapshot();
+        let target_id = snapshot.plan().target_id(target_tag)?;
+        let resolved = engine.resolve_target_route_in_snapshot(&snapshot, target_id)?;
+        let route_key = encode_detour_route_state(engine.config_generation(), &resolved, |id| {
+            engine.target_tag_in_snapshot(&snapshot, id)
+        })?;
+        Some(DetourRouteState {
+            route_key,
+            poolable: resolved.poolable,
+        })
+    }
+
     /// Return a side-effect-free fingerprint of the active route for
     /// `target_tag`, changing whenever config reloads or any selector/url_test
     /// group (including groups nested inside a `relay` chain) switches.
@@ -341,6 +372,42 @@ fn encode_detour_route_key(generation: u64, tags: &[String]) -> String {
         let _ = write!(encoded, ";{}:{tag}", tag.len());
     }
     encoded
+}
+
+fn encode_detour_route_state(
+    generation: u64,
+    route: &zero_engine::ResolvedTargetRoute,
+    mut tag_for: impl FnMut(zero_engine::TargetId) -> Option<String>,
+) -> Option<String> {
+    let mut encoded = format!(
+        "gen={generation};pool={};len={}",
+        u8::from(route.poolable),
+        route.nodes.len()
+    );
+    for node in &route.nodes {
+        let (kind, id, arity) = match *node {
+            zero_engine::ResolvedTargetRouteNode::Outbound(id) => ("o", id, None),
+            zero_engine::ResolvedTargetRouteNode::Selector(id) => ("s", id, None),
+            zero_engine::ResolvedTargetRouteNode::UrlTest(id) => ("u", id, None),
+            zero_engine::ResolvedTargetRouteNode::Relay { id, hops } => ("r", id, Some(hops)),
+            zero_engine::ResolvedTargetRouteNode::Fallback { id, candidates } => {
+                ("f", id, Some(candidates))
+            }
+            zero_engine::ResolvedTargetRouteNode::LoadBalance { id, candidates } => {
+                ("l", id, Some(candidates))
+            }
+        };
+        let tag = tag_for(id)?;
+        match arity {
+            Some(count) => {
+                let _ = write!(encoded, ";{kind}({count}):{}:{tag}", tag.len());
+            }
+            None => {
+                let _ = write!(encoded, ";{kind}:{}:{tag}", tag.len());
+            }
+        }
+    }
+    Some(encoded)
 }
 
 fn classify_outbound_connect_failure(

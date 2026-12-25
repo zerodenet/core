@@ -48,6 +48,33 @@ pub enum ResolvedOutbound<'a> {
     },
 }
 
+/// Side-effect-free structural snapshot of a target's currently active route
+/// selection.
+///
+/// Unlike [`resolve_deterministic_target_path`], this also covers dynamic
+/// candidate pools (`fallback`, `load_balance`) and arbitrary nesting with
+/// `selector` / `url_test` without advancing round-robin cursors or invoking
+/// randomness.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedTargetRoute {
+    /// Pre-order structural walk of the active target graph.
+    pub nodes: Vec<ResolvedTargetRouteNode>,
+    /// True only when the active route resolves to a single deterministic leaf
+    /// or relay chain (no `fallback` or `load_balance` on the active path), so
+    /// HTTP keep-alive connection reuse is safe.
+    pub poolable: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolvedTargetRouteNode {
+    Outbound(TargetId),
+    Selector(TargetId),
+    UrlTest(TargetId),
+    Relay { id: TargetId, hops: usize },
+    Fallback { id: TargetId, candidates: usize },
+    LoadBalance { id: TargetId, candidates: usize },
+}
+
 pub(crate) fn resolve_target_id<'a>(
     plan: &'a EnginePlan,
     outbound_group_state: &OutboundGroupStateStore,
@@ -88,6 +115,195 @@ pub(crate) fn resolve_target_chains(
 ) -> Vec<Vec<TargetId>> {
     let mut stack = Vec::new();
     resolve_target_chains_inner(plan, outbound_group_state, target_id, &mut stack)
+}
+
+/// Resolve `target_id` without side effects into a structural snapshot of its
+/// currently active route selection together with keep-alive poolability.
+///
+/// Unlike [`resolve_deterministic_target_path`], `fallback` and `load_balance`
+/// candidate pools are expanded in static plan order (without advancing
+/// round-robin cursors or invoking randomness) with `poolable = false`, so
+/// callers can detect `selector` / `url_test` switches into, out of, or nested
+/// inside candidate pools while keeping HTTP connection pooling disabled for
+/// dynamic groups.
+pub(crate) fn resolve_target_route(
+    plan: &EnginePlan,
+    outbound_group_state: &OutboundGroupStateStore,
+    target_id: TargetId,
+) -> Option<ResolvedTargetRoute> {
+    let mut visiting = Vec::new();
+    let mut nodes = Vec::new();
+    let mut poolable = true;
+    resolve_target_route_inner(
+        plan,
+        outbound_group_state,
+        target_id,
+        false,
+        &mut visiting,
+        &mut nodes,
+        &mut poolable,
+    )?;
+    Some(ResolvedTargetRoute { nodes, poolable })
+}
+
+fn resolve_target_route_inner(
+    plan: &EnginePlan,
+    outbound_group_state: &OutboundGroupStateStore,
+    target_id: TargetId,
+    inside_pool: bool,
+    visiting: &mut Vec<TargetId>,
+    nodes: &mut Vec<ResolvedTargetRouteNode>,
+    poolable: &mut bool,
+) -> Option<()> {
+    if visiting.contains(&target_id) {
+        return None;
+    }
+    let target = plan.target(target_id)?;
+    let start_len = nodes.len();
+    visiting.push(target_id);
+    let resolved = match target.kind() {
+        TargetKind::Outbound(_) => {
+            nodes.push(ResolvedTargetRouteNode::Outbound(target_id));
+            Some(())
+        }
+        TargetKind::Selector(selector) => {
+            let selected = outbound_group_state
+                .selector_selected_target(target_id)
+                .unwrap_or_else(|| selector.initial_member());
+            nodes.push(ResolvedTargetRouteNode::Selector(target_id));
+            resolve_target_route_inner(
+                plan,
+                outbound_group_state,
+                selected,
+                inside_pool,
+                visiting,
+                nodes,
+                poolable,
+            )
+        }
+        TargetKind::UrlTest(urltest) => {
+            let selected = outbound_group_state
+                .selected_target(target_id)
+                .unwrap_or_else(|| urltest.initial_member());
+            nodes.push(ResolvedTargetRouteNode::UrlTest(target_id));
+            resolve_target_route_inner(
+                plan,
+                outbound_group_state,
+                selected,
+                inside_pool,
+                visiting,
+                nodes,
+                poolable,
+            )
+        }
+        TargetKind::Relay(relay) => {
+            // `append_candidates` ignores relay branches inside fallback/load_balance.
+            if inside_pool {
+                None
+            } else {
+                nodes.push(ResolvedTargetRouteNode::Relay {
+                    id: target_id,
+                    hops: relay.chain().len(),
+                });
+                let mut ok = Some(());
+                for &member_id in relay.chain() {
+                    let mut hop_poolable = true;
+                    if resolve_target_route_inner(
+                        plan,
+                        outbound_group_state,
+                        member_id,
+                        false,
+                        visiting,
+                        nodes,
+                        &mut hop_poolable,
+                    )
+                    .is_none()
+                        || !hop_poolable
+                    {
+                        ok = None;
+                        break;
+                    }
+                }
+                ok
+            }
+        }
+        TargetKind::Fallback(fallback) => {
+            *poolable = false;
+            let header_index = nodes.len();
+            nodes.push(ResolvedTargetRouteNode::Fallback {
+                id: target_id,
+                candidates: 0,
+            });
+            let mut valid_candidates = 0usize;
+            for &member_id in fallback.members() {
+                let mut child_poolable = false;
+                if resolve_target_route_inner(
+                    plan,
+                    outbound_group_state,
+                    member_id,
+                    true,
+                    visiting,
+                    nodes,
+                    &mut child_poolable,
+                )
+                .is_some()
+                {
+                    valid_candidates += 1;
+                }
+            }
+            if valid_candidates == 0 {
+                None
+            } else {
+                nodes[header_index] = ResolvedTargetRouteNode::Fallback {
+                    id: target_id,
+                    candidates: valid_candidates,
+                };
+                Some(())
+            }
+        }
+        TargetKind::LoadBalance(lb) => {
+            // Never call `loadbalance_next_pick` or consume randomness here:
+            // route fingerprinting must be strictly side-effect-free so
+            // round-robin order and same-path fallback cooldown are preserved.
+            *poolable = false;
+            let header_index = nodes.len();
+            nodes.push(ResolvedTargetRouteNode::LoadBalance {
+                id: target_id,
+                candidates: 0,
+            });
+            let mut valid_candidates = 0usize;
+            for &member_id in lb.members() {
+                let mut child_poolable = false;
+                if resolve_target_route_inner(
+                    plan,
+                    outbound_group_state,
+                    member_id,
+                    true,
+                    visiting,
+                    nodes,
+                    &mut child_poolable,
+                )
+                .is_some()
+                {
+                    valid_candidates += 1;
+                }
+            }
+            if valid_candidates == 0 {
+                None
+            } else {
+                nodes[header_index] = ResolvedTargetRouteNode::LoadBalance {
+                    id: target_id,
+                    candidates: valid_candidates,
+                };
+                Some(())
+            }
+        }
+    };
+    visiting.pop();
+    if resolved.is_none() {
+        nodes.truncate(start_len);
+    }
+    resolved
 }
 
 /// Resolve `target_id` without side effects when its effective execution path

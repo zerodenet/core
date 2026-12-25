@@ -10,8 +10,8 @@ use std::{
 use tokio::time::Instant;
 #[cfg(feature = "event-dispatcher")]
 use zero_connector::{
-    EventSinkDetourConnectFuture, EventSinkDetourError, EventSinkDetourStream,
-    EventSinkTcpConnectFuture, EventSinkTcpDialer,
+    EventSinkDetourConnectFuture, EventSinkDetourError, EventSinkDetourRoute,
+    EventSinkDetourStream, EventSinkTcpConnectFuture, EventSinkTcpDialer,
 };
 use zero_core::component::{ComponentInstanceId, ResourceGeneration};
 use zero_platform_tokio::controlled_carrier::CarrierOriginalTotals;
@@ -284,6 +284,14 @@ impl EventSinkTcpDialer for ApplicationEventSinkTcpDialer {
                 actual_egress: connected.outbound_tag,
                 is_direct: connected.is_direct,
             })
+        })
+    }
+
+    fn detour_route(&self, detour: &str) -> Option<EventSinkDetourRoute> {
+        let state = self.proxy.as_ref()?.detour_route_state(detour)?;
+        Some(EventSinkDetourRoute {
+            route_key: state.route_key,
+            poolable: state.poolable,
         })
     }
 

@@ -7,9 +7,12 @@ pub use static_identity::OutboundStaticBinding;
 
 pub(crate) use resolve::{
     resolve_deterministic_target_path, resolve_target_chains, resolve_target_id,
-    resolve_target_id_with_urltest_selector,
+    resolve_target_id_with_urltest_selector, resolve_target_route,
 };
-pub use resolve::{OutboundIdentity, ResolvedLeafOutbound, ResolvedOutbound};
+pub use resolve::{
+    OutboundIdentity, ResolvedLeafOutbound, ResolvedOutbound, ResolvedTargetRoute,
+    ResolvedTargetRouteNode,
+};
 
 use std::collections::HashMap;
 use std::time::Duration;

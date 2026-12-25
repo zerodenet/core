@@ -1,4 +1,7 @@
-use zero_api::{SinkBacklogStatus, SinkDeliveryStatus, SinkEgressStatus, SinkStatus};
+use zero_api::{
+    QueryRequest, QueryResponse, SinkBacklogStatus, SinkDeliveryStatus, SinkEgressStatus,
+    SinkStatus, SinkStatusSnapshot, SinksQuery,
+};
 
 #[test]
 fn older_sink_status_without_delivery_state_remains_compatible() {
@@ -203,4 +206,52 @@ fn sink_status_exports_independent_delivery_lifecycle_facts() {
     assert_eq!(status.delivery.ack_retry_pending, 1);
     assert_eq!(status.delivery.durable_pending, 5);
     assert_eq!(status.delivery.next_retry_at_unix_ms, Some(1234));
+}
+
+#[test]
+fn query_request_and_response_sinks_wire_shape() {
+    let req_json =
+        serde_json::to_value(QueryRequest::Sinks(SinksQuery)).expect("serialize QueryRequest");
+    assert_eq!(req_json, serde_json::json!({ "sinks": {} }));
+
+    let row = SinkStatus {
+        name: "telemetry".to_owned(),
+        pending: 0,
+        delivery: SinkDeliveryStatus::default(),
+        source_buffer: None,
+        delivery_buffer: None,
+        total_delivered: 1,
+        total_failed: 0,
+        replay_gaps: 0,
+        last_success_at_unix_ms: Some(1_798_212_018_186),
+        last_failure_at_unix_ms: None,
+        last_error: None,
+        last_delivery_duration_ms: Some(6),
+        backlog: Some(SinkBacklogStatus {
+            unacked_count: 0,
+            oldest_unacked_at_unix_ms: None,
+            sampled_at_unix_ms: 1_798_212_022_225,
+        }),
+        egress: Some(SinkEgressStatus {
+            configured_target: Some("management-pool".to_owned()),
+            fallback_direct: false,
+            actual_egress: Some("socks-b".to_owned()),
+            fallback_active: Some(false),
+        }),
+        outbox_storage: None,
+        outbox_recovery: None,
+    };
+    let resp_json = serde_json::to_value(QueryResponse::Sinks(SinkStatusSnapshot {
+        sinks: vec![row],
+    }))
+    .expect("serialize QueryResponse");
+    assert_eq!(resp_json["sinks"]["sinks"][0]["name"], "telemetry");
+    assert_eq!(
+        resp_json["sinks"]["sinks"][0]["egress"]["actual_egress"],
+        "socks-b"
+    );
+    assert_eq!(
+        resp_json["sinks"]["sinks"][0]["backlog"]["unacked_count"],
+        0
+    );
 }

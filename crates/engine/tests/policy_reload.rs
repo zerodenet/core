@@ -412,3 +412,183 @@ fn deterministic_target_path_expands_nested_relay_and_rejects_dynamic_groups() {
         Some(vec!["select-lb".to_owned(), "a".to_owned()])
     );
 }
+
+#[test]
+fn target_route_tracks_candidate_pools_and_nested_switches_without_advancing_load_balance() {
+    let cfg = config(
+        &["a", "b", "c", "d"],
+        json!([
+            {
+                "tag": "inner-sel",
+                "type": "selector",
+                "outbounds": ["a", "b"],
+                "default": "a"
+            },
+            {
+                "tag": "inner-ut",
+                "type": "url_test",
+                "outbounds": ["c", "d"],
+                "url": "http://cp.cloudflare.com/generate_204",
+                "interval_seconds": 300,
+                "tolerance_ms": 50
+            },
+            {
+                "tag": "fb-one",
+                "type": "fallback",
+                "outbounds": ["inner-sel", "c"]
+            },
+            {
+                "tag": "fb-two",
+                "type": "fallback",
+                "outbounds": ["b", "d"]
+            },
+            {
+                "tag": "lb-rr",
+                "type": "load_balance",
+                "outbounds": ["inner-ut", "a"],
+                "strategy": "round_robin"
+            },
+            {
+                "tag": "nested-fb",
+                "type": "fallback",
+                "outbounds": ["lb-rr", "d"]
+            },
+            {
+                "tag": "pick",
+                "type": "selector",
+                "outbounds": ["fb-one", "fb-two", "nested-fb", "a"],
+                "default": "fb-one"
+            },
+            {
+                "tag": "ut-pick",
+                "type": "url_test",
+                "outbounds": ["fb-one", "lb-rr"],
+                "url": "http://cp.cloudflare.com/generate_204",
+                "interval_seconds": 300,
+                "tolerance_ms": 50
+            },
+            {
+                "tag": "bad-relay",
+                "type": "relay",
+                "proxies": ["fb-one", "d"]
+            }
+        ]),
+    );
+    let engine = Engine::new(cfg).unwrap();
+
+    let route_of = |tag: &str| {
+        let snap = engine.runtime_snapshot();
+        let id = snap.plan().target_id(tag).unwrap();
+        engine.resolve_target_route_in_snapshot(&snap, id)
+    };
+
+    // 1. Deterministic leaf vs dynamic candidate pool poolability.
+    assert!(route_of("a").unwrap().poolable);
+    let pick_fb1 = route_of("pick").expect("pick -> fb-one must resolve");
+    assert!(!pick_fb1.poolable);
+
+    // 2. Switching a selector nested INSIDE a fallback pool changes the route fingerprint.
+    engine.set_selector_target("inner-sel", "b").unwrap();
+    let pick_fb1_inner_switched = route_of("pick").expect("pick -> fb-one after inner switch");
+    assert!(!pick_fb1_inner_switched.poolable);
+    assert_ne!(
+        pick_fb1, pick_fb1_inner_switched,
+        "switching selector nested inside fallback pool must change route state"
+    );
+
+    // 3. Switching outer selector between two fallback pools changes route state.
+    engine.set_selector_target("pick", "fb-two").unwrap();
+    let pick_fb2 = route_of("pick").expect("pick -> fb-two");
+    assert!(!pick_fb2.poolable);
+    assert_ne!(pick_fb1_inner_switched, pick_fb2);
+
+    // 4. Switching outer selector to nested fallback -> load_balance -> url_test,
+    //    then switching the deeply nested url_test updates route state without
+    //    advancing the round_robin load_balance cursor.
+    engine.set_selector_target("pick", "nested-fb").unwrap();
+    let pick_nested_before = route_of("pick").expect("pick -> nested-fb before url_test switch");
+    assert!(!pick_nested_before.poolable);
+    // Repeated fingerprinting must be stable and side-effect-free.
+    assert_eq!(route_of("pick"), Some(pick_nested_before.clone()));
+    assert_eq!(route_of("pick"), Some(pick_nested_before.clone()));
+
+    let snap = engine.runtime_snapshot();
+    let inner_ut_id = snap.plan().target_id("inner-ut").unwrap();
+    let d_id = snap.plan().target_id("d").unwrap();
+    let sel = snap
+        .plan()
+        .target(inner_ut_id)
+        .unwrap()
+        .as_urltest()
+        .unwrap()
+        .select(None, &[(d_id, 15)]);
+    snap.update_urltest_state(inner_ut_id, d_id, Some(15), Vec::new(), sel);
+
+    let pick_nested_after = route_of("pick").expect("pick -> nested-fb after inner url_test");
+    assert!(!pick_nested_after.poolable);
+    assert_ne!(
+        pick_nested_before, pick_nested_after,
+        "switching url_test nested inside load_balance inside fallback must change route state"
+    );
+
+    // Verify load_balance round_robin cursor was NOT advanced by repeated route checks:
+    // First actual resolution picks member 0 (`inner-ut` -> `d`), second picks member 1 (`a`).
+    let lb_id = snap.plan().target_id("lb-rr").unwrap();
+    let first_candidates = match engine
+        .resolve_target_id_in_snapshot(&snap, lb_id)
+        .unwrap()
+        .0
+    {
+        zero_engine::ResolvedOutbound::Fallback { candidates } => candidates,
+        other => panic!("expected fallback candidates from load_balance, got {other:?}"),
+    };
+    assert!(
+        matches!(
+            first_candidates.first(),
+            Some(zero_engine::ResolvedLeafOutbound::Direct { tag: Some("d"), .. })
+        ),
+        "first round_robin pick must still be member 0 (`d`), got {:?}",
+        first_candidates.first()
+    );
+    let second_candidates = match engine
+        .resolve_target_id_in_snapshot(&snap, lb_id)
+        .unwrap()
+        .0
+    {
+        zero_engine::ResolvedOutbound::Fallback { candidates } => candidates,
+        other => panic!("expected fallback candidates from load_balance, got {other:?}"),
+    };
+    assert!(
+        matches!(
+            second_candidates.first(),
+            Some(zero_engine::ResolvedLeafOutbound::Direct { tag: Some("a"), .. })
+        ),
+        "second round_robin pick must be member 1 (`a`), got {:?}",
+        second_candidates.first()
+    );
+
+    // 5. Top-level url_test switching between fallback and load_balance pools changes route state.
+    let ut_before = route_of("ut-pick").expect("ut-pick -> fb-one");
+    assert!(!ut_before.poolable);
+    let ut_pick_id = snap.plan().target_id("ut-pick").unwrap();
+    let ut_sel = snap
+        .plan()
+        .target(ut_pick_id)
+        .unwrap()
+        .as_urltest()
+        .unwrap()
+        .select(None, &[(lb_id, 12)]);
+    snap.update_urltest_state(ut_pick_id, lb_id, Some(12), Vec::new(), ut_sel);
+    let ut_after = route_of("ut-pick").expect("ut-pick -> lb-rr");
+    assert!(!ut_after.poolable);
+    assert_ne!(ut_before, ut_after);
+
+    // 6. Switching pick to deterministic leaf restores poolable = true.
+    engine.set_selector_target("pick", "a").unwrap();
+    let pick_leaf = route_of("pick").expect("pick -> a");
+    assert!(pick_leaf.poolable);
+    assert_ne!(pick_nested_after, pick_leaf);
+
+    // 7. Unexecutable relay containing a fallback pool returns None.
+    assert_eq!(route_of("bad-relay"), None);
+}

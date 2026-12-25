@@ -24,6 +24,38 @@ pub struct EventSinkDetourStream {
     pub is_direct: bool,
 }
 
+/// Side-effect-free route identity for a configured detour target, separating
+/// route-change detection from HTTP keep-alive connection pooling eligibility.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventSinkDetourRoute {
+    /// Unambiguous fingerprint of the active route selection tree (including
+    /// config generation, `selector` / `url_test` active members, and
+    /// candidate pools such as `fallback` / `load_balance` without advancing
+    /// round-robin cursors). Any change resets fallback cooldown and cached
+    /// clients.
+    pub route_key: String,
+    /// Whether HTTP keep-alive connections may be reused across requests while
+    /// `route_key` remains unchanged. True only for deterministic paths; false
+    /// for candidate pools (`fallback`, `load_balance`).
+    pub poolable: bool,
+}
+
+impl EventSinkDetourRoute {
+    pub fn poolable(route_key: impl Into<String>) -> Self {
+        Self {
+            route_key: route_key.into(),
+            poolable: true,
+        }
+    }
+
+    pub fn non_poolable(route_key: impl Into<String>) -> Self {
+        Self {
+            route_key: route_key.into(),
+            poolable: false,
+        }
+    }
+}
+
 /// Structured failure stage/class for dialing a webhook through a detour.
 ///
 /// Only explicit network-level establishment failures (`NetworkConnect`) may
@@ -127,9 +159,22 @@ pub trait EventSinkTcpDialer: Send + Sync + 'static {
         })
     }
 
-    /// Lightweight, side-effect-free fingerprint of the active route selected
-    /// for `detour`. Changing values invalidate cached HTTP connections when a
-    /// group switches or configuration reloads; `None` disables pooling.
+    /// Lightweight, side-effect-free route state for `detour`, separating
+    /// route-change detection (`route_key`) from HTTP keep-alive connection
+    /// reuse (`poolable`).
+    ///
+    /// Changing values reset fallback cooldown and cached HTTP clients even
+    /// when `poolable` is `false` (for `fallback` / `load_balance` pools).
+    /// Returning `None` means the dialer does not expose route identity and
+    /// disables keep-alive pooling.
+    fn detour_route(&self, detour: &str) -> Option<EventSinkDetourRoute> {
+        self.detour_route_key(detour)
+            .map(EventSinkDetourRoute::poolable)
+    }
+
+    /// Lightweight, side-effect-free fingerprint of the active deterministic
+    /// route selected for `detour`. Prefer overriding [`Self::detour_route`]
+    /// when non-poolable candidate pools must still be tracked for switches.
     fn detour_route_key(&self, _detour: &str) -> Option<String> {
         None
     }

@@ -11,8 +11,8 @@ use zero_config::{ApiConfig, EventDispatcherConfig, EventSinkConfig};
 use zero_connector::{
     resume_event_dispatcher_with_network, spawn_event_dispatcher_with_network,
     DetourConnectFailureKind, EventDispatcherNetwork, EventDispatcherOptions,
-    EventSinkDetourConnectFuture, EventSinkDetourError, EventSinkDetourStream,
-    EventSinkTcpConnectFuture, EventSinkTcpDialer, EventSinkTcpStream,
+    EventSinkDetourConnectFuture, EventSinkDetourError, EventSinkDetourRoute,
+    EventSinkDetourStream, EventSinkTcpConnectFuture, EventSinkTcpDialer, EventSinkTcpStream,
 };
 
 use super::{
@@ -110,6 +110,7 @@ struct RouteEntry {
     target: SocketAddr,
     online: bool,
     failure_kind: DetourConnectFailureKind,
+    poolable: bool,
 }
 
 /// Controllable dialer that records direct vs detour dials, supports live
@@ -162,6 +163,27 @@ impl ControllableDialer {
                 target,
                 online,
                 failure_kind,
+                poolable: true,
+            },
+        );
+    }
+
+    fn set_non_poolable_route_with_failure(
+        &self,
+        detour: &str,
+        leaf: &str,
+        target: SocketAddr,
+        online: bool,
+        failure_kind: DetourConnectFailureKind,
+    ) {
+        self.routes.lock().expect("routes").insert(
+            detour.to_owned(),
+            RouteEntry {
+                leaf: leaf.to_owned(),
+                target,
+                online,
+                failure_kind,
+                poolable: false,
             },
         );
     }
@@ -238,6 +260,7 @@ impl EventSinkTcpDialer for ControllableDialer {
                 target,
                 online,
                 failure_kind,
+                poolable: _,
             }) = route
             else {
                 return Err(EventSinkDetourError::local_or_config(io::Error::new(
@@ -275,11 +298,31 @@ impl EventSinkTcpDialer for ControllableDialer {
         })
     }
 
+    fn detour_route(&self, detour: &str) -> Option<EventSinkDetourRoute> {
+        self.routes
+            .lock()
+            .expect("routes")
+            .get(detour)
+            .map(|entry| {
+                let route_key = format!(
+                    "pool={}:leaf:{}@{}",
+                    u8::from(entry.poolable),
+                    entry.leaf,
+                    entry.target
+                );
+                EventSinkDetourRoute {
+                    route_key,
+                    poolable: entry.poolable,
+                }
+            })
+    }
+
     fn detour_route_key(&self, detour: &str) -> Option<String> {
         self.routes
             .lock()
             .expect("routes")
             .get(detour)
+            .filter(|entry| entry.poolable)
             .map(|entry| format!("leaf:{}@{}", entry.leaf, entry.target))
     }
 }
@@ -1520,4 +1563,160 @@ async fn outbox_enabled_backlog_merges_volatile_continuation_and_samples_without
     second.shutdown().await;
     let _ = srv2.await;
     let _ = std::fs::remove_file(&outbox_path);
+}
+
+#[tokio::test]
+async fn non_poolable_route_switch_resets_fallback_cooldown_while_same_route_preserves_backoff_and_skips_pooling(
+) {
+    const OK_204: &[u8] = b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n";
+    let (direct_addr, direct_srv) =
+        spawn_multi_tls_https_server(vec![Some(OK_204), Some(OK_204)]).await;
+    let (proxy_addr, proxy_srv) =
+        spawn_multi_tls_https_server(vec![Some(OK_204), Some(OK_204)]).await;
+
+    let dialer = Arc::new(ControllableDialer::new(direct_addr));
+    // Initial non-poolable pool is offline (network failure -> direct fallback allowed).
+    dialer.set_non_poolable_route_with_failure(
+        "pick",
+        "pool-offline",
+        proxy_addr,
+        false,
+        DetourConnectFailureKind::NetworkConnect,
+    );
+    let source = LiveEventSource::new();
+
+    let api = ApiConfig {
+        event_sinks: vec![EventSinkConfig::Webhook {
+            tag: "pool-switch".to_owned(),
+            url: "https://localhost:443/events".to_owned(),
+            events: vec![event_type::ENGINE_WARNING.to_owned()],
+            source_id: None,
+            headers: BTreeMap::new(),
+            allow_insecure: true,
+            detour: Some("pick".to_owned()),
+            fallback_direct: true,
+        }],
+        dispatcher: EventDispatcherConfig {
+            webhook_timeout_ms: 3_000,
+            retry_initial_delay_ms: 30_000,
+            retry_max_delay_ms: 30_000,
+            max_retry_attempts: 1,
+            ..unreserved_dispatcher_config()
+        },
+        ..ApiConfig::default()
+    };
+
+    let dispatcher = spawn_event_dispatcher_with_network(
+        source.clone(),
+        api,
+        None,
+        EventDispatcherOptions::default(),
+        EventDispatcherNetwork::new(dialer.clone()),
+    )
+    .expect("spawn dispatcher")
+    .expect("dispatcher enabled");
+    let status = dispatcher.status_handle();
+
+    // 1. Offline non-poolable pool fails -> falls back to direct and enters 30s cooldown.
+    source.push(sequenced_event("np-1", event_type::ENGINE_WARNING, 1));
+    let st1 = wait_for_sink_status(&status, "pool-switch", |s| s.total_delivered == 1).await;
+    assert_eq!(
+        dialer.detour_history(),
+        vec![("pick".to_owned(), "pool-offline".to_owned())]
+    );
+    assert_eq!(dialer.direct_count(), 1);
+    assert_eq!(
+        st1.egress.as_ref().and_then(|e| e.actual_egress.as_deref()),
+        Some("direct")
+    );
+    assert_eq!(
+        st1.egress.as_ref().and_then(|e| e.fallback_active),
+        Some(true)
+    );
+
+    // 2. Staying on the same non-poolable pool during 30s cooldown keeps direct backoff.
+    source.push(sequenced_event("np-2", event_type::ENGINE_WARNING, 2));
+    let st2 = wait_for_sink_status(&status, "pool-switch", |s| s.total_delivered == 2).await;
+    assert_eq!(
+        dialer.detour_history().len(),
+        1,
+        "unchanged non-poolable route must preserve fallback cooldown"
+    );
+    assert_eq!(
+        st2.egress.as_ref().and_then(|e| e.fallback_active),
+        Some(true)
+    );
+
+    // 3. Switching to another non-poolable pool (`pool-refused`) during cooldown MUST clear
+    //    the old cooldown, probe the new pool, and fail closed on auth/policy rejection.
+    dialer.set_non_poolable_route_with_failure(
+        "pick",
+        "pool-refused",
+        proxy_addr,
+        false,
+        DetourConnectFailureKind::Rejected,
+    );
+    source.push(sequenced_event("np-3", event_type::ENGINE_WARNING, 3));
+    let st3 = wait_for_sink_status(&status, "pool-switch", |s| s.total_failed == 1).await;
+    assert_eq!(
+        dialer.detour_history(),
+        vec![
+            ("pick".to_owned(), "pool-offline".to_owned()),
+            ("pick".to_owned(), "pool-refused".to_owned()),
+        ],
+        "switching between non-poolable pools must reset old fallback cooldown"
+    );
+    assert_eq!(
+        st3.total_delivered, 2,
+        "rejected pool must fail closed with no direct fallback"
+    );
+    assert_eq!(
+        st3.egress.as_ref().and_then(|e| e.fallback_active),
+        Some(false)
+    );
+
+    // 4. Switching to a healthy non-poolable pool (`pool-online`) delivers over proxy, and a
+    //    second delivery on `pool-online` dials freshly (no keep-alive pooling).
+    dialer.set_non_poolable_route_with_failure(
+        "pick",
+        "pool-online",
+        proxy_addr,
+        true,
+        DetourConnectFailureKind::NetworkConnect,
+    );
+    source.push(sequenced_event("np-4", event_type::ENGINE_WARNING, 4));
+    let st4 = wait_for_sink_status(&status, "pool-switch", |s| s.total_delivered == 3).await;
+    assert_eq!(
+        st4.egress.as_ref().and_then(|e| e.actual_egress.as_deref()),
+        Some("pool-online")
+    );
+    assert_eq!(
+        st4.egress.as_ref().and_then(|e| e.fallback_active),
+        Some(false)
+    );
+
+    source.push(sequenced_event("np-5", event_type::ENGINE_WARNING, 5));
+    let _st5 = wait_for_sink_status(&status, "pool-switch", |s| s.total_delivered == 4).await;
+    assert_eq!(
+        dialer.detour_history(),
+        vec![
+            ("pick".to_owned(), "pool-offline".to_owned()),
+            ("pick".to_owned(), "pool-refused".to_owned()),
+            ("pick".to_owned(), "pool-online".to_owned()),
+            ("pick".to_owned(), "pool-online".to_owned()),
+        ],
+        "non-poolable pool must dial fresh on each delivery rather than reusing keep-alive"
+    );
+
+    dispatcher.shutdown().await;
+    let direct_reqs = direct_srv
+        .await
+        .expect("direct server join")
+        .expect("direct reqs");
+    let proxy_reqs = proxy_srv
+        .await
+        .expect("proxy server join")
+        .expect("proxy reqs");
+    assert_eq!(direct_reqs.len(), 2);
+    assert_eq!(proxy_reqs.len(), 2);
 }

@@ -1874,3 +1874,455 @@ async fn webhook_detour_relay_direct_prefix_delivers_while_non_first_direct_conf
     socks_b_task.abort();
     receiver_task.abort();
 }
+
+#[tokio::test]
+async fn webhook_detour_selector_switching_between_fallback_pools_clears_direct_backoff() {
+    let (auth_addr, auth_attempts, auth_task) = spawn_rejecting_auth_socks5_proxy().await;
+    let (good_addr, good_tunnels, good_task) = spawn_tracked_socks5_proxy().await;
+    let (receiver_addr, receiver_posts, receiver_task) =
+        spawn_keep_alive_https_webhook_receiver().await;
+
+    // Two closed loopback ports for unreachable `down` and `down2` proxies.
+    let down_port = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let down2_port = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().port()
+    };
+
+    let raw = serde_json::json!({
+        "outbounds": [
+            {
+                "tag": "down",
+                "protocol": { "type": "socks5", "server": "127.0.0.1", "port": down_port }
+            },
+            {
+                "tag": "down2",
+                "protocol": { "type": "socks5", "server": "127.0.0.1", "port": down2_port }
+            },
+            {
+                "tag": "auth",
+                "protocol": {
+                    "type": "socks5",
+                    "server": "127.0.0.1",
+                    "port": auth_addr.port(),
+                    "username": "operator",
+                    "password": "wrong-password"
+                }
+            },
+            {
+                "tag": "good",
+                "protocol": { "type": "socks5", "server": "127.0.0.1", "port": good_addr.port() }
+            }
+        ],
+        "outbound_groups": [
+            { "tag": "offline", "type": "fallback", "outbounds": ["down", "down2"] },
+            { "tag": "refused", "type": "fallback", "outbounds": ["auth", "down"] },
+            { "tag": "online", "type": "fallback", "outbounds": ["good", "down"] },
+            {
+                "tag": "pick",
+                "type": "selector",
+                "outbounds": ["offline", "refused", "online", "good"],
+                "default": "offline"
+            }
+        ],
+        "route": { "rules": [], "final": { "type": "direct" } },
+        "api": {
+            "dispatcher": {
+                "webhook_timeout_ms": 3000,
+                "retry_initial_delay_ms": 30000,
+                "retry_max_delay_ms": 30000,
+                "max_retry_attempts": 1
+            },
+            "event_sinks": [{
+                "type": "webhook",
+                "tag": "pool-switch-sink",
+                "url": format!("https://127.0.0.1:{}/events", receiver_addr.port()),
+                "events": ["engine.warning"],
+                "allow_insecure": true,
+                "detour": "pick",
+                "fallback_direct": true
+            }]
+        }
+    })
+    .to_string();
+
+    let config = RuntimeConfig::parse(&raw).unwrap();
+    let engine = Engine::new(config).unwrap();
+    let proxy = Proxy::from_engine(engine.clone()).unwrap();
+    let services = ApplicationServices::start_with_proxy_isolated(&proxy, None)
+        .await
+        .unwrap();
+    let handle = ProxyHandle::new(EngineHandle::new(engine.clone()), proxy.clone())
+        .with_config_apply_reconciler(services.clone());
+    let running = proxy.spawn();
+    running
+        .wait_ready(tokio::time::Instant::now() + Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    // Deterministic route_key remains None for candidate pools, while route_state
+    // provides a non-poolable fingerprint for route-change detection.
+    assert_eq!(handle.detour_route_key("pick"), None);
+    let state_offline = handle
+        .detour_route_state("pick")
+        .expect("route state for offline pool");
+    assert!(!state_offline.poolable);
+
+    // 1. `offline` fallback pool fails -> explicit direct fallback delivers POST #1 and enters 30s backoff.
+    engine.emit_warning("pool-1", "offline triggers direct fallback");
+    let st1 = wait_for_sink_status(&services, "pool-switch-sink", |s| s.total_delivered == 1).await;
+    assert_eq!(auth_attempts.load(Ordering::Acquire), 0);
+    assert_eq!(good_tunnels.connects.load(Ordering::Acquire), 0);
+    assert_eq!(receiver_posts.load(Ordering::Acquire), 1);
+    assert_eq!(
+        st1.egress.as_ref().and_then(|e| e.actual_egress.as_deref()),
+        Some("direct")
+    );
+    assert_eq!(
+        st1.egress.as_ref().and_then(|e| e.fallback_active),
+        Some(true)
+    );
+
+    // 2. Staying on `offline` during 30s backoff keeps using direct fallback without re-probing.
+    engine.emit_warning("pool-2", "still offline during backoff");
+    let st2 = wait_for_sink_status(&services, "pool-switch-sink", |s| s.total_delivered == 2).await;
+    assert_eq!(auth_attempts.load(Ordering::Acquire), 0);
+    assert_eq!(good_tunnels.connects.load(Ordering::Acquire), 0);
+    assert_eq!(receiver_posts.load(Ordering::Acquire), 2);
+    assert_eq!(
+        st2.egress.as_ref().and_then(|e| e.actual_egress.as_deref()),
+        Some("direct")
+    );
+    assert_eq!(
+        st2.egress.as_ref().and_then(|e| e.fallback_active),
+        Some(true)
+    );
+
+    // 3. During 30s backoff, switch `pick` via PolicySelect to `refused=[auth, down]`.
+    //    Must clear old pool's direct backoff, try `refused`, observe auth rejection, and fail closed (no POST).
+    handle
+        .execute_acknowledged(CommandRequest::PolicySelect(PolicySelectCommand {
+            policy_tag: "pick".to_owned(),
+            target_tag: "refused".to_owned(),
+        }))
+        .await
+        .expect("PolicySelect pick -> refused");
+    let state_refused = handle
+        .detour_route_state("pick")
+        .expect("route state for refused pool");
+    assert!(!state_refused.poolable);
+    assert_ne!(state_offline.route_key, state_refused.route_key);
+
+    engine.emit_warning("pool-3", "refused must reject without direct fallback");
+    let st3 = wait_for_sink_status(&services, "pool-switch-sink", |s| s.total_failed == 1).await;
+    assert_eq!(
+        auth_attempts.load(Ordering::Acquire),
+        1,
+        "switching to refused pool during backoff must probe auth proxy"
+    );
+    assert_eq!(good_tunnels.connects.load(Ordering::Acquire), 0);
+    assert_eq!(
+        receiver_posts.load(Ordering::Acquire),
+        2,
+        "auth rejection in refused pool must not fall back to direct HTTPS POST"
+    );
+    assert_eq!(st3.total_delivered, 2);
+    assert_eq!(
+        st3.egress.as_ref().and_then(|e| e.actual_egress.as_deref()),
+        None
+    );
+    assert_eq!(
+        st3.egress.as_ref().and_then(|e| e.fallback_active),
+        Some(false)
+    );
+
+    // 4. Switch `pick` via PolicySelect to `online=[good, down]`.
+    //    Must try `online` and deliver over `good` (tunnel 0 -> 1, POST 2 -> 3).
+    handle
+        .execute_acknowledged(CommandRequest::PolicySelect(PolicySelectCommand {
+            policy_tag: "pick".to_owned(),
+            target_tag: "online".to_owned(),
+        }))
+        .await
+        .expect("PolicySelect pick -> online");
+    let state_online = handle
+        .detour_route_state("pick")
+        .expect("route state for online pool");
+    assert!(!state_online.poolable);
+    assert_ne!(state_refused.route_key, state_online.route_key);
+
+    engine.emit_warning("pool-4", "online delivers over good proxy");
+    let st4 = wait_for_sink_status(&services, "pool-switch-sink", |s| s.total_delivered == 3).await;
+    assert_eq!(auth_attempts.load(Ordering::Acquire), 1);
+    assert_eq!(good_tunnels.connects.load(Ordering::Acquire), 1);
+    assert_eq!(receiver_posts.load(Ordering::Acquire), 3);
+    assert_eq!(
+        st4.egress.as_ref().and_then(|e| e.actual_egress.as_deref()),
+        Some("good")
+    );
+    assert_eq!(
+        st4.egress.as_ref().and_then(|e| e.fallback_active),
+        Some(false)
+    );
+
+    // 5. Another delivery on non-poolable `online` dials a fresh tunnel rather than pooling.
+    engine.emit_warning("pool-5", "second delivery over non-poolable online");
+    let st5 = wait_for_sink_status(&services, "pool-switch-sink", |s| s.total_delivered == 4).await;
+    assert_eq!(good_tunnels.connects.load(Ordering::Acquire), 2);
+    assert_eq!(receiver_posts.load(Ordering::Acquire), 4);
+    assert_eq!(
+        st5.egress.as_ref().and_then(|e| e.actual_egress.as_deref()),
+        Some("good")
+    );
+
+    running.shutdown().await.unwrap();
+    services.shutdown_status_monitor().await.unwrap();
+    services.shutdown_dispatcher().await.unwrap();
+    assert!(services.service_retirement_complete().await);
+    auth_task.abort();
+    good_task.abort();
+    receiver_task.abort();
+}
+
+#[tokio::test]
+async fn webhook_detour_nested_urltest_and_loadbalance_switches_reset_backoff_and_preserve_round_robin(
+) {
+    let (good_a_addr, good_a, good_a_task) = spawn_tracked_socks5_proxy().await;
+    let (good_b_addr, good_b, good_b_task) = spawn_tracked_socks5_proxy().await;
+    let (receiver_addr, receiver_posts, receiver_task) =
+        spawn_keep_alive_https_webhook_receiver().await;
+
+    let down_port = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let down2_port = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().port()
+    };
+
+    let raw = serde_json::json!({
+        "outbounds": [
+            {
+                "tag": "down",
+                "protocol": { "type": "socks5", "server": "127.0.0.1", "port": down_port }
+            },
+            {
+                "tag": "down2",
+                "protocol": { "type": "socks5", "server": "127.0.0.1", "port": down2_port }
+            },
+            {
+                "tag": "good-a",
+                "protocol": { "type": "socks5", "server": "127.0.0.1", "port": good_a_addr.port() }
+            },
+            {
+                "tag": "good-b",
+                "protocol": { "type": "socks5", "server": "127.0.0.1", "port": good_b_addr.port() }
+            }
+        ],
+        "outbound_groups": [
+            {
+                "tag": "inner-sel",
+                "type": "selector",
+                "outbounds": ["down2", "good-a"],
+                "default": "down2"
+            },
+            {
+                "tag": "lb-nested",
+                "type": "load_balance",
+                "outbounds": ["inner-sel", "down"],
+                "strategy": "round_robin"
+            },
+            {
+                "tag": "lb-healthy",
+                "type": "load_balance",
+                "outbounds": ["good-a", "good-b"],
+                "strategy": "round_robin"
+            },
+            {
+                "tag": "ut-root",
+                "type": "url_test",
+                "outbounds": ["lb-nested", "lb-healthy"],
+                "url": format!("http://127.0.0.1:{down_port}/probe"),
+                "interval_seconds": 300,
+                "tolerance_ms": 50
+            }
+        ],
+        "route": { "rules": [], "final": { "type": "direct" } },
+        "api": {
+            "dispatcher": {
+                "webhook_timeout_ms": 3000,
+                "retry_initial_delay_ms": 30000,
+                "retry_max_delay_ms": 30000,
+                "max_retry_attempts": 1
+            },
+            "event_sinks": [{
+                "type": "webhook",
+                "tag": "nested-lb-sink",
+                "url": format!("https://127.0.0.1:{}/events", receiver_addr.port()),
+                "events": ["engine.warning"],
+                "allow_insecure": true,
+                "detour": "ut-root",
+                "fallback_direct": true
+            }]
+        }
+    })
+    .to_string();
+
+    let config = RuntimeConfig::parse(&raw).unwrap();
+    let engine = Engine::new(config).unwrap();
+    let proxy = Proxy::from_engine(engine.clone()).unwrap();
+    let services = ApplicationServices::start_with_proxy_isolated(&proxy, None)
+        .await
+        .unwrap();
+    let handle = ProxyHandle::new(EngineHandle::new(engine.clone()), proxy.clone())
+        .with_config_apply_reconciler(services.clone());
+    let running = proxy.spawn();
+    running
+        .wait_ready(tokio::time::Instant::now() + Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    // 1. Initially `ut-root -> lb-nested(inner-sel=down2, down)`: fails -> direct fallback -> 30s backoff.
+    engine.emit_warning("nested-1", "initial offline nested lb");
+    let st1 = wait_for_sink_status(&services, "nested-lb-sink", |s| s.total_delivered == 1).await;
+    assert_eq!(good_a.connects.load(Ordering::Acquire), 0);
+    assert_eq!(good_b.connects.load(Ordering::Acquire), 0);
+    assert_eq!(
+        st1.egress.as_ref().and_then(|e| e.actual_egress.as_deref()),
+        Some("direct")
+    );
+    assert_eq!(
+        st1.egress.as_ref().and_then(|e| e.fallback_active),
+        Some(true)
+    );
+
+    // 2. Switch `inner-sel` (nested INSIDE `load_balance` inside `url_test`) to `good-a` during backoff.
+    //    Route state must detect the nested switch, clear backoff, and deliver via `good-a`.
+    handle
+        .execute_acknowledged(CommandRequest::PolicySelect(PolicySelectCommand {
+            policy_tag: "inner-sel".to_owned(),
+            target_tag: "good-a".to_owned(),
+        }))
+        .await
+        .expect("PolicySelect inner-sel -> good-a");
+    engine.emit_warning("nested-2", "nested selector switch clears backoff");
+    let st2 = wait_for_sink_status(&services, "nested-lb-sink", |s| s.total_delivered == 2).await;
+    assert_eq!(good_a.connects.load(Ordering::Acquire), 1);
+    assert_eq!(good_b.connects.load(Ordering::Acquire), 0);
+    assert_eq!(
+        st2.egress.as_ref().and_then(|e| e.actual_egress.as_deref()),
+        Some("good-a")
+    );
+    assert_eq!(
+        st2.egress.as_ref().and_then(|e| e.fallback_active),
+        Some(false)
+    );
+
+    // 3. Switch `inner-sel` back to `down2` -> fails -> re-enters 30s direct fallback backoff.
+    handle
+        .execute_acknowledged(CommandRequest::PolicySelect(PolicySelectCommand {
+            policy_tag: "inner-sel".to_owned(),
+            target_tag: "down2".to_owned(),
+        }))
+        .await
+        .expect("PolicySelect inner-sel -> down2");
+    engine.emit_warning("nested-3", "re-enter direct backoff on offline nested lb");
+    let st3 = wait_for_sink_status(&services, "nested-lb-sink", |s| s.total_delivered == 3).await;
+    assert_eq!(
+        st3.egress.as_ref().and_then(|e| e.actual_egress.as_deref()),
+        Some("direct")
+    );
+    assert_eq!(
+        st3.egress.as_ref().and_then(|e| e.fallback_active),
+        Some(true)
+    );
+
+    // 4. During 30s backoff, switch `ut-root` (`url_test`) to `lb-healthy = load_balance(good-a, good-b, round_robin)`.
+    //    Must clear backoff immediately AND preserve round-robin sequence `good-a -> good-b -> good-a`.
+    {
+        let snap = engine.runtime_snapshot();
+        let ut_id = snap.plan().target_id("ut-root").unwrap();
+        let lb_healthy_id = snap.plan().target_id("lb-healthy").unwrap();
+        let selection = snap
+            .plan()
+            .target(ut_id)
+            .unwrap()
+            .as_urltest()
+            .unwrap()
+            .select(None, &[(lb_healthy_id, 10)]);
+        snap.update_urltest_state(ut_id, lb_healthy_id, Some(10), Vec::new(), selection);
+    }
+
+    // Call detour_route_state several times first to confirm fingerprinting does NOT advance round-robin.
+    let rr_state = handle
+        .detour_route_state("ut-root")
+        .expect("route state for ut-root -> lb-healthy");
+    assert!(!rr_state.poolable);
+    assert_eq!(handle.detour_route_state("ut-root"), Some(rr_state.clone()));
+    assert_eq!(handle.detour_route_state("ut-root"), Some(rr_state));
+
+    let a_before_rr = good_a.connects.load(Ordering::Acquire);
+    let b_before_rr = good_b.connects.load(Ordering::Acquire);
+
+    engine.emit_warning("nested-4", "rr pick 0");
+    let st4 = wait_for_sink_status(&services, "nested-lb-sink", |s| s.total_delivered == 4).await;
+    let first_rr = st4
+        .egress
+        .as_ref()
+        .and_then(|e| e.actual_egress.as_deref())
+        .expect("first rr egress")
+        .to_owned();
+    assert!(
+        first_rr == "good-a" || first_rr == "good-b",
+        "unexpected first rr egress: {first_rr}"
+    );
+    assert_eq!(
+        st4.egress.as_ref().and_then(|e| e.fallback_active),
+        Some(false)
+    );
+    let second_expected = if first_rr == "good-a" {
+        "good-b"
+    } else {
+        "good-a"
+    };
+
+    engine.emit_warning("nested-5", "rr pick 1");
+    let st5 = wait_for_sink_status(&services, "nested-lb-sink", |s| s.total_delivered == 5).await;
+    assert_eq!(
+        st5.egress.as_ref().and_then(|e| e.actual_egress.as_deref()),
+        Some(second_expected),
+        "second delivery on round_robin load_balance must alternate to the other peer"
+    );
+
+    engine.emit_warning("nested-6", "rr pick 2");
+    let st6 = wait_for_sink_status(&services, "nested-lb-sink", |s| s.total_delivered == 6).await;
+    assert_eq!(
+        st6.egress.as_ref().and_then(|e| e.actual_egress.as_deref()),
+        Some(first_rr.as_str()),
+        "third delivery on round_robin load_balance must wrap back to the first peer"
+    );
+    let a_delta = good_a.connects.load(Ordering::Acquire) - a_before_rr;
+    let b_delta = good_b.connects.load(Ordering::Acquire) - b_before_rr;
+    assert_eq!(
+        a_delta + b_delta,
+        3,
+        "three round-robin deliveries must open exactly three fresh tunnels"
+    );
+    assert!(
+        (a_delta == 2 && b_delta == 1) || (a_delta == 1 && b_delta == 2),
+        "round-robin deliveries must distribute 2/1 across good-a and good-b, got a={a_delta}, b={b_delta}"
+    );
+    assert_eq!(receiver_posts.load(Ordering::Acquire), 6);
+
+    running.shutdown().await.unwrap();
+    services.shutdown_status_monitor().await.unwrap();
+    services.shutdown_dispatcher().await.unwrap();
+    assert!(services.service_retirement_complete().await);
+    good_a_task.abort();
+    good_b_task.abort();
+    receiver_task.abort();
+}

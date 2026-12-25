@@ -12,7 +12,9 @@ mod query;
 mod util;
 
 pub use configuration::{ConfigApplyReconciler, ConfigReconcileResult};
-pub use detour::{ConnectedOutboundTcp, OutboundTcpConnectError, OutboundTcpFailureKind};
+pub use detour::{
+    ConnectedOutboundTcp, DetourRouteState, OutboundTcpConnectError, OutboundTcpFailureKind,
+};
 pub use model::ProxyHandle;
 
 mod control_query;

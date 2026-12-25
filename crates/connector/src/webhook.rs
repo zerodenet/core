@@ -204,10 +204,15 @@ impl WebhookEventSink {
             );
         };
 
-        let route_key = self.dialer.detour_route_key(detour_tag);
+        let route = self.dialer.detour_route(detour_tag);
+        let poolable = route.as_ref().is_some_and(|route| route.poolable);
+        let pool_key = route
+            .as_ref()
+            .filter(|route| route.poolable)
+            .map(|route| route.route_key.clone());
         let mut state = self.routing.lock().expect("webhook routing state");
-        if route_key != state.last_route_key {
-            state.reset_for_route_change(route_key.clone());
+        if route != state.last_route {
+            state.reset_for_route_change(route);
         }
 
         if state.in_fallback_cooldown(self.fallback_direct, now) {
@@ -225,18 +230,19 @@ impl WebhookEventSink {
         }
 
         state.fallback_client = None;
-        let can_reuse = route_key.is_some()
+        let can_reuse = poolable
+            && pool_key.is_some()
             && state
                 .primary_client
                 .as_ref()
-                .is_some_and(|cached| cached.route_key == route_key);
+                .is_some_and(|cached| cached.route_key == pool_key);
         if !can_reuse {
             state.primary_client = Some(self.build_http_client(
                 DialMode::Detour {
                     target: detour_tag.to_owned(),
                     fallback_direct: self.fallback_direct,
                 },
-                route_key.clone(),
+                pool_key,
             ));
         }
         let cached = state
@@ -249,7 +255,7 @@ impl WebhookEventSink {
             cached.client.clone(),
             observation,
             AttemptSelection::Detour {
-                poolable: route_key.is_some(),
+                poolable,
                 prior_egress,
             },
         )
