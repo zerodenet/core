@@ -77,7 +77,8 @@ pub use sanitize::sanitize_diagnostic_summary;
 pub use sink::{
     CallbackEventSink, DeadLetterSink, DeliveryBufferStatus, JsonLineEventSink, MemorySink,
     OutboxCorruptionClass, OutboxRecoveryState, OutboxRecoveryStatus, OutboxStorageStatus,
-    RotatingFileSink, SinkDeliveryStatus, SinkManager, SinkStatus, SourceBufferStatus,
+    RotatingFileSink, SinkBacklogStatus, SinkDeliveryStatus, SinkEgressStatus, SinkManager,
+    SinkStatus, SourceBufferStatus,
 };
 pub use snapshot::{
     AddressSnapshot, AuthSnapshot, CompletedFlowSnapshot, ConfigSnapshot, FlowSnapshot,

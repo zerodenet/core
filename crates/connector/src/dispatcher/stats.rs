@@ -4,7 +4,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use tracing::warn;
-use zero_api::{OutboxRecoveryStatus, OutboxStorageStatus, SinkDeliveryStatus, SinkStatus};
+use zero_api::{
+    OutboxRecoveryStatus, OutboxStorageStatus, SinkBacklogStatus, SinkDeliveryStatus,
+    SinkEgressStatus, SinkStatus,
+};
 
 use super::*;
 
@@ -20,12 +23,15 @@ pub(in crate::dispatcher) struct PerSinkStats {
     last_success_ms: Mutex<Option<u64>>,
     last_failure_ms: Mutex<Option<u64>>,
     last_error: Mutex<Option<String>>,
+    last_delivery_duration_ms: Mutex<Option<u64>>,
+    backlog: Mutex<Option<SinkBacklogStatus>>,
+    egress: Mutex<Option<SinkEgressStatus>>,
     outbox_storage: Mutex<Option<OutboxStorageStatus>>,
     outbox_recovery: Mutex<Option<OutboxRecoveryStatus>>,
 }
 
 impl PerSinkStats {
-    pub(in crate::dispatcher) fn new() -> Self {
+    pub(in crate::dispatcher) fn new(egress: Option<SinkEgressStatus>) -> Self {
         Self {
             source_buffer: Mutex::new(None),
             delivery_buffer: Mutex::new(None),
@@ -37,6 +43,9 @@ impl PerSinkStats {
             last_success_ms: Mutex::new(None),
             last_failure_ms: Mutex::new(None),
             last_error: Mutex::new(None),
+            last_delivery_duration_ms: Mutex::new(None),
+            backlog: Mutex::new(None),
+            egress: Mutex::new(egress),
             outbox_storage: Mutex::new(None),
             outbox_recovery: Mutex::new(None),
         }
@@ -55,7 +64,9 @@ impl PerSinkStats {
     pub(in crate::dispatcher) fn record_failed(&self, message: Option<String>) {
         self.total_failed.fetch_add(1, Ordering::Relaxed);
         *self.last_failure_ms.lock().expect("sink stats") = Some(now_unix_ms());
-        *self.last_error.lock().expect("sink stats") = message;
+        *self.last_error.lock().expect("sink stats") = message
+            .as_deref()
+            .map(zero_api::sanitize_diagnostic_summary);
     }
 
     pub(in crate::dispatcher) fn snapshot(&self, name: String) -> SinkStatus {
@@ -80,7 +91,15 @@ impl PerSinkStats {
             replay_gaps: self.replay_gaps.load(Ordering::Relaxed),
             last_success_at_unix_ms: *self.last_success_ms.lock().expect("sink stats"),
             last_failure_at_unix_ms: *self.last_failure_ms.lock().expect("sink stats"),
-            last_error: self.last_error.lock().expect("sink stats").clone(),
+            last_error: self
+                .last_error
+                .lock()
+                .expect("sink stats")
+                .as_deref()
+                .map(zero_api::sanitize_diagnostic_summary),
+            last_delivery_duration_ms: *self.last_delivery_duration_ms.lock().expect("sink stats"),
+            backlog: *self.backlog.lock().expect("sink stats"),
+            egress: self.egress.lock().expect("sink stats").clone(),
             outbox_storage: *self.outbox_storage.lock().expect("sink stats"),
             outbox_recovery: self.outbox_recovery.lock().expect("sink stats").clone(),
         }
@@ -98,6 +117,7 @@ pub(in crate::dispatcher) fn refresh_pending_stats(
     let storage_status = outbox.map(DeliveryOutbox::storage_status);
     let recovery_status = outbox.and_then(DeliveryOutbox::recovery_status);
     let mut pending_counts = BTreeMap::<String, usize>::new();
+    let mut oldest_timestamps = BTreeMap::<String, u64>::new();
     if let Some(outbox) = outbox {
         let tags = stats
             .lock()
@@ -105,10 +125,20 @@ pub(in crate::dispatcher) fn refresh_pending_stats(
             .iter()
             .map(|(tag, _)| tag.clone())
             .collect::<Vec<_>>();
-        match outbox.pending_counts_for(tags.iter().map(String::as_str)) {
-            Ok(counts) => pending_counts = counts,
+        match outbox
+            .pending_counts_for(tags.iter().map(String::as_str))
+            .and_then(|counts| {
+                outbox
+                    .oldest_pending_timestamps_for(tags.iter().map(String::as_str))
+                    .map(|oldest| (counts, oldest))
+            }) {
+            Ok((counts, oldest)) => {
+                pending_counts = counts;
+                oldest_timestamps = oldest;
+            }
             Err(error) => {
                 for (_, stat) in stats.lock().expect("sink stats").iter() {
+                    *stat.backlog.lock().expect("sink stats") = None;
                     stat.record_failed(Some(error.to_string()));
                 }
                 return;
@@ -117,16 +147,34 @@ pub(in crate::dispatcher) fn refresh_pending_stats(
     } else {
         for delivery in pending {
             *pending_counts.entry(delivery.sink_tag.clone()).or_default() += 1;
+            oldest_timestamps
+                .entry(delivery.sink_tag.clone())
+                .and_modify(|ts| *ts = (*ts).min(delivery.event.occurred_at_unix_ms))
+                .or_insert(delivery.event.occurred_at_unix_ms);
         }
         for worker in workers {
-            if worker.in_flight.is_some() {
+            if let Some(delivery) = &worker.in_flight {
                 *pending_counts.entry(worker.tag.clone()).or_default() += 1;
+                oldest_timestamps
+                    .entry(worker.tag.clone())
+                    .and_modify(|ts| *ts = (*ts).min(delivery.event.occurred_at_unix_ms))
+                    .or_insert(delivery.event.occurred_at_unix_ms);
             }
         }
     }
     let shared = stats.lock().expect("sink stats");
     for (tag, stat) in shared.iter() {
-        stat.set_pending(*pending_counts.get(tag).unwrap_or(&0));
+        let count = *pending_counts.get(tag).unwrap_or(&0);
+        stat.set_pending(count);
+        *stat.backlog.lock().expect("sink stats") = Some(SinkBacklogStatus {
+            unacked_count: count as u64,
+            oldest_unacked_at_unix_ms: if count > 0 {
+                oldest_timestamps.get(tag).copied()
+            } else {
+                None
+            },
+            sampled_at_unix_ms: now_unix_ms,
+        });
         *stat.delivery.lock().expect("sink stats") = SinkDeliveryStatus::default();
         *stat.outbox_recovery.lock().expect("sink stats") = recovery_status.clone();
         *stat.outbox_storage.lock().expect("sink stats") = match &storage_status {
@@ -135,7 +183,9 @@ pub(in crate::dispatcher) fn refresh_pending_stats(
         };
         if let Some(Err(error)) = &storage_status {
             *stat.last_error.lock().expect("sink stats") =
-                Some(format!("failed to inspect outbox storage: {error}"));
+                Some(zero_api::sanitize_diagnostic_summary(&format!(
+                    "failed to inspect outbox storage: {error}"
+                )));
         }
     }
     if outbox.is_some() {
@@ -186,12 +236,18 @@ pub(in crate::dispatcher) fn record_delivery(
     stats: &SharedSinkStats,
     sink_tag: &str,
     result: &Result<zero_api::PublishResult, zero_api::ApiError>,
+    duration_ms: u64,
+    egress: Option<SinkEgressStatus>,
 ) {
     let shared = stats.lock().expect("sink stats");
     let Some(entry) = shared.iter().find(|(tag, _)| tag == sink_tag) else {
         return;
     };
     let s = &entry.1;
+    *s.last_delivery_duration_ms.lock().expect("sink stats") = Some(duration_ms);
+    if let Some(egress) = egress {
+        *s.egress.lock().expect("sink stats") = Some(egress);
+    }
     match result {
         Ok(r) if r.delivered => s.record_delivered(),
         Ok(r) => s.record_failed(r.message.clone()),

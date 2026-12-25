@@ -112,7 +112,13 @@ pub(in crate::dispatcher) fn drain_worker_results(
             continue;
         }
 
-        record_delivery(stats, &worker.tag, &completed.result);
+        record_delivery(
+            stats,
+            &worker.tag,
+            &completed.result,
+            completed.duration_ms,
+            completed.egress,
+        );
         handle_publish_result(
             stats,
             pending,

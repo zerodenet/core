@@ -133,7 +133,7 @@ pub(super) fn request_failure(message: impl Into<String>) -> PublishResult {
     PublishResult {
         delivered: false,
         retryable: true,
-        message: Some(message.into()),
+        message: Some(zero_api::sanitize_diagnostic_summary(&message.into())),
     }
 }
 
@@ -145,7 +145,7 @@ pub(super) fn format_error_chain(prefix: &str, error: &dyn StdError) -> String {
         message.push_str(&error.to_string());
         source = error.source();
     }
-    message
+    zero_api::sanitize_diagnostic_summary(&message)
 }
 
 fn tls_config_error(error: rustls::Error) -> ApiError {

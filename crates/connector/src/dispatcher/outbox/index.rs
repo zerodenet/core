@@ -55,9 +55,11 @@ impl PendingIndex {
              PRAGMA journal_mode=DELETE;
              CREATE TABLE pending (
                  sink TEXT NOT NULL, event TEXT NOT NULL, offset INTEGER NOT NULL,
+                 occurred_at INTEGER NOT NULL DEFAULT 0,
                  PRIMARY KEY(sink,event)
              ) WITHOUT ROWID;
              CREATE UNIQUE INDEX pending_offset ON pending(offset);
+             CREATE INDEX pending_sink_occurred ON pending(sink, occurred_at);
              CREATE TABLE sink_counts (
                  sink TEXT PRIMARY KEY NOT NULL, count INTEGER NOT NULL
              ) WITHOUT ROWID;",
@@ -103,6 +105,35 @@ impl PendingIndex {
             }
         }
         Ok(counts)
+    }
+
+    pub(super) fn oldest_timestamps_for<'a>(
+        &self,
+        sinks: impl IntoIterator<Item = &'a str>,
+    ) -> ConnectorResult<BTreeMap<String, u64>> {
+        let original = self.db.lock().unwrap();
+        let db = original
+            .connection
+            .as_ref()
+            .expect("live original database");
+        let mut oldest = BTreeMap::new();
+        let mut statement = db
+            .prepare_cached("SELECT MIN(occurred_at) FROM pending WHERE sink=?1")
+            .map_err(|e| self.error(e))?;
+        for sink in sinks {
+            let value: Option<i64> = statement
+                .query_row([sink], |r| r.get(0))
+                .optional()
+                .map_err(|e| self.error(e))?
+                .flatten();
+            if let Some(value) = value {
+                oldest.insert(
+                    sink.to_owned(),
+                    u64::try_from(value).map_err(|e| self.error(e))?,
+                );
+            }
+        }
+        Ok(oldest)
     }
 
     #[cfg(test)]
@@ -168,13 +199,25 @@ impl PendingIndex {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn insert(&mut self, sink: &str, event: &str, offset: u64) -> ConnectorResult<()> {
+        self.insert_with_timestamp(sink, event, offset, 0)
+    }
+
+    pub(super) fn insert_with_timestamp(
+        &mut self,
+        sink: &str,
+        event: &str,
+        offset: u64,
+        occurred_at_unix_ms: u64,
+    ) -> ConnectorResult<()> {
         let original = self.db.lock().unwrap();
         let db = original
             .connection
             .as_ref()
             .expect("live original database");
         let offset = i64::try_from(offset).map_err(|e| self.error(e))?;
+        let occurred_at = i64::try_from(occurred_at_unix_ms).unwrap_or(i64::MAX);
         let existed = db
             .query_row(
                 "SELECT 1 FROM pending WHERE sink=?1 AND event=?2",
@@ -185,10 +228,10 @@ impl PendingIndex {
             .map_err(|e| self.error(e))?
             .is_some();
         db.prepare_cached(
-            "INSERT INTO pending VALUES (?1,?2,?3)
+            "INSERT INTO pending VALUES (?1,?2,?3,?4)
                  ON CONFLICT(sink,event) DO UPDATE SET offset=excluded.offset",
         )
-        .and_then(|mut s| s.execute(params![sink, event, offset]))
+        .and_then(|mut s| s.execute(params![sink, event, offset, occurred_at]))
         .map_err(|e| self.error(e))?;
         if !existed {
             self.len += 1;

@@ -29,7 +29,8 @@ pub use dispatcher::{
 pub use error::{ConnectorError, ConnectorResult};
 #[cfg(feature = "event-dispatcher")]
 pub use network::{
-    EventDispatcherNetwork, EventSinkTcpConnectFuture, EventSinkTcpDialer, EventSinkTcpStream,
+    EventDispatcherNetwork, EventSinkDetourConnectFuture, EventSinkDetourStream,
+    EventSinkTcpConnectFuture, EventSinkTcpDialer, EventSinkTcpStream,
 };
 #[cfg(feature = "event-dispatcher")]
 pub use state::{

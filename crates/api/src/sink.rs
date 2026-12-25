@@ -231,6 +231,19 @@ pub struct SinkStatus {
     pub last_success_at_unix_ms: Option<u64>,
     pub last_failure_at_unix_ms: Option<u64>,
     pub last_error: Option<String>,
+    /// Duration in milliseconds of the most recently completed delivery attempt.
+    /// `None` when no delivery attempt has completed yet (distinct from `Some(0)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_delivery_duration_ms: Option<u64>,
+    /// Positively observed backlog count and earliest unacknowledged event time.
+    /// `None` when backlog observation failed or is unavailable (separating
+    /// unknown/unobservable state from an actual zero backlog).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backlog: Option<SinkBacklogStatus>,
+    /// Configured and observed egress path for network sinks (e.g. webhook).
+    /// Absent for non-network sinks or older cores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress: Option<SinkEgressStatus>,
     /// Filesystem safety state for the durable outbox, when enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outbox_storage: Option<OutboxStorageStatus>,
@@ -269,6 +282,44 @@ impl SinkDeliveryStatus {
     fn is_idle(&self) -> bool {
         *self == Self::default()
     }
+}
+
+/// Positively observed backlog metrics for an event sink.
+///
+/// Present only when the dispatcher positively observed the sink's pending
+/// queue or durable outbox state. Absent (`None` on [`SinkStatus`]) when
+/// observation failed or is unavailable, cleanly separating unknown state from
+/// an actual zero backlog.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SinkBacklogStatus {
+    /// Positively observed number of unacknowledged events (`0` means verified empty).
+    pub unacked_count: u64,
+    /// Earliest event timestamp (`occurred_at_unix_ms`) among currently
+    /// unacknowledged events for this sink; `None` when `unacked_count == 0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_unacked_at_unix_ms: Option<u64>,
+    /// Wall-clock Unix milliseconds when this backlog observation was captured.
+    pub sampled_at_unix_ms: u64,
+}
+
+/// Configured and observed egress path for a network event sink (e.g. webhook).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SinkEgressStatus {
+    /// Configured `detour` target tag (`None` means default direct egress).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_target: Option<String>,
+    /// Whether explicit fallback to direct egress on detour dial failure is enabled.
+    #[serde(default)]
+    pub fallback_direct: bool,
+    /// Actual egress established on the most recent delivery attempt
+    /// (`"direct"` or the resolved outbound/endpoint tag). `None` when unknown
+    /// or no transport path was established.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_egress: Option<String>,
+    /// Whether the most recent delivery attempt fell back to direct after a
+    /// detour dial failure. `None` when unknown / not yet attempted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_active: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -401,7 +452,15 @@ impl SinkManager {
                 replay_gaps: 0,
                 last_success_at_unix_ms: *stat.last_success.lock().unwrap(),
                 last_failure_at_unix_ms: *stat.last_failure.lock().unwrap(),
-                last_error: stat.last_error.lock().unwrap().clone(),
+                last_error: stat
+                    .last_error
+                    .lock()
+                    .unwrap()
+                    .as_deref()
+                    .map(crate::sanitize_diagnostic_summary),
+                last_delivery_duration_ms: None,
+                backlog: None,
+                egress: None,
                 outbox_storage: None,
                 outbox_recovery: None,
             })

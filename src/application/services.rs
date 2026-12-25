@@ -120,9 +120,14 @@ impl ApplicationServices {
         #[cfg(feature = "event-dispatcher")]
         let event_network = {
             let (instance, originals) = proxy.application_network_originals()?;
+            let proxy_handle = zero_proxy::ProxyHandle::new(
+                zero_engine::EngineHandle::new(engine.clone()),
+                proxy.clone(),
+            );
             zero_connector::EventDispatcherNetwork::new(Arc::new(
-                ApplicationEventSinkTcpDialer::new(
+                ApplicationEventSinkTcpDialer::with_proxy(
                     proxy.egress_interface_control(),
+                    Some(proxy_handle),
                     instance,
                     originals,
                     proxy.application_task_budget(),
@@ -140,6 +145,45 @@ impl ApplicationServices {
                 proxy.embedded_command_owner(),
             )),
             logging,
+        )
+        .await
+    }
+
+    #[cfg(all(test, feature = "sink-jsonl"))]
+    pub(super) async fn start_with_proxy_isolated(
+        proxy: &zero_proxy::Proxy,
+        ipc_hook_socket: Option<&str>,
+    ) -> Result<Arc<Self>, Box<dyn Error>> {
+        let engine = proxy.engine().clone();
+        #[cfg(feature = "event-dispatcher")]
+        let event_network = {
+            let (instance, originals) = proxy.application_network_originals()?;
+            let proxy_handle = zero_proxy::ProxyHandle::new(
+                zero_engine::EngineHandle::new(engine.clone()),
+                proxy.clone(),
+            );
+            zero_connector::EventDispatcherNetwork::new(Arc::new(
+                ApplicationEventSinkTcpDialer::with_proxy(
+                    proxy.egress_interface_control(),
+                    Some(proxy_handle),
+                    instance,
+                    originals,
+                    proxy.application_task_budget(),
+                ),
+            ))
+        };
+        let slot = ApplicationStartupSlot::new();
+        Self::start_with_network_owned(
+            engine,
+            ipc_hook_socket,
+            #[cfg(feature = "event-dispatcher")]
+            event_network,
+            &slot,
+            Some((
+                proxy.application_control_budget(),
+                proxy.embedded_command_owner(),
+            )),
+            None,
         )
         .await
     }

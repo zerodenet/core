@@ -11,7 +11,7 @@ mod query;
 mod util;
 
 pub use configuration::{ConfigApplyReconciler, ConfigReconcileResult};
-pub use model::ProxyHandle;
+pub use model::{ConnectedOutboundTcp, ProxyHandle};
 
 mod control_query;
 pub use control_query::{

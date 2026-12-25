@@ -88,7 +88,12 @@ fn scan_snapshot(
                     // Admission policy applies to new samples only. A record
                     // already accepted by the durable journal keeps its ACK
                     // obligation across upgrades, regardless of event type.
-                    pending.insert(&delivery.sink_tag, &delivery.event.event_id, offset)?;
+                    pending.insert_with_timestamp(
+                        &delivery.sink_tag,
+                        &delivery.event.event_id,
+                        offset,
+                        delivery.event.occurred_at_unix_ms,
+                    )?;
                 }
                 JournalRecord::Ack { sink_tag, event_id } => {
                     pending.remove(&sink_tag, &event_id)?;

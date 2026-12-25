@@ -171,6 +171,14 @@ impl DeliveryOutbox {
         self.pending.counts_for(sinks)
     }
 
+    pub(crate) fn oldest_pending_timestamps_for<'a>(
+        &self,
+        sinks: impl IntoIterator<Item = &'a str>,
+    ) -> ConnectorResult<BTreeMap<String, u64>> {
+        self.check_index()?;
+        self.pending.oldest_timestamps_for(sinks)
+    }
+
     pub(crate) fn recovery_status(&self) -> Option<OutboxRecoveryStatus> {
         self.recovery.clone()
     }
@@ -219,7 +227,12 @@ impl DeliveryOutbox {
         self.index_valid = false;
         let offset = self.append_frame(&frame)?;
         self.journal_records += 1;
-        self.pending.insert(sink_tag, &event.event_id, offset)?;
+        self.pending.insert_with_timestamp(
+            sink_tag,
+            &event.event_id,
+            offset,
+            event.occurred_at_unix_ms,
+        )?;
         self.index_valid = true;
         // Receiver outages still append PUTs when attempts/messages change.
         // Superseded PUTs must not wait for a successful ACK or a restart.

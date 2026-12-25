@@ -9,7 +9,10 @@ use std::{
 };
 use tokio::time::Instant;
 #[cfg(feature = "event-dispatcher")]
-use zero_connector::{EventSinkTcpConnectFuture, EventSinkTcpDialer};
+use zero_connector::{
+    EventSinkDetourConnectFuture, EventSinkDetourStream, EventSinkTcpConnectFuture,
+    EventSinkTcpDialer,
+};
 use zero_core::component::{ComponentInstanceId, ResourceGeneration};
 use zero_platform_tokio::controlled_carrier::CarrierOriginalTotals;
 use zero_platform_tokio::EgressInterfaceControl;
@@ -22,6 +25,8 @@ mod tests;
 const CANDIDATE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) struct ApplicationEventSinkTcpDialer {
     egress: EgressInterfaceControl,
+    #[cfg_attr(not(feature = "event-dispatcher"), allow(dead_code))]
+    proxy: Option<zero_proxy::ProxyHandle>,
     epoch: Mutex<Epochs>,
     instance: ComponentInstanceId,
     originals: Arc<CarrierOriginalTotals>,
@@ -40,8 +45,19 @@ impl ApplicationEventSinkTcpDialer {
         originals: Arc<CarrierOriginalTotals>,
         task_budget: Arc<zero_platform_tokio::contract::scope::TaskRegistrationBudget>,
     ) -> Self {
+        Self::with_proxy(egress, None, instance, originals, task_budget)
+    }
+
+    pub(crate) fn with_proxy(
+        egress: EgressInterfaceControl,
+        proxy: Option<zero_proxy::ProxyHandle>,
+        instance: ComponentInstanceId,
+        originals: Arc<CarrierOriginalTotals>,
+        task_budget: Arc<zero_platform_tokio::contract::scope::TaskRegistrationBudget>,
+    ) -> Self {
         Self {
             egress,
+            proxy,
             epoch: Mutex::new(Epochs {
                 current: None,
                 next: Some(instance.generation),
@@ -230,6 +246,38 @@ impl EventSinkTcpDialer for ApplicationEventSinkTcpDialer {
                 )
             }))
         })
+    }
+
+    fn connect_detour(
+        &self,
+        host: String,
+        port: u16,
+        detour: String,
+        deadline: Instant,
+    ) -> EventSinkDetourConnectFuture {
+        let epoch = self.current();
+        let proxy = self.proxy.clone();
+        Box::pin(async move {
+            let _epoch = epoch?;
+            let proxy = proxy.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("event sink dialer has no proxy runtime for detour `{detour}`"),
+                )
+            })?;
+            let connected = proxy
+                .connect_outbound_tcp_with_deadline(Some(&detour), &host, port, deadline)
+                .await?;
+            Ok(EventSinkDetourStream {
+                stream: Box::new(connected.stream) as Box<dyn zero_connector::EventSinkTcpStream>,
+                actual_egress: connected.outbound_tag,
+                is_direct: connected.is_direct,
+            })
+        })
+    }
+
+    fn detour_route_key(&self, detour: &str) -> Option<String> {
+        self.proxy.as_ref()?.detour_route_key(detour)
     }
 }
 pub(crate) mod download;

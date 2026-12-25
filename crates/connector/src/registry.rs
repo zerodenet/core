@@ -41,6 +41,10 @@ impl ConfiguredEventSink {
     pub(crate) fn supports_cancellation(&self) -> bool {
         self.sink.supports_cancellation()
     }
+
+    pub(crate) fn egress_status(&self) -> Option<zero_api::SinkEgressStatus> {
+        self.sink.egress_status()
+    }
 }
 
 /// Connector-local asynchronous delivery boundary.
@@ -58,6 +62,10 @@ pub(crate) trait AsyncDeliverySink: Send + Sync {
 
     fn supports_cancellation(&self) -> bool {
         false
+    }
+
+    fn egress_status(&self) -> Option<zero_api::SinkEgressStatus> {
+        None
     }
 }
 
@@ -94,7 +102,7 @@ pub(crate) fn build_event_sinks(
             build_event_sink(
                 config,
                 source_dir,
-                std::time::Duration::from_millis(api.dispatcher.webhook_timeout_ms),
+                api.dispatcher,
                 network,
                 resources,
                 children.clone(),
@@ -106,7 +114,7 @@ pub(crate) fn build_event_sinks(
 fn build_event_sink(
     config: &EventSinkConfig,
     source_dir: Option<&Path>,
-    webhook_timeout: std::time::Duration,
+    dispatcher_config: zero_config::EventDispatcherConfig,
     network: &EventDispatcherNetwork,
     resources: &crate::resources::DispatcherResources,
     children: Arc<crate::dispatcher::children::DispatcherChildren>,
@@ -122,7 +130,7 @@ fn build_event_sink(
         } => build_json_line_sink(
             tag, path, events, source_id, *max_bytes, *max_files, source_dir, resources, children,
         ),
-        EventSinkConfig::Webhook { .. } => build_webhook_sink(config, webhook_timeout, network),
+        EventSinkConfig::Webhook { .. } => build_webhook_sink(config, dispatcher_config, network),
     }
 }
 
@@ -194,7 +202,7 @@ fn build_json_line_sink(
 #[cfg(feature = "webhook")]
 fn build_webhook_sink(
     registration: &EventSinkConfig,
-    timeout: std::time::Duration,
+    dispatcher_config: zero_config::EventDispatcherConfig,
     network: &EventDispatcherNetwork,
 ) -> ConnectorResult<ConfiguredEventSink> {
     let EventSinkConfig::Webhook {
@@ -204,12 +212,22 @@ fn build_webhook_sink(
         source_id,
         headers,
         allow_insecure,
+        detour,
+        fallback_direct,
     } = registration
     else {
         unreachable!("webhook builder only receives webhook registrations")
     };
-    let mut config =
-        crate::webhook::WebhookEventSinkConfig::new(url.to_owned()).with_timeout(timeout);
+    let mut config = crate::webhook::WebhookEventSinkConfig::new(url.to_owned())
+        .with_timeout(std::time::Duration::from_millis(
+            dispatcher_config.webhook_timeout_ms,
+        ))
+        .with_detour(detour.clone())
+        .with_fallback_direct(*fallback_direct)
+        .with_detour_backoff(
+            std::time::Duration::from_millis(dispatcher_config.retry_initial_delay_ms),
+            std::time::Duration::from_millis(dispatcher_config.retry_max_delay_ms),
+        );
     for (name, value) in headers {
         config = config.with_header(name.clone(), value.clone());
     }
@@ -230,7 +248,7 @@ fn build_webhook_sink(
 #[cfg(not(feature = "webhook"))]
 fn build_webhook_sink(
     registration: &EventSinkConfig,
-    _timeout: std::time::Duration,
+    _dispatcher_config: zero_config::EventDispatcherConfig,
     _network: &EventDispatcherNetwork,
 ) -> ConnectorResult<ConfiguredEventSink> {
     let EventSinkConfig::Webhook { tag, .. } = registration else {

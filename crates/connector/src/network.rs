@@ -13,6 +13,18 @@ impl<T> EventSinkTcpStream for T where T: AsyncRead + AsyncWrite + Unpin + Send 
 pub type EventSinkTcpConnectFuture =
     Pin<Box<dyn Future<Output = io::Result<Box<dyn EventSinkTcpStream>>> + Send + 'static>>;
 
+/// Result of dialing a webhook transport stream through a configured detour.
+pub struct EventSinkDetourStream {
+    pub stream: Box<dyn EventSinkTcpStream>,
+    /// Actual resolved outbound/endpoint/relay tag (e.g. `"hk-node-1"` or `"direct"`).
+    pub actual_egress: String,
+    /// True when the configured detour itself resolved to a direct outbound.
+    pub is_direct: bool,
+}
+
+pub type EventSinkDetourConnectFuture =
+    Pin<Box<dyn Future<Output = io::Result<EventSinkDetourStream>> + Send + 'static>>;
+
 /// Narrow network boundary used by event delivery transports.
 ///
 /// The standalone connector crate can use [`EventDispatcherNetwork::system`].
@@ -20,6 +32,30 @@ pub type EventSinkTcpConnectFuture =
 /// webhook sockets cannot re-enter the data plane.
 pub trait EventSinkTcpDialer: Send + Sync + 'static {
     fn connect(&self, host: String, port: u16) -> EventSinkTcpConnectFuture;
+
+    /// Dial `host:port` through the configured `detour` target (`outbound`,
+    /// `endpoint`, or `outbound_group`) within `deadline`.
+    fn connect_detour(
+        &self,
+        _host: String,
+        _port: u16,
+        detour: String,
+        _deadline: tokio::time::Instant,
+    ) -> EventSinkDetourConnectFuture {
+        Box::pin(async move {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("event sink dialer does not support detour `{detour}`"),
+            ))
+        })
+    }
+
+    /// Lightweight, side-effect-free fingerprint of the active route selected
+    /// for `detour`. Changing values invalidate cached HTTP connections when a
+    /// group switches or configuration reloads; `None` disables pooling.
+    fn detour_route_key(&self, _detour: &str) -> Option<String> {
+        None
+    }
 
     /// Concrete application owners install only cold metadata after their
     /// previous actual Epoch retired. Bounds grant no native IO or task rights.

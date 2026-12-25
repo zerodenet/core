@@ -8,6 +8,8 @@ mod hooks;
 mod logging_budget;
 mod recovery;
 mod startup;
+#[cfg(all(feature = "connector", feature = "socks5"))]
+mod webhook_detour;
 
 use std::path::Path;
 use std::time::Duration;

@@ -1,10 +1,12 @@
 mod config;
+mod connection;
+mod routing;
 
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -13,22 +15,26 @@ use bytes::Bytes;
 use http::header::{HeaderMap, CONTENT_TYPE};
 use http::{Method, Request, Uri};
 use http_body_util::Full;
-use hyper::rt::{Read, ReadBufCursor, Write};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
-use hyper_util::client::legacy::connect::{Connected, Connection};
 use hyper_util::client::legacy::Client;
-use hyper_util::rt::TokioIo;
 use tower_service::Service;
-use zero_api::{ApiResult, PublishResult, RawApiEvent};
+use zero_api::{ApiResult, PublishResult, RawApiEvent, SinkEgressStatus};
 
-use crate::network::{EventDispatcherNetwork, EventSinkTcpDialer, EventSinkTcpStream};
+use crate::network::{EventDispatcherNetwork, EventSinkTcpDialer};
 use crate::registry::AsyncDeliverySink;
 use config::{
     build_tls_config, default_port, format_error_chain, invalid_uri, is_retryable_status,
     parse_headers, parse_webhook_uri, request_failure,
 };
+use connection::{fallback_connect_direct, EventSinkConnection};
+use routing::{
+    detour_attempt_deadline, AttemptObservation, CachedHttpClient, DialMode, SharedAttemptSlot,
+    WebhookRoutingState,
+};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_DETOUR_BACKOFF_INITIAL: Duration = Duration::from_secs(4);
+const DEFAULT_DETOUR_BACKOFF_MAX: Duration = Duration::from_secs(64);
 const JSON_CONTENT_TYPE: &str = "application/json";
 
 type WebhookHttpClient = Client<HttpsConnector<EgressHttpConnector>, Full<Bytes>>;
@@ -39,6 +45,10 @@ pub(crate) struct WebhookEventSinkConfig {
     headers: BTreeMap<String, String>,
     timeout: Duration,
     allow_insecure: bool,
+    detour: Option<String>,
+    fallback_direct: bool,
+    detour_backoff_initial: Duration,
+    detour_backoff_max: Duration,
 }
 
 impl WebhookEventSinkConfig {
@@ -48,6 +58,10 @@ impl WebhookEventSinkConfig {
             headers: BTreeMap::new(),
             timeout: DEFAULT_TIMEOUT,
             allow_insecure: false,
+            detour: None,
+            fallback_direct: false,
+            detour_backoff_initial: DEFAULT_DETOUR_BACKOFF_INITIAL,
+            detour_backoff_max: DEFAULT_DETOUR_BACKOFF_MAX,
         }
     }
 
@@ -65,15 +79,36 @@ impl WebhookEventSinkConfig {
         self.allow_insecure = allow;
         self
     }
+
+    pub(crate) fn with_detour(mut self, detour: Option<String>) -> Self {
+        self.detour = detour;
+        self
+    }
+
+    pub(crate) fn with_fallback_direct(mut self, fallback_direct: bool) -> Self {
+        self.fallback_direct = fallback_direct;
+        self
+    }
+
+    pub(crate) fn with_detour_backoff(mut self, initial: Duration, max: Duration) -> Self {
+        self.detour_backoff_initial = initial;
+        self.detour_backoff_max = max.max(initial);
+        self
+    }
 }
 
 #[derive(Clone)]
 pub(crate) struct WebhookEventSink {
-    client: WebhookHttpClient,
+    tls: rustls::ClientConfig,
     uri: Uri,
     headers: HeaderMap,
     timeout: Duration,
     dialer: Arc<dyn EventSinkTcpDialer>,
+    detour: Option<String>,
+    fallback_direct: bool,
+    detour_backoff_initial: Duration,
+    detour_backoff_max: Duration,
+    routing: Arc<Mutex<WebhookRoutingState>>,
 }
 
 impl std::fmt::Debug for WebhookEventSink {
@@ -82,6 +117,8 @@ impl std::fmt::Debug for WebhookEventSink {
             .debug_struct("WebhookEventSink")
             .field("uri", &self.uri)
             .field("timeout", &self.timeout)
+            .field("detour", &self.detour)
+            .field("fallback_direct", &self.fallback_direct)
             .finish_non_exhaustive()
     }
 }
@@ -94,21 +131,40 @@ impl WebhookEventSink {
         let uri = parse_webhook_uri(&config.url)?;
         let headers = parse_headers(&config.headers)?;
         let tls = build_tls_config(config.allow_insecure)?;
-        let connector = HttpsConnectorBuilder::new()
-            .with_tls_config(tls)
-            .https_or_http()
-            .enable_http1()
-            .wrap_connector(EgressHttpConnector::new(network.dialer()));
         let dialer = network.dialer();
-        let client = Client::builder(EventExecutor(dialer.clone())).build(connector);
 
         Ok(Self {
-            client,
+            tls,
             uri,
             headers,
             timeout: config.timeout,
             dialer,
+            detour: config.detour,
+            fallback_direct: config.fallback_direct,
+            detour_backoff_initial: config.detour_backoff_initial,
+            detour_backoff_max: config.detour_backoff_max,
+            routing: Arc::new(Mutex::new(WebhookRoutingState::new())),
         })
+    }
+
+    fn build_http_client(&self, mode: DialMode, route_key: Option<String>) -> CachedHttpClient {
+        let attempt_slot: SharedAttemptSlot = Arc::new(Mutex::new(None));
+        let connector = HttpsConnectorBuilder::new()
+            .with_tls_config(self.tls.clone())
+            .https_or_http()
+            .enable_http1()
+            .wrap_connector(EgressHttpConnector::new(
+                self.dialer.clone(),
+                mode,
+                attempt_slot.clone(),
+            ));
+        let client = Client::builder(EventExecutor(self.dialer.clone())).build(connector);
+        CachedHttpClient {
+            client,
+            attempt_slot,
+            route_key,
+            actual_egress: None,
+        }
     }
 
     fn request(&self, event: &RawApiEvent) -> Result<Request<Full<Bytes>>, String> {
@@ -123,6 +179,174 @@ impl WebhookEventSink {
         request.headers_mut().extend(self.headers.clone());
         Ok(request)
     }
+
+    fn select_client(
+        &self,
+        now: tokio::time::Instant,
+        deadline: tokio::time::Instant,
+    ) -> (
+        WebhookHttpClient,
+        Arc<Mutex<AttemptObservation>>,
+        AttemptSelection,
+    ) {
+        let observation = AttemptObservation::new(deadline);
+        let Some(detour_tag) = self.detour.as_deref() else {
+            let mut state = self.routing.lock().expect("webhook routing state");
+            let cached = state
+                .primary_client
+                .get_or_insert_with(|| self.build_http_client(DialMode::Direct, None));
+            *cached.attempt_slot.lock().expect("attempt slot") = Some(observation.clone());
+            let prior_egress = cached.actual_egress.clone();
+            return (
+                cached.client.clone(),
+                observation,
+                AttemptSelection::Direct { prior_egress },
+            );
+        };
+
+        let route_key = self.dialer.detour_route_key(detour_tag);
+        let mut state = self.routing.lock().expect("webhook routing state");
+        if route_key != state.last_route_key {
+            state.reset_for_route_change(route_key.clone());
+        }
+
+        if state.in_fallback_cooldown(self.fallback_direct, now) {
+            state.primary_client = None;
+            let cached = state
+                .fallback_client
+                .get_or_insert_with(|| self.build_http_client(DialMode::FallbackDirect, None));
+            *cached.attempt_slot.lock().expect("attempt slot") = Some(observation.clone());
+            let prior_egress = cached.actual_egress.clone();
+            return (
+                cached.client.clone(),
+                observation,
+                AttemptSelection::FallbackCooldown { prior_egress },
+            );
+        }
+
+        state.fallback_client = None;
+        let can_reuse = route_key.is_some()
+            && state
+                .primary_client
+                .as_ref()
+                .is_some_and(|cached| cached.route_key == route_key);
+        if !can_reuse {
+            state.primary_client = Some(self.build_http_client(
+                DialMode::Detour {
+                    target: detour_tag.to_owned(),
+                    fallback_direct: self.fallback_direct,
+                },
+                route_key.clone(),
+            ));
+        }
+        let cached = state
+            .primary_client
+            .as_mut()
+            .expect("detour client installed");
+        *cached.attempt_slot.lock().expect("attempt slot") = Some(observation.clone());
+        let prior_egress = cached.actual_egress.clone();
+        (
+            cached.client.clone(),
+            observation,
+            AttemptSelection::Detour {
+                poolable: route_key.is_some(),
+                prior_egress,
+            },
+        )
+    }
+
+    fn finish_attempt(
+        &self,
+        selection: AttemptSelection,
+        observation: &Arc<Mutex<AttemptObservation>>,
+        transport_error: bool,
+    ) {
+        let obs = observation.lock().expect("attempt observation");
+        let mut state = self.routing.lock().expect("webhook routing state");
+        match selection {
+            AttemptSelection::Direct { prior_egress } => {
+                if obs.dial_called {
+                    state.actual_egress = obs.actual_egress.clone();
+                    if let Some(cached) = state.primary_client.as_mut() {
+                        cached.actual_egress = obs.actual_egress.clone();
+                    }
+                } else {
+                    state.actual_egress = prior_egress.or_else(|| Some("direct".to_owned()));
+                }
+                state.fallback_active = Some(false);
+                if transport_error {
+                    state.primary_client = None;
+                }
+            }
+            AttemptSelection::FallbackCooldown { prior_egress } => {
+                if obs.dial_called {
+                    state.actual_egress = obs.actual_egress.clone();
+                    if let Some(cached) = state.fallback_client.as_mut() {
+                        cached.actual_egress = obs.actual_egress.clone();
+                    }
+                } else {
+                    state.actual_egress = prior_egress.or_else(|| Some("direct".to_owned()));
+                }
+                state.fallback_active = Some(true);
+                if transport_error {
+                    state.fallback_client = None;
+                }
+            }
+            AttemptSelection::Detour {
+                poolable,
+                prior_egress,
+            } => {
+                if obs.used_fallback {
+                    if obs.actual_egress.is_some() {
+                        state.enter_fallback_cooldown(
+                            tokio::time::Instant::now(),
+                            self.detour_backoff_initial,
+                            self.detour_backoff_max,
+                        );
+                    } else {
+                        state.primary_client = None;
+                    }
+                    state.actual_egress = obs.actual_egress.clone();
+                    state.fallback_active = Some(true);
+                } else if obs.dial_called {
+                    if obs.actual_egress.is_some() {
+                        state.clear_fallback_cooldown();
+                        state.actual_egress = obs.actual_egress.clone();
+                        state.fallback_active = Some(false);
+                        if !poolable || transport_error {
+                            state.primary_client = None;
+                        } else if let Some(cached) = state.primary_client.as_mut() {
+                            cached.actual_egress = obs.actual_egress.clone();
+                        }
+                    } else {
+                        state.primary_client = None;
+                        state.actual_egress = None;
+                        state.fallback_active = Some(false);
+                    }
+                } else {
+                    state.clear_fallback_cooldown();
+                    state.actual_egress = prior_egress;
+                    state.fallback_active = Some(false);
+                    if !poolable || transport_error {
+                        state.primary_client = None;
+                    }
+                }
+            }
+        }
+    }
+}
+
+enum AttemptSelection {
+    Direct {
+        prior_egress: Option<String>,
+    },
+    FallbackCooldown {
+        prior_egress: Option<String>,
+    },
+    Detour {
+        poolable: bool,
+        prior_egress: Option<String>,
+    },
 }
 
 #[async_trait]
@@ -133,13 +357,14 @@ impl AsyncDeliverySink for WebhookEventSink {
             Err(error) => return Ok(request_failure(error)),
         };
 
-        let deadline = tokio::time::Instant::now() + self.timeout;
+        let now = tokio::time::Instant::now();
+        let deadline = now + self.timeout;
         if let Err(error) = self.dialer.prepare_request(deadline).await {
             return Ok(request_failure(format!(
                 "webhook network preparation: {error}"
             )));
         }
-        let client = self.client.clone();
+        let (client, observation, selection) = self.select_client(now, deadline);
         let timeout = self.timeout;
         let (mut result_tx, result_rx) = tokio::sync::oneshot::channel();
         let task = Box::pin(async move {
@@ -147,24 +372,31 @@ impl AsyncDeliverySink for WebhookEventSink {
                 match tokio::time::timeout_at(deadline, client.request(request)).await {
                     Ok(Ok(response)) => {
                         let status = response.status();
-                        if status.is_success() {
-                            Ok(PublishResult::delivered())
+                        let publish = if status.is_success() {
+                            PublishResult::delivered()
                         } else {
-                            Ok(PublishResult {
+                            PublishResult {
                                 delivered: false,
                                 retryable: is_retryable_status(status),
                                 message: Some(format!("webhook returned HTTP {}", status.as_u16())),
-                            })
-                        }
+                            }
+                        };
+                        (Ok(publish), false)
                     }
-                    Ok(Err(error)) => Ok(request_failure(format_error_chain(
-                        "webhook request failed",
-                        &error,
-                    ))),
-                    Err(_) => Ok(request_failure(format!(
-                        "webhook request failed: request timed out after {} ms",
-                        timeout.as_millis()
-                    ))),
+                    Ok(Err(error)) => (
+                        Ok(request_failure(format_error_chain(
+                            "webhook request failed",
+                            &error,
+                        ))),
+                        true,
+                    ),
+                    Err(_) => (
+                        Ok(request_failure(format!(
+                            "webhook request failed: request timed out after {} ms",
+                            timeout.as_millis()
+                        ))),
+                        true,
+                    ),
                 }
             };
             tokio::select! {
@@ -174,16 +406,28 @@ impl AsyncDeliverySink for WebhookEventSink {
             }
         });
         if let Err(error) = self.dialer.spawn_event_task(task) {
+            self.finish_attempt(selection, &observation, true);
             return Ok(request_failure(format!("webhook task admission: {error}")));
         }
-        tokio::select! {
-            result = result_rx => result.unwrap_or_else(|_| Ok(request_failure("webhook owned request stopped"))),
-            _ = self.dialer.drive_event_tasks() => Ok(request_failure("webhook task supervisor stopped")),
-        }
+        let (result, transport_error) = tokio::select! {
+            result = result_rx => result.unwrap_or_else(|_| (Ok(request_failure("webhook owned request stopped")), true)),
+            _ = self.dialer.drive_event_tasks() => (Ok(request_failure("webhook task supervisor stopped")), true),
+        };
+        self.finish_attempt(selection, &observation, transport_error);
+        result
     }
 
     fn supports_cancellation(&self) -> bool {
         true
+    }
+
+    fn egress_status(&self) -> Option<SinkEgressStatus> {
+        Some(
+            self.routing
+                .lock()
+                .expect("webhook routing state")
+                .status(self.detour.as_deref(), self.fallback_direct),
+        )
     }
 }
 
@@ -206,11 +450,21 @@ where
 #[derive(Clone)]
 struct EgressHttpConnector {
     dialer: Arc<dyn EventSinkTcpDialer>,
+    mode: DialMode,
+    attempt_slot: SharedAttemptSlot,
 }
 
 impl EgressHttpConnector {
-    fn new(dialer: Arc<dyn EventSinkTcpDialer>) -> Self {
-        Self { dialer }
+    fn new(
+        dialer: Arc<dyn EventSinkTcpDialer>,
+        mode: DialMode,
+        attempt_slot: SharedAttemptSlot,
+    ) -> Self {
+        Self {
+            dialer,
+            mode,
+            attempt_slot,
+        }
     }
 }
 
@@ -225,6 +479,8 @@ impl Service<Uri> for EgressHttpConnector {
 
     fn call(&mut self, uri: Uri) -> Self::Future {
         let dialer = self.dialer.clone();
+        let mode = self.mode.clone();
+        let observation = self.attempt_slot.lock().expect("attempt slot").clone();
         let host = match uri.host() {
             Some(host) => host.to_owned(),
             None => return Box::pin(async { Err(invalid_uri("webhook URI has no host")) }),
@@ -234,66 +490,110 @@ impl Service<Uri> for EgressHttpConnector {
             None => return Box::pin(async { Err(invalid_uri("webhook URI has no usable port")) }),
         };
         Box::pin(async move {
-            let stream = dialer.connect(host, port).await?;
-            Ok(EventSinkConnection::new(stream))
+            let deadline = observation
+                .as_ref()
+                .map(|obs| obs.lock().expect("attempt observation").deadline)
+                .unwrap_or_else(|| tokio::time::Instant::now() + DEFAULT_TIMEOUT);
+            match mode {
+                DialMode::Direct | DialMode::FallbackDirect => {
+                    let is_fallback = matches!(mode, DialMode::FallbackDirect);
+                    match tokio::time::timeout_at(deadline, dialer.connect(host, port)).await {
+                        Ok(Ok(stream)) => {
+                            if let Some(obs) = &observation {
+                                obs.lock()
+                                    .expect("attempt observation")
+                                    .record_connected("direct".to_owned(), is_fallback);
+                            }
+                            Ok(EventSinkConnection::new(stream))
+                        }
+                        Ok(Err(error)) => {
+                            if let Some(obs) = &observation {
+                                obs.lock()
+                                    .expect("attempt observation")
+                                    .record_dial_failed(is_fallback);
+                            }
+                            Err(error)
+                        }
+                        Err(_) => {
+                            if let Some(obs) = &observation {
+                                obs.lock()
+                                    .expect("attempt observation")
+                                    .record_dial_failed(is_fallback);
+                            }
+                            Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "webhook direct connect timed out",
+                            ))
+                        }
+                    }
+                }
+                DialMode::Detour {
+                    target,
+                    fallback_direct,
+                } => {
+                    let now = tokio::time::Instant::now();
+                    let detour_deadline = detour_attempt_deadline(now, deadline, fallback_direct);
+                    let detour_result = tokio::time::timeout_at(
+                        detour_deadline,
+                        dialer.connect_detour(host.clone(), port, target.clone(), detour_deadline),
+                    )
+                    .await;
+                    match detour_result {
+                        Ok(Ok(connected)) => {
+                            if let Some(obs) = &observation {
+                                obs.lock()
+                                    .expect("attempt observation")
+                                    .record_connected(connected.actual_egress, false);
+                            }
+                            Ok(EventSinkConnection::new(connected.stream))
+                        }
+                        Ok(Err(detour_error)) => {
+                            if !fallback_direct || tokio::time::Instant::now() >= deadline {
+                                if let Some(obs) = &observation {
+                                    obs.lock()
+                                        .expect("attempt observation")
+                                        .record_dial_failed(false);
+                                }
+                                return Err(detour_error);
+                            }
+                            fallback_connect_direct(
+                                &dialer,
+                                &observation,
+                                host,
+                                port,
+                                &target,
+                                detour_error,
+                                deadline,
+                            )
+                            .await
+                        }
+                        Err(_) => {
+                            let detour_error = io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                format!("detour `{target}` connect timed out"),
+                            );
+                            if !fallback_direct || tokio::time::Instant::now() >= deadline {
+                                if let Some(obs) = &observation {
+                                    obs.lock()
+                                        .expect("attempt observation")
+                                        .record_dial_failed(false);
+                                }
+                                return Err(detour_error);
+                            }
+                            fallback_connect_direct(
+                                &dialer,
+                                &observation,
+                                host,
+                                port,
+                                &target,
+                                detour_error,
+                                deadline,
+                            )
+                            .await
+                        }
+                    }
+                }
+            }
         })
-    }
-}
-
-struct EventSinkConnection {
-    inner: TokioIo<Box<dyn EventSinkTcpStream>>,
-}
-
-impl EventSinkConnection {
-    fn new(stream: Box<dyn EventSinkTcpStream>) -> Self {
-        Self {
-            inner: TokioIo::new(stream),
-        }
-    }
-}
-
-impl Connection for EventSinkConnection {
-    fn connected(&self) -> Connected {
-        Connected::new()
-    }
-}
-
-impl Read for EventSinkConnection {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-        buffer: ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_read(context, buffer)
-    }
-}
-
-impl Write for EventSinkConnection {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-        buffer: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(context, buffer)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(context)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(context)
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        self.inner.is_write_vectored()
-    }
-
-    fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-        buffers: &[io::IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write_vectored(context, buffers)
     }
 }

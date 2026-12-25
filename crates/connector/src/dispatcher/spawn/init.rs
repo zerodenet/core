@@ -70,7 +70,10 @@ where
         {
             let mut shared = stats_for_thread.lock().expect("sink stats");
             for sink in &sinks {
-                shared.push((sink.tag.clone(), Arc::new(PerSinkStats::new())));
+                shared.push((
+                    sink.tag.clone(),
+                    Arc::new(PerSinkStats::new(sink.egress_status())),
+                ));
             }
         }
 

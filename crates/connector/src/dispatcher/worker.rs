@@ -13,6 +13,8 @@ pub(super) struct SinkWorkerResult {
     pub(super) sink_tag: String,
     pub(super) event_id: String,
     pub(super) result: SinkPublishResult,
+    pub(super) duration_ms: u64,
+    pub(super) egress: Option<zero_api::SinkEgressStatus>,
 }
 
 pub(super) struct SinkWorker {
@@ -50,12 +52,17 @@ impl SinkWorker {
             }
             while let Some(event) = receiver.recv().await {
                 let event_id = event.event_id.clone();
+                let started = std::time::Instant::now();
                 let result = sink.publish_prepared(event).await;
+                let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let egress = sink.egress_status();
                 if result_tx
                     .send(SinkWorkerResult {
                         sink_tag: worker_tag.clone(),
                         event_id,
                         result,
+                        duration_ms,
+                        egress,
                     })
                     .is_err()
                 {

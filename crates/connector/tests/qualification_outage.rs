@@ -111,6 +111,8 @@ async fn connector_backlog_recovers_after_receiver_outage_without_losing_events(
                 "Bearer qualification-key".to_owned(),
             )]),
             allow_insecure: true,
+            detour: None,
+            fallback_direct: false,
         }],
         outbox_path: Some(outbox_path.display().to_string()),
         dead_letter_path: Some(dead_letter_path.display().to_string()),

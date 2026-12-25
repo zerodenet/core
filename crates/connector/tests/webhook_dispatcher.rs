@@ -17,6 +17,8 @@ use zero_connector::{
     EventDispatcherOptions, EventSinkTcpConnectFuture, EventSinkTcpDialer, EventSinkTcpStream,
 };
 
+#[path = "webhook_dispatcher/detour.rs"]
+mod detour;
 #[path = "webhook_dispatcher/reload.rs"]
 mod reload;
 #[path = "webhook_dispatcher/shutdown.rs"]
@@ -197,6 +199,8 @@ async fn dispatcher_posts_events_to_registered_webhook_with_opaque_headers() {
                 "Bearer receiver-key".to_owned(),
             )]),
             allow_insecure: true,
+            detour: None,
+            fallback_direct: false,
         }],
         control: Default::default(),
         ..Default::default()
@@ -388,6 +392,8 @@ async fn dispatcher_routes_each_event_to_every_matching_webhook_registration() {
                 source_id: None,
                 headers: BTreeMap::new(),
                 allow_insecure: true,
+                detour: None,
+                fallback_direct: false,
             },
             EventSinkConfig::Webhook {
                 tag: "operations-delivery".to_owned(),
@@ -396,6 +402,8 @@ async fn dispatcher_routes_each_event_to_every_matching_webhook_registration() {
                 source_id: None,
                 headers: BTreeMap::new(),
                 allow_insecure: true,
+                detour: None,
+                fallback_direct: false,
             },
         ],
         ..Default::default()
@@ -449,6 +457,8 @@ async fn stalled_webhook_does_not_block_an_independent_registration() {
                 source_id: None,
                 headers: BTreeMap::new(),
                 allow_insecure: true,
+                detour: None,
+                fallback_direct: false,
             },
             EventSinkConfig::Webhook {
                 tag: "healthy".to_owned(),
@@ -457,6 +467,8 @@ async fn stalled_webhook_does_not_block_an_independent_registration() {
                 source_id: None,
                 headers: BTreeMap::new(),
                 allow_insecure: true,
+                detour: None,
+                fallback_direct: false,
             },
         ],
         dispatcher: EventDispatcherConfig {
@@ -598,6 +610,8 @@ async fn webhook_treats_non_retryable_http_status_as_final_rejection() {
             source_id: Some("edge-rejected".to_owned()),
             headers: BTreeMap::new(),
             allow_insecure: true,
+            detour: None,
+            fallback_direct: false,
         }],
         ..Default::default()
     };
@@ -654,6 +668,8 @@ async fn dispatcher_recovers_unacknowledged_webhook_delivery_from_outbox() {
                 "Bearer receiver-key".to_owned(),
             )]),
             allow_insecure: true,
+            detour: None,
+            fallback_direct: false,
         }],
         outbox_path: Some(outbox_path.display().to_string()),
         dispatcher: unreserved_dispatcher_config(),
@@ -785,6 +801,8 @@ async fn dispatcher_quarantines_corrupt_outbox_and_starts_degraded() {
                 "Bearer receiver-key".to_owned(),
             )]),
             allow_insecure: true,
+            detour: None,
+            fallback_direct: false,
         }],
         outbox_path: Some(outbox_path.display().to_string()),
         ..Default::default()
@@ -844,6 +862,8 @@ async fn dispatcher_quarantines_malformed_middle_without_skipping_later_records(
                 source_id: None,
                 headers: BTreeMap::new(),
                 allow_insecure: true,
+                detour: None,
+                fallback_direct: false,
             }],
             outbox_path: Some(outbox_path.display().to_string()),
             ..Default::default()
@@ -949,6 +969,8 @@ async fn dispatcher_spills_backlog_to_disk_and_pages_a_bounded_working_set() {
                 "Bearer receiver-key".to_owned(),
             )]),
             allow_insecure: true,
+            detour: None,
+            fallback_direct: false,
         }],
         outbox_path: Some(outbox_path.display().to_string()),
         dispatcher: EventDispatcherConfig {
@@ -1189,6 +1211,8 @@ fn webhook_api(
             source_id: Some("bounded-test".to_owned()),
             headers: BTreeMap::new(),
             allow_insecure: true,
+            detour: None,
+            fallback_direct: false,
         }],
         outbox_path: outbox_path.map(|path| path.display().to_string()),
         dispatcher: EventDispatcherConfig {

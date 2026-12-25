@@ -119,6 +119,51 @@ fn retries_compact_without_ack_or_restart_and_preserve_latest_pending_deliveries
 }
 
 #[test]
+fn refresh_pending_stats_separates_unobservable_outbox_from_actual_zero() {
+    use super::super::{refresh_pending_stats, PerSinkStats, SharedSinkStats};
+    use std::sync::{Arc, Mutex};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("outbox.jsonl");
+    let mut outbox = DeliveryOutbox::open(path.to_str().unwrap(), None, 0, 0).unwrap();
+
+    let stats: SharedSinkStats = Arc::new(Mutex::new(vec![(
+        "receiver".to_owned(),
+        Arc::new(PerSinkStats::new(None)),
+    )]));
+    let pending = VecDeque::new();
+
+    // 1. Observed empty outbox -> positively verified zero.
+    refresh_pending_stats(&stats, &pending, &[], Some(&outbox));
+    let zero_snap = stats.lock().unwrap()[0].1.snapshot("receiver".to_owned());
+    let zero_backlog = zero_snap.backlog.expect("observed zero backlog");
+    assert_eq!(zero_backlog.unacked_count, 0);
+    assert_eq!(zero_backlog.oldest_unacked_at_unix_ms, None);
+
+    // 2. Observed non-empty outbox -> exact count and oldest timestamp.
+    let mut d1 = delivery("ev-newer", 0);
+    d1.event.occurred_at_unix_ms = 2_000;
+    let mut d2 = delivery("ev-older", 0);
+    d2.event.occurred_at_unix_ms = 1_000;
+    outbox.put(&d1).unwrap();
+    outbox.put(&d2).unwrap();
+    refresh_pending_stats(&stats, &pending, &[], Some(&outbox));
+    let full_snap = stats.lock().unwrap()[0].1.snapshot("receiver".to_owned());
+    let full_backlog = full_snap.backlog.expect("observed non-empty backlog");
+    assert_eq!(full_backlog.unacked_count, 2);
+    assert_eq!(full_backlog.oldest_unacked_at_unix_ms, Some(1_000));
+
+    // 3. Invalidated outbox index -> backlog becomes None (unobservable/unknown), not 0.
+    outbox.index_valid = false;
+    refresh_pending_stats(&stats, &pending, &[], Some(&outbox));
+    let unknown_snap = stats.lock().unwrap()[0].1.snapshot("receiver".to_owned());
+    assert_eq!(
+        unknown_snap.backlog, None,
+        "failed outbox observation must report unknown backlog (None), not zero"
+    );
+}
+
+#[test]
 fn streaming_replay_preserves_partial_tail_evidence_offsets_and_pending_payloads() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("outbox.jsonl");

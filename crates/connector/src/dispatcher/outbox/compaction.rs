@@ -43,47 +43,47 @@ impl DeliveryOutbox {
         let mut deferred = false;
         {
             let mut reader = BufReader::new(open_reader(&self.path, &self.resources)?);
-            self.pending.visit(|old_offset, key| {
-                reader.seek(SeekFrom::Start(old_offset)).map_err(|source| {
-                    ConnectorError::OpenOutbox {
-                        path: self.path.display().to_string(),
-                        source,
-                    }
-                })?;
-                let new_offset =
-                    temporary
-                        .stream_position()
-                        .map_err(|source| ConnectorError::OpenOutbox {
+            self.pending
+                .visit_with_timestamps(|old_offset, key, occurred_at| {
+                    reader.seek(SeekFrom::Start(old_offset)).map_err(|source| {
+                        ConnectorError::OpenOutbox {
                             path: self.path.display().to_string(),
                             source,
-                        })?;
-                // The latest frame is already validated and durable. Copy it
-                // verbatim instead of materializing potentially large payloads.
-                let mut frame = Frame::new(&mut reader);
-                let remaining = compaction_budget.saturating_sub(new_offset);
-                let copied = io::copy(
-                    &mut (&mut frame).take(remaining.saturating_add(1)),
-                    &mut temporary,
-                )
-                .map_err(|source| ConnectorError::OpenOutbox {
-                    path: self.path.display().to_string(),
-                    source,
-                })?;
-                let projected_bytes = new_offset.saturating_add(copied);
-                if projected_bytes > compaction_budget {
-                    warn_compaction_deferred(&self.path, status, projected_bytes);
-                    deferred = true;
-                    return Ok(false);
-                }
-                if !frame.terminated {
-                    return Err(ConnectorError::InvalidOutbox {
+                        }
+                    })?;
+                    let new_offset = temporary.stream_position().map_err(|source| {
+                        ConnectorError::OpenOutbox {
+                            path: self.path.display().to_string(),
+                            source,
+                        }
+                    })?;
+                    // The latest frame is already validated and durable. Copy it
+                    // verbatim instead of materializing potentially large payloads.
+                    let mut frame = Frame::new(&mut reader);
+                    let remaining = compaction_budget.saturating_sub(new_offset);
+                    let copied = io::copy(
+                        &mut (&mut frame).take(remaining.saturating_add(1)),
+                        &mut temporary,
+                    )
+                    .map_err(|source| ConnectorError::OpenOutbox {
                         path: self.path.display().to_string(),
-                        message: "pending journal frame is incomplete during compaction".into(),
-                    });
-                }
-                compacted.insert(&key.0, &key.1, new_offset)?;
-                Ok(true)
-            })?;
+                        source,
+                    })?;
+                    let projected_bytes = new_offset.saturating_add(copied);
+                    if projected_bytes > compaction_budget {
+                        warn_compaction_deferred(&self.path, status, projected_bytes);
+                        deferred = true;
+                        return Ok(false);
+                    }
+                    if !frame.terminated {
+                        return Err(ConnectorError::InvalidOutbox {
+                            path: self.path.display().to_string(),
+                            message: "pending journal frame is incomplete during compaction".into(),
+                        });
+                    }
+                    compacted.insert_with_timestamp(&key.0, &key.1, new_offset, occurred_at)?;
+                    Ok(true)
+                })?;
         }
         if deferred {
             return Ok(());

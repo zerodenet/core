@@ -202,6 +202,15 @@ pub enum EventSinkConfig {
         headers: BTreeMap<String, String>,
         #[serde(default)]
         allow_insecure: bool,
+        /// Optional outbound, endpoint, or outbound_group tag used to dial this
+        /// webhook. When omitted, Zero dials directly via its underlay-safe egress.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detour: Option<String>,
+        /// Explicit opt-in to fall back to direct underlay dial when dialing
+        /// `detour` fails before a transport stream is established. Defaults to
+        /// `false`; setting `true` without `detour` is rejected.
+        #[serde(default, skip_serializing_if = "is_false")]
+        fallback_direct: bool,
     },
 }
 
@@ -223,6 +232,22 @@ impl EventSinkConfig {
             Self::JsonLines { source_id, .. } | Self::Webhook { source_id, .. } => {
                 source_id.as_deref()
             }
+        }
+    }
+
+    pub fn detour(&self) -> Option<&str> {
+        match self {
+            Self::JsonLines { .. } => None,
+            Self::Webhook { detour, .. } => detour.as_deref(),
+        }
+    }
+
+    pub fn fallback_direct(&self) -> bool {
+        match self {
+            Self::JsonLines { .. } => false,
+            Self::Webhook {
+                fallback_direct, ..
+            } => *fallback_direct,
         }
     }
 }
@@ -299,6 +324,10 @@ fn default_hook_timeout_ms() -> u64 {
 
 fn default_true() -> bool {
     true
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn default_delivery_max_bytes() -> u32 {

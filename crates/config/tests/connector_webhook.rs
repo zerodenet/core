@@ -117,3 +117,247 @@ fn webhook_header_names_and_values_must_not_be_empty() {
         assert!(error.to_string().contains("must not be empty"), "{error}");
     }
 }
+
+#[test]
+fn webhook_detour_and_fallback_direct_validate_targets_groups_endpoints_and_combinations() {
+    let valid = serde_json::json!({
+        "inbounds": [],
+        "outbounds": [
+            {
+                "tag": "hk-socks",
+                "protocol": { "type": "socks5", "server": "127.0.0.1", "port": 1080 }
+            },
+            {
+                "tag": "jp-http",
+                "protocol": { "type": "http", "server": "127.0.0.1", "port": 8080 }
+            },
+            {
+                "tag": "direct-out",
+                "protocol": { "type": "direct" }
+            }
+        ],
+        "endpoints": [
+            {
+                "tag": "ts-exit",
+                "enabled": true,
+                "directions": { "inbound": false, "outbound": true },
+                "protocol": { "type": "tailscale", "state_path": "ts-exit.state" }
+            }
+        ],
+        "outbound_groups": [
+            {
+                "tag": "urltest-pool",
+                "type": "url_test",
+                "outbounds": ["hk-socks", "jp-http"],
+                "interval_seconds": 60
+            },
+            {
+                "tag": "management-pool",
+                "type": "selector",
+                "outbounds": ["urltest-pool", "ts-exit", "direct-out"],
+                "default": "urltest-pool"
+            }
+        ],
+        "route": { "rules": [], "final": { "type": "direct" } },
+        "api": {
+            "event_sinks": [
+                {
+                    "type": "webhook",
+                    "tag": "default-direct",
+                    "url": "https://collector.example.org/events"
+                },
+                {
+                    "type": "webhook",
+                    "tag": "via-group-strict",
+                    "url": "https://collector.example.org/events",
+                    "detour": "management-pool",
+                    "fallback_direct": false
+                },
+                {
+                    "type": "webhook",
+                    "tag": "via-outbound-fallback",
+                    "url": "https://collector.example.org/events",
+                    "detour": "hk-socks",
+                    "fallback_direct": true
+                },
+                {
+                    "type": "webhook",
+                    "tag": "via-endpoint",
+                    "url": "https://collector.example.org/events",
+                    "detour": "ts-exit"
+                }
+            ]
+        }
+    });
+
+    let parsed = RuntimeConfig::parse(&valid.to_string()).expect("valid webhook detour config");
+    assert_eq!(parsed.api.event_sinks[0].detour(), None);
+    assert!(!parsed.api.event_sinks[0].fallback_direct());
+    assert_eq!(parsed.api.event_sinks[1].detour(), Some("management-pool"));
+    assert!(!parsed.api.event_sinks[1].fallback_direct());
+    assert_eq!(parsed.api.event_sinks[2].detour(), Some("hk-socks"));
+    assert!(parsed.api.event_sinks[2].fallback_direct());
+    assert_eq!(parsed.api.event_sinks[3].detour(), Some("ts-exit"));
+
+    // Default direct sink omits detour and fallback_direct when serialized.
+    let serialized = serde_json::to_value(&parsed.api.event_sinks[0]).expect("serialize default");
+    assert!(serialized.get("detour").is_none());
+    assert!(serialized.get("fallback_direct").is_none());
+
+    // `fallback_direct: true` without `detour` must be rejected.
+    let err = RuntimeConfig::parse(&config(serde_json::json!({
+        "event_sinks": [{
+            "type": "webhook",
+            "tag": "invalid-fallback",
+            "url": "https://collector.example.org/events",
+            "fallback_direct": true
+        }]
+    })))
+    .expect_err("fallback_direct without detour must fail");
+    assert!(err.to_string().contains("fallback_direct"), "{err}");
+
+    // Empty detour must be rejected.
+    let err = RuntimeConfig::parse(&config(serde_json::json!({
+        "event_sinks": [{
+            "type": "webhook",
+            "tag": "empty-detour",
+            "url": "https://collector.example.org/events",
+            "detour": "   "
+        }]
+    })))
+    .expect_err("empty detour must fail");
+    assert!(err.to_string().contains("must not be empty"), "{err}");
+
+    // Unknown detour target must be rejected.
+    let err = RuntimeConfig::parse(&config(serde_json::json!({
+        "event_sinks": [{
+            "type": "webhook",
+            "tag": "missing-detour",
+            "url": "https://collector.example.org/events",
+            "detour": "does-not-exist"
+        }]
+    })))
+    .expect_err("unknown detour target must fail");
+    assert!(err.to_string().contains("undefined route target"), "{err}");
+
+    // `block` outbound cannot provide TCP.
+    let block_cfg = serde_json::json!({
+        "outbounds": [{ "tag": "reject", "protocol": { "type": "block" } }],
+        "route": { "rules": [], "final": { "type": "direct" } },
+        "api": {
+            "event_sinks": [{
+                "type": "webhook",
+                "tag": "blocked-webhook",
+                "url": "https://collector.example.org/events",
+                "detour": "reject"
+            }]
+        }
+    });
+    let err = RuntimeConfig::parse(&block_cfg.to_string()).expect_err("block detour must fail");
+    assert!(err.to_string().contains("cannot provide TCP"), "{err}");
+
+    // UDP-only MASQUE outbound cannot provide TCP.
+    let udp_masque_cfg = serde_json::json!({
+        "outbounds": [{
+            "tag": "masque-udp",
+            "protocol": {
+                "type": "masque",
+                "server": "127.0.0.1",
+                "port": 443,
+                "mode": "connect-udp"
+            }
+        }],
+        "outbound_groups": [{
+            "tag": "bad-pool",
+            "type": "selector",
+            "outbounds": ["masque-udp"]
+        }],
+        "route": { "rules": [], "final": { "type": "direct" } },
+        "api": {
+            "event_sinks": [{
+                "type": "webhook",
+                "tag": "masque-udp-webhook",
+                "url": "https://collector.example.org/events",
+                "detour": "bad-pool"
+            }]
+        }
+    });
+    let err = RuntimeConfig::parse(&udp_masque_cfg.to_string())
+        .expect_err("UDP-only masque detour must fail");
+    assert!(err.to_string().contains("cannot provide TCP"), "{err}");
+
+    // Disabled endpoint must be rejected as webhook detour.
+    let disabled_ep_cfg = serde_json::json!({
+        "endpoints": [{
+            "tag": "ts-off",
+            "enabled": false,
+            "directions": { "inbound": false, "outbound": true },
+            "protocol": { "type": "tailscale", "state_path": "ts-off.state" }
+        }],
+        "route": { "rules": [], "final": { "type": "direct" } },
+        "api": {
+            "event_sinks": [{
+                "type": "webhook",
+                "tag": "disabled-ep-webhook",
+                "url": "https://collector.example.org/events",
+                "detour": "ts-off"
+            }]
+        }
+    });
+    let err = RuntimeConfig::parse(&disabled_ep_cfg.to_string())
+        .expect_err("disabled endpoint detour must fail");
+    assert!(err.to_string().contains("disabled endpoint"), "{err}");
+
+    // Inbound-only endpoint must be rejected as webhook detour.
+    let inbound_only_ep_cfg = serde_json::json!({
+        "endpoints": [{
+            "tag": "ts-in",
+            "enabled": true,
+            "directions": { "inbound": true, "outbound": false },
+            "protocol": { "type": "tailscale", "state_path": "ts-in.state" }
+        }],
+        "route": { "rules": [], "final": { "type": "direct" } },
+        "api": {
+            "event_sinks": [{
+                "type": "webhook",
+                "tag": "inbound-ep-webhook",
+                "url": "https://collector.example.org/events",
+                "detour": "ts-in"
+            }]
+        }
+    });
+    let err = RuntimeConfig::parse(&inbound_only_ep_cfg.to_string())
+        .expect_err("inbound-only endpoint detour must fail");
+    assert!(err.to_string().contains("cannot provide TCP"), "{err}");
+
+    // Group reference cycle must be rejected.
+    let cycle_cfg = serde_json::json!({
+        "outbound_groups": [
+            { "tag": "g1", "type": "selector", "outbounds": ["g2"] },
+            { "tag": "g2", "type": "selector", "outbounds": ["g1"] }
+        ],
+        "route": { "rules": [], "final": { "type": "direct" } },
+        "api": {
+            "event_sinks": [{
+                "type": "webhook",
+                "tag": "cycle-webhook",
+                "url": "https://collector.example.org/events",
+                "detour": "g1"
+            }]
+        }
+    });
+    let err = RuntimeConfig::parse(&cycle_cfg.to_string()).expect_err("group cycle must fail");
+    assert!(err.to_string().contains("cycle"), "{err}");
+
+    // JSONL sink must not accept webhook-only detour/fallback_direct fields.
+    let jsonl_cfg = config(serde_json::json!({
+        "event_sinks": [{
+            "type": "jsonl",
+            "tag": "audit",
+            "path": "events.jsonl",
+            "detour": "direct"
+        }]
+    }));
+    let err = RuntimeConfig::parse(&jsonl_cfg).expect_err("jsonl detour must fail");
+    assert!(err.to_string().contains("unknown field"), "{err}");
+}

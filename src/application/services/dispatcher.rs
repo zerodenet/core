@@ -32,6 +32,7 @@ pub(super) fn dispatcher_changed(previous: &RuntimeConfig, target: &RuntimeConfi
         || previous.api.dead_letter_path != target.api.dead_letter_path
         || previous.api.outbox_path != target.api.outbox_path
         || previous.api.dispatcher != target.api.dispatcher
+        || webhook_detour_targets_changed(previous, target)
         || ((previous.source_dir != target.source_dir
             || previous.runtime.effective_event_network_max_tasks()
                 != target.runtime.effective_event_network_max_tasks()
@@ -41,6 +42,32 @@ pub(super) fn dispatcher_changed(previous: &RuntimeConfig, target: &RuntimeConfi
                 != target.runtime.effective_event_network_max_lookups()
             || shared_network_budget_changed(previous, target))
             && (dispatcher_enabled(previous) || dispatcher_enabled(target)))
+}
+
+/// True when any webhook sink uses a `detour` and the proxy outbound/endpoint/group
+/// graph (or webhook sink list) changed. Stopping the dispatcher before Proxy
+/// `StopOld` guarantees idle/in-flight detour streams release old outbounds cleanly.
+pub(super) fn webhook_detour_targets_changed(
+    previous: &RuntimeConfig,
+    target: &RuntimeConfig,
+) -> bool {
+    let previous_has_detour = previous
+        .api
+        .event_sinks
+        .iter()
+        .any(|sink| sink.detour().is_some());
+    let target_has_detour = target
+        .api
+        .event_sinks
+        .iter()
+        .any(|sink| sink.detour().is_some());
+    if !previous_has_detour && !target_has_detour {
+        return false;
+    }
+    previous.api.event_sinks != target.api.event_sinks
+        || previous.outbounds != target.outbounds
+        || previous.endpoints != target.endpoints
+        || previous.outbound_groups != target.outbound_groups
 }
 
 /// Event Epochs charge these same Host roots. Retire them in the existing

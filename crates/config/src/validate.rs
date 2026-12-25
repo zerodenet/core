@@ -200,7 +200,7 @@ impl RuntimeConfig {
             &route_target_tags,
         )?;
         validate_mode(&self.mode, &route_target_tags)?;
-        validate_api(&self.api, &route_target_tags)?;
+        validate_api(self, &route_target_tags)?;
         validate_connector_state_paths(self)?;
         self.automatic_route_prefixes()?;
 

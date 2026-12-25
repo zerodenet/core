@@ -68,9 +68,9 @@ pub(crate) mod udp_ingress;
 pub(crate) mod udp_socket;
 
 pub use handle::{
-    ConfigApplyReconciler, ConfigReconcileResult, ProxyCapabilitiesQuery, ProxyControlQuery,
-    ProxyDiagnosticsQuery, ProxyEndpointQuery, ProxyEndpointQueryError, ProxyEndpointQueryGuard,
-    ProxyHandle, ProxyHealthQuery,
+    ConfigApplyReconciler, ConfigReconcileResult, ConnectedOutboundTcp, ProxyCapabilitiesQuery,
+    ProxyControlQuery, ProxyDiagnosticsQuery, ProxyEndpointQuery, ProxyEndpointQueryError,
+    ProxyEndpointQueryGuard, ProxyHandle, ProxyHealthQuery,
 };
 mod reload_ack;
 use reload_ack::PendingReloadAck;

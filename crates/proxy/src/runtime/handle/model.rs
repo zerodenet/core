@@ -21,6 +21,13 @@ pub struct ProxyHandle {
     pub(super) config_reconciler: Option<std::sync::Arc<dyn super::ConfigApplyReconciler>>,
 }
 
+/// Established outbound TCP stream and its resolved route identity.
+pub struct ConnectedOutboundTcp {
+    pub stream: std::pin::Pin<Box<dyn zero_platform_tokio::contract::stream::StreamIo>>,
+    pub outbound_tag: String,
+    pub is_direct: bool,
+}
+
 impl ProxyHandle {
     pub fn new(inner: zero_engine::EngineHandle, proxy: Proxy) -> Self {
         Self {
@@ -45,8 +52,41 @@ impl ProxyHandle {
         port: u16,
     ) -> std::io::Result<std::pin::Pin<Box<dyn zero_platform_tokio::contract::stream::StreamIo>>>
     {
+        self.connect_outbound_tcp_with_deadline(
+            target_tag,
+            host,
+            port,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(15),
+        )
+        .await
+        .map(|connected| connected.stream)
+    }
+
+    /// Dial a TCP stream to `host:port` through `target_tag` (or underlay-safe
+    /// direct egress when `None`) within `deadline`, returning both the stream
+    /// and the resolved leaf outbound identity.
+    pub async fn connect_outbound_tcp_with_deadline(
+        &self,
+        target_tag: Option<&str>,
+        host: &str,
+        port: u16,
+        deadline: tokio::time::Instant,
+    ) -> std::io::Result<ConnectedOutboundTcp> {
         let Some(tag) = target_tag else {
-            return self.connect_direct_underlay_tcp(host, port).await;
+            let stream =
+                tokio::time::timeout_at(deadline, self.connect_direct_underlay_tcp(host, port))
+                    .await
+                    .map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!("direct underlay connect to `{host}:{port}` timed out"),
+                        )
+                    })??;
+            return Ok(ConnectedOutboundTcp {
+                stream,
+                outbound_tag: "direct".to_owned(),
+                is_direct: true,
+            });
         };
 
         let address = match zero_core::address::parse_ip_literal(host) {
@@ -58,7 +98,7 @@ impl ProxyHandle {
         let target_id = snapshot.plan().target_id(tag).ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::NotFound,
-                format!("control-link detour target `{tag}` was not found"),
+                format!("detour target `{tag}` was not found"),
             )
         })?;
         let (resolved, _plan) = self
@@ -68,14 +108,14 @@ impl ProxyHandle {
             .ok_or_else(|| {
                 std::io::Error::new(
                     std::io::ErrorKind::NotFound,
-                    format!("failed to resolve control-link detour target `{tag}`"),
+                    format!("failed to resolve detour target `{tag}`"),
                 )
             })?;
         let services = self
             .proxy
             .tcp_runtime_services_for_snapshot(snapshot)
             .with_service_invocation(crate::component::direct_bridge::ServiceInvocation {
-                deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(15),
+                deadline,
                 caller: None,
                 purpose: zero_core::request::ServicePurpose::BackgroundControl,
             });
@@ -86,18 +126,69 @@ impl ProxyHandle {
             zero_core::Network::Tcp,
             zero_core::ProtocolType::UNKNOWN,
         );
-        let outbound = crate::runtime::tcp_dispatch::dispatch_tcp_outbound(
-            services,
-            &session,
-            resolved,
-            zero_engine::RouteMode::Auto,
-            crate::runtime::tcp_dispatch::TcpDispatchIntent::DiagnosticProbe,
+        let outbound = tokio::time::timeout_at(
+            deadline,
+            crate::runtime::tcp_dispatch::dispatch_tcp_outbound(
+                services,
+                &session,
+                resolved,
+                zero_engine::RouteMode::Auto,
+                crate::runtime::tcp_dispatch::TcpDispatchIntent::DiagnosticProbe,
+            ),
         )
         .await
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("detour `{tag}` connect to `{host}:{port}` timed out"),
+            )
+        })?
         .map_err(|failure| std::io::Error::other(failure.error.to_string()))?;
         let extracted = crate::transport::extract_tcp_stream(outbound)
             .map_err(|error| std::io::Error::other(error.to_string()))?;
-        Ok(extracted.upstream)
+        Ok(ConnectedOutboundTcp {
+            stream: extracted.upstream,
+            outbound_tag: extracted.outbound_tag,
+            is_direct: extracted.is_direct,
+        })
+    }
+
+    /// Return a side-effect-free fingerprint of the active route for
+    /// `target_tag`, changing whenever config reloads or a selector/url_test
+    /// group switches. Returns `None` for missing targets or load-balanced
+    /// groups whose members rotate per connection.
+    pub fn detour_route_key(&self, target_tag: &str) -> Option<String> {
+        let engine = self.proxy.engine();
+        let snapshot = engine.runtime_snapshot();
+        let target_id = snapshot.plan().target_id(target_tag)?;
+        let chains = engine.resolve_target_chains_in_snapshot(&snapshot, target_id);
+        if chains.is_empty() {
+            return None;
+        }
+        let config = snapshot.config();
+        let mut rendered = Vec::with_capacity(chains.len());
+        for chain in chains {
+            let mut tags = Vec::with_capacity(chain.len());
+            for id in chain {
+                let tag = engine.target_tag_in_snapshot(&snapshot, id)?;
+                if config.outbound_groups.iter().any(|group| {
+                    group.tag == tag
+                        && matches!(
+                            group.group,
+                            zero_config::OutboundGroupKind::LoadBalance { .. }
+                        )
+                }) {
+                    return None;
+                }
+                tags.push(tag);
+            }
+            rendered.push(tags.join("->"));
+        }
+        Some(format!(
+            "gen={}:{}",
+            engine.config_generation(),
+            rendered.join("|")
+        ))
     }
 
     async fn connect_direct_underlay_tcp(

@@ -1,16 +1,17 @@
 use std::collections::HashSet;
 
 use crate::{
-    ApiConfig, ConfigError, ControlApiConfig, ControlGrpcConfig, EventSinkConfig,
-    ExhaustedDeliveryPolicy,
+    ConfigError, ControlApiConfig, ControlGrpcConfig, EventSinkConfig, ExhaustedDeliveryPolicy,
+    OutboundProtocolConfig, RuntimeConfig,
 };
 
 use super::validate_tag;
 
 pub(super) fn validate_api(
-    api: &ApiConfig,
+    config: &RuntimeConfig,
     route_target_tags: &HashSet<String>,
 ) -> Result<(), ConfigError> {
+    let api = &config.api;
     for (field, value) in [
         (
             "max_worker_tasks",
@@ -159,9 +160,12 @@ pub(super) fn validate_api(
                 }
             }
             EventSinkConfig::Webhook {
+                tag,
                 url,
                 headers,
                 allow_insecure,
+                detour,
+                fallback_direct,
                 ..
             } => {
                 validate_webhook_url(url, *allow_insecure)?;
@@ -169,6 +173,7 @@ pub(super) fn validate_api(
                     validate_optional_non_empty("webhook header name", name)?;
                     validate_optional_non_empty("webhook header value", value)?;
                 }
+                validate_webhook_detour(tag, detour.as_deref(), *fallback_direct, config)?;
             }
         }
     }
@@ -231,6 +236,122 @@ fn validate_webhook_url(url: &str, allow_insecure: bool) -> Result<(), ConfigErr
     Err(ConfigError::InvalidApi(
         "`webhook` event sink `url` must start with `https://` or `http://`".to_owned(),
     ))
+}
+
+fn validate_webhook_detour(
+    sink_tag: &str,
+    detour: Option<&str>,
+    fallback_direct: bool,
+    config: &RuntimeConfig,
+) -> Result<(), ConfigError> {
+    let Some(target) = detour else {
+        if fallback_direct {
+            return Err(ConfigError::InvalidApi(format!(
+                "webhook event sink `{sink_tag}` cannot enable `fallback_direct` without `detour`"
+            )));
+        }
+        return Ok(());
+    };
+
+    if target.trim().is_empty() {
+        return Err(ConfigError::InvalidApi(format!(
+            "webhook event sink `{sink_tag}` `detour` must not be empty"
+        )));
+    }
+
+    let mut visited = HashSet::new();
+    let mut stack = Vec::new();
+    validate_webhook_tcp_target(sink_tag, target, config, &mut visited, &mut stack)
+}
+
+fn validate_webhook_tcp_target<'a>(
+    sink_tag: &str,
+    target: &'a str,
+    config: &'a RuntimeConfig,
+    visited: &mut HashSet<&'a str>,
+    stack: &mut Vec<&'a str>,
+) -> Result<(), ConfigError> {
+    if visited.contains(target) {
+        return Ok(());
+    }
+
+    if let Some(index) = stack.iter().position(|current| *current == target) {
+        let mut cycle = stack[index..].to_vec();
+        cycle.push(target);
+        return Err(ConfigError::InvalidApi(format!(
+            "webhook event sink `{sink_tag}` detour contains a reference cycle: {}",
+            cycle.join(" -> ")
+        )));
+    }
+
+    if let Some(endpoint) = config
+        .endpoints
+        .iter()
+        .find(|endpoint| endpoint.tag == target)
+    {
+        if !endpoint.enabled {
+            return Err(ConfigError::InvalidApi(format!(
+                "webhook event sink `{sink_tag}` detour references disabled endpoint `{target}`"
+            )));
+        }
+        if !endpoint.directions.outbound {
+            return Err(ConfigError::InvalidApi(format!(
+                "webhook event sink `{sink_tag}` detour target `{target}` cannot provide TCP because endpoint `{target}` disables outbound direction"
+            )));
+        }
+        visited.insert(target);
+        return Ok(());
+    }
+
+    if let Some(outbound) = config
+        .outbounds
+        .iter()
+        .find(|outbound| outbound.tag == target)
+    {
+        validate_webhook_outbound_tcp(sink_tag, &outbound.tag, &outbound.protocol)?;
+        visited.insert(target);
+        return Ok(());
+    }
+
+    if let Some(group) = config
+        .outbound_groups
+        .iter()
+        .find(|group| group.tag == target)
+    {
+        stack.push(target);
+        for member in group.group.members() {
+            validate_webhook_tcp_target(sink_tag, member.as_str(), config, visited, stack)?;
+        }
+        stack.pop();
+        visited.insert(target);
+        return Ok(());
+    }
+
+    Err(ConfigError::InvalidApi(format!(
+        "webhook event sink `{sink_tag}` `detour` references undefined route target `{target}`"
+    )))
+}
+
+fn validate_webhook_outbound_tcp(
+    sink_tag: &str,
+    outbound_tag: &str,
+    protocol: &OutboundProtocolConfig,
+) -> Result<(), ConfigError> {
+    match protocol {
+        OutboundProtocolConfig::Block => Err(ConfigError::InvalidApi(format!(
+            "webhook event sink `{sink_tag}` detour target `{outbound_tag}` cannot provide TCP (`block` outbound)"
+        ))),
+        OutboundProtocolConfig::Masque {
+            mode: Some(mode), ..
+        } if ::masque::validation::parse_mode(mode)
+            .is_ok_and(|parsed| !parsed.supports_ip()) =>
+        {
+            Err(ConfigError::InvalidApi(format!(
+                "webhook event sink `{sink_tag}` detour target `{outbound_tag}` cannot provide TCP (MASQUE `{mode}` mode is UDP-only)"
+            )))
+        }
+        _ => Ok(()),
+    }
 }
 
 fn validate_control_api(

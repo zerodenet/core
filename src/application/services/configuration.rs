@@ -82,9 +82,9 @@ impl ConfigApplyReconciler for ApplicationServices {
         current: &RuntimeConfig,
         target: Arc<RuntimeConfig>,
     ) -> Result<Option<ConfigReconcileResult>, String> {
-        if !super::dispatcher::shared_network_budget_changed(current, &target)
-            || !(dispatcher_enabled(current) || dispatcher_enabled(&target))
-        {
+        let needs_pre_stop = super::dispatcher::shared_network_budget_changed(current, &target)
+            || super::dispatcher::webhook_detour_targets_changed(current, &target);
+        if !needs_pre_stop || !(dispatcher_enabled(current) || dispatcher_enabled(&target)) {
             return Ok(None);
         }
         // The existing dispatcher is prepared paused: old native/task custody

@@ -189,7 +189,13 @@ impl Engine {
         self.event_log.push_engine_stopped(reason);
     }
 
-    pub fn update_sink_status(&self, status: Vec<zero_api::SinkStatus>) {
+    pub fn update_sink_status(&self, mut status: Vec<zero_api::SinkStatus>) {
+        for sink in &mut status {
+            sink.last_error = sink
+                .last_error
+                .as_deref()
+                .map(zero_api::sanitize_diagnostic_summary);
+        }
         *self.sink_status.lock().expect("sink status lock poisoned") = status;
     }
 
@@ -197,13 +203,18 @@ impl Engine {
         self.sink_status.lock().expect("sink status lock poisoned")
     }
     pub fn sink_status_snapshot(&self) -> zero_api::SinkStatusSnapshot {
-        zero_api::SinkStatusSnapshot {
-            sinks: self
-                .sink_status
-                .lock()
-                .expect("sink status lock poisoned")
-                .clone(),
+        let mut sinks = self
+            .sink_status
+            .lock()
+            .expect("sink status lock poisoned")
+            .clone();
+        for sink in &mut sinks {
+            sink.last_error = sink
+                .last_error
+                .as_deref()
+                .map(zero_api::sanitize_diagnostic_summary);
         }
+        zero_api::SinkStatusSnapshot { sinks }
     }
 
     pub fn set_control_link_status_provider(
