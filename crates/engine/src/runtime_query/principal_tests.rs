@@ -78,11 +78,14 @@ fn bounded_principals_query_matches_direct_snapshot_and_enforces_workspace_budge
     )
     .unwrap();
     let mut ids = Vec::new();
+    use zero_core::Address::{Domain, Ipv4};
     for (principal, ip, rev, up, down) in [
-        ("z-雪", [10, 0, 0, 1], Some(4), 120u64, 340u64),
-        ("a-\"principal", [10, 0, 0, 2], Some(9), 50u64, 60u64),
-        ("z-雪", [10, 0, 0, 3], Some(4), 80u64, 160u64),
-        ("z-雪", [10, 0, 0, 1], Some(4), 10u64, 20u64),
+        ("z-雪", Ipv4([10, 0, 0, 1]), Some(4), 120u64, 340u64),
+        ("a-\"principal", Ipv4([10, 0, 0, 2]), Some(9), 50u64, 60u64),
+        ("z-雪", Ipv4([10, 0, 0, 3]), Some(4), 80u64, 160u64),
+        ("z-雪", Ipv4([10, 0, 0, 1]), Some(4), 10u64, 20u64),
+        ("z-雪", Domain("10.0.0.1".into()), Some(4), 0, 0),
+        ("z-雪", Domain("phone.invalid".into()), Some(4), 0, 0),
     ] {
         let mut session = zero_core::Session::new(
             0,
@@ -91,7 +94,7 @@ fn bounded_principals_query_matches_direct_snapshot_and_enforces_workspace_budge
             zero_core::Network::Tcp,
             zero_core::ProtocolType::new("vless"),
         );
-        session.source_ip = Some(zero_core::Address::Ipv4(ip));
+        session.source_ip = Some(ip);
         let mut auth = zero_core::SessionAuth::new("vless");
         auth.principal_key = Some(principal.into());
         auth.policy_revision = rev;
@@ -129,7 +132,7 @@ fn bounded_principals_query_matches_direct_snapshot_and_enforces_workspace_budge
             actual["principals"]["principals"][2]["principal_key"],
             "z-雪"
         );
-        assert_eq!(actual["principals"]["principals"][2]["active_sessions"], 3);
+        assert_eq!(actual["principals"]["principals"][2]["active_sessions"], 5);
         assert_eq!(actual["principals"]["principals"][2]["unique_devices"], 2);
         assert_eq!(actual["principals"]["principals"][2]["bytes_up"], 210);
         assert_eq!(actual["principals"]["principals"][2]["bytes_down"], 520);

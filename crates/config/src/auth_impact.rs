@@ -63,8 +63,8 @@ impl fmt::Debug for PrincipalAuthorizationProjection {
 impl PrincipalAuthorizationProjection {
     /// Project all Principal-scoped inbound authorization bindings from `config`.
     ///
-    /// Entries without an explicit non-empty `principal_key` are intentionally
-    /// omitted because they are not panel-user-addressable managed Principals.
+    /// Principal-scoped invalidation requires an explicit non-empty
+    /// `principal_key`. Credentials alone do not define that scope.
     pub fn from_config(config: &RuntimeConfig) -> Self {
         let mut projection = Self::default();
         for inbound in &config.inbounds {

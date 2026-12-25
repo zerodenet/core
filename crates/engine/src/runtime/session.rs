@@ -56,20 +56,18 @@ impl Engine {
             auth.principal_key
                 .as_deref()
                 .ok_or_else(|| EngineError::AdmissionDenied {
-                    reason: "device-limited session has no principal identity".to_owned(),
+                    reason: "source IP limit requires a principal identity".to_owned(),
                 })?;
-        let source_ip = source_ip
-            .cloned()
-            .ok_or_else(|| EngineError::AdmissionDenied {
-                reason: format!(
-                    "device-limited principal `{principal_key}` has no observable source IP"
-                ),
-            })?;
-        self.principal_devices
+        let source_ip = source_ip.and_then(Address::as_ip_literal).ok_or_else(|| {
+            EngineError::AdmissionDenied {
+                reason: format!("principal `{principal_key}` has no observable source IP"),
+            }
+        })?;
+        self.principal_source_ips
             .acquire(principal_key, source_ip, limit)
             .map(Some)
             .ok_or_else(|| EngineError::AdmissionDenied {
-                reason: format!("principal `{principal_key}` exceeded its {limit}-device limit"),
+                reason: format!("principal `{principal_key}` exceeded its concurrent source IP limit of {limit}"),
             })
     }
 

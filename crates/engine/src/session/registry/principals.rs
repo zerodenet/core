@@ -2,6 +2,7 @@
 
 use std::cmp::Ordering as Compare;
 use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 use std::sync::atomic::Ordering;
 
 use serde::{ser::SerializeSeq, Serialize, Serializer};
@@ -17,9 +18,9 @@ impl SessionRegistry {
         &self,
         policy_states: &[(String, Option<u64>, bool)],
     ) -> (u64, Vec<PrincipalSnapshot>) {
-        struct Aggregate<'a> {
+        struct Aggregate {
             active_sessions: u64,
-            devices: HashSet<&'a Address>,
+            source_ips: HashSet<IpAddr>,
             bytes_up: u64,
             bytes_down: u64,
             session_policy_revision: Option<u64>,
@@ -27,7 +28,7 @@ impl SessionRegistry {
 
         let state = self.inner.lock().expect("session registry lock poisoned");
         let revision = state.principal_flows.revision();
-        let mut by_principal: HashMap<&str, Aggregate<'_>> = HashMap::new();
+        let mut by_principal: HashMap<&str, Aggregate> = HashMap::new();
 
         for entry in state.sessions.values() {
             let Some(principal_key) = entry
@@ -41,14 +42,14 @@ impl SessionRegistry {
                 .entry(principal_key)
                 .or_insert_with(|| Aggregate {
                     active_sessions: 0,
-                    devices: HashSet::new(),
+                    source_ips: HashSet::new(),
                     bytes_up: 0,
                     bytes_down: 0,
                     session_policy_revision: None,
                 });
             agg.active_sessions = agg.active_sessions.saturating_add(1);
-            if let Some(source_ip) = entry.source_ip.as_ref() {
-                agg.devices.insert(source_ip);
+            if let Some(ip) = source_ip(entry) {
+                agg.source_ips.insert(ip);
             }
             let (bytes_up, bytes_down) = entry_traffic_bytes(entry);
             agg.bytes_up = agg.bytes_up.saturating_add(bytes_up);
@@ -79,7 +80,7 @@ impl SessionRegistry {
             principals.push(PrincipalSnapshot {
                 principal_key: (*principal_key).to_owned(),
                 active_sessions: agg.active_sessions,
-                unique_devices: u32::try_from(agg.devices.len()).unwrap_or(u32::MAX),
+                unique_devices: u32::try_from(agg.source_ips.len()).unwrap_or(u32::MAX),
                 bytes_up: agg.bytes_up,
                 bytes_down: agg.bytes_down,
                 policy_revision: policy_revision.or(agg.session_policy_revision),
@@ -181,7 +182,12 @@ impl SessionQueryGuard<'_> {
                 session_refs.push((principal_key, entry));
             }
         }
-        session_refs.sort_unstable_by(|left, right| left.0.cmp(right.0));
+        // Group equal source IPs inside each principal in the prepaid workspace.
+        session_refs.sort_unstable_by(|left, right| {
+            left.0
+                .cmp(right.0)
+                .then_with(|| source_ip(left.1).cmp(&source_ip(right.1)))
+        });
 
         let mut policy_refs =
             workspace::vector_paid::<(&'q str, Option<u64>, bool)>(policies.len(), workspace)?;
@@ -191,7 +197,6 @@ impl SessionQueryGuard<'_> {
         policy_refs.sort_unstable_by(|left, right| left.0.cmp(right.0));
 
         let mut unique_count = 0usize;
-        let mut max_group_ips = 0usize;
         {
             let mut si = 0usize;
             let mut pi = 0usize;
@@ -201,15 +206,11 @@ impl SessionQueryGuard<'_> {
                 match sk.cmp(pk) {
                     Compare::Less => {
                         let s_end = group_end(&session_refs, si);
-                        max_group_ips =
-                            max_group_ips.max(count_group_ips(&session_refs[si..s_end]));
                         unique_count += 1;
                         si = s_end;
                     }
                     Compare::Equal => {
                         let s_end = group_end(&session_refs, si);
-                        max_group_ips =
-                            max_group_ips.max(count_group_ips(&session_refs[si..s_end]));
                         unique_count += 1;
                         si = s_end;
                         pi += 1;
@@ -222,14 +223,12 @@ impl SessionQueryGuard<'_> {
             }
             while si < session_refs.len() {
                 let s_end = group_end(&session_refs, si);
-                max_group_ips = max_group_ips.max(count_group_ips(&session_refs[si..s_end]));
                 unique_count += 1;
                 si = s_end;
             }
             unique_count += policy_refs.len() - pi;
         }
 
-        let mut ips = workspace::vector_paid::<&'q Address>(max_group_ips, workspace)?;
         let mut rows = workspace::vector_paid::<PrincipalDetailRow<'q>>(unique_count, workspace)?;
 
         let mut si = 0usize;
@@ -240,13 +239,7 @@ impl SessionQueryGuard<'_> {
             match sk.cmp(pk) {
                 Compare::Less => {
                     let s_end = group_end(&session_refs, si);
-                    rows.push(self.build_active_row(
-                        sk,
-                        &session_refs[si..s_end],
-                        None,
-                        false,
-                        &mut ips,
-                    ));
+                    rows.push(self.build_active_row(sk, &session_refs[si..s_end], None, false));
                     si = s_end;
                 }
                 Compare::Equal => {
@@ -256,7 +249,6 @@ impl SessionQueryGuard<'_> {
                         &session_refs[si..s_end],
                         policy_rev,
                         disabled,
-                        &mut ips,
                     ));
                     si = s_end;
                     pi += 1;
@@ -271,7 +263,7 @@ impl SessionQueryGuard<'_> {
         while si < session_refs.len() {
             let sk = session_refs[si].0;
             let s_end = group_end(&session_refs, si);
-            rows.push(self.build_active_row(sk, &session_refs[si..s_end], None, false, &mut ips));
+            rows.push(self.build_active_row(sk, &session_refs[si..s_end], None, false));
             si = s_end;
         }
         while pi < policy_refs.len() {
@@ -293,16 +285,19 @@ impl SessionQueryGuard<'_> {
         group: &[(&'q str, &'q ActiveSessionEntry)],
         policy_revision: Option<u64>,
         disabled: bool,
-        ips: &mut Vec<&'q Address>,
     ) -> PrincipalDetailRow<'q> {
-        ips.clear();
+        let mut last_ip = None;
+        let mut unique_ips = 0u32;
         let mut bytes_up = 0u64;
         let mut bytes_down = 0u64;
         let mut session_policy_revision: Option<u64> = None;
 
         for (_, entry) in group {
-            if let Some(source_ip) = entry.source_ip.as_ref() {
-                ips.push(source_ip);
+            if let Some(ip) = source_ip(entry) {
+                if last_ip != Some(ip) {
+                    unique_ips = unique_ips.saturating_add(1);
+                    last_ip = Some(ip);
+                }
             }
             let (up, down) = entry_traffic_bytes(entry);
             bytes_up = bytes_up.saturating_add(up);
@@ -312,8 +307,6 @@ impl SessionQueryGuard<'_> {
                     Some(session_policy_revision.map_or(rev, |current| current.max(rev)));
             }
         }
-        ips.sort_unstable_by(|left, right| cmp_address(left, right));
-        ips.dedup();
 
         let (last_transition_revision, observed_at_unix_ms) = self
             .0
@@ -324,7 +317,7 @@ impl SessionQueryGuard<'_> {
         PrincipalDetailRow {
             principal_key,
             active_sessions: u64::try_from(group.len()).unwrap_or(u64::MAX),
-            unique_devices: u32::try_from(ips.len()).unwrap_or(u32::MAX),
+            unique_devices: unique_ips,
             bytes_up,
             bytes_down,
             policy_revision: policy_revision.or(session_policy_revision),
@@ -375,21 +368,6 @@ fn group_end<'a>(items: &[(&'a str, &'a ActiveSessionEntry)], start: usize) -> u
     end
 }
 
-fn count_group_ips(group: &[(&str, &ActiveSessionEntry)]) -> usize {
-    group
-        .iter()
-        .filter(|(_, entry)| entry.source_ip.is_some())
-        .count()
-}
-
-fn cmp_address(left: &Address, right: &Address) -> Compare {
-    match (left, right) {
-        (Address::Ipv4(a), Address::Ipv4(b)) => a.cmp(b),
-        (Address::Ipv4(_), _) => Compare::Less,
-        (_, Address::Ipv4(_)) => Compare::Greater,
-        (Address::Ipv6(a), Address::Ipv6(b)) => a.cmp(b),
-        (Address::Ipv6(_), _) => Compare::Less,
-        (_, Address::Ipv6(_)) => Compare::Greater,
-        (Address::Domain(a), Address::Domain(b)) => a.cmp(b),
-    }
+fn source_ip(entry: &ActiveSessionEntry) -> Option<IpAddr> {
+    entry.source_ip.as_ref().and_then(Address::as_ip_literal)
 }

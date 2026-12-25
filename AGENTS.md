@@ -115,6 +115,16 @@ Run the proxy with `cargo run -- run <config>` and inspect it with `cargo run --
 - Cleanup regressions consume the original native controller's close receipt and verify its transferred view is retired; post-close port availability alone is not proof of handle closure.
 - Cancellation regressions establish that the awaited operation is still pending at an explicit I/O suspension point; retain real child spawning, ownership and reaping assertions, and never fabricate successful probes.
 
+## Controller neutrality
+
+Before adding a capability to config, execution, queries or events, answer three questions in review.
+
+- What network fact or policy is useful standalone? The same configuration must behave identically with another controller.
+- Can a consumer compose existing commands, queries and events? Keep user, plan and subscription mapping, billing and operator decisions there. Treat principal keys as opaque for accounting. A shared source IP cannot identify a physical device.
+- What does the disabled path cost in allocations, retained state, background work and per-flow or per-packet checks? Avoid work for unused features and justify any unavoidable overhead.
+
+Keep authentication, configured routing and resource limits in their owners. Test a concrete boundary violation in the owning module or an existing architecture test.
+
 ## Core Architecture & Ownership Boundaries
 
 Detailed historical edge cases and per-protocol invariants are archived in `release/runtime-host-migration-ledger.md`. The foundational invariants enforced by `tests/workspace_architecture.rs` are:
