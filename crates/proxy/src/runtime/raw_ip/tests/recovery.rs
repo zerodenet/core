@@ -15,7 +15,7 @@ fn peer_recovered_only_once_after_authenticated_revival() {
     }
 }
 
-#[cfg(feature = "wireguard")]
+#[cfg(feature = "peer-raw-ip-runtime")]
 #[test]
 fn partial_recovery_does_not_clear_another_peers_failure() {
     use super::observe_shared;
@@ -58,7 +58,7 @@ fn partial_recovery_does_not_clear_another_peers_failure() {
     }
 }
 
-#[cfg(feature = "wireguard")]
+#[cfg(feature = "peer-raw-ip-runtime")]
 #[test]
 fn replacement_does_not_inherit_or_block_recovery_before_timer_rebuild() {
     use super::observe_shared;

@@ -183,7 +183,7 @@ pub(crate) struct PeerTransition {
     pub peer_id: Option<String>,
 }
 
-#[cfg(feature = "wireguard")]
+#[cfg(feature = "peer-raw-ip-runtime")]
 pub(crate) fn observe_shared(
     slots: &mut [(u64, PeerRecovery)],
     peer: usize,
