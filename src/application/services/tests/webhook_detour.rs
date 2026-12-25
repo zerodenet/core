@@ -180,7 +180,7 @@ async fn wait_for_sink_status(
     predicate: impl Fn(&zero_api::SinkStatus) -> bool,
 ) -> zero_api::SinkStatus {
     let mut last_seen = None;
-    let found = tokio::time::timeout(Duration::from_secs(5), async {
+    let found = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let status = {
                 let state = services.state.lock().await;
@@ -682,12 +682,118 @@ async fn spawn_keep_alive_https_webhook_receiver(
 }
 
 #[tokio::test]
-async fn webhook_detour_proxy_auth_cert_and_policy_rejections_never_fall_back_direct() {
+async fn webhook_detour_socks5_auth_and_policy_rejections_never_fall_back_direct() {
     let (socks_auth_addr, socks_auth_attempts, socks_auth_task) =
         spawn_rejecting_auth_socks5_proxy().await;
     let (socks_policy_addr, socks_policy_attempts, socks_policy_task) =
         spawn_policy_rejecting_socks5_proxy().await;
 
+    // Loopback HTTPS receiver: MUST receive ZERO direct POSTs from any sink!
+    let (receiver_addr, receiver_posts, receiver_task) =
+        spawn_keep_alive_https_webhook_receiver().await;
+
+    let raw = serde_json::json!({
+        "outbounds": [
+            {
+                "tag": "socks-bad-auth",
+                "protocol": {
+                    "type": "socks5",
+                    "server": "127.0.0.1",
+                    "port": socks_auth_addr.port(),
+                    "username": "alice",
+                    "password": "wrong-password"
+                }
+            },
+            {
+                "tag": "socks-policy-deny",
+                "protocol": {
+                    "type": "socks5",
+                    "server": "127.0.0.1",
+                    "port": socks_policy_addr.port()
+                }
+            }
+        ],
+        "route": { "rules": [], "final": { "type": "direct" } },
+        "api": {
+            "dispatcher": {
+                "webhook_timeout_ms": 1500,
+                "max_retry_attempts": 1,
+                "retry_initial_delay_ms": 200,
+                "retry_max_delay_ms": 200
+            },
+            "event_sinks": [
+                {
+                    "type": "webhook",
+                    "tag": "sink-socks-auth",
+                    "url": format!("https://127.0.0.1:{}/events", receiver_addr.port()),
+                    "events": ["engine.warning"],
+                    "allow_insecure": true,
+                    "detour": "socks-bad-auth",
+                    "fallback_direct": true
+                },
+                {
+                    "type": "webhook",
+                    "tag": "sink-socks-policy",
+                    "url": format!("https://127.0.0.1:{}/events", receiver_addr.port()),
+                    "events": ["engine.warning"],
+                    "allow_insecure": true,
+                    "detour": "socks-policy-deny",
+                    "fallback_direct": true
+                }
+            ]
+        }
+    })
+    .to_string();
+
+    let config = RuntimeConfig::parse(&raw).unwrap();
+    let engine = Engine::new(config).unwrap();
+    let proxy = Proxy::from_engine(engine.clone()).unwrap();
+    let services = ApplicationServices::start_with_proxy_isolated(&proxy, None)
+        .await
+        .unwrap();
+    let running = proxy.spawn();
+    running
+        .wait_ready(tokio::time::Instant::now() + Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    engine.emit_warning("reject-no-bypass", "must never bypass socks5 proxy");
+
+    for sink_tag in ["sink-socks-auth", "sink-socks-policy"] {
+        let st = wait_for_sink_status(&services, sink_tag, |s| s.total_failed >= 1).await;
+        assert_eq!(
+            st.total_delivered, 0,
+            "{sink_tag} must not deliver via direct fallback"
+        );
+        let eg = st.egress.as_ref().expect("egress status");
+        assert_eq!(eg.actual_egress, None, "{sink_tag} actual_egress");
+        assert_eq!(
+            eg.fallback_active,
+            Some(false),
+            "{sink_tag} fallback_active"
+        );
+    }
+
+    assert!(socks_auth_attempts.load(Ordering::Acquire) >= 1);
+    assert!(socks_policy_attempts.load(Ordering::Acquire) >= 1);
+    assert_eq!(
+        receiver_posts.load(Ordering::Acquire),
+        0,
+        "SOCKS5 auth and policy rejections must produce ZERO direct POSTs"
+    );
+
+    running.shutdown().await.unwrap();
+    services.shutdown_status_monitor().await.unwrap();
+    services.shutdown_dispatcher().await.unwrap();
+    assert!(services.service_retirement_complete().await);
+    socks_auth_task.abort();
+    socks_policy_task.abort();
+    receiver_task.abort();
+}
+
+#[cfg(feature = "http")]
+#[tokio::test]
+async fn webhook_detour_http_proxy_auth_and_cert_rejections_never_fall_back_direct() {
     // Real HTTP proxy rejecting CONNECT with 407 Proxy Authentication Required.
     let http_407_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let http_407_addr = http_407_listener.local_addr().unwrap();
@@ -737,30 +843,12 @@ async fn webhook_detour_proxy_auth_cert_and_policy_rejections_never_fall_back_di
         }
     });
 
-    // Loopback HTTPS receiver: MUST receive ZERO direct POSTs from any of the 4 sinks!
+    // Loopback HTTPS receiver: MUST receive ZERO direct POSTs from any sink!
     let (receiver_addr, receiver_posts, receiver_task) =
         spawn_keep_alive_https_webhook_receiver().await;
 
     let raw = serde_json::json!({
         "outbounds": [
-            {
-                "tag": "socks-bad-auth",
-                "protocol": {
-                    "type": "socks5",
-                    "server": "127.0.0.1",
-                    "port": socks_auth_addr.port(),
-                    "username": "alice",
-                    "password": "wrong-password"
-                }
-            },
-            {
-                "tag": "socks-policy-deny",
-                "protocol": {
-                    "type": "socks5",
-                    "server": "127.0.0.1",
-                    "port": socks_policy_addr.port()
-                }
-            },
             {
                 "tag": "http-407-proxy",
                 "protocol": {
@@ -793,24 +881,6 @@ async fn webhook_detour_proxy_auth_cert_and_policy_rejections_never_fall_back_di
                 "retry_max_delay_ms": 200
             },
             "event_sinks": [
-                {
-                    "type": "webhook",
-                    "tag": "sink-socks-auth",
-                    "url": format!("https://127.0.0.1:{}/events", receiver_addr.port()),
-                    "events": ["engine.warning"],
-                    "allow_insecure": true,
-                    "detour": "socks-bad-auth",
-                    "fallback_direct": true
-                },
-                {
-                    "type": "webhook",
-                    "tag": "sink-socks-policy",
-                    "url": format!("https://127.0.0.1:{}/events", receiver_addr.port()),
-                    "events": ["engine.warning"],
-                    "allow_insecure": true,
-                    "detour": "socks-policy-deny",
-                    "fallback_direct": true
-                },
                 {
                     "type": "webhook",
                     "tag": "sink-http-407",
@@ -846,14 +916,9 @@ async fn webhook_detour_proxy_auth_cert_and_policy_rejections_never_fall_back_di
         .await
         .unwrap();
 
-    engine.emit_warning("reject-no-bypass", "must never bypass proxy");
+    engine.emit_warning("reject-no-bypass", "must never bypass http proxy");
 
-    for sink_tag in [
-        "sink-socks-auth",
-        "sink-socks-policy",
-        "sink-http-407",
-        "sink-proxy-cert",
-    ] {
+    for sink_tag in ["sink-http-407", "sink-proxy-cert"] {
         let st = wait_for_sink_status(&services, sink_tag, |s| s.total_failed >= 1).await;
         assert_eq!(
             st.total_delivered, 0,
@@ -868,22 +933,18 @@ async fn webhook_detour_proxy_auth_cert_and_policy_rejections_never_fall_back_di
         );
     }
 
-    assert!(socks_auth_attempts.load(Ordering::Acquire) >= 1);
-    assert!(socks_policy_attempts.load(Ordering::Acquire) >= 1);
     assert!(http_407_attempts.load(Ordering::Acquire) >= 1);
     assert!(tls_proxy_attempts.load(Ordering::Acquire) >= 1);
     assert_eq!(
         receiver_posts.load(Ordering::Acquire),
         0,
-        "proxy auth, certificate, and policy rejections must produce ZERO direct POSTs"
+        "HTTP proxy 407 and bad TLS certificate rejections must produce ZERO direct POSTs"
     );
 
     running.shutdown().await.unwrap();
     services.shutdown_status_monitor().await.unwrap();
     services.shutdown_dispatcher().await.unwrap();
     assert!(services.service_retirement_complete().await);
-    socks_auth_task.abort();
-    socks_policy_task.abort();
     http_407_task.abort();
     tls_proxy_task.abort();
     receiver_task.abort();
@@ -977,7 +1038,7 @@ async fn webhook_detour_nested_relay_selector_switch_breaks_keep_alive_and_relea
         .detour_route_key("relay-chain")
         .expect("deterministic relay key before switch");
     assert!(
-        key_before.ends_with(":relay-chain->choice->socks-a->socks-c"),
+        key_before.ends_with(";len=4;11:relay-chain;6:choice;7:socks-a;7:socks-c"),
         "unexpected route key before switch: {key_before}"
     );
 
@@ -1008,7 +1069,7 @@ async fn webhook_detour_nested_relay_selector_switch_breaks_keep_alive_and_relea
         .expect("deterministic relay key after switch");
     assert_ne!(key_before, key_after);
     assert!(
-        key_after.ends_with(":relay-chain->choice->socks-b->socks-c"),
+        key_after.ends_with(";len=4;11:relay-chain;6:choice;7:socks-b;7:socks-c"),
         "unexpected route key after switch: {key_after}"
     );
 
@@ -1115,5 +1176,583 @@ async fn webhook_detour_stalled_proxy_falls_back_direct_within_timeout_budget() 
     services.shutdown_dispatcher().await.unwrap();
     assert!(services.service_retirement_complete().await);
     stall_task.abort();
+    receiver_task.abort();
+}
+
+#[tokio::test]
+async fn webhook_detour_mixed_fallback_auth_refusal_then_stall_never_falls_back_direct() {
+    let (auth_addr, auth_attempts, auth_task) = spawn_rejecting_auth_socks5_proxy().await;
+    let (receiver_addr, receiver_posts, receiver_task) =
+        spawn_keep_alive_https_webhook_receiver().await;
+
+    let stall_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stall_addr = stall_listener.local_addr().unwrap();
+    let stall_accepts = Arc::new(AtomicUsize::new(0));
+    let stall_accepts_clone = stall_accepts.clone();
+    let stall_task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = stall_listener.accept().await {
+            stall_accepts_clone.fetch_add(1, Ordering::AcqRel);
+            held.push(stream);
+        }
+    });
+
+    let raw = serde_json::json!({
+        "outbounds": [
+            {
+                "tag": "auth",
+                "protocol": {
+                    "type": "socks5",
+                    "server": "127.0.0.1",
+                    "port": auth_addr.port(),
+                    "username": "alice",
+                    "password": "wrong-password"
+                }
+            },
+            {
+                "tag": "stall",
+                "protocol": { "type": "socks5", "server": "127.0.0.1", "port": stall_addr.port() }
+            }
+        ],
+        "outbound_groups": [
+            { "tag": "pool", "type": "fallback", "outbounds": ["auth", "stall"] }
+        ],
+        "route": { "rules": [], "final": { "type": "direct" } },
+        "api": {
+            "dispatcher": {
+                "webhook_timeout_ms": 1500,
+                "max_retry_attempts": 1,
+                "retry_initial_delay_ms": 200,
+                "retry_max_delay_ms": 200
+            },
+            "event_sinks": [{
+                "type": "webhook",
+                "tag": "audit",
+                "url": format!("https://127.0.0.1:{}/events", receiver_addr.port()),
+                "events": ["engine.warning"],
+                "allow_insecure": true,
+                "detour": "pool",
+                "fallback_direct": true
+            }]
+        }
+    })
+    .to_string();
+
+    let config = RuntimeConfig::parse(&raw).unwrap();
+    let engine = Engine::new(config).unwrap();
+    let proxy = Proxy::from_engine(engine.clone()).unwrap();
+    let services = ApplicationServices::start_with_proxy_isolated(&proxy, None)
+        .await
+        .unwrap();
+    let running = proxy.spawn();
+    running
+        .wait_ready(tokio::time::Instant::now() + Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    engine.emit_warning("mixed-stall", "reject then stall");
+    let st = wait_for_sink_status(&services, "audit", |s| {
+        s.total_failed + s.total_delivered > 0
+    })
+    .await;
+
+    let auth_hits = auth_attempts.load(Ordering::Acquire);
+    let stall_hits = stall_accepts.load(Ordering::Acquire);
+    let direct_posts = receiver_posts.load(Ordering::Acquire);
+
+    running.shutdown().await.unwrap();
+    services.shutdown_status_monitor().await.unwrap();
+    services.shutdown_dispatcher().await.unwrap();
+    assert!(services.service_retirement_complete().await);
+    auth_task.abort();
+    stall_task.abort();
+    receiver_task.abort();
+
+    assert!(auth_hits >= 1, "expected auth proxy attempt");
+    assert!(stall_hits >= 1, "expected stalled candidate attempt");
+    assert_eq!(
+        direct_posts, 0,
+        "auth refusal followed by stalled candidate must not permit direct POST"
+    );
+    assert_eq!(st.total_delivered, 0);
+    assert!(st.total_failed >= 1);
+    let eg = st.egress.as_ref().expect("egress status");
+    assert_eq!(eg.actual_egress, None);
+    assert_eq!(eg.fallback_active, Some(false));
+}
+
+#[tokio::test]
+async fn webhook_detour_candidate_group_mixed_failures_never_bypass_while_healthy_and_all_network_work(
+) {
+    let (auth_addr, auth_attempts, auth_task) = spawn_rejecting_auth_socks5_proxy().await;
+    let (good_addr, good_connects, good_task) = spawn_socks5_proxy().await;
+
+    // Two closed loopback ports that fail with TCP connection refused.
+    // Use a timeout budget large enough that Windows loopback SYN retries (~2s)
+    // finish before the detour attempt deadline so `[down, auth]` reaches `auth`.
+    let dead1 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead1_port = dead1.local_addr().unwrap().port();
+    drop(dead1);
+    let dead2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead2_port = dead2.local_addr().unwrap().port();
+    drop(dead2);
+
+    let (receiver_addr, receiver_posts, receiver_task) =
+        spawn_keep_alive_https_webhook_receiver().await;
+
+    let raw = serde_json::json!({
+        "outbounds": [
+            {
+                "tag": "auth",
+                "protocol": {
+                    "type": "socks5",
+                    "server": "127.0.0.1",
+                    "port": auth_addr.port(),
+                    "username": "alice",
+                    "password": "wrong-password"
+                }
+            },
+            {
+                "tag": "down",
+                "protocol": { "type": "socks5", "server": "127.0.0.1", "port": dead1_port }
+            },
+            {
+                "tag": "down2",
+                "protocol": { "type": "socks5", "server": "127.0.0.1", "port": dead2_port }
+            },
+            {
+                "tag": "good",
+                "protocol": { "type": "socks5", "server": "127.0.0.1", "port": good_addr.port() }
+            }
+        ],
+        "outbound_groups": [
+            { "tag": "fb-mixed", "type": "fallback", "outbounds": ["auth", "down"] },
+            { "tag": "fb-auth-good", "type": "fallback", "outbounds": ["auth", "good"] },
+            { "tag": "fb-all-net", "type": "fallback", "outbounds": ["down", "down2"] },
+            {
+                "tag": "lb-mixed",
+                "type": "load_balance",
+                "outbounds": ["auth", "down"],
+                "strategy": "round_robin"
+            },
+            {
+                "tag": "lb-all-net",
+                "type": "load_balance",
+                "outbounds": ["down", "down2"],
+                "strategy": "round_robin"
+            }
+        ],
+        "route": { "rules": [], "final": { "type": "direct" } },
+        "api": {
+            "dispatcher": {
+                "webhook_timeout_ms": 6000,
+                "max_retry_attempts": 1,
+                "retry_initial_delay_ms": 100,
+                "retry_max_delay_ms": 100
+            },
+            "event_sinks": [
+                {
+                    "type": "webhook",
+                    "tag": "sink-fb-mixed",
+                    "url": format!("https://127.0.0.1:{}/events", receiver_addr.port()),
+                    "events": ["engine.warning"],
+                    "allow_insecure": true,
+                    "detour": "fb-mixed",
+                    "fallback_direct": true
+                },
+                {
+                    "type": "webhook",
+                    "tag": "sink-lb-mixed",
+                    "url": format!("https://127.0.0.1:{}/events", receiver_addr.port()),
+                    "events": ["engine.warning"],
+                    "allow_insecure": true,
+                    "detour": "lb-mixed",
+                    "fallback_direct": true
+                },
+                {
+                    "type": "webhook",
+                    "tag": "sink-fb-auth-good",
+                    "url": format!("https://127.0.0.1:{}/events", receiver_addr.port()),
+                    "events": ["engine.warning"],
+                    "allow_insecure": true,
+                    "detour": "fb-auth-good",
+                    "fallback_direct": true
+                },
+                {
+                    "type": "webhook",
+                    "tag": "sink-fb-all-net",
+                    "url": format!("https://127.0.0.1:{}/events", receiver_addr.port()),
+                    "events": ["engine.warning"],
+                    "allow_insecure": true,
+                    "detour": "fb-all-net",
+                    "fallback_direct": true
+                },
+                {
+                    "type": "webhook",
+                    "tag": "sink-lb-all-net",
+                    "url": format!("https://127.0.0.1:{}/events", receiver_addr.port()),
+                    "events": ["engine.warning"],
+                    "allow_insecure": true,
+                    "detour": "lb-all-net",
+                    "fallback_direct": true
+                }
+            ]
+        }
+    })
+    .to_string();
+
+    let config = RuntimeConfig::parse(&raw).unwrap();
+    let engine = Engine::new(config).unwrap();
+    let proxy = Proxy::from_engine(engine.clone()).unwrap();
+    let services = ApplicationServices::start_with_proxy_isolated(&proxy, None)
+        .await
+        .unwrap();
+    let running = proxy.spawn();
+    running
+        .wait_ready(tokio::time::Instant::now() + Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    // Emit two events so round_robin `lb-mixed` exercises both [auth, down] and [down, auth] orders.
+    engine.emit_warning("group-check-1", "first event");
+    engine.emit_warning("group-check-2", "second event");
+
+    let mut mixed_statuses = Vec::new();
+    for sink_tag in ["sink-fb-mixed", "sink-lb-mixed"] {
+        let st = wait_for_sink_status(&services, sink_tag, |s| {
+            s.total_failed + s.total_delivered >= 2
+        })
+        .await;
+        mixed_statuses.push((sink_tag, st));
+    }
+    let st_good =
+        wait_for_sink_status(&services, "sink-fb-auth-good", |s| s.total_delivered == 2).await;
+    let mut all_net_statuses = Vec::new();
+    for sink_tag in ["sink-fb-all-net", "sink-lb-all-net"] {
+        let st = wait_for_sink_status(&services, sink_tag, |s| s.total_delivered == 2).await;
+        all_net_statuses.push((sink_tag, st));
+    }
+
+    let posts = receiver_posts.load(Ordering::Acquire);
+    let auth_hits = auth_attempts.load(Ordering::Acquire);
+    let good_hits = good_connects.load(Ordering::Acquire);
+
+    running.shutdown().await.unwrap();
+    services.shutdown_status_monitor().await.unwrap();
+    services.shutdown_dispatcher().await.unwrap();
+    assert!(services.service_retirement_complete().await);
+    auth_task.abort();
+    good_task.abort();
+    receiver_task.abort();
+
+    // 1. Mixed auth + network failure groups MUST fail closed with ZERO direct deliveries.
+    for (sink_tag, st) in mixed_statuses {
+        assert_eq!(
+            st.total_delivered, 0,
+            "{sink_tag} must not bypass auth rejection via direct fallback: {st:?}"
+        );
+        assert!(st.total_failed >= 2, "{sink_tag} total_failed: {st:?}");
+        let eg = st.egress.as_ref().expect("egress status");
+        assert_eq!(eg.actual_egress, None, "{sink_tag} actual_egress");
+        assert_eq!(
+            eg.fallback_active,
+            Some(false),
+            "{sink_tag} fallback_active"
+        );
+    }
+
+    // 2. Group with auth rejection followed by a legitimate proxy MUST still succeed via `good`.
+    assert_eq!(st_good.total_failed, 0);
+    let eg_good = st_good.egress.as_ref().expect("good egress");
+    assert_eq!(eg_good.actual_egress.as_deref(), Some("good"));
+    assert_eq!(eg_good.fallback_active, Some(false));
+    assert!(good_hits >= 1);
+
+    // 3. Pure network-failure control groups (`fallback` & `load_balance`) MUST fall back direct.
+    for (sink_tag, st) in all_net_statuses {
+        assert_eq!(st.total_failed, 0, "{sink_tag} should deliver via fallback");
+        let eg = st.egress.as_ref().expect("all-net egress");
+        assert_eq!(eg.actual_egress.as_deref(), Some("direct"));
+        assert_eq!(eg.fallback_active, Some(true));
+    }
+
+    // Receiver MUST see exactly 6 POSTs (2 from fb-auth-good + 2 from fb-all-net + 2 from lb-all-net).
+    assert_eq!(
+        posts, 6,
+        "mixed-auth candidate groups must contribute ZERO direct POSTs"
+    );
+    assert!(
+        auth_hits >= 6,
+        "expected auth proxy to be attempted across all 3 auth-containing groups, got {auth_hits}"
+    );
+}
+
+#[tokio::test]
+async fn webhook_detour_route_key_handles_delimiter_tags_without_collision_and_releases_old_tunnel()
+{
+    let (socks_a_addr, socks_a, socks_a_task) = spawn_tracked_socks5_proxy().await;
+    let (socks_b_addr, socks_b, socks_b_task) = spawn_tracked_socks5_proxy().await;
+    let (receiver_addr, receiver_posts, receiver_task) =
+        spawn_keep_alive_https_webhook_receiver().await;
+
+    let raw = serde_json::json!({
+        "outbounds": [
+            {
+                "tag": "east->b",
+                "protocol": { "type": "socks5", "server": "127.0.0.1", "port": socks_a_addr.port() }
+            },
+            {
+                "tag": "b",
+                "protocol": { "type": "socks5", "server": "127.0.0.1", "port": socks_b_addr.port() }
+            }
+        ],
+        "outbound_groups": [
+            {
+                "tag": "east",
+                "type": "selector",
+                "outbounds": ["b"],
+                "default": "b"
+            },
+            {
+                "tag": "root",
+                "type": "selector",
+                "outbounds": ["east->b", "east"],
+                "default": "east->b"
+            }
+        ],
+        "route": { "rules": [], "final": { "type": "direct" } },
+        "api": {
+            "dispatcher": {
+                "webhook_timeout_ms": 3000,
+                "retry_initial_delay_ms": 100,
+                "retry_max_delay_ms": 200
+            },
+            "event_sinks": [{
+                "type": "webhook",
+                "tag": "delimiter-sink",
+                "url": format!("https://127.0.0.1:{}/events", receiver_addr.port()),
+                "events": ["engine.warning"],
+                "allow_insecure": true,
+                "detour": "root",
+                "fallback_direct": false
+            }]
+        }
+    })
+    .to_string();
+
+    let config = RuntimeConfig::parse(&raw).unwrap();
+    let engine = Engine::new(config).unwrap();
+    let proxy = Proxy::from_engine(engine.clone()).unwrap();
+    let services = ApplicationServices::start_with_proxy_isolated(&proxy, None)
+        .await
+        .unwrap();
+    let handle = ProxyHandle::new(EngineHandle::new(engine.clone()), proxy.clone())
+        .with_config_apply_reconciler(services.clone());
+    let running = proxy.spawn();
+    running
+        .wait_ready(tokio::time::Instant::now() + Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    let key_before = handle
+        .detour_route_key("root")
+        .expect("route key before switch");
+
+    // 1. First POST uses outbound `east->b` (proxy A) over keep-alive.
+    engine.emit_warning("delim-1", "first over east->b");
+    let st1 = wait_for_sink_status(&services, "delimiter-sink", |s| s.total_delivered == 1).await;
+    assert_eq!(socks_a.connects.load(Ordering::Acquire), 1);
+    assert_eq!(socks_b.connects.load(Ordering::Acquire), 0);
+    assert_eq!(socks_a.active.load(Ordering::Acquire), 1);
+    assert_eq!(
+        st1.egress.as_ref().and_then(|e| e.actual_egress.as_deref()),
+        Some("east->b")
+    );
+
+    // 2. Switch selector `root` to `east` (which resolves to outbound `b`, proxy B).
+    handle
+        .execute_acknowledged(CommandRequest::PolicySelect(PolicySelectCommand {
+            policy_tag: "root".to_owned(),
+            target_tag: "east".to_owned(),
+        }))
+        .await
+        .expect("switch root selector from east->b to east");
+
+    let key_after = handle
+        .detour_route_key("root")
+        .expect("route key after switch");
+    assert_ne!(
+        key_before, key_after,
+        "route key must not collide between [root, east->b] and [root, east, b]"
+    );
+
+    // 3. Second POST must drop the old `east->b` tunnel and dial `b` (proxy B).
+    engine.emit_warning("delim-2", "second over east -> b");
+    let st2 = wait_for_sink_status(&services, "delimiter-sink", |s| s.total_delivered == 2).await;
+    assert_eq!(socks_a.connects.load(Ordering::Acquire), 1);
+    assert_eq!(
+        socks_b.connects.load(Ordering::Acquire),
+        1,
+        "switched selector must dial proxy B instead of reusing proxy A"
+    );
+    assert_eq!(
+        st2.egress.as_ref().and_then(|e| e.actual_egress.as_deref()),
+        Some("b")
+    );
+    assert_eq!(receiver_posts.load(Ordering::Acquire), 2);
+
+    // 4. Verify the old keep-alive tunnel on proxy A is actually closed and released.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while socks_a.active.load(Ordering::Acquire) != 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("old keep-alive tunnel through east->b must close after switching to east");
+    assert_eq!(socks_b.active.load(Ordering::Acquire), 1);
+
+    running.shutdown().await.unwrap();
+    services.shutdown_status_monitor().await.unwrap();
+    services.shutdown_dispatcher().await.unwrap();
+    assert!(services.service_retirement_complete().await);
+    socks_a_task.abort();
+    socks_b_task.abort();
+    receiver_task.abort();
+}
+
+#[tokio::test]
+async fn webhook_detour_nested_relay_delimiter_tags_switch_without_collision_and_release_old_tunnel(
+) {
+    let (socks_a_addr, socks_a, socks_a_task) = spawn_tracked_socks5_proxy().await;
+    let (socks_b_addr, socks_b, socks_b_task) = spawn_tracked_socks5_proxy().await;
+    let (socks_c_addr, socks_c, socks_c_task) = spawn_tracked_socks5_proxy().await;
+    let (receiver_addr, receiver_posts, receiver_task) =
+        spawn_keep_alive_https_webhook_receiver().await;
+
+    let raw = serde_json::json!({
+        "outbounds": [
+            {
+                "tag": "region->b",
+                "protocol": { "type": "socks5", "server": "127.0.0.1", "port": socks_a_addr.port() }
+            },
+            {
+                "tag": "b",
+                "protocol": { "type": "socks5", "server": "127.0.0.1", "port": socks_b_addr.port() }
+            },
+            {
+                "tag": "socks-c",
+                "protocol": { "type": "socks5", "server": "127.0.0.1", "port": socks_c_addr.port() }
+            }
+        ],
+        "outbound_groups": [
+            {
+                "tag": "choice",
+                "type": "selector",
+                "outbounds": ["region->b", "region"],
+                "default": "region->b"
+            },
+            {
+                "tag": "region",
+                "type": "selector",
+                "outbounds": ["b", "socks-c"],
+                "default": "b"
+            },
+            {
+                "tag": "relay-chain",
+                "type": "relay",
+                "proxies": ["choice", "socks-c"]
+            }
+        ],
+        "route": { "rules": [], "final": { "type": "direct" } },
+        "api": {
+            "dispatcher": {
+                "webhook_timeout_ms": 3000,
+                "retry_initial_delay_ms": 100,
+                "retry_max_delay_ms": 200
+            },
+            "event_sinks": [{
+                "type": "webhook",
+                "tag": "relay-delim-sink",
+                "url": format!("https://127.0.0.1:{}/events", receiver_addr.port()),
+                "events": ["engine.warning"],
+                "allow_insecure": true,
+                "detour": "relay-chain",
+                "fallback_direct": false
+            }]
+        }
+    })
+    .to_string();
+
+    let config = RuntimeConfig::parse(&raw).unwrap();
+    let engine = Engine::new(config).unwrap();
+    let proxy = Proxy::from_engine(engine.clone()).unwrap();
+    let services = ApplicationServices::start_with_proxy_isolated(&proxy, None)
+        .await
+        .unwrap();
+    let handle = ProxyHandle::new(EngineHandle::new(engine.clone()), proxy.clone())
+        .with_config_apply_reconciler(services.clone());
+    let running = proxy.spawn();
+    running
+        .wait_ready(tokio::time::Instant::now() + Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    let key_before = handle
+        .detour_route_key("relay-chain")
+        .expect("relay route key before switch");
+
+    engine.emit_warning("relay-delim-1", "first over region->b -> socks-c");
+    wait_for_sink_status(&services, "relay-delim-sink", |s| s.total_delivered == 1).await;
+    engine.emit_warning(
+        "relay-delim-2",
+        "second keep-alive over region->b -> socks-c",
+    );
+    wait_for_sink_status(&services, "relay-delim-sink", |s| s.total_delivered == 2).await;
+    assert_eq!(socks_a.connects.load(Ordering::Acquire), 1);
+    assert_eq!(socks_b.connects.load(Ordering::Acquire), 0);
+    assert_eq!(socks_c.connects.load(Ordering::Acquire), 1);
+    assert_eq!(socks_a.active.load(Ordering::Acquire), 1);
+
+    handle
+        .execute_acknowledged(CommandRequest::PolicySelect(PolicySelectCommand {
+            policy_tag: "choice".to_owned(),
+            target_tag: "region".to_owned(),
+        }))
+        .await
+        .expect("switch choice from region->b to region");
+
+    let key_after = handle
+        .detour_route_key("relay-chain")
+        .expect("relay route key after switch");
+    assert_ne!(
+        key_before, key_after,
+        "relay route key must not collide between [relay-chain, choice, region->b, socks-c] and [relay-chain, choice, region, b, socks-c]"
+    );
+
+    engine.emit_warning("relay-delim-3", "third over region -> b -> socks-c");
+    wait_for_sink_status(&services, "relay-delim-sink", |s| s.total_delivered == 3).await;
+    assert_eq!(socks_a.connects.load(Ordering::Acquire), 1);
+    assert_eq!(socks_b.connects.load(Ordering::Acquire), 1);
+    assert_eq!(socks_c.connects.load(Ordering::Acquire), 2);
+    assert_eq!(receiver_posts.load(Ordering::Acquire), 3);
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while socks_a.active.load(Ordering::Acquire) != 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect(
+        "old relay keep-alive tunnel through region->b must close on next delivery after switch",
+    );
+    assert_eq!(socks_b.active.load(Ordering::Acquire), 1);
+
+    running.shutdown().await.unwrap();
+    services.shutdown_status_monitor().await.unwrap();
+    services.shutdown_dispatcher().await.unwrap();
+    assert!(services.service_retirement_complete().await);
+    socks_a_task.abort();
+    socks_b_task.abort();
+    socks_c_task.abort();
     receiver_task.abort();
 }

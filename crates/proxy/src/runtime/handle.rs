@@ -5,7 +5,7 @@
 
 mod command;
 pub(in crate::runtime) mod configuration;
-mod detour;
+pub(in crate::runtime) mod detour;
 mod event;
 mod model;
 mod query;

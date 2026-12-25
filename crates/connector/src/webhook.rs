@@ -569,8 +569,13 @@ impl Service<Uri> for EgressHttpConnector {
                 } => {
                     let now = tokio::time::Instant::now();
                     let detour_deadline = detour_attempt_deadline(now, deadline, fallback_direct);
+                    // Let `connect_detour` enforce `detour_deadline` internally so that
+                    // candidate groups which already observed a non-fallbackable failure
+                    // (e.g. proxy auth rejection) before a later candidate stalls can
+                    // return that rejection rather than being raced and dropped by an
+                    // identical outer timer. Keep `deadline` as the outer safety bound.
                     let detour_result = tokio::time::timeout_at(
-                        detour_deadline,
+                        deadline,
                         dialer.connect_detour(host.clone(), port, target.clone(), detour_deadline),
                     )
                     .await;

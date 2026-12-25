@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use crate::{
     ConfigError, ControlApiConfig, ControlGrpcConfig, EventSinkConfig, ExhaustedDeliveryPolicy,
-    OutboundProtocolConfig, RuntimeConfig,
+    OutboundGroupKind, OutboundProtocolConfig, RuntimeConfig,
 };
 
 use super::validate_tag;
@@ -261,17 +261,32 @@ fn validate_webhook_detour(
 
     let mut visited = HashSet::new();
     let mut stack = Vec::new();
-    validate_webhook_tcp_target(sink_tag, target, config, &mut visited, &mut stack)
+    validate_webhook_tcp_target(
+        sink_tag,
+        target,
+        WebhookDetourContext::Any,
+        config,
+        &mut visited,
+        &mut stack,
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum WebhookDetourContext {
+    Any,
+    InsideRelay,
+    InsideCandidatePool,
 }
 
 fn validate_webhook_tcp_target<'a>(
     sink_tag: &str,
     target: &'a str,
+    context: WebhookDetourContext,
     config: &'a RuntimeConfig,
-    visited: &mut HashSet<&'a str>,
+    visited: &mut HashSet<(&'a str, WebhookDetourContext)>,
     stack: &mut Vec<&'a str>,
 ) -> Result<(), ConfigError> {
-    if visited.contains(target) {
+    if visited.contains(&(target, context)) {
         return Ok(());
     }
 
@@ -299,7 +314,7 @@ fn validate_webhook_tcp_target<'a>(
                 "webhook event sink `{sink_tag}` detour target `{target}` cannot provide TCP because endpoint `{target}` disables outbound direction"
             )));
         }
-        visited.insert(target);
+        visited.insert((target, context));
         return Ok(());
     }
 
@@ -309,7 +324,7 @@ fn validate_webhook_tcp_target<'a>(
         .find(|outbound| outbound.tag == target)
     {
         validate_webhook_outbound_tcp(sink_tag, &outbound.tag, &outbound.protocol)?;
-        visited.insert(target);
+        visited.insert((target, context));
         return Ok(());
     }
 
@@ -318,12 +333,41 @@ fn validate_webhook_tcp_target<'a>(
         .iter()
         .find(|group| group.tag == target)
     {
+        let child_context = match (context, &group.group) {
+            (WebhookDetourContext::InsideRelay, OutboundGroupKind::Fallback { .. }) => {
+                return Err(ConfigError::InvalidApi(format!(
+                    "webhook event sink `{sink_tag}` detour cannot execute `fallback` group `{target}` inside a `relay` chain"
+                )));
+            }
+            (WebhookDetourContext::InsideRelay, OutboundGroupKind::LoadBalance { .. }) => {
+                return Err(ConfigError::InvalidApi(format!(
+                    "webhook event sink `{sink_tag}` detour cannot execute `load_balance` group `{target}` inside a `relay` chain"
+                )));
+            }
+            (WebhookDetourContext::InsideCandidatePool, OutboundGroupKind::Relay { .. }) => {
+                return Err(ConfigError::InvalidApi(format!(
+                    "webhook event sink `{sink_tag}` detour cannot execute `relay` group `{target}` inside a `fallback` or `load_balance` group"
+                )));
+            }
+            (_, OutboundGroupKind::Relay { .. }) => WebhookDetourContext::InsideRelay,
+            (_, OutboundGroupKind::Fallback { .. } | OutboundGroupKind::LoadBalance { .. }) => {
+                WebhookDetourContext::InsideCandidatePool
+            }
+            (_, OutboundGroupKind::Selector { .. } | OutboundGroupKind::UrlTest { .. }) => context,
+        };
         stack.push(target);
         for member in group.group.members() {
-            validate_webhook_tcp_target(sink_tag, member.as_str(), config, visited, stack)?;
+            validate_webhook_tcp_target(
+                sink_tag,
+                member.as_str(),
+                child_context,
+                config,
+                visited,
+                stack,
+            )?;
         }
         stack.pop();
-        visited.insert(target);
+        visited.insert((target, context));
         return Ok(());
     }
 

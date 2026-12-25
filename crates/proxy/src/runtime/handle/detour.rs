@@ -2,9 +2,10 @@
 //! and management sinks routed through [`ProxyHandle`].
 
 use std::error::Error;
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::io;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 
 use zero_platform_tokio::contract::{Reason, Stage};
 
@@ -175,24 +176,47 @@ impl ProxyHandle {
             zero_core::Network::Tcp,
             zero_core::ProtocolType::UNKNOWN,
         );
+        // Retain any non-fallbackable failure (proxy auth/cert/policy rejection
+        // or local/config fault) observed across candidate groups (`fallback`,
+        // `load_balance`) so subsequent candidate network errors or timeouts
+        // cannot overwrite it and trigger an unintended direct fallback.
+        // If a later legitimate candidate succeeds, this record is discarded.
+        let non_fallback_failure: Arc<Mutex<Option<OutboundTcpConnectError>>> =
+            Arc::new(Mutex::new(None));
+
         let outbound = tokio::time::timeout_at(
             deadline,
-            crate::runtime::tcp_dispatch::dispatch_tcp_outbound(
+            crate::runtime::tcp_dispatch::dispatch_tcp_outbound_with_recorder(
                 services,
                 &session,
                 resolved,
                 zero_engine::RouteMode::Auto,
                 crate::runtime::tcp_dispatch::TcpDispatchIntent::DiagnosticProbe,
+                Some(non_fallback_failure.clone()),
             ),
         )
         .await
         .map_err(|_| {
+            if let Some(recorded) = non_fallback_failure
+                .lock()
+                .expect("detour non-fallback failure lock")
+                .take()
+            {
+                return recorded;
+            }
             OutboundTcpConnectError::network_connect(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!("detour `{tag}` connect to `{host}:{port}` timed out"),
             ))
         })?
         .map_err(|failure| {
+            if let Some(recorded) = non_fallback_failure
+                .lock()
+                .expect("detour non-fallback failure lock")
+                .take()
+            {
+                return recorded;
+            }
             let kind = classify_outbound_connect_failure(&failure);
             let io_error = io_error_from_dispatch_failure(&failure);
             OutboundTcpConnectError {
@@ -232,11 +256,7 @@ impl ProxyHandle {
         for id in path {
             tags.push(engine.target_tag_in_snapshot(&snapshot, id)?);
         }
-        Some(format!(
-            "gen={}:{}",
-            engine.config_generation(),
-            tags.join("->")
-        ))
+        Some(encode_detour_route_key(engine.config_generation(), &tags))
     }
 
     async fn connect_direct_underlay_tcp(
@@ -289,6 +309,38 @@ impl ProxyHandle {
             io::Error::other(format!("failed to connect control-link `{host}:{port}`"))
         }))
     }
+}
+
+pub(crate) fn record_non_fallback_detour_failure(
+    recorded: &Mutex<Option<OutboundTcpConnectError>>,
+    failure: &crate::transport::TcpOutboundFailure,
+) {
+    let kind = classify_outbound_connect_failure(failure);
+    if matches!(kind, OutboundTcpFailureKind::NetworkConnect) {
+        return;
+    }
+    let mut guard = recorded.lock().expect("detour non-fallback failure lock");
+    let should_record = match guard.as_ref() {
+        None => true,
+        Some(existing) => {
+            existing.kind() == OutboundTcpFailureKind::LocalOrConfig
+                && kind == OutboundTcpFailureKind::Rejected
+        }
+    };
+    if should_record {
+        *guard = Some(OutboundTcpConnectError {
+            kind,
+            error: io_error_from_dispatch_failure(failure),
+        });
+    }
+}
+
+fn encode_detour_route_key(generation: u64, tags: &[String]) -> String {
+    let mut encoded = format!("gen={generation};len={}", tags.len());
+    for tag in tags {
+        let _ = write!(encoded, ";{}:{tag}", tag.len());
+    }
+    encoded
 }
 
 fn classify_outbound_connect_failure(

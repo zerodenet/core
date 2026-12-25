@@ -361,3 +361,140 @@ fn webhook_detour_and_fallback_direct_validate_targets_groups_endpoints_and_comb
     let err = RuntimeConfig::parse(&jsonl_cfg).expect_err("jsonl detour must fail");
     assert!(err.to_string().contains("unknown field"), "{err}");
 }
+
+#[test]
+fn webhook_detour_rejects_unexecutable_group_nesting_while_allowing_executable_combos() {
+    let base_outbounds = serde_json::json!([
+        { "tag": "a", "protocol": { "type": "socks5", "server": "127.0.0.1", "port": 1081 } },
+        { "tag": "b", "protocol": { "type": "socks5", "server": "127.0.0.1", "port": 1082 } },
+        { "tag": "c", "protocol": { "type": "socks5", "server": "127.0.0.1", "port": 1083 } },
+        { "tag": "d", "protocol": { "type": "socks5", "server": "127.0.0.1", "port": 1084 } }
+    ]);
+
+    let make_cfg = |groups: serde_json::Value, detour: Option<&str>| {
+        let mut sink = serde_json::json!({
+            "type": "webhook",
+            "tag": "telemetry",
+            "url": "https://collector.example.org/events"
+        });
+        if let Some(target) = detour {
+            sink["detour"] = serde_json::json!(target);
+        }
+        serde_json::json!({
+            "outbounds": base_outbounds,
+            "outbound_groups": groups,
+            "route": { "rules": [], "final": { "type": "direct" } },
+            "api": { "event_sinks": [sink] }
+        })
+        .to_string()
+    };
+
+    // Unexecutable combinations must be rejected for webhook detour:
+    // 1. relay=[fallback(a,b), c]
+    let err = RuntimeConfig::parse(&make_cfg(
+        serde_json::json!([
+            { "tag": "fb", "type": "fallback", "outbounds": ["a", "b"] },
+            { "tag": "bad-relay-fb", "type": "relay", "proxies": ["fb", "c"] }
+        ]),
+        Some("bad-relay-fb"),
+    ))
+    .expect_err("relay containing fallback must fail webhook validation");
+    assert!(
+        err.to_string().contains("cannot execute `fallback`"),
+        "{err}"
+    );
+
+    // 2. relay=[load_balance(a,b), c]
+    let err = RuntimeConfig::parse(&make_cfg(
+        serde_json::json!([
+            { "tag": "lb", "type": "load_balance", "outbounds": ["a", "b"] },
+            { "tag": "bad-relay-lb", "type": "relay", "proxies": ["lb", "c"] }
+        ]),
+        Some("bad-relay-lb"),
+    ))
+    .expect_err("relay containing load_balance must fail webhook validation");
+    assert!(
+        err.to_string().contains("cannot execute `load_balance`"),
+        "{err}"
+    );
+
+    // 3. fallback=[relay(a,b)]
+    let err = RuntimeConfig::parse(&make_cfg(
+        serde_json::json!([
+            { "tag": "rl", "type": "relay", "proxies": ["a", "b"] },
+            { "tag": "bad-fb-rl", "type": "fallback", "outbounds": ["rl"] }
+        ]),
+        Some("bad-fb-rl"),
+    ))
+    .expect_err("fallback containing relay must fail webhook validation");
+    assert!(err.to_string().contains("cannot execute `relay`"), "{err}");
+
+    // 4. load_balance=[relay(a,b)]
+    let err = RuntimeConfig::parse(&make_cfg(
+        serde_json::json!([
+            { "tag": "rl", "type": "relay", "proxies": ["a", "b"] },
+            { "tag": "bad-lb-rl", "type": "load_balance", "outbounds": ["rl"] }
+        ]),
+        Some("bad-lb-rl"),
+    ))
+    .expect_err("load_balance containing relay must fail webhook validation");
+    assert!(err.to_string().contains("cannot execute `relay`"), "{err}");
+
+    // 5. Indirect nesting through selector: relay=[selector(fallback(a,b), c), d]
+    //    and shared selector used under Any before Relay must not poison visited cache.
+    let err = RuntimeConfig::parse(&make_cfg(
+        serde_json::json!([
+            { "tag": "fb", "type": "fallback", "outbounds": ["a", "b"] },
+            { "tag": "shared-sel", "type": "selector", "outbounds": ["fb", "c"], "default": "c" },
+            { "tag": "bad-relay", "type": "relay", "proxies": ["shared-sel", "d"] },
+            { "tag": "top", "type": "selector", "outbounds": ["shared-sel", "bad-relay"], "default": "shared-sel" }
+        ]),
+        Some("top"),
+    ))
+    .expect_err("indirect fallback inside relay via selector must fail webhook validation");
+    assert!(
+        err.to_string().contains("cannot execute `fallback`"),
+        "{err}"
+    );
+
+    // 6. Indirect nesting through selector: fallback=[selector(relay(a,b), c)]
+    let err = RuntimeConfig::parse(&make_cfg(
+        serde_json::json!([
+            { "tag": "rl", "type": "relay", "proxies": ["a", "b"] },
+            { "tag": "sel", "type": "selector", "outbounds": ["rl", "c"], "default": "c" },
+            { "tag": "bad-fb", "type": "fallback", "outbounds": ["sel"] }
+        ]),
+        Some("bad-fb"),
+    ))
+    .expect_err("indirect relay inside fallback via selector must fail webhook validation");
+    assert!(err.to_string().contains("cannot execute `relay`"), "{err}");
+
+    // Executable control combinations must remain valid:
+    // relay=[selector(a,b), c], relay=[url_test(a,b), c], relay=[relay(a,b), c],
+    // fallback=[selector(a,b), c], and selector=[relay, fallback, load_balance].
+    RuntimeConfig::parse(&make_cfg(
+        serde_json::json!([
+            { "tag": "sel", "type": "selector", "outbounds": ["a", "b"], "default": "a" },
+            { "tag": "ut", "type": "url_test", "outbounds": ["a", "b"], "interval_seconds": 60 },
+            { "tag": "rl-sel", "type": "relay", "proxies": ["sel", "c"] },
+            { "tag": "rl-ut", "type": "relay", "proxies": ["ut", "c"] },
+            { "tag": "rl-inner", "type": "relay", "proxies": ["a", "b"] },
+            { "tag": "rl-nested", "type": "relay", "proxies": ["rl-inner", "c"] },
+            { "tag": "fb-sel", "type": "fallback", "outbounds": ["sel", "c"] },
+            { "tag": "lb-sel", "type": "load_balance", "outbounds": ["sel", "c"] },
+            { "tag": "top", "type": "selector", "outbounds": ["rl-sel", "rl-ut", "rl-nested", "fb-sel", "lb-sel"], "default": "rl-sel" }
+        ]),
+        Some("top"),
+    ))
+    .expect("executable group nesting combinations must remain accepted");
+
+    // Unrelated business route groups not referenced by webhook detour remain unaffected.
+    RuntimeConfig::parse(&make_cfg(
+        serde_json::json!([
+            { "tag": "rl", "type": "relay", "proxies": ["a", "b"] },
+            { "tag": "unused-fb-rl", "type": "fallback", "outbounds": ["rl"] }
+        ]),
+        Some("c"),
+    ))
+    .expect("unrelated unreferenced groups must not affect webhook validation");
+}

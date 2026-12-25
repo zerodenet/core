@@ -76,6 +76,62 @@ fn sink_status_separates_unknown_from_actual_zero_and_exports_egress_and_backlog
             fallback_active: Some(false),
         })
     );
+
+    let serialized_zero = serde_json::to_value(&observed_zero).expect("serialize observed zero");
+    assert_eq!(serialized_zero["backlog"]["unacked_count"], 0);
+    assert_eq!(
+        serialized_zero["backlog"]["sampled_at_unix_ms"],
+        1_760_000_015_000_u64
+    );
+    assert!(serialized_zero["backlog"]
+        .get("oldest_unacked_at_unix_ms")
+        .is_none());
+
+    // Unknown actual_egress/fallback_active and absent duration are omitted in JSON.
+    let unknown_egress = SinkStatus {
+        name: "telemetry".to_owned(),
+        pending: 1,
+        delivery: SinkDeliveryStatus::default(),
+        source_buffer: None,
+        delivery_buffer: None,
+        total_delivered: 0,
+        total_failed: 1,
+        replay_gaps: 0,
+        last_success_at_unix_ms: None,
+        last_failure_at_unix_ms: Some(1_760_000_001_500),
+        last_error: Some("webhook task admission: event task budget exhausted".to_owned()),
+        last_delivery_duration_ms: None,
+        backlog: Some(SinkBacklogStatus {
+            unacked_count: 1,
+            oldest_unacked_at_unix_ms: Some(1_760_000_001_000),
+            sampled_at_unix_ms: 1_760_000_001_600,
+        }),
+        egress: Some(SinkEgressStatus {
+            configured_target: Some("management-pool".to_owned()),
+            fallback_direct: true,
+            actual_egress: None,
+            fallback_active: None,
+        }),
+        outbox_storage: None,
+        outbox_recovery: None,
+    };
+    let serialized_unknown =
+        serde_json::to_value(&unknown_egress).expect("serialize unknown egress status");
+    assert!(serialized_unknown
+        .get("last_delivery_duration_ms")
+        .is_none());
+    assert!(serialized_unknown["egress"].get("actual_egress").is_none());
+    assert!(serialized_unknown["egress"]
+        .get("fallback_active")
+        .is_none());
+    assert_eq!(
+        serialized_unknown["backlog"]["oldest_unacked_at_unix_ms"],
+        1_760_000_001_000_u64
+    );
+    assert_eq!(
+        serialized_unknown["backlog"]["sampled_at_unix_ms"],
+        1_760_000_001_600_u64
+    );
 }
 
 #[test]

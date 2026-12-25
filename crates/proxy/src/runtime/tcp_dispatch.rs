@@ -11,4 +11,4 @@ pub(crate) mod service;
 
 pub(crate) use intent::TcpDispatchIntent;
 pub(crate) use leaf::dispatch_tcp;
-pub(crate) use outbound::dispatch_tcp_outbound;
+pub(crate) use outbound::{dispatch_tcp_outbound, dispatch_tcp_outbound_with_recorder};
