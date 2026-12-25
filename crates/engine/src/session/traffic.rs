@@ -79,3 +79,6 @@ fn calculate_throughput(delta_bytes: u64, elapsed_ms: u64) -> u64 {
 
     delta_bytes.saturating_mul(1_000) / elapsed_ms
 }
+
+#[cfg(test)]
+mod tests;

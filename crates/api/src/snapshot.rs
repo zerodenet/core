@@ -178,7 +178,9 @@ pub struct PolicyMemberSnapshot {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlowSnapshot {
     /// Canonical record shared with flow lifecycle events. Legacy flattened
-    /// fields remain during the compatibility migration.
+    /// fields remain during the compatibility migration. Flat throughput
+    /// fields use [crate::FlowThroughput] units. Inspect field presence on
+    /// older responses before numeric defaults erase the missing/zero distinction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record: Option<Box<crate::FlowRecord>>,
     #[serde(default)]
@@ -281,7 +283,14 @@ pub struct CompletedFlowSnapshot {
 }
 
 /// Complete replacement snapshot of active principal flow counts for one
-/// running core instance.
+/// running core instance. Only a successful complete response establishes
+/// zero for omitted keys. Check wire presence of the instance, revision and
+/// list before applying serde defaults. Failure or unsupported queries leave
+/// current counts unknown. A previous snapshot is historical only.
+///
+/// Discard old revisions and replay cursors on instance change. After a
+/// replay gap rebuild from a complete snapshot, then apply only transitions
+/// newer than its revision and the last applied transition for that key.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrincipalFlowsSnapshot {
     #[serde(default)]
@@ -306,7 +315,7 @@ pub struct PrincipalFlowSnapshot {
     pub observed_at_unix_ms: u64,
 }
 
-/// Complete snapshot of observed principals, active sessions, distinct devices,
+/// Complete snapshot of observed principals, active sessions, distinct source IPs,
 /// traffic totals, and policy/revocation state for one running core instance.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrincipalsSnapshot {
@@ -324,6 +333,9 @@ pub struct PrincipalSnapshot {
     pub principal_key: String,
     #[serde(default)]
     pub active_sessions: u64,
+    /// Count of distinct visible source IPs across this principal's active
+    /// sessions. Missing IPs are ignored. Shared IPs collapse and changing
+    /// addresses can multiply the count. This cannot identify devices or users.
     #[serde(default)]
     pub unique_devices: u32,
     #[serde(default)]

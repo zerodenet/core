@@ -1,0 +1,76 @@
+{
+  "active_flows_limit_1": {
+    "active_flows": [{
+      "id": 1,
+      "inbound_tag": "in",
+      "target": {"family": "domain", "value": "example.invalid"},
+      "port": 443,
+      "protocol": "vless",
+      "auth": {"scheme": "vless", "principal_key": "subject-a"},
+      "network": "tcp",
+      "mode": "rule",
+      "started_at_unix_ms": 10000,
+      "last_activity_at_unix_ms": 13500,
+      "bytes_up": 4001,
+      "bytes_down": 6500,
+      "inbound_rx_bytes": 4001,
+      "inbound_tx_bytes": 6500,
+      "outbound_rx_bytes": 6500,
+      "outbound_tx_bytes": 4001,
+      "throughput_up_bps": 1200,
+      "throughput_down_bps": 2400,
+      "record": {
+        "flow_id": "1",
+        "revision": 1,
+        "state": "active",
+        "network": "tcp",
+        "inbound": {"tag": "in", "protocol": "vless"},
+        "auth": {"scheme": "vless", "principal_key": "subject-a", "attributes": {}},
+        "source": {"ip": "192.0.2.1"},
+        "target": {"host": "example.invalid", "port": 443},
+        "route": {"mode": "rule", "action": "direct", "selection_chain": []},
+        "path": {"relay_chain": []},
+        "traffic": {
+          "bytes_up": 4001, "bytes_down": 6500,
+          "inbound_rx_bytes": 4001, "inbound_tx_bytes": 6500,
+          "outbound_rx_bytes": 6500, "outbound_tx_bytes": 4001,
+          "packets_up": null, "packets_down": null
+        },
+        "throughput": {"upload_bps": 1200, "download_bps": 2400, "sampled_at_unix_ms": 13500},
+        "timing": {"started_at_unix_ms": 10000, "last_activity_at_unix_ms": 13500}
+      }
+    }]
+  },
+  "legacy_without_rates": {"active_flows": [{"id": 1, "bytes_up": 4001, "bytes_down": 6500}]},
+  "counts": {
+    "principal_flows": {
+      "core_instance_id": "instance-a",
+      "session_registry_revision": 2,
+      "principals": [
+        {"principal_key": "subject-a", "active_flows": 2, "last_transition_revision": 2, "observed_at_unix_ms": 11000}
+      ]
+    }
+  },
+  "after_close": {
+    "principal_flows": {"core_instance_id": "instance-a", "session_registry_revision": 4, "principals": []}
+  },
+  "shared_ip": {
+    "principals": {
+      "core_instance_id": "instance-a",
+      "session_registry_revision": 2,
+      "principals": [{
+        "principal_key": "subject-a", "active_sessions": 2, "unique_devices": 1,
+        "bytes_up": 4001, "bytes_down": 6500, "disabled": false,
+        "last_transition_revision": 2, "observed_at_unix_ms": 11000
+      }]
+    }
+  },
+  "sync_after_close": {
+    "schema_id": "zero.event.v2", "event_id": "example-sync",
+    "event_type": "flow.snapshot", "occurred_at_unix_ms": 16000,
+    "core_instance_id": "instance-a", "source_id": null, "sequence": 9,
+    "principal_key": null, "labels": {},
+    "payload": {"watermark": 9, "session_registry_revision": 4, "principal_flows": [], "records": []}
+  },
+  "failed_request": {"ok": false, "error": {"code": "unsupported", "message": "unknown query type"}}
+}
