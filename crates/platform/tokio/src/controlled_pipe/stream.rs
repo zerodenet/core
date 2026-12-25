@@ -37,6 +37,9 @@ impl AsyncRead for ControlledPipe {
         }
         let incoming = cx.waker().clone();
         let mut state = lock(&self.shared.state);
+        if let Some(error) = &state.fault {
+            return Poll::Ready(Err(retained(error)));
+        }
         if self.shared.stop.load(Ordering::Acquire) || self.shared.scope_stop.is_cancelled() {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::Interrupted,
@@ -57,10 +60,7 @@ impl AsyncRead for ControlledPipe {
             self.shared.wake_worker();
             return Poll::Ready(Ok(()));
         }
-        if let Some(error) = &state.fault {
-            return Poll::Ready(Err(retained(error)));
-        }
-        if state.eof || self.shared.stop.load(Ordering::Acquire) {
+        if state.eof {
             return Poll::Ready(Ok(()));
         }
         let previous = state.read_waker.replace(incoming);

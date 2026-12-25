@@ -32,7 +32,9 @@ impl Native {
                 Some(ERROR_IO_PENDING) => {
                     shared.pending.fetch_or(2, Ordering::AcqRel);
                 }
-                Some(ERROR_BROKEN_PIPE | ERROR_HANDLE_EOF) => {
+                Some(
+                    ERROR_BROKEN_PIPE | ERROR_HANDLE_EOF | ERROR_NO_DATA | ERROR_PIPE_NOT_CONNECTED,
+                ) => {
                     self.read.pending = false;
                     lock(&shared.state).eof = true;
                     shared.notify_io();
@@ -55,7 +57,12 @@ impl Native {
             Err(error)
                 if matches!(
                     error.raw_os_error().map(|code| code as u32),
-                    Some(ERROR_BROKEN_PIPE | ERROR_HANDLE_EOF)
+                    Some(
+                        ERROR_BROKEN_PIPE
+                            | ERROR_HANDLE_EOF
+                            | ERROR_NO_DATA
+                            | ERROR_PIPE_NOT_CONNECTED,
+                    )
                 ) =>
             {
                 lock(&shared.state).eof = true;

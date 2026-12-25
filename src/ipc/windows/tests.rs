@@ -200,3 +200,143 @@ async fn pipe_workspace_capacity_precedes_native_and_refund_waits_for_real_host_
     .await
     .unwrap();
 }
+
+async fn open_client(path: &std::path::Path) -> BufReader<NamedPipeClient> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match ClientOptions::new().open(path) {
+            Ok(client) => return BufReader::new(client),
+            Err(error)
+                if error.raw_os_error() == Some(231) && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            Err(error) => panic!("failed to open IPC pipe {}: {error}", path.display()),
+        }
+    }
+}
+
+#[tokio::test]
+async fn abrupt_subscribed_client_disconnect_mid_write_keeps_server_alive_and_retires_worker() {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let (engine, handle) = handles();
+        let budget = ControlBudget::new(ControlBudgetLimits {
+            connections: 4,
+            subscriptions: 2,
+            queued_event_bytes: 64 * 1024,
+            pipe_workspace_bytes: 4 * 1024 * 1024,
+            messages: Default::default(),
+        });
+        let path = path();
+        let owner = prepare_ipc_server_with_budget(&path, budget.clone());
+        owner.start(handle).await.unwrap();
+
+        let mut observed_session_io_failure = false;
+        let mut prior_entries: Vec<Arc<owner::Entry>> = Vec::new();
+        for cycle in 0..20u64 {
+            let mut client = open_client(&path).await;
+            client
+                .get_mut()
+                .write_all(
+                    b"{\"type\":\"subscribe\",\"id\":\"sub\",\"events\":[\"test.pipe.disconnect\"]}\n",
+                )
+                .await
+                .unwrap();
+            assert_eq!(frame(&mut client).await["ok"], true);
+
+            let snapshot = owner.originals.originals_for_test();
+            for entry in snapshot {
+                if !prior_entries.iter().any(|seen| Arc::ptr_eq(seen, &entry)) {
+                    prior_entries.push(entry);
+                }
+            }
+
+            // Emit an event and immediately drop the subscribed client so the
+            // server's event writer collides with the closed pipe handle while
+            // the connection's main read loop is polling ControlledPipe::poll_read.
+            for burst in 0..4u64 {
+                engine.emit(zero_api::RawApiEvent::new(
+                    format!("disconnect-burst-{cycle}-{burst}"),
+                    "test.pipe.disconnect",
+                    cycle * 10 + burst,
+                    serde_json::json!({"cycle": cycle, "burst": burst}),
+                ));
+            }
+            drop(client);
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+
+            // A second client must still connect, query health, and disconnect cleanly.
+            let mut client2 = open_client(&path).await;
+            client2
+                .get_mut()
+                .write_all(
+                    b"{\"type\":\"query\",\"id\":\"q-health\",\"request\":{\"health\":{}}}\n",
+                )
+                .await
+                .unwrap();
+            let health = frame(&mut client2).await;
+            assert_eq!(health["id"], "q-health");
+            assert_eq!(health["ok"], true);
+            assert_eq!(health["result"]["health"]["healthy"], true);
+            drop(client2);
+
+            for entry in &prior_entries {
+                if let Some(worker) = entry.original.worker() {
+                    if let Some(joined) = worker.try_joined() {
+                        if let Err(err) = joined.result() {
+                            assert_eq!(
+                                err.impact,
+                                zero_platform_tokio::contract::Impact::Session
+                            );
+                            observed_session_io_failure = true;
+                        }
+                    }
+                }
+            }
+            if observed_session_io_failure && cycle >= 5 {
+                break;
+            }
+        }
+
+        // Wait briefly for reap to retire disconnected originals before shutdown.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let live = owner.originals.originals_for_test();
+            if live.len() <= 1 && budget.usage().subscriptions == 0 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "disconnected originals must be reaped while server stays running (live={}, subs={})",
+                live.len(),
+                budget.usage().subscriptions
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        owner.shutdown().await.unwrap();
+        assert!(owner.retirement_complete() && owner.originals.is_empty());
+        for entry in &prior_entries {
+            let closed = entry
+                .original
+                .closed()
+                .expect("disconnected pipe must retain matching native close receipt");
+            assert!(entry.original.matches_closed(&closed) && closed.had_native_acquisition());
+            assert!(entry.original.view_returned() && entry.original.std_worker_joined());
+            let worker = entry
+                .original
+                .worker()
+                .expect("disconnected pipe must retain Scope join witness");
+            assert!(worker.is_joined());
+            let joined = worker.try_joined().unwrap();
+            assert!(joined.registration_released());
+            if let Err(err) = joined.result() {
+                assert_eq!(err.impact, zero_platform_tokio::contract::Impact::Session);
+            }
+        }
+        budget.close_admission();
+        budget.confirm_released().unwrap();
+    })
+    .await
+    .unwrap();
+}

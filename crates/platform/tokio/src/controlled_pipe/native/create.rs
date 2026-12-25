@@ -2,7 +2,7 @@
 use super::*;
 use std::{os::windows::ffi::OsStrExt, ptr};
 use windows_sys::Win32::{
-    Foundation::{GetLastError, SetLastError, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, ERROR_SUCCESS},
+    Foundation::{GetLastError, SetLastError, ERROR_SUCCESS},
     Storage::FileSystem::{
         CreateFileW, GetFileType, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
         FILE_TYPE_PIPE, FILE_TYPE_UNKNOWN, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,

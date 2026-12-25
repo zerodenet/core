@@ -7,8 +7,9 @@ pub(super) use panic::split as split_panic;
 use windows_sys::Win32::{
     Foundation::{
         CloseHandle, ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING,
-        ERROR_NOT_FOUND, ERROR_OPERATION_ABORTED, HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED,
-        WAIT_OBJECT_0, WAIT_TIMEOUT,
+        ERROR_NOT_FOUND, ERROR_NO_DATA, ERROR_OPERATION_ABORTED, ERROR_PIPE_CONNECTED,
+        ERROR_PIPE_NOT_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_OBJECT_0,
+        WAIT_TIMEOUT,
     },
     Storage::FileSystem::{ReadFile, WriteFile},
     System::{
@@ -187,7 +188,15 @@ impl Native {
             }
             match operation {
                 0 => {
-                    Self::complete(self.pipe, &mut self.connect, false)?;
+                    match Self::complete(self.pipe, &mut self.connect, false) {
+                        Ok(_) => {}
+                        Err(error)
+                            if matches!(
+                                error.raw_os_error().map(|code| code as u32),
+                                Some(ERROR_PIPE_CONNECTED | ERROR_NO_DATA)
+                            ) => {}
+                        Err(error) => return Err(error),
+                    }
                     shared.pending.fetch_and(!1, Ordering::AcqRel);
                     lock(&shared.state).connected = true;
                     shared.notify_io();
