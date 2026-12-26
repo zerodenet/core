@@ -12,6 +12,7 @@ use zero_platform_tokio::EgressInterfaceControl;
 mod binding;
 mod carrier;
 mod owner;
+#[cfg(feature = "test-support")]
 mod resilience;
 
 #[derive(Clone, Copy)]
