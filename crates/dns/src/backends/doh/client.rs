@@ -12,6 +12,7 @@ pub(super) struct ConnectionKey {
 #[derive(Clone)]
 pub(super) enum RebuildOutcome {
     Connected,
+    Exclusive,
     Failed {
         kind: io::ErrorKind,
         message: String,
@@ -50,6 +51,12 @@ impl RebuildGuard {
         self.remove_from_map();
         self.settled = true;
         let _ = self.pending.done.send(Some(RebuildOutcome::Connected));
+    }
+
+    pub(super) fn finish_exclusive(mut self) {
+        self.remove_from_map();
+        self.settled = true;
+        let _ = self.pending.done.send(Some(RebuildOutcome::Exclusive));
     }
 
     pub(super) fn finish_failed(mut self, error: &io::Error) {
@@ -104,6 +111,20 @@ pub(super) struct ReadyClient {
     complete: bool,
 }
 impl ReadyClient {
+    pub(super) fn new_exclusive(
+        sender: h2::client::SendRequest<Bytes>,
+        state: Arc<ClientState>,
+    ) -> Self {
+        state
+            .leases
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self {
+            sender,
+            state,
+            complete: false,
+        }
+    }
+
     async fn ready(mut self) -> Result<Self, (io::Error, Arc<ClientState>)> {
         let state = self.state.clone();
         self.sender = match self.sender.clone().ready().await {
@@ -279,7 +300,15 @@ impl DohDnsResolver {
                 }
             }
         }
-        for _attempt in 0..2 {
+        const MAX_REBUILD_STALE_ATTEMPTS: usize = 2;
+        let mut stale_attempts = 0usize;
+        while stale_attempts < MAX_REBUILD_STALE_ATTEMPTS {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "DoH HTTP/2 connection rebuild timed out",
+                ));
+            }
             key.ensure_current(&self.egress)?;
             self.owner.ensure_open()?;
             let rebuild_guard = match self.claim_or_join_rebuild(&key) {
@@ -288,7 +317,7 @@ impl DohDnsResolver {
                         RebuildOutcome::Failed { kind, message } => {
                             return Err(io::Error::new(kind, message));
                         }
-                        RebuildOutcome::LeaderCancelled => continue,
+                        RebuildOutcome::LeaderCancelled | RebuildOutcome::Exclusive => continue,
                         RebuildOutcome::Connected => {
                             if let Some(client) = self.cached_client(&key).await {
                                 match client.ready().await {
@@ -323,10 +352,12 @@ impl DohDnsResolver {
                                         if failed_state.is_binding_revoked() {
                                             return Err(error);
                                         }
+                                        stale_attempts += 1;
                                         continue;
                                     }
                                 }
                             }
+                            stale_attempts += 1;
                             continue;
                         }
                     }
@@ -373,13 +404,26 @@ impl DohDnsResolver {
                         if failed_state.is_binding_revoked() {
                             return Err(error);
                         }
+                        stale_attempts += 1;
                         continue;
                     }
                 }
             }
-            // This endpoint slot is being replaced. Stop its old users and join
-            // the actual driver before allocating the replacement physical socket.
+            // This endpoint slot is being replaced. Stop its old cached users,
+            // wait for any active exclusive one-shot connection to finish within
+            // this deadline, and join retired drivers before dialing a new socket.
             self.retire_cached_clients(Some(key.addr), None).await;
+            if let Err(error) = self
+                .owner
+                .wait_for_slot(&self.egress, key.generation, deadline)
+                .await
+            {
+                if error.kind() != io::ErrorKind::TimedOut || tokio::time::Instant::now() < deadline
+                {
+                    rebuild_guard.finish_failed(&error);
+                }
+                return Err(error);
+            }
             if let Err(error) = self.owner.drain_retired(deadline).await {
                 if error.kind() != io::ErrorKind::TimedOut || tokio::time::Instant::now() < deadline
                 {
@@ -407,7 +451,11 @@ impl DohDnsResolver {
                     return Err(error);
                 }
             };
-            rebuild_guard.finish_connected();
+            if client.state.reusable {
+                rebuild_guard.finish_connected();
+            } else {
+                rebuild_guard.finish_exclusive();
+            }
             drop(connect_guard);
             let client = match client.ready().await {
                 Ok(client) => client,

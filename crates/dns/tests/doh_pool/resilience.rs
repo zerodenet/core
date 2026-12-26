@@ -3,7 +3,7 @@ use super::*;
 use crate::{
     native::{NativeDnsProvider, NativeDnsSource},
     test_support::{doh_pool_witness, install_doh_ca},
-    DnsFailureCategory, DnsSystem, OwnedDnsQueryBudget, OwnedDnsQueryTasks,
+    DnsCarrierBinding, DnsFailureCategory, DnsSystem, OwnedDnsQueryBudget, OwnedDnsQueryTasks,
 };
 use std::{
     io,
@@ -1819,5 +1819,319 @@ async fn single_backend_stale_retry_recovery_and_coalesced_flights_update_unique
         let end = Instant::now() + Duration::from_secs(2);
         dns.shutdown_queries(end).await.unwrap();
         dns.shutdown_doh_pools(end).await.unwrap();
+    }
+}
+
+#[derive(Debug, Default)]
+struct RecordingUnboundDetour {
+    outbounds: Arc<Mutex<Vec<String>>>,
+}
+
+impl crate::DnsOutboundConnector for RecordingUnboundDetour {
+    fn connect(&self, outbound: String, endpoint: SocketAddr) -> crate::DnsOutboundConnectFuture {
+        let outbounds = self.outbounds.clone();
+        Box::pin(async move {
+            outbounds.lock().unwrap().push(outbound);
+            tokio::net::TcpStream::connect(endpoint)
+                .await
+                .map(zero_platform_tokio::TcpRelayStream::new)
+        })
+    }
+}
+
+#[derive(Debug)]
+struct StaticCarrierBinding {
+    control: EgressInterfaceControl,
+    generation: u64,
+}
+
+impl crate::DnsCarrierBinding for StaticCarrierBinding {
+    fn check_current(&self) -> io::Result<()> {
+        if self.control.generation() == self.generation {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "bound detour test underlay changed",
+            ))
+        }
+    }
+
+    fn revoked(&self) -> crate::DnsBindingRevokedFuture<'_> {
+        Box::pin(async move {
+            let mut changes = self.control.subscribe_generation();
+            loop {
+                if let Err(source) = self.check_current() {
+                    return source;
+                }
+                if let Err(source) = changes.changed().await {
+                    return io::Error::new(io::ErrorKind::NotConnected, source);
+                }
+            }
+        })
+    }
+}
+
+#[derive(Debug)]
+struct RecordingBoundDetour {
+    control: EgressInterfaceControl,
+    outbounds: Arc<Mutex<Vec<String>>>,
+}
+
+impl crate::DnsOutboundConnector for RecordingBoundDetour {
+    fn connect(&self, outbound: String, endpoint: SocketAddr) -> crate::DnsOutboundConnectFuture {
+        let fut = self.connect_carrier_with_context(outbound, endpoint, Default::default());
+        Box::pin(async move { fut.await.map(|carrier| carrier.stream) })
+    }
+
+    fn connect_carrier_with_context(
+        &self,
+        outbound: String,
+        endpoint: SocketAddr,
+        _context: crate::DnsConnectContext,
+    ) -> crate::DnsOutboundCarrierFuture {
+        let control = self.control.clone();
+        let outbounds = self.outbounds.clone();
+        Box::pin(async move {
+            let generation = control.generation();
+            let stream = tokio::net::TcpStream::connect(endpoint).await?;
+            outbounds.lock().unwrap().push(outbound);
+            let binding = Arc::new(StaticCarrierBinding {
+                control,
+                generation,
+            });
+            binding.check_current()?;
+            Ok(crate::DnsOutboundCarrier {
+                stream: zero_platform_tokio::TcpRelayStream::new(stream),
+                binding: Some(binding),
+            })
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn standalone_detour_concurrent_unbound_and_bound_adapters_preserve_isolation_and_reuse() {
+    // Part 1: Public DnsSystem + detour + unbound DnsOutboundConnector (default binding=None).
+    // First TLS is delayed 100ms to gather 10 concurrent unique queries. Each must get its own
+    // exclusive authorized detour connection (<=1 request per connection), 10/10 succeed, 0 stale,
+    // and zero residual drivers/leases/connections after shutdown.
+    {
+        let server = TlsDohServer::start(FaultInjection::None, [203, 0, 113, 53]).await;
+        server.pre_tls_delay_ms.store(100, Ordering::Release);
+        let mut server_cfg = server.server_json();
+        server_cfg["detour"] = serde_json::json!("selected-outbound");
+        let config: zero_config::DnsConfig = serde_json::from_value(serde_json::json!({
+            "servers": { "local": server_cfg },
+            "default_server": "local",
+            "policy": {
+                "address_family": "ipv4_only",
+                "timeout_ms": 3000
+            }
+        }))
+        .unwrap();
+        let dns = Arc::new(DnsSystem::build(Some(&config)).unwrap());
+        install_doh_ca(&dns, "local", server.certificate.clone()).unwrap();
+        let detour = Arc::new(RecordingUnboundDetour::default());
+        dns.set_outbound_connector(detour.clone());
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(10));
+        let mut handles = Vec::with_capacity(10);
+        for i in 0..10usize {
+            let dns = dns.clone();
+            let barrier = barrier.clone();
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                dns.resolve_real(&format!("public-{i}.test")).await
+            }));
+        }
+        for (i, h) in handles.into_iter().enumerate() {
+            let ips = h
+                .await
+                .unwrap()
+                .unwrap_or_else(|e| panic!("unbound detour concurrent query {i} failed: {e}"));
+            assert_eq!(ips, vec![IpAddress::V4([203, 0, 113, 53])]);
+        }
+        assert_eq!(
+            server.accepted.load(Ordering::Acquire),
+            10,
+            "unbound detour must open 10 independent exclusive connections"
+        );
+        {
+            let counts = server.conn_requests.lock().unwrap();
+            assert_eq!(counts.len(), 10, "conn_requests={counts:?}");
+            assert!(
+                counts.iter().all(|&n| n == 1),
+                "unbound detour connections must never be reused across queries: {counts:?}"
+            );
+        }
+        {
+            let outbounds = detour.outbounds.lock().unwrap();
+            assert_eq!(outbounds.len(), 10);
+            assert!(
+                outbounds.iter().all(|o| o == "selected-outbound"),
+                "every query must use the authorized detour: {outbounds:?}"
+            );
+        }
+        let pool_stats = dns.doh_pool_stats();
+        assert_eq!(pool_stats.stale_retries, 0, "{pool_stats:?}");
+        assert_eq!(pool_stats.transport_failures, 0, "{pool_stats:?}");
+        assert_eq!(pool_stats.budget_rejections, 0, "{pool_stats:?}");
+
+        // Follow-up serial query also succeeds with its own exclusive detour connection.
+        assert_eq!(
+            dns.resolve_real("after-burst.test").await.unwrap(),
+            vec![IpAddress::V4([203, 0, 113, 53])]
+        );
+        assert_eq!(server.accepted.load(Ordering::Acquire), 11);
+        assert!(server.conn_requests.lock().unwrap().iter().all(|&n| n == 1));
+        assert_eq!(detour.outbounds.lock().unwrap().len(), 11);
+
+        let end = Instant::now() + Duration::from_secs(2);
+        dns.shutdown_queries(end).await.unwrap();
+        dns.shutdown_doh_pools(end).await.unwrap();
+        let w = doh_pool_witness(&dns, "local").unwrap();
+        assert_eq!(w.active_leases, 0);
+        assert_eq!(w.registered_driver_tasks, 0);
+        server.wait_active_connections(0).await;
+    }
+
+    // Part 2: Positive control — same setup with a live DnsCarrierBinding (`RecordingBoundDetour`)
+    // must coalesce and reuse 1 shared connection across all 10 concurrent + 1 serial queries.
+    {
+        let server = TlsDohServer::start(FaultInjection::None, [203, 0, 113, 53]).await;
+        server.pre_tls_delay_ms.store(100, Ordering::Release);
+        let mut server_cfg = server.server_json();
+        server_cfg["detour"] = serde_json::json!("selected-outbound");
+        let config: zero_config::DnsConfig = serde_json::from_value(serde_json::json!({
+            "servers": { "local": server_cfg },
+            "default_server": "local",
+            "policy": {
+                "address_family": "ipv4_only",
+                "timeout_ms": 3000
+            }
+        }))
+        .unwrap();
+        let dns = Arc::new(DnsSystem::build(Some(&config)).unwrap());
+        install_doh_ca(&dns, "local", server.certificate.clone()).unwrap();
+        let detour = Arc::new(RecordingBoundDetour {
+            control: EgressInterfaceControl::default(),
+            outbounds: Arc::new(Mutex::new(Vec::new())),
+        });
+        dns.set_outbound_connector(detour.clone());
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(10));
+        let mut handles = Vec::with_capacity(10);
+        for i in 0..10usize {
+            let dns = dns.clone();
+            let barrier = barrier.clone();
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                dns.resolve_real(&format!("bound-public-{i}.test")).await
+            }));
+        }
+        for (i, h) in handles.into_iter().enumerate() {
+            let ips = h
+                .await
+                .unwrap()
+                .unwrap_or_else(|e| panic!("bound detour concurrent query {i} failed: {e}"));
+            assert_eq!(ips, vec![IpAddress::V4([203, 0, 113, 53])]);
+        }
+        assert_eq!(
+            server.accepted.load(Ordering::Acquire),
+            1,
+            "bound detour must reuse 1 shared connection across the concurrent wave"
+        );
+        assert_eq!(server.conn_requests.lock().unwrap().as_slice(), &[10]);
+        assert_eq!(
+            detour.outbounds.lock().unwrap().as_slice(),
+            &["selected-outbound".to_string()]
+        );
+
+        assert_eq!(
+            dns.resolve_real("after-burst.test").await.unwrap(),
+            vec![IpAddress::V4([203, 0, 113, 53])]
+        );
+        assert_eq!(server.accepted.load(Ordering::Acquire), 1);
+        assert_eq!(server.conn_requests.lock().unwrap().as_slice(), &[11]);
+
+        let end = Instant::now() + Duration::from_secs(2);
+        dns.shutdown_queries(end).await.unwrap();
+        dns.shutdown_doh_pools(end).await.unwrap();
+        let w = doh_pool_witness(&dns, "local").unwrap();
+        assert_eq!(w.active_leases, 0);
+        assert_eq!(w.registered_driver_tasks, 0);
+        server.wait_active_connections(0).await;
+    }
+
+    // Part 3: Unbound detour under sustained pre-TLS drops still coalesces the failed wave
+    // (no redial storm), then recovers cleanly for a concurrent 10-query wave once TLS restores.
+    {
+        let server = TlsDohServer::start(FaultInjection::None, [203, 0, 113, 53]).await;
+        server.drop_before_tls.store(true, Ordering::Release);
+        server.first_drop_delay_ms.store(120, Ordering::Release);
+        let mut server_cfg = server.server_json();
+        server_cfg["detour"] = serde_json::json!("selected-outbound");
+        let config: zero_config::DnsConfig = serde_json::from_value(serde_json::json!({
+            "servers": { "local": server_cfg },
+            "default_server": "local",
+            "policy": {
+                "address_family": "ipv4_only",
+                "timeout_ms": 3000
+            }
+        }))
+        .unwrap();
+        let dns = Arc::new(DnsSystem::build(Some(&config)).unwrap());
+        install_doh_ca(&dns, "local", server.certificate.clone()).unwrap();
+        let detour = Arc::new(RecordingUnboundDetour::default());
+        dns.set_outbound_connector(detour.clone());
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(10));
+        let mut handles = Vec::with_capacity(10);
+        for i in 0..10usize {
+            let dns = dns.clone();
+            let barrier = barrier.clone();
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                dns.resolve_real(&format!("drop-unbound-{i}.test")).await
+            }));
+        }
+        for h in handles {
+            assert!(h.await.unwrap().is_err());
+        }
+        let failed_accepts = server.accepted.load(Ordering::Acquire);
+        assert!(
+            failed_accepts <= 2,
+            "unbound detour pre-TLS failure wave must stay coalesced (got {failed_accepts} accepts)"
+        );
+
+        server.drop_before_tls.store(false, Ordering::Release);
+        let barrier = Arc::new(tokio::sync::Barrier::new(10));
+        let mut handles = Vec::with_capacity(10);
+        for i in 0..10usize {
+            let dns = dns.clone();
+            let barrier = barrier.clone();
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                dns.resolve_real(&format!("recover-unbound-{i}.test")).await
+            }));
+        }
+        for h in handles {
+            assert_eq!(
+                h.await.unwrap().unwrap(),
+                vec![IpAddress::V4([203, 0, 113, 53])]
+            );
+        }
+        assert_eq!(
+            server.accepted.load(Ordering::Acquire),
+            failed_accepts + 10,
+            "recovered unbound detour wave must open 10 exclusive connections"
+        );
+        let end = Instant::now() + Duration::from_secs(2);
+        dns.shutdown_queries(end).await.unwrap();
+        dns.shutdown_doh_pools(end).await.unwrap();
+        let w = doh_pool_witness(&dns, "local").unwrap();
+        assert_eq!(w.active_leases, 0);
+        assert_eq!(w.registered_driver_tasks, 0);
+        server.wait_active_connections(0).await;
     }
 }

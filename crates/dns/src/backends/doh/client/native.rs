@@ -50,7 +50,15 @@ impl DohDnsResolver {
                 }
             }
         }
-        for _attempt in 0..2 {
+        const MAX_REBUILD_STALE_ATTEMPTS: usize = 2;
+        let mut stale_attempts = 0usize;
+        while stale_attempts < MAX_REBUILD_STALE_ATTEMPTS {
+            if Instant::now() >= end {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "native DoH HTTP/2 connection rebuild timed out",
+                ));
+            }
             key.ensure_current(&self.egress)?;
             self.owner.ensure_open()?;
             let rebuild_guard = match self.claim_or_join_rebuild(&key) {
@@ -58,7 +66,7 @@ impl DohDnsResolver {
                     RebuildOutcome::Failed { kind, message } => {
                         return Err(io::Error::new(kind, message));
                     }
-                    RebuildOutcome::LeaderCancelled => continue,
+                    RebuildOutcome::LeaderCancelled | RebuildOutcome::Exclusive => continue,
                     RebuildOutcome::Connected => {
                         if let Some(client) = self.cached_client(&key).await {
                             match client.ready().await {
@@ -96,10 +104,12 @@ impl DohDnsResolver {
                                     if failed_state.is_binding_revoked() {
                                         return Err(error);
                                     }
+                                    stale_attempts += 1;
                                     continue;
                                 }
                             }
                         }
+                        stale_attempts += 1;
                         continue;
                     }
                 },
@@ -145,6 +155,7 @@ impl DohDnsResolver {
                         if failed_state.is_binding_revoked() {
                             return Err(error);
                         }
+                        stale_attempts += 1;
                         continue;
                     }
                 }

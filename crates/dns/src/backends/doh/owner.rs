@@ -117,10 +117,14 @@ impl State {
 impl DriverOwner {
     fn reap(&self) {
         let retired = self.state.lock().expect("DoH driver owner poisoned").reap();
+        let had_retired = !retired.is_empty();
         // These cancellations can synchronously invoke supplied IO wakers.
         // All original state mutation and JoinSet consumption finished above.
         for client in retired {
             client.retire();
+        }
+        if had_retired {
+            self.changed.notify_waiters();
         }
     }
     pub(super) fn new(

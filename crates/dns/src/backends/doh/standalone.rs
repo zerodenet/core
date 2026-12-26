@@ -76,6 +76,23 @@ impl DohDnsResolver {
             .and_then(std::convert::identity);
             match result {
                 Ok(response) => {
+                    if active_client
+                        .as_ref()
+                        .is_some_and(|(state, _)| !state.reusable)
+                    {
+                        // Exclusive one-shot detour connections retire on
+                        // ReadyClient::drop; join the driver within the same
+                        // deadline so the slot is reclaimed immediately and no
+                        // residual driver outlives the completed query.
+                        if let Err(cleanup) = self.owner.drain_retired(deadline).await {
+                            if cleanup.kind() == io::ErrorKind::TimedOut {
+                                self.stats
+                                    .native_close_timeouts
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            return Err(cleanup);
+                        }
+                    }
                     if attempt_idx > 0 {
                         self.stats
                             .stale_retry_recoveries

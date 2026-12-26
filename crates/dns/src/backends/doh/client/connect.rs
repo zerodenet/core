@@ -39,31 +39,58 @@ impl DohDnsResolver {
             binding.check_current()?;
         }
         key.ensure_current(&self.egress)?;
-        let entry = DohClient {
-            key: key.clone(),
-            sender,
-            state: self.owner.client(
-                binding,
-                key.detour.is_none(),
-                self.egress.clone(),
-                key.generation,
-            ),
-        };
-        let client = entry.lease();
+        let state = self.owner.client(
+            binding,
+            key.detour.is_none(),
+            self.egress.clone(),
+            key.generation,
+        );
         self.retire_cached_clients(Some(key.addr), Some(key.generation))
             .await;
         // Spawn admission and closing share the actual owner lock. A failed
         // registration drops this unstarted connection without publishing it.
-        self.owner.spawn(entry.state.clone(), connection)?;
+        self.owner.spawn(state.clone(), connection)?;
         self.stats
             .connections_opened
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if entry.state.is_usable() {
-            self.clients.lock().await.push(entry);
+        if state.reusable {
+            let entry = DohClient {
+                key: key.clone(),
+                sender,
+                state,
+            };
+            let client = entry.lease();
+            if entry.state.is_usable() {
+                self.clients.lock().await.push(entry);
+                Ok(client)
+            } else {
+                let error = client.state.ensure_current().err().unwrap_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "DoH connection retired before publication",
+                    )
+                });
+                drop(entry);
+                Err(error)
+            }
         } else {
-            drop(entry);
+            // Non-reusable one-shot connection (detour without carrier binding):
+            // never publish into the shared pool cache so concurrent cache scans
+            // cannot retire it prematurely; ReadyClient::drop retires it once
+            // this single request completes or cancels.
+            let client = ReadyClient::new_exclusive(sender, state);
+            if client.state.is_usable() {
+                Ok(client)
+            } else {
+                let error = client.state.ensure_current().err().unwrap_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "DoH exclusive connection retired before use",
+                    )
+                });
+                Err(error)
+            }
         }
-        Ok(client)
     }
     async fn handshake_client(
         &self,
