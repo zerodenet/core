@@ -53,6 +53,19 @@ impl OwnedDnsQueryTasks {
             result
         }
     }
+    /// Lock-cheap live registration check without cloning all query observations.
+    #[cfg(feature = "doh")]
+    pub(crate) fn retains_live_task(&self, task: &TaskJoinWitness) -> bool {
+        let state = self.0.state.lock().expect("DNS query tasks poisoned");
+        state.records.iter().any(|record| {
+            record
+                .registration
+                .get()
+                .and_then(Option::as_ref)
+                .is_some_and(|registration| registration.witness.same_registration(task))
+        })
+    }
+
     pub fn observe(&self) -> Vec<OwnedDnsQueryObservation> {
         let records = self
             .0

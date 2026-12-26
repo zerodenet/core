@@ -485,6 +485,8 @@ pub(crate) mod doh;
 pub(crate) use doh::owner::DriverOwner as DohDriverOwner;
 #[cfg(feature = "doh")]
 pub(crate) use doh::DohDnsResolver;
+#[cfg(feature = "doh")]
+pub use doh::DohPoolStats;
 
 #[cfg(feature = "dot")]
 mod dot;

@@ -305,13 +305,17 @@ where
                 }
                 if state.observed_egress_generation == Some(key.scope.egress_generation) {
                     if let Err(error) = result {
-                        state.failures.insert(
-                            key,
-                            CachedFailure {
-                                expires_at: Instant::now() + negative_ttl(error.kind()),
-                                error,
-                            },
-                        );
+                        // Do not negative-cache transient budget rejections (`WouldBlock`)
+                        // so subsequent queries succeed immediately once capacity frees up.
+                        if error.kind() != io::ErrorKind::WouldBlock {
+                            state.failures.insert(
+                                key,
+                                CachedFailure {
+                                    expires_at: Instant::now() + negative_ttl(error.kind()),
+                                    error,
+                                },
+                            );
+                        }
                     }
                 }
             });

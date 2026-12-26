@@ -1,12 +1,56 @@
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 use std::time::Duration;
 
 use bytes::Bytes;
 use http::{Method, Request};
 
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_STALE_CONNECTION_RETRIES: usize = 1;
+
+/// Read-only transport/pool telemetry snapshot for DoH connections.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DohPoolStats {
+    pub connections_opened: u64,
+    pub connections_reused: u64,
+    pub connections_retired: u64,
+    pub stale_retries: u64,
+    pub stale_retry_recoveries: u64,
+    pub transport_failures: u64,
+    pub budget_rejections: u64,
+    pub native_close_timeouts: u64,
+}
+
+#[derive(Default)]
+struct DohPoolCounters {
+    connections_opened: AtomicU64,
+    connections_reused: AtomicU64,
+    connections_retired: AtomicU64,
+    stale_retries: AtomicU64,
+    stale_retry_recoveries: AtomicU64,
+    transport_failures: AtomicU64,
+    budget_rejections: AtomicU64,
+    native_close_timeouts: AtomicU64,
+}
+
+impl DohPoolCounters {
+    fn snapshot(&self) -> DohPoolStats {
+        DohPoolStats {
+            connections_opened: self.connections_opened.load(Ordering::Relaxed),
+            connections_reused: self.connections_reused.load(Ordering::Relaxed),
+            connections_retired: self.connections_retired.load(Ordering::Relaxed),
+            stale_retries: self.stale_retries.load(Ordering::Relaxed),
+            stale_retry_recoveries: self.stale_retry_recoveries.load(Ordering::Relaxed),
+            transport_failures: self.transport_failures.load(Ordering::Relaxed),
+            budget_rejections: self.budget_rejections.load(Ordering::Relaxed),
+            native_close_timeouts: self.native_close_timeouts.load(Ordering::Relaxed),
+        }
+    }
+}
 
 pub(crate) struct DohDnsResolver {
     port: u16,
@@ -18,6 +62,7 @@ pub(crate) struct DohDnsResolver {
     clients: Arc<tokio::sync::Mutex<Vec<DohClient>>>,
     pub(crate) owner: Arc<owner::DriverOwner>,
     connect_lock: Arc<tokio::sync::Mutex<()>>,
+    stats: Arc<DohPoolCounters>,
     #[cfg(feature = "test-support")]
     test_io_started: std::sync::atomic::AtomicBool,
 }
@@ -101,9 +146,14 @@ impl DohDnsResolver {
             clients,
             owner,
             connect_lock,
+            stats: Arc::default(),
             #[cfg(feature = "test-support")]
             test_io_started: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    pub(crate) fn stats_snapshot(&self) -> DohPoolStats {
+        self.stats.snapshot()
     }
 
     #[cfg(feature = "test-support")]
@@ -165,12 +215,22 @@ impl DohDnsResolver {
     }
 }
 
+#[derive(Debug)]
+struct DohHttpStatusError {
+    status: http::StatusCode,
+}
+impl std::fmt::Display for DohHttpStatusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DoH server returned HTTP {}", self.status)
+    }
+}
+impl std::error::Error for DohHttpStatusError {}
+
 pub(super) async fn read_response(response: http::Response<h2::RecvStream>) -> io::Result<Vec<u8>> {
     if !response.status().is_success() {
-        return Err(io::Error::other(format!(
-            "DoH server returned HTTP {}",
-            response.status()
-        )));
+        return Err(io::Error::other(DohHttpStatusError {
+            status: response.status(),
+        }));
     }
     let mut body = response.into_body();
     let mut response = Vec::new();
@@ -194,10 +254,9 @@ async fn read_native_response(
     response: http::Response<h2::RecvStream>,
 ) -> io::Result<crate::DnsWireResponse> {
     if !response.status().is_success() {
-        return Err(io::Error::other(format!(
-            "DoH server returned HTTP {}",
-            response.status()
-        )));
+        return Err(io::Error::other(DohHttpStatusError {
+            status: response.status(),
+        }));
     }
     let mut body = response.into_body();
     let memory = crate::OwnedDnsQueryTasks::current_wire_memory();
@@ -259,4 +318,60 @@ fn context_error(
     source: impl std::error::Error + Send + Sync + 'static,
 ) -> io::Error {
     io::Error::other(DohError::new(context, source))
+}
+
+fn is_http_status_error(error: &io::Error) -> bool {
+    fn walk(err: &(dyn std::error::Error + 'static)) -> bool {
+        if err.is::<DohHttpStatusError>() {
+            return true;
+        }
+        err.source().is_some_and(walk)
+    }
+    error.get_ref().is_some_and(|err| walk(err))
+}
+
+fn is_retryable_stale_error(
+    error: &io::Error,
+    state: &client::ClientState,
+    egress: &zero_platform_tokio::EgressInterfaceControl,
+    initial_generation: u64,
+    owner: &owner::DriverOwner,
+) -> bool {
+    if egress.generation() != initial_generation
+        || state.is_binding_revoked()
+        || owner.ensure_open().is_err()
+        || is_http_status_error(error)
+    {
+        return false;
+    }
+    match error.kind() {
+        io::ErrorKind::TimedOut
+        | io::ErrorKind::WouldBlock
+        | io::ErrorKind::NotConnected
+        | io::ErrorKind::Interrupted
+        | io::ErrorKind::InvalidData
+        | io::ErrorKind::InvalidInput
+        | io::ErrorKind::PermissionDenied
+        | io::ErrorKind::Unsupported => return false,
+        io::ErrorKind::BrokenPipe
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::UnexpectedEof => return true,
+        _ => {}
+    }
+    fn has_h2_error(err: &(dyn std::error::Error + 'static)) -> bool {
+        if err.is::<h2::Error>() {
+            return true;
+        }
+        err.source().is_some_and(has_h2_error)
+    }
+    if error.get_ref().is_some_and(|err| has_h2_error(err)) {
+        return true;
+    }
+    let msg = error.to_string();
+    msg.contains("DoH connection was retired")
+        || msg.contains("DoH actual driver/native custody is no longer retained")
+        || msg.contains("broken pipe")
+        || msg.contains("connection reset")
+        || msg.contains("unexpected eof")
 }

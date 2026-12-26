@@ -79,11 +79,23 @@ impl Retirement {
             },
         };
         // Positive native/join observations remain independently readable.
-        // Refund/remove only after this original registration's real ACK.
+        // Refund/remove only after this original registration's real Host ACK
+        // AND confirmed native retirement (when hosted by a NativeDnsProvider).
         if joined
             .as_ref()
             .is_some_and(|joined| !joined.registration_released())
         {
+            return false;
+        }
+        // Standalone tasks keep their explicit lifecycle. Hosted tasks retain
+        // their budget permit until actual native cleanup and Host ACK are
+        // both confirmed; expired Weak/owner Drop never proves closure.
+        let native_done = joined.as_ref().is_none_or(|joined| {
+            self.finalizer.is_none()
+                || self.native_complete()
+                    && (joined.result().is_ok() || joined.registration_released())
+        });
+        if !native_done {
             return false;
         }
         let returned = self
@@ -92,14 +104,7 @@ impl Retirement {
             .expect("DNS task capacity poisoned")
             .take();
         drop(returned);
-        // Standalone tasks keep their explicit lifecycle. Hosted failure
-        // metadata survives original Record reaping until actual native cleanup
-        // and failure reception; expired Weak/owner Drop never proves closure.
-        joined.as_ref().is_none_or(|joined| {
-            self.finalizer.is_none()
-                || self.native_complete()
-                    && (joined.result().is_ok() || joined.registration_released())
-        })
+        true
     }
 }
 impl OwnedDnsQueryTasks {
@@ -191,6 +196,7 @@ impl Drop for Preparing {
         // join. Once submitted, a panic/unknown can never install this fact.
         if self.cold {
             let _ = self.original.registration.set(None);
+            let _ = self.original.release_joined();
         }
     }
 }

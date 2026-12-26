@@ -253,11 +253,16 @@ impl DriverOwner {
         let cancel = client.cancel.clone();
         let driver_client = client.clone();
         let handle = state.tasks.spawn(async move {
-            tokio::select! {biased;
-                _=cancel.cancelled()=>Ok(()),
-                source=driver_client.revoked()=>{driver_client.retire();Err(source)},
-                result=connection=>result.map_err(io::Error::other),
-            }
+            let result = tokio::select! { biased;
+                _ = cancel.cancelled() => Ok(()),
+                source = driver_client.revoked() => {
+                    driver_client.mark_binding_revoked_if_bound();
+                    Err(source)
+                },
+                result = connection => result.map_err(io::Error::other),
+            };
+            driver_client.retire();
+            result
         });
         state.records.insert(handle.id(), client);
         drop(state);

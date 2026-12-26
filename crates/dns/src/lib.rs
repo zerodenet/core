@@ -21,8 +21,11 @@ pub use lookup_trace::{DnsLookupRecordType, DnsLookupTrace, DnsSelectionSource};
 mod message;
 pub mod native;
 mod observation;
+#[cfg(feature = "doh")]
+pub use backends::DohPoolStats;
 pub use observation::{
-    DnsObservedOrigin, DnsObservedOutcome, DnsQueryObservation, DnsQueryObserver,
+    DnsFailureCategory, DnsFailureStats, DnsObservedOrigin, DnsObservedOutcome,
+    DnsQueryObservation, DnsQueryObserver,
 };
 mod outbound;
 mod owned_root;
@@ -123,6 +126,7 @@ pub struct DnsSystem {
     hosted_fake_ip_journal: bool,
     fake_ip_state_lease: std::sync::Mutex<Option<Arc<fake_ip::StateLease>>>,
     query_attempts: Arc<std::sync::Mutex<VecDeque<DnsQueryAttempt>>>,
+    failure_stats: Arc<observation::FailureCounters>,
     query_coordinator: QueryCoordinator<ResolvedRecordSet>,
     wire_query_coordinator: QueryCoordinator<DnsWireResponse>,
     outbound_connector: std::sync::RwLock<Option<Arc<dyn DnsOutboundConnector>>>,
@@ -185,6 +189,7 @@ struct ResolveSnapshot {
     reverse_mapping: Option<RealIpReverseIndex>,
     policy: DnsPolicyConfig,
     query_attempts: Arc<std::sync::Mutex<VecDeque<DnsQueryAttempt>>>,
+    failure_stats: Arc<observation::FailureCounters>,
     outbound_connector: Option<Arc<dyn DnsOutboundConnector>>,
     query_coordinator: QueryCoordinator<ResolvedRecordSet>,
     wire_query_coordinator: QueryCoordinator<DnsWireResponse>,
@@ -440,6 +445,7 @@ impl DnsSystem {
             hosted_fake_ip_journal,
             fake_ip_state_lease: std::sync::Mutex::new(fake_ip_state_lease),
             query_attempts: Arc::new(std::sync::Mutex::new(VecDeque::new())),
+            failure_stats: Arc::default(),
             query_coordinator,
             wire_query_coordinator,
             outbound_connector: std::sync::RwLock::new(None),
@@ -698,6 +704,7 @@ impl DnsSystem {
                     reverse_mapping: reverse_mapping.clone(),
                     policy: policy.as_ref().clone(),
                     query_attempts: self.query_attempts.clone(),
+                    failure_stats: self.failure_stats.clone(),
                     query_coordinator: self.query_coordinator.clone(),
                     wire_query_coordinator: self.wire_query_coordinator.clone(),
                     egress_interface: self.egress_interface.clone(),
@@ -715,6 +722,36 @@ impl DnsSystem {
             ),
         };
         (snapshot, hosts, config_generation)
+    }
+
+    /// Return categorized DNS failure counters and affected unique-query outcomes.
+    pub fn failure_stats(&self) -> DnsFailureStats {
+        self.failure_stats.snapshot()
+    }
+
+    /// Return aggregated DoH connection pool and stale-recovery counters across
+    /// all configured DoH backends.
+    #[cfg(feature = "doh")]
+    pub fn doh_pool_stats(&self) -> DohPoolStats {
+        let guard = self.inner.read().expect("dns system lock poisoned");
+        let DnsSystemInner::Configured { servers, .. } = &*guard else {
+            return DohPoolStats::default();
+        };
+        let mut total = DohPoolStats::default();
+        for server in servers.values() {
+            if let ResolverBackend::Doh(resolver) = server.backend.as_ref() {
+                let s = resolver.stats_snapshot();
+                total.connections_opened += s.connections_opened;
+                total.connections_reused += s.connections_reused;
+                total.connections_retired += s.connections_retired;
+                total.stale_retries += s.stale_retries;
+                total.stale_retry_recoveries += s.stale_retry_recoveries;
+                total.transport_failures += s.transport_failures;
+                total.budget_rejections += s.budget_rejections;
+                total.native_close_timeouts += s.native_close_timeouts;
+            }
+        }
+        total
     }
 
     /// Return the newest backend attempts for one normalized query role.
@@ -1052,6 +1089,7 @@ impl DnsSystem {
 
     /// Build a bounded explicit failure for a query that cannot be admitted.
     pub fn busy_response(&self, query: &[u8]) -> io::Result<DnsWireResponse> {
+        self.failure_stats.record_local_synthetic_servfail();
         let memory = self.wire_memory()?;
         DnsWireResponse::error(query, message::RCODE_SERVFAIL, false, memory.as_ref())?
             .fit_udp(query, memory.as_ref())
@@ -1061,6 +1099,8 @@ impl DnsSystem {
         let started = std::time::Instant::now();
         let memory = self.wire_memory()?;
         if self.wire_query_coordinator.ensure_local_open().is_err() {
+            self.failure_stats.record_local_synthetic_servfail();
+            self.failure_stats.record_unique_query_failed();
             return DnsWireResponse::error(query, message::RCODE_SERVFAIL, false, memory.as_ref());
         }
         let question = match message::parse_question(query) {
@@ -1211,6 +1251,8 @@ impl DnsSystem {
                             )
                         }
                         Ok(None) => {
+                            self.failure_stats.record_local_synthetic_servfail();
+                            self.failure_stats.record_unique_query_failed();
                             self.emit_observation(DnsQueryObservation {
                                 occurred_at_unix_ms: observation::unix_ms(),
                                 origin: DnsObservedOrigin::Wire,
@@ -1232,6 +1274,8 @@ impl DnsSystem {
                             )
                         }
                         Err(error) => {
+                            self.failure_stats.record_local_synthetic_servfail();
+                            self.failure_stats.record_unique_query_failed();
                             tracing::error!(
                                 %error,
                                 domain = %question.domain,
@@ -1304,6 +1348,8 @@ impl DnsSystem {
                             )
                         }
                         Ok(None) => {
+                            self.failure_stats.record_local_synthetic_servfail();
+                            self.failure_stats.record_unique_query_failed();
                             self.emit_observation(DnsQueryObservation {
                                 occurred_at_unix_ms: observation::unix_ms(),
                                 origin: DnsObservedOrigin::Wire,
@@ -1325,6 +1371,8 @@ impl DnsSystem {
                             )
                         }
                         Err(error) => {
+                            self.failure_stats.record_local_synthetic_servfail();
+                            self.failure_stats.record_unique_query_failed();
                             tracing::error!(
                                 %error,
                                 domain = %question.domain,
@@ -1546,10 +1594,23 @@ impl DnsSystem {
                 Ok(response)
             }
             Err(error) => {
+                let category = observation::classify_failure_category(&error);
+                if lookup_trace::extract_exchange_failure(&error).is_none() {
+                    self.failure_stats.record_attempt_failure(category);
+                    self.failure_stats.record_unique_query_failed();
+                }
+                if category != DnsFailureCategory::UpstreamServfail {
+                    self.failure_stats.record_local_synthetic_servfail();
+                }
                 let server_tag = snapshot
                     .as_ref()
                     .map(|s| s.selected_server_tag(&question.domain, DnsQueryRole::Default));
-                tracing::warn!(%error, domain = %question.domain, "DNS query failed; returning SERVFAIL");
+                tracing::warn!(
+                    %error,
+                    domain = %question.domain,
+                    failure_category = category.as_str(),
+                    "DNS query failed; returning SERVFAIL"
+                );
                 self.emit_observation(DnsQueryObservation {
                     occurred_at_unix_ms: observation::unix_ms(),
                     origin: DnsObservedOrigin::Wire,
@@ -1928,14 +1989,23 @@ async fn resolve_snapshot_type(
     }
 
     let coordinator = snapshot.query_coordinator.clone();
+    let failure_stats = snapshot.failure_stats.clone();
     let key = QueryKey::new(domain, query_type, snapshot.query_scope(role));
     let domain = domain.to_owned();
-    coordinator
+    let result = coordinator
         .resolve(key, async move {
             resolve_snapshot_type_uncached(&domain, query_type, role, snapshot).await
         })
-        .await
-        .map(|resolved| resolved.addresses)
+        .await;
+    if let Err(error) = &result {
+        if lookup_trace::extract_exchange_failure(error).is_none()
+            && error.kind() == io::ErrorKind::WouldBlock
+        {
+            failure_stats.record_attempt_failure(DnsFailureCategory::BudgetRejected);
+            failure_stats.record_unique_query_failed();
+        }
+    }
+    result.map(|resolved| resolved.addresses)
 }
 
 async fn resolve_snapshot_type_uncached(
@@ -2152,10 +2222,15 @@ async fn exchange_snapshot(
             ) {
                 Ok((response, parsed))
             } else {
-                let response = io::Error::other(format!(
+                let message = format!(
                     "DNS backend `{tag}` returned retryable response code {}",
                     parsed.response_code
-                ));
+                );
+                let response = if parsed.response_code == message::RCODE_SERVFAIL {
+                    io::Error::other(observation::UpstreamServfailError::new(message))
+                } else {
+                    io::Error::other(message)
+                };
                 Err(io::Error::other(
                     zero_platform_tokio::contract::network::UpstreamRejection::new(response),
                 ))
@@ -2165,6 +2240,9 @@ async fn exchange_snapshot(
                 let record =
                     record_query_attempt(snapshot, domain, role, query_type, tag, server, None);
                 flight_attempts.push(record);
+                if last_error.is_some() {
+                    snapshot.failure_stats.record_unique_query_recovered();
+                }
                 return Ok(ExchangeSuccess {
                     response,
                     parsed,
@@ -2173,11 +2251,14 @@ async fn exchange_snapshot(
                 });
             }
             Err(error) => {
+                let category = observation::classify_failure_category(&error);
+                snapshot.failure_stats.record_attempt_failure(category);
                 tracing::warn!(
                     %error,
                     %domain,
                     role = role.as_str(),
                     backend = %tag,
+                    failure_category = category.as_str(),
                     "DNS backend attempt failed"
                 );
                 let record = record_query_attempt(
@@ -2191,6 +2272,7 @@ async fn exchange_snapshot(
                 );
                 flight_attempts.push(record);
                 if !permits_fallback {
+                    snapshot.failure_stats.record_unique_query_failed();
                     return Err(DnsExchangeFailure::wrap(
                         error,
                         origin,
@@ -2204,6 +2286,7 @@ async fn exchange_snapshot(
     let error = last_error.unwrap_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "DNS policy has no backend")
     });
+    snapshot.failure_stats.record_unique_query_failed();
     Err(DnsExchangeFailure::wrap(
         error,
         last_origin,

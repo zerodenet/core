@@ -3,15 +3,19 @@ use crate::DnsCarrierBinding;
 use std::{
     io,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
 };
 use zero_platform_tokio::contract::CancellationToken;
 
+static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
+
 pub(in super::super) struct ClientState {
+    pub(in super::super) id: u64,
     pub(in super::super) native: std::sync::OnceLock<super::super::native::NativeClient>,
     usable: AtomicBool,
+    binding_revoked: AtomicBool,
     #[cfg(feature = "test-support")]
     pub(in super::super) panic_original_driver: CancellationToken,
     pub(in super::super) reusable: bool,
@@ -52,8 +56,10 @@ impl ClientState {
         generation: u64,
     ) -> Self {
         Self {
+            id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
             native: Default::default(),
             usable: AtomicBool::new(true),
+            binding_revoked: AtomicBool::new(false),
             #[cfg(feature = "test-support")]
             panic_original_driver: CancellationToken::new(),
             reusable: direct || binding.is_some(),
@@ -65,8 +71,54 @@ impl ClientState {
             generation,
         }
     }
+    pub(in super::super) fn mark_binding_revoked_if_bound(&self) {
+        if self.binding.get().is_some() {
+            self.binding_revoked.store(true, Ordering::Release);
+        }
+    }
+    pub(in super::super) fn is_binding_revoked(&self) -> bool {
+        if self.binding_revoked.load(Ordering::Acquire) {
+            return true;
+        }
+        if let Some(binding) = self.binding.get() {
+            if binding.check_current().is_err() {
+                self.binding_revoked.store(true, Ordering::Release);
+                return true;
+            }
+        }
+        false
+    }
+    /// Pure lock-free check used under cache membership lock (never wakes).
+    pub(super) fn is_usable(&self) -> bool {
+        self.usable.load(Ordering::Acquire)
+            && !self.cancel.is_cancelled()
+            && self.egress.generation() == self.generation
+            && self
+                .native
+                .get()
+                .is_none_or(|native| native.retains_live_original())
+    }
+    /// Atomically acquire a lease only if this connection is still usable.
+    /// Returns `Err(true)` if the caller must notify `changed` outside cache lock.
+    pub(super) fn try_lease(&self) -> Result<(), bool> {
+        if !self.is_usable() {
+            return Err(false);
+        }
+        self.leases.fetch_add(1, Ordering::AcqRel);
+        if !self.is_usable() {
+            self.leases.fetch_sub(1, Ordering::AcqRel);
+            return Err(true);
+        }
+        Ok(())
+    }
     pub(in super::super) fn retire(&self) {
         if self.usable.swap(false, Ordering::AcqRel) {
+            tracing::debug!(
+                connection_id = self.id,
+                egress_generation = self.generation,
+                leases = self.leases.load(Ordering::Acquire),
+                "DoH connection retired"
+            );
             self.cancel.cancel();
             self.changed.notify_waiters();
         }
@@ -98,6 +150,7 @@ impl ClientState {
         }
         if let Some(binding) = self.binding.get() {
             if let Err(source) = binding.check_current() {
+                self.binding_revoked.store(true, Ordering::Release);
                 self.retire();
                 return Err(source);
             }

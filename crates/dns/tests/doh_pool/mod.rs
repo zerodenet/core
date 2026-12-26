@@ -12,6 +12,7 @@ use zero_platform_tokio::EgressInterfaceControl;
 mod binding;
 mod carrier;
 mod owner;
+mod resilience;
 
 #[derive(Clone, Copy)]
 enum FirstConnection {

@@ -11,6 +11,7 @@ use zero_platform_tokio::{contract::scope::TaskJoinWitness, controlled_carrier::
 pub(super) struct NativeClient {
     pub(super) task: OnceLock<TaskJoinWitness>,
     pub(super) original: tokio::sync::Mutex<Option<LoanOwner>>,
+    original_retained: AtomicBool,
     settle_lock: tokio::sync::Mutex<()>,
     provider: Mutex<Option<Arc<dyn NativeDnsProvider>>>,
     closed: AtomicBool,
@@ -61,16 +62,27 @@ impl NativeClient {
             origin: OnceLock::new(),
             task: OnceLock::new(),
             original: Default::default(),
+            original_retained: AtomicBool::new(false),
             settle_lock: Default::default(),
             provider: Mutex::new(Some(provider)),
             closed: AtomicBool::new(false),
         }
     }
+    pub(in super::super) fn mark_original_retained(&self) {
+        self.original_retained.store(true, Ordering::Release);
+    }
     pub(super) fn retains_live_original(&self) -> bool {
         let Some(task) = self.task.get() else {
             return false;
         };
-        if task.is_joined() || self.closed() {
+        if task.is_joined() || self.closed() || !self.original_retained.load(Ordering::Acquire) {
+            return false;
+        }
+        if !self
+            .origin
+            .get()
+            .is_some_and(|origin| origin.closed().is_none())
+        {
             return false;
         }
         let provider = self
@@ -81,19 +93,7 @@ impl NativeClient {
         let Some(provider) = provider else {
             return false;
         };
-        if !provider
-            .tasks()
-            .observe()
-            .iter()
-            .any(|registered| registered.task.same_registration(task))
-        {
-            return false;
-        }
-        self.original.try_lock().is_ok_and(|original| {
-            original
-                .as_ref()
-                .is_some_and(|original| original.original().closed().is_none())
-        })
+        provider.tasks().retains_live_task(task)
     }
     pub(super) fn closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
@@ -143,6 +143,7 @@ impl NativeClient {
             // still keeps the exact canonical provider until its real receiver
             // has accepted the source and the Host has released registration.
             let retired_original = original.take();
+            self.original_retained.store(false, Ordering::Release);
             self.closed.store(true, Ordering::Release);
             drop(original);
             drop(retired_original);
@@ -215,59 +216,125 @@ impl DohDnsResolver {
             Ok(provider) => provider,
             Err(source) => return Attempt::blocked(source),
         };
+        let initial_generation = self.egress.generation();
         let mut last = None;
         let addresses = peers
             .map(<[SocketAddr]>::to_vec)
             .unwrap_or_else(|| self.endpoint_addresses());
         for addr in addresses {
-            let result = tokio::time::timeout_at(end, async {
-                let mut client = self
-                    .ready_native_client(addr, detour, provider.clone(), end, peers)
-                    .await?;
-                let request = self.request(query.len())?;
-                let (response, body) = client
-                    .sender
-                    .send_request(request, false)
-                    .map_err(io::Error::other)?;
-                let mut request = NativeRequest {
-                    body,
-                    complete: false,
-                };
-                request
-                    .body
-                    .send_data(
-                        Bytes::from_owner(crate::DnsWireResponse::copy(
-                            query,
-                            crate::OwnedDnsQueryTasks::current_wire_memory().as_ref(),
-                        )?),
-                        true,
-                    )
-                    .map_err(io::Error::other)?;
-                let answer =
-                    read_native_response(response.await.map_err(io::Error::other)?).await?;
-                crate::message::parse_response(query, &answer)?;
-                client.complete()?;
-                request.complete = true;
-                // The same actual lease is dropped here before evidence of
-                // logical completion can be handed to the retry policy.
-                drop(request);
-                drop(client);
-                Ok(answer)
-            })
-            .await
-            .map_err(|source| io::Error::new(io::ErrorKind::TimedOut, source))
-            .and_then(std::convert::identity);
-            match result {
-                Ok(answer) => return Attempt::pooled(Ok(answer), Some(NativeCompletion(()))),
-                Err(opening) => {
-                    if let Err(cleanup) = self.owner.drain_retired(end).await {
-                        return Attempt::cleanup_failed(opening, cleanup);
+            let mut attempt_idx = 0usize;
+            loop {
+                let mut active_client: Option<(Arc<client::ClientState>, bool)> = None;
+                let timed = tokio::time::timeout_at(end, async {
+                    let (mut client, reused) = self
+                        .ready_native_client(addr, detour, provider.clone(), end, peers)
+                        .await?;
+                    active_client = Some((client.state.clone(), reused));
+                    let request = self.request(query.len())?;
+                    let (response, body) = client
+                        .sender
+                        .send_request(request, false)
+                        .map_err(io::Error::other)?;
+                    let mut request = NativeRequest {
+                        body,
+                        complete: false,
+                    };
+                    request
+                        .body
+                        .send_data(
+                            Bytes::from_owner(crate::DnsWireResponse::copy(
+                                query,
+                                crate::OwnedDnsQueryTasks::current_wire_memory().as_ref(),
+                            )?),
+                            true,
+                        )
+                        .map_err(io::Error::other)?;
+                    let answer =
+                        read_native_response(response.await.map_err(io::Error::other)?).await?;
+                    crate::message::parse_response(query, &answer)?;
+                    client.complete()?;
+                    request.complete = true;
+                    // The same actual lease is dropped here before evidence of
+                    // logical completion can be handed to the retry policy.
+                    drop(request);
+                    drop(client);
+                    Ok(answer)
+                })
+                .await;
+                let result = timed
+                    .map_err(|source| io::Error::new(io::ErrorKind::TimedOut, source))
+                    .and_then(std::convert::identity);
+                match result {
+                    Ok(answer) => {
+                        if attempt_idx > 0 {
+                            self.stats
+                                .stale_retry_recoveries
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        return Attempt::pooled(Ok(answer), Some(NativeCompletion(())));
                     }
-                    last = Some(opening);
-                    if Instant::now() >= end {
+                    Err(opening) => {
+                        let mut can_retry_stale = false;
+                        if let Some((failed_state, reused)) = active_client {
+                            // Evict & retire unhealthy connection immediately so no new
+                            // query can lease it (pure DNS wire parse errors leave the
+                            // H2 transport intact).
+                            if opening.kind() != io::ErrorKind::InvalidData {
+                                let reason = if opening.kind() == io::ErrorKind::TimedOut {
+                                    "native_attempt_timeout"
+                                } else if is_http_status_error(&opening) {
+                                    "native_http_status"
+                                } else {
+                                    "native_transport_failure"
+                                };
+                                self.evict_client(&failed_state, reason).await;
+                            }
+                            can_retry_stale = reused
+                                && attempt_idx < MAX_STALE_CONNECTION_RETRIES
+                                && Instant::now() < end
+                                && is_retryable_stale_error(
+                                    &opening,
+                                    &failed_state,
+                                    &self.egress,
+                                    initial_generation,
+                                    &self.owner,
+                                );
+                        }
+                        if can_retry_stale {
+                            attempt_idx += 1;
+                            self.stats.stale_retries.fetch_add(1, Ordering::Relaxed);
+                            tracing::debug!(
+                                server = %addr,
+                                detour = ?detour,
+                                egress_generation = initial_generation,
+                                attempt = attempt_idx,
+                                error = %opening,
+                                "retrying native DoH query after stale connection failure"
+                            );
+                            continue;
+                        }
+                        if opening.kind() == io::ErrorKind::WouldBlock {
+                            self.stats.budget_rejections.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            self.stats
+                                .transport_failures
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        if let Err(cleanup) = self.owner.drain_retired(end).await {
+                            if cleanup.kind() == io::ErrorKind::TimedOut {
+                                self.stats
+                                    .native_close_timeouts
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                            return Attempt::cleanup_failed(opening, cleanup);
+                        }
+                        last = Some(opening);
                         break;
                     }
                 }
+            }
+            if Instant::now() >= end {
+                break;
             }
         }
         Attempt::pooled(

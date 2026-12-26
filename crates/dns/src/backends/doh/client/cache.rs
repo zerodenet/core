@@ -45,6 +45,11 @@ impl DohDnsResolver {
                         .position(|entry| Arc::ptr_eq(&entry.state, &state))
                         .map(|index| clients.remove(index))
                 };
+                if retired.is_some() {
+                    self.stats
+                        .connections_retired
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 // DohClient::drop retires its State and drops the original H2
                 // sender. Cancellation and final sender Drop can invoke wakes.
                 drop(retired);
@@ -54,6 +59,37 @@ impl DohDnsResolver {
                 // at the current beginning, never evicting a new replacement.
                 previous = Some(state);
             }
+        }
+    }
+
+    /// Evict and retire one exact failed connection instance without touching
+    /// any newer replacement already installed for the same pool key.
+    pub(in super::super) async fn evict_client(
+        &self,
+        target: &Arc<ClientState>,
+        reason: &'static str,
+    ) {
+        let removed = {
+            let mut clients = self.clients.lock().await;
+            clients
+                .iter()
+                .position(|entry| Arc::ptr_eq(&entry.state, target))
+                .map(|index| clients.remove(index))
+        };
+        let evicted = removed.is_some();
+        // Drop DohClient and retire target strictly outside `self.clients` lock.
+        drop(removed);
+        target.retire();
+        if evicted {
+            self.stats
+                .connections_retired
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tracing::debug!(
+                connection_id = target.id,
+                reason,
+                leases = target.leases.load(std::sync::atomic::Ordering::Acquire),
+                "evicted stale DoH connection from cache"
+            );
         }
     }
 }

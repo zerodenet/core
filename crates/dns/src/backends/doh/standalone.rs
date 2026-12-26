@@ -37,39 +37,105 @@ impl DohDnsResolver {
         detour: Option<&str>,
         connector: Option<&dyn crate::DnsOutboundConnector>,
     ) -> io::Result<Vec<u8>> {
+        let initial_generation = self.egress.generation();
         let original_ceiling = tokio::time::Instant::now() + DNS_TIMEOUT;
         let deadline = super::super::ATTEMPT_DEADLINE
             .try_with(|deadline| *deadline)
             .unwrap_or(original_ceiling)
             .min(original_ceiling);
-        let result = tokio::time::timeout_at(
-            deadline,
-            self.exchange_with_timeout(addr, query, detour, connector),
-        )
-        .await
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!(
-                    "DoH request to {addr} timed out after {}ms",
-                    DNS_TIMEOUT.as_millis()
-                ),
+        let mut attempt_idx = 0usize;
+        loop {
+            let mut active_client: Option<(Arc<client::ClientState>, bool)> = None;
+            let result = tokio::time::timeout_at(
+                deadline,
+                self.exchange_with_timeout(addr, query, detour, connector, &mut active_client),
             )
-        })
-        .and_then(std::convert::identity);
-        match result {
-            Ok(response) => Ok(response),
-            Err(opening) => {
-                // The actual request frame/ReadyClient has returned above.
-                // Join its retired original driver and affected users inline,
-                // before handing the failure to a caller or another endpoint.
-                // Use this same deadline; do not manufacture a new grace period.
-                match self.owner.drain_retired(deadline).await {
-                    Ok(()) => Err(opening),
-                    Err(cleanup) => Err(io::Error::new(
-                        cleanup.kind(),
-                        ExchangeCleanupFailure { opening, cleanup },
-                    )),
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "DoH request to {addr} timed out after {}ms",
+                        DNS_TIMEOUT.as_millis()
+                    ),
+                )
+            })
+            .and_then(std::convert::identity);
+            match result {
+                Ok(response) => {
+                    if attempt_idx > 0 {
+                        self.stats
+                            .stale_retry_recoveries
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    return Ok(response);
+                }
+                Err(opening) => {
+                    let mut can_retry_stale = false;
+                    if let Some((failed_state, reused)) = active_client {
+                        if opening.kind() != io::ErrorKind::InvalidData {
+                            let reason = if opening.kind() == io::ErrorKind::TimedOut {
+                                "standalone_attempt_timeout"
+                            } else if is_http_status_error(&opening) {
+                                "standalone_http_status"
+                            } else {
+                                "standalone_transport_failure"
+                            };
+                            self.evict_client(&failed_state, reason).await;
+                        }
+                        can_retry_stale = reused
+                            && attempt_idx < MAX_STALE_CONNECTION_RETRIES
+                            && tokio::time::Instant::now() < deadline
+                            && is_retryable_stale_error(
+                                &opening,
+                                &failed_state,
+                                &self.egress,
+                                initial_generation,
+                                &self.owner,
+                            );
+                    }
+                    if can_retry_stale {
+                        attempt_idx += 1;
+                        self.stats
+                            .stale_retries
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        tracing::debug!(
+                            server = %addr,
+                            detour = ?detour,
+                            egress_generation = initial_generation,
+                            attempt = attempt_idx,
+                            error = %opening,
+                            "retrying standalone DoH query after stale connection failure"
+                        );
+                        continue;
+                    }
+                    if opening.kind() == io::ErrorKind::WouldBlock {
+                        self.stats
+                            .budget_rejections
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    } else {
+                        self.stats
+                            .transport_failures
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    // The actual request frame/ReadyClient has returned above.
+                    // Join its retired original driver and affected users inline,
+                    // before handing the failure to a caller or another endpoint.
+                    // Use this same deadline; do not manufacture a new grace period.
+                    match self.owner.drain_retired(deadline).await {
+                        Ok(()) => return Err(opening),
+                        Err(cleanup) => {
+                            if cleanup.kind() == io::ErrorKind::TimedOut {
+                                self.stats
+                                    .native_close_timeouts
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            return Err(io::Error::new(
+                                cleanup.kind(),
+                                ExchangeCleanupFailure { opening, cleanup },
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -80,8 +146,12 @@ impl DohDnsResolver {
         query: &[u8],
         detour: Option<&str>,
         connector: Option<&dyn crate::DnsOutboundConnector>,
+        active_client: &mut Option<(Arc<client::ClientState>, bool)>,
     ) -> io::Result<Vec<u8>> {
-        let mut client = self.ready_client(addr, detour, connector).await?;
+        let (mut client, reused) = self
+            .ready_client_with_reuse(addr, detour, connector)
+            .await?;
+        *active_client = Some((client.state.clone(), reused));
         let request = self.request(query.len())?;
         let (response, mut body) = client
             .sender

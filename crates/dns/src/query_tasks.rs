@@ -122,14 +122,18 @@ impl OwnedDnsQueryBudget {
     fn same_budget(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.retained, &other.retained)
     }
-    fn reserve(&self, kind: TaskKind) -> io::Result<OwnedSemaphorePermit> {
-        // Budget bookkeeping observes only the actual original join. It
-        // cannot cancel, join or retire a task or its native resources.
+    fn reap_released_permits(&self) {
+        // Budget bookkeeping observes only the actual original join and
+        // confirmed native retirement. It cannot cancel, join or retire a task
+        // or its native resources.
         let originals = self.retained.lock().expect("DNS budget poisoned").clone();
         let retired = originals
             .into_iter()
             .filter(|original| original.release_joined())
             .collect::<Vec<_>>();
+        if retired.is_empty() {
+            return;
+        }
         let mut retained = self.retained.lock().expect("DNS budget poisoned");
         let mut removed = Vec::new();
         let mut index = 0;
@@ -145,18 +149,41 @@ impl OwnedDnsQueryBudget {
         }
         drop(retained);
         drop(removed);
-        let capacity = match kind {
-            TaskKind::Query => &self.query,
-            TaskKind::Blocking => &self.blocking,
+    }
+    /// Reclaim permits for already-confirmed (joined + Host-ACKed + native-closed)
+    /// tasks and return currently available query permits.
+    pub fn available_query_permits(&self) -> usize {
+        self.reap_released_permits();
+        self.query.available_permits()
+    }
+    /// Reclaim permits for already-confirmed drivers and return currently
+    /// available DoH driver permits.
+    #[cfg(feature = "doh")]
+    pub fn available_driver_permits(&self) -> usize {
+        self.reap_released_permits();
+        self.driver.available_permits()
+    }
+    fn reserve(&self, kind: TaskKind) -> io::Result<OwnedSemaphorePermit> {
+        self.reap_released_permits();
+        let (capacity, message) = match kind {
+            TaskKind::Query => (
+                &self.query,
+                "shared native DNS query task capacity exhausted",
+            ),
+            TaskKind::Blocking => (
+                &self.blocking,
+                "shared native DNS blocking task capacity exhausted",
+            ),
             #[cfg(feature = "doh")]
-            TaskKind::Driver => &self.driver,
+            TaskKind::Driver => (
+                &self.driver,
+                "shared native DNS DoH driver capacity exhausted",
+            ),
         };
-        capacity.clone().try_acquire_owned().map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "shared native DNS task capacity exhausted",
-            )
-        })
+        capacity
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, message))
     }
 }
 impl OwnedDnsQueryTasks {

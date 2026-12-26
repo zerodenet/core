@@ -55,7 +55,14 @@ impl DohDnsResolver {
         // Spawn admission and closing share the actual owner lock. A failed
         // registration drops this unstarted connection without publishing it.
         self.owner.spawn(entry.state.clone(), connection)?;
-        self.clients.lock().await.push(entry);
+        self.stats
+            .connections_opened
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if entry.state.is_usable() {
+            self.clients.lock().await.push(entry);
+        } else {
+            drop(entry);
+        }
         Ok(client)
     }
     async fn handshake_client(
