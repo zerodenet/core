@@ -62,6 +62,7 @@ impl DnsSystem {
 
 /// Owned UDP settles its actual original socket before returning the existing
 /// backend deadline. Other transports retain their original outer timeout.
+/// Returns `(response, permits_fallback, recovered_after_failure)`.
 pub(crate) async fn exchange_backend_attempt(
     tag: &str,
     server: &ResolverServer,
@@ -69,7 +70,7 @@ pub(crate) async fn exchange_backend_attempt(
     snapshot: &ResolveSnapshot,
     next: Option<&ResolverBackend>,
     timeout_ms: u64,
-) -> (io::Result<DnsWireResponse>, bool) {
+) -> (io::Result<DnsWireResponse>, bool, bool) {
     let duration = std::time::Duration::from_millis(timeout_ms);
     if let Some(source) = snapshot
         .native_source
@@ -86,7 +87,7 @@ pub(crate) async fn exchange_backend_attempt(
                 tokio::time::Instant::now() + duration,
             )
             .await;
-        return result.into_parts();
+        return result.into_parts_with_recovery();
     }
 
     let deadline = tokio::time::Instant::now() + duration;
@@ -105,7 +106,11 @@ pub(crate) async fn exchange_backend_attempt(
             }
             Ok(response)
         });
-        return (result.map(DnsWireResponse::library), permits_fallback);
+        return (
+            result.map(DnsWireResponse::library),
+            permits_fallback,
+            false,
+        );
     }
     #[cfg(feature = "doq")]
     if let ResolverBackend::Doq(resolver) = server.backend.as_ref() {
@@ -124,8 +129,32 @@ pub(crate) async fn exchange_backend_attempt(
                 .scope(deadline, resolver.exchange_attempt(query))
                 .await
                 .into_parts();
-            return (result.map(DnsWireResponse::library), settled);
+            return (result.map(DnsWireResponse::library), settled, false);
         }
+    }
+    #[cfg(feature = "doh")]
+    if let ResolverBackend::Doh(resolver) = server.backend.as_ref() {
+        let exchange: zero_platform_tokio::contract::BoxFuture<'_, io::Result<(Vec<u8>, bool)>> =
+            Box::pin(resolver.exchange_tracked(
+                query,
+                server.detour.as_deref(),
+                snapshot.outbound_connector.as_deref(),
+            ));
+        let result = tokio::time::timeout(
+            duration,
+            backends::ATTEMPT_DEADLINE.scope(deadline, exchange),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("DNS backend `{tag}` timed out after {timeout_ms}ms"),
+            ))
+        });
+        return match result {
+            Ok((response, recovered)) => (Ok(DnsWireResponse::library(response)), true, recovered),
+            Err(error) => (Err(error), true, false),
+        };
     }
     #[cfg(not(feature = "udp"))]
     let _ = next;
@@ -148,7 +177,7 @@ pub(crate) async fn exchange_backend_attempt(
             format!("DNS backend `{tag}` timed out after {timeout_ms}ms"),
         ))
     });
-    (result.map(DnsWireResponse::library), true)
+    (result.map(DnsWireResponse::library), true, false)
 }
 
 #[cfg(all(test, feature = "udp"))]

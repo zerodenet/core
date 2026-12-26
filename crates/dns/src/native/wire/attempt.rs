@@ -154,9 +154,24 @@ impl Attempt {
                 crate::message::parse_response(query, response).is_ok_and(|parsed| parsed.truncated)
             })
     }
+    #[cfg(any(test, feature = "udp", feature = "doh"))]
     pub(crate) fn into_parts(self) -> (io::Result<crate::DnsWireResponse>, bool) {
         let settled = self.can_retry();
         (self.result, settled)
+    }
+
+    pub(crate) fn into_parts_with_recovery(
+        self,
+    ) -> (io::Result<crate::DnsWireResponse>, bool, bool) {
+        let settled = self.can_retry();
+        #[cfg(feature = "doh")]
+        let recovered = matches!(
+            &self.closed,
+            Some(Proof::Pool(completion)) if completion.recovered_from_stale()
+        );
+        #[cfg(not(feature = "doh"))]
+        let recovered = false;
+        (self.result, settled, recovered)
     }
 }
 pub(super) async fn failed_service(

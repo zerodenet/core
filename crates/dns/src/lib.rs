@@ -1992,11 +1992,11 @@ async fn resolve_snapshot_type(
     let failure_stats = snapshot.failure_stats.clone();
     let key = QueryKey::new(domain, query_type, snapshot.query_scope(role));
     let domain = domain.to_owned();
-    let result = coordinator
-        .resolve(key, async move {
+    let work: zero_platform_tokio::contract::BoxFuture<'_, io::Result<ResolvedRecordSet>> =
+        Box::pin(coordinator.resolve(key, async move {
             resolve_snapshot_type_uncached(&domain, query_type, role, snapshot).await
-        })
-        .await;
+        }));
+    let result = work.await;
     if let Err(error) = &result {
         if lookup_trace::extract_exchange_failure(error).is_none()
             && error.kind() == io::ErrorKind::WouldBlock
@@ -2161,6 +2161,7 @@ async fn exchange_snapshot(
     }
 
     let mut last_error = None;
+    let mut had_failure = false;
     let mut last_origin = snapshot.origin_for_tag(selected, false);
     let mut flight_attempts = Vec::with_capacity(tags.len());
     for (index, tag) in tags.iter().copied().enumerate() {
@@ -2189,15 +2190,19 @@ async fn exchange_snapshot(
             .get(index + 1)
             .and_then(|next| snapshot.servers.get(*next))
             .map(|server| server.backend.as_ref());
-        let (attempt, permits_fallback) = owned_root::exchange_backend_attempt(
-            tag,
-            server,
-            query,
-            snapshot,
-            next,
-            snapshot.policy.timeout_ms_for(tag),
-        )
-        .await;
+        let (attempt, permits_fallback, recovered_after_failure) =
+            owned_root::exchange_backend_attempt(
+                tag,
+                server,
+                query,
+                snapshot,
+                next,
+                snapshot.policy.timeout_ms_for(tag),
+            )
+            .await;
+        if recovered_after_failure {
+            had_failure = true;
+        }
         match attempt.and_then(|response| {
             let parsed = message::parse_response(query, &response)?;
             if let Some(address) = parsed.addresses.iter().find(|address| {
@@ -2240,7 +2245,7 @@ async fn exchange_snapshot(
                 let record =
                     record_query_attempt(snapshot, domain, role, query_type, tag, server, None);
                 flight_attempts.push(record);
-                if last_error.is_some() {
+                if had_failure {
                     snapshot.failure_stats.record_unique_query_recovered();
                 }
                 return Ok(ExchangeSuccess {
@@ -2251,6 +2256,7 @@ async fn exchange_snapshot(
                 });
             }
             Err(error) => {
+                had_failure = true;
                 let category = observation::classify_failure_category(&error);
                 snapshot.failure_stats.record_attempt_failure(category);
                 tracing::warn!(

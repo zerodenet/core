@@ -51,15 +51,67 @@ impl DohDnsResolver {
             }
         }
         for _attempt in 0..2 {
+            key.ensure_current(&self.egress)?;
+            self.owner.ensure_open()?;
+            let rebuild_guard = match self.claim_or_join_rebuild(&key) {
+                RebuildSlot::Follower(rx) => match self.wait_for_rebuild(&key, rx, end).await? {
+                    RebuildOutcome::Failed { kind, message } => {
+                        return Err(io::Error::new(kind, message));
+                    }
+                    RebuildOutcome::LeaderCancelled => continue,
+                    RebuildOutcome::Connected => {
+                        if let Some(client) = self.cached_client(&key).await {
+                            match client.ready().await {
+                                Ok(client) => {
+                                    key.ensure_current(&self.egress)?;
+                                    self.stats
+                                        .connections_reused
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    tracing::debug!(
+                                        connection_id = client.state.id,
+                                        server = %addr,
+                                        detour = ?detour,
+                                        egress_generation = key.generation,
+                                        reused = true,
+                                        "selected coalesced native DoH HTTP/2 connection"
+                                    );
+                                    return Ok((client, true));
+                                }
+                                Err((error, failed_state)) => {
+                                    tracing::debug!(
+                                        connection_id = failed_state.id,
+                                        server = %addr,
+                                        detour = ?detour,
+                                        egress_generation = key.generation,
+                                        %error,
+                                        "replacing stale coalesced native DoH connection"
+                                    );
+                                    self.evict_client(
+                                        &failed_state,
+                                        "native_coalesced_ready_failed",
+                                    )
+                                    .await;
+                                    key.ensure_current(&self.egress)?;
+                                    self.owner.ensure_open()?;
+                                    if failed_state.is_binding_revoked() {
+                                        return Err(error);
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                },
+                RebuildSlot::Leader(guard) => guard,
+            };
             let opening_guard = tokio::time::timeout_at(end, self.connect_lock.lock())
                 .await
                 .map_err(|source| io::Error::new(io::ErrorKind::TimedOut, source))?;
             key.ensure_current(&self.egress)?;
             self.owner.ensure_open()?;
             if let Some(client) = self.cached_client(&key).await {
-                // Release connect_lock before awaiting H2 stream readiness so
-                // concurrent queries coalesce on the rebuilt connection without
-                // serializing behind MAX_CONCURRENT_STREAMS.
+                rebuild_guard.finish_connected();
                 drop(opening_guard);
                 match client.ready().await {
                     Ok(client) => {
@@ -73,7 +125,7 @@ impl DohDnsResolver {
                             detour = ?detour,
                             egress_generation = key.generation,
                             reused = true,
-                            "selected coalesced native DoH HTTP/2 connection"
+                            "selected cached native DoH HTTP/2 connection inside rebuild lock"
                         );
                         return Ok((client, true));
                     }
@@ -84,9 +136,9 @@ impl DohDnsResolver {
                             detour = ?detour,
                             egress_generation = key.generation,
                             %error,
-                            "replacing stale coalesced native DoH connection"
+                            "replacing stale native DoH connection"
                         );
-                        self.evict_client(&failed_state, "native_coalesced_ready_failed")
+                        self.evict_client(&failed_state, "native_lock_ready_failed")
                             .await;
                         key.ensure_current(&self.egress)?;
                         self.owner.ensure_open()?;
@@ -98,21 +150,38 @@ impl DohDnsResolver {
                 }
             }
             self.retire_cached_clients(Some(key.addr), None).await;
-            self.owner.drain_retired(end).await?;
-            if dynamic_candidates.is_some() {
-                self.make_candidate_room(end).await?;
+            if let Err(error) = self.owner.drain_retired(end).await {
+                if error.kind() != io::ErrorKind::TimedOut || Instant::now() < end {
+                    rebuild_guard.finish_failed(&error);
+                }
+                return Err(error);
             }
-            self.owner.ensure_open()?;
+            if dynamic_candidates.is_some() {
+                if let Err(error) = self.make_candidate_room(end).await {
+                    if error.kind() != io::ErrorKind::TimedOut || Instant::now() < end {
+                        rebuild_guard.finish_failed(&error);
+                    }
+                    return Err(error);
+                }
+            }
+            if let Err(error) = self.owner.ensure_open() {
+                rebuild_guard.finish_failed(&error);
+                return Err(error);
+            }
             #[cfg(feature = "test-support")]
             self.test_io_started
                 .store(true, std::sync::atomic::Ordering::Release);
             let client = self
                 .owner
                 .client(None, true, self.egress.clone(), key.generation);
-            client
+            if let Err(error) = client
                 .native
                 .set(super::super::native::NativeClient::new(provider.clone()))
-                .map_err(|_| io::Error::other("DoH original installed twice"))?;
+                .map_err(|_| io::Error::other("DoH original installed twice"))
+            {
+                rebuild_guard.finish_failed(&error);
+                return Err(error);
+            }
             let (ready, answer) = tokio::sync::oneshot::channel();
             let tls = self.tls.clone();
             let name = self.server_name.clone();
@@ -195,14 +264,32 @@ impl DohDnsResolver {
                 }
                 driver.retire();
             };
-            self.owner
-                .spawn_native(&tasks, client.clone(), key.generation, job)?;
+            if let Err(error) = self
+                .owner
+                .spawn_native(&tasks, client.clone(), key.generation, job)
+            {
+                rebuild_guard.finish_failed(&error);
+                return Err(error);
+            }
             let mut opening = Opening(Some(client.clone()));
-            let sender = tokio::time::timeout_at(end, answer)
+            let sender = match tokio::time::timeout_at(end, answer)
                 .await
-                .map_err(|source| io::Error::new(io::ErrorKind::TimedOut, source))?
-                .map_err(io::Error::other)??;
-            key.ensure_current(&self.egress)?;
+                .map_err(|source| io::Error::new(io::ErrorKind::TimedOut, source))
+                .and_then(|res| res.map_err(io::Error::other))
+                .and_then(std::convert::identity)
+            {
+                Ok(sender) => sender,
+                Err(error) => {
+                    if error.kind() != io::ErrorKind::TimedOut || Instant::now() < end {
+                        rebuild_guard.finish_failed(&error);
+                    }
+                    return Err(error);
+                }
+            };
+            if let Err(error) = key.ensure_current(&self.egress) {
+                rebuild_guard.finish_failed(&error);
+                return Err(error);
+            }
             let entry = DohClient {
                 key: key.clone(),
                 sender,
@@ -212,18 +299,22 @@ impl DohDnsResolver {
                 Ok(lease) => lease,
                 Err((error, _)) => {
                     drop(entry);
+                    rebuild_guard.finish_failed(&error);
                     return Err(error);
                 }
             };
             if !entry.state.is_usable() {
                 drop(entry);
-                return Err(lease.state.ensure_current().unwrap_err());
+                let error = lease.state.ensure_current().unwrap_err();
+                rebuild_guard.finish_failed(&error);
+                return Err(error);
             }
             self.stats
                 .connections_opened
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.clients.lock().await.push(entry);
             opening.0.take();
+            rebuild_guard.finish_connected();
             drop(opening_guard);
             tracing::debug!(
                 connection_id = lease.state.id,

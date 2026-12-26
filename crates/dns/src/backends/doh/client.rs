@@ -2,11 +2,76 @@
 
 use super::*;
 
-#[derive(Clone, PartialEq, Eq)]
-struct ConnectionKey {
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct ConnectionKey {
     addr: SocketAddr,
     generation: u64,
     detour: Option<String>,
+}
+
+#[derive(Clone)]
+pub(super) enum RebuildOutcome {
+    Connected,
+    Failed {
+        kind: io::ErrorKind,
+        message: String,
+    },
+    LeaderCancelled,
+}
+
+pub(super) struct PendingRebuild {
+    done: tokio::sync::watch::Sender<Option<RebuildOutcome>>,
+}
+
+pub(super) enum RebuildSlot {
+    Leader(RebuildGuard),
+    Follower(tokio::sync::watch::Receiver<Option<RebuildOutcome>>),
+}
+
+pub(super) struct RebuildGuard {
+    rebuilds: Arc<StdMutex<HashMap<ConnectionKey, Arc<PendingRebuild>>>>,
+    key: ConnectionKey,
+    pending: Arc<PendingRebuild>,
+    settled: bool,
+}
+
+impl RebuildGuard {
+    fn remove_from_map(&self) {
+        let mut map = self.rebuilds.lock().expect("DoH rebuild map poisoned");
+        if map
+            .get(&self.key)
+            .is_some_and(|current| Arc::ptr_eq(current, &self.pending))
+        {
+            map.remove(&self.key);
+        }
+    }
+
+    pub(super) fn finish_connected(mut self) {
+        self.remove_from_map();
+        self.settled = true;
+        let _ = self.pending.done.send(Some(RebuildOutcome::Connected));
+    }
+
+    pub(super) fn finish_failed(mut self, error: &io::Error) {
+        self.remove_from_map();
+        self.settled = true;
+        let _ = self.pending.done.send(Some(RebuildOutcome::Failed {
+            kind: error.kind(),
+            message: error.to_string(),
+        }));
+    }
+}
+
+impl Drop for RebuildGuard {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.remove_from_map();
+            let _ = self
+                .pending
+                .done
+                .send(Some(RebuildOutcome::LeaderCancelled));
+        }
+    }
 }
 
 impl ConnectionKey {
@@ -111,6 +176,62 @@ impl DohDnsResolver {
             .map(|(client, _)| client)
     }
 
+    pub(super) fn claim_or_join_rebuild(&self, key: &ConnectionKey) -> RebuildSlot {
+        let mut map = self.rebuilds.lock().expect("DoH rebuild map poisoned");
+        if let Some(pending) = map.get(key) {
+            return RebuildSlot::Follower(pending.done.subscribe());
+        }
+        let (tx, _rx) = tokio::sync::watch::channel(None);
+        let pending = Arc::new(PendingRebuild { done: tx });
+        map.insert(key.clone(), pending.clone());
+        RebuildSlot::Leader(RebuildGuard {
+            rebuilds: self.rebuilds.clone(),
+            key: key.clone(),
+            pending,
+            settled: false,
+        })
+    }
+
+    pub(super) async fn wait_for_rebuild(
+        &self,
+        key: &ConnectionKey,
+        mut rx: tokio::sync::watch::Receiver<Option<RebuildOutcome>>,
+        deadline: tokio::time::Instant,
+    ) -> io::Result<RebuildOutcome> {
+        let cancel = self.owner.cancellation();
+        let mut gen_changes = self.egress.subscribe_generation();
+        let wait_gen = async {
+            loop {
+                if self.egress.generation() != key.generation {
+                    return;
+                }
+                if gen_changes.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "DoH pool closed while waiting for coalesced rebuild",
+            )),
+            _ = wait_gen => Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "DoH egress changed while waiting for coalesced rebuild",
+            )),
+            res = tokio::time::timeout_at(deadline, rx.wait_for(Option::is_some)) => {
+                let guard = res
+                    .map_err(|source| io::Error::new(io::ErrorKind::TimedOut, source))?
+                    .map_err(|_| io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "DoH coalesced rebuild dropped without outcome",
+                    ))?;
+                Ok(guard.clone().expect("wait_for guarantees Some"))
+            }
+        }
+    }
+
     pub(super) async fn ready_client_with_reuse(
         &self,
         addr: SocketAddr,
@@ -123,6 +244,9 @@ impl DohDnsResolver {
             generation: self.egress.generation(),
             detour: detour.map(ToOwned::to_owned),
         };
+        let deadline = super::super::ATTEMPT_DEADLINE
+            .try_with(|deadline| *deadline)
+            .unwrap_or_else(|_| tokio::time::Instant::now() + DNS_TIMEOUT);
         if let Some(client) = self.cached_client(&key).await {
             match client.ready().await {
                 Ok(client) => {
@@ -156,12 +280,67 @@ impl DohDnsResolver {
             }
         }
         for _attempt in 0..2 {
-            let connect_guard = self.connect_lock.lock().await;
+            key.ensure_current(&self.egress)?;
+            self.owner.ensure_open()?;
+            let rebuild_guard = match self.claim_or_join_rebuild(&key) {
+                RebuildSlot::Follower(rx) => {
+                    match self.wait_for_rebuild(&key, rx, deadline).await? {
+                        RebuildOutcome::Failed { kind, message } => {
+                            return Err(io::Error::new(kind, message));
+                        }
+                        RebuildOutcome::LeaderCancelled => continue,
+                        RebuildOutcome::Connected => {
+                            if let Some(client) = self.cached_client(&key).await {
+                                match client.ready().await {
+                                    Ok(client) => {
+                                        key.ensure_current(&self.egress)?;
+                                        self.stats
+                                            .connections_reused
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        tracing::debug!(
+                                            connection_id = client.state.id,
+                                            server = %addr,
+                                            detour = ?detour,
+                                            egress_generation = key.generation,
+                                            reused = true,
+                                            "selected coalesced cached DoH HTTP/2 connection"
+                                        );
+                                        return Ok((client, true));
+                                    }
+                                    Err((error, failed_state)) => {
+                                        tracing::debug!(
+                                            connection_id = failed_state.id,
+                                            server = %addr,
+                                            detour = ?detour,
+                                            egress_generation = key.generation,
+                                            %error,
+                                            "replacing stale coalesced DoH HTTP/2 connection"
+                                        );
+                                        self.evict_client(&failed_state, "coalesced_ready_failed")
+                                            .await;
+                                        key.ensure_current(&self.egress)?;
+                                        self.owner.ensure_open()?;
+                                        if failed_state.is_binding_revoked() {
+                                            return Err(error);
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+                RebuildSlot::Leader(guard) => guard,
+            };
+            let connect_guard = tokio::time::timeout_at(deadline, self.connect_lock.lock())
+                .await
+                .map_err(|source| io::Error::new(io::ErrorKind::TimedOut, source))?;
             key.ensure_current(&self.egress)?;
             self.owner.ensure_open()?;
             if let Some(client) = self.cached_client(&key).await {
-                // Release connect_lock before awaiting H2 stream readiness so
-                // concurrent queries never serialize on MAX_CONCURRENT_STREAMS.
+                // Publish Connected before dropping connect_lock so followers reuse it.
+                rebuild_guard.finish_connected();
                 drop(connect_guard);
                 match client.ready().await {
                     Ok(client) => {
@@ -175,7 +354,7 @@ impl DohDnsResolver {
                             detour = ?detour,
                             egress_generation = key.generation,
                             reused = true,
-                            "selected coalesced cached DoH HTTP/2 connection"
+                            "selected cached DoH HTTP/2 connection inside rebuild lock"
                         );
                         return Ok((client, true));
                     }
@@ -188,8 +367,7 @@ impl DohDnsResolver {
                             %error,
                             "replacing stale DoH HTTP/2 connection"
                         );
-                        self.evict_client(&failed_state, "coalesced_ready_failed")
-                            .await;
+                        self.evict_client(&failed_state, "lock_ready_failed").await;
                         key.ensure_current(&self.egress)?;
                         self.owner.ensure_open()?;
                         if failed_state.is_binding_revoked() {
@@ -202,16 +380,34 @@ impl DohDnsResolver {
             // This endpoint slot is being replaced. Stop its old users and join
             // the actual driver before allocating the replacement physical socket.
             self.retire_cached_clients(Some(key.addr), None).await;
-            let deadline = super::super::ATTEMPT_DEADLINE
-                .try_with(|deadline| *deadline)
-                .unwrap_or_else(|_| tokio::time::Instant::now() + DNS_TIMEOUT);
-            self.owner.drain_retired(deadline).await?;
-            self.owner.ensure_open()?;
+            if let Err(error) = self.owner.drain_retired(deadline).await {
+                if error.kind() != io::ErrorKind::TimedOut || tokio::time::Instant::now() < deadline
+                {
+                    rebuild_guard.finish_failed(&error);
+                }
+                return Err(error);
+            }
+            if let Err(error) = self.owner.ensure_open() {
+                rebuild_guard.finish_failed(&error);
+                return Err(error);
+            }
             let cancel = self.owner.cancellation();
-            let client = tokio::select! { biased;
-                _ = cancel.cancelled() => return Err(io::Error::new(io::ErrorKind::NotConnected, "DoH pool closed during inline setup")),
-                result = self.connect_client(&key, connector) => result?,
+            let connected = tokio::select! { biased;
+                _ = cancel.cancelled() => Err(io::Error::new(io::ErrorKind::NotConnected, "DoH pool closed during inline setup")),
+                result = self.connect_client(&key, connector) => result,
             };
+            let client = match connected {
+                Ok(client) => client,
+                Err(error) => {
+                    if error.kind() != io::ErrorKind::TimedOut
+                        || tokio::time::Instant::now() < deadline
+                    {
+                        rebuild_guard.finish_failed(&error);
+                    }
+                    return Err(error);
+                }
+            };
+            rebuild_guard.finish_connected();
             drop(connect_guard);
             let client = match client.ready().await {
                 Ok(client) => client,

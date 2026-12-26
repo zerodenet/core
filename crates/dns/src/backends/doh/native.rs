@@ -177,10 +177,15 @@ impl NativeClient {
 }
 /// Logical exchange completion or confirmed retirement of its actual pool
 /// owners. This is deliberately not a native-close receipt.
-pub(crate) struct NativeCompletion(());
+pub(crate) struct NativeCompletion {
+    recovered_from_stale: bool,
+}
 impl NativeCompletion {
     pub(crate) fn is_settled(&self) -> bool {
         true
+    }
+    pub(crate) fn recovered_from_stale(&self) -> bool {
+        self.recovered_from_stale
     }
 }
 impl DohDnsResolver {
@@ -271,7 +276,12 @@ impl DohDnsResolver {
                                 .stale_retry_recoveries
                                 .fetch_add(1, Ordering::Relaxed);
                         }
-                        return Attempt::pooled(Ok(answer), Some(NativeCompletion(())));
+                        return Attempt::pooled(
+                            Ok(answer),
+                            Some(NativeCompletion {
+                                recovered_from_stale: attempt_idx > 0 || last.is_some(),
+                            }),
+                        );
                     }
                     Err(opening) => {
                         let mut can_retry_stale = false;
@@ -339,7 +349,9 @@ impl DohDnsResolver {
         }
         Attempt::pooled(
             Err(last.unwrap_or_else(|| io::Error::other("DoH has no original endpoint"))),
-            Some(NativeCompletion(())),
+            Some(NativeCompletion {
+                recovered_from_stale: false,
+            }),
         )
     }
 }

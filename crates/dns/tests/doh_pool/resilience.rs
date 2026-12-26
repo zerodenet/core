@@ -56,6 +56,10 @@ struct TlsDohServer {
     conn_requests: Arc<Mutex<Vec<usize>>>,
     seen_domains: Arc<Mutex<Vec<String>>>,
     dynamic_mode: Arc<AtomicU8>,
+    drop_before_tls: Arc<AtomicBool>,
+    first_drop_delay_ms: Arc<AtomicUsize>,
+    pre_tls_delay_ms: Arc<AtomicUsize>,
+    close_next_h2_request_once: Arc<AtomicBool>,
     trigger_fault: Arc<Notify>,
     fault_injected: Arc<Notify>,
     task: tokio::task::JoinHandle<()>,
@@ -91,6 +95,10 @@ impl TlsDohServer {
             FaultInjection::StallFirstConn => MODE_STALL_FIRST,
             _ => MODE_HEALTHY,
         }));
+        let drop_before_tls = Arc::new(AtomicBool::new(false));
+        let first_drop_delay_ms = Arc::new(AtomicUsize::new(0));
+        let pre_tls_delay_ms = Arc::new(AtomicUsize::new(0));
+        let close_next_h2_request_once = Arc::new(AtomicBool::new(false));
         let trigger_fault = Arc::new(Notify::new());
         let fault_injected = Arc::new(Notify::new());
 
@@ -99,6 +107,10 @@ impl TlsDohServer {
         let conn_requests_c = conn_requests.clone();
         let seen_domains_c = seen_domains.clone();
         let dynamic_mode_c = dynamic_mode.clone();
+        let drop_before_tls_c = drop_before_tls.clone();
+        let first_drop_delay_ms_c = first_drop_delay_ms.clone();
+        let pre_tls_delay_ms_c = pre_tls_delay_ms.clone();
+        let close_next_h2_request_once_c = close_next_h2_request_once.clone();
         let trigger_fault_c = trigger_fault.clone();
         let fault_injected_c = fault_injected.clone();
 
@@ -120,6 +132,10 @@ impl TlsDohServer {
                         let conn_requests = conn_requests_c.clone();
                         let seen_domains = seen_domains_c.clone();
                         let dynamic_mode = dynamic_mode_c.clone();
+                        let drop_before_tls = drop_before_tls_c.clone();
+                        let first_drop_delay_ms = first_drop_delay_ms_c.clone();
+                        let pre_tls_delay_ms = pre_tls_delay_ms_c.clone();
+                        let close_next_h2_request_once = close_next_h2_request_once_c.clone();
                         let trigger_fault = trigger_fault_c.clone();
                         let fault_injected = fault_injected_c.clone();
                         tasks.spawn(async move {
@@ -131,6 +147,19 @@ impl TlsDohServer {
                             }
                             active.fetch_add(1, Ordering::AcqRel);
                             let _guard = ActiveGuard(active);
+
+                            let pre_delay = pre_tls_delay_ms.swap(0, Ordering::AcqRel);
+                            if pre_delay > 0 {
+                                tokio::time::sleep(Duration::from_millis(pre_delay as u64)).await;
+                            }
+                            if drop_before_tls.load(Ordering::Acquire) {
+                                let delay = first_drop_delay_ms.swap(0, Ordering::AcqRel);
+                                if delay > 0 {
+                                    tokio::time::sleep(Duration::from_millis(delay as u64)).await;
+                                }
+                                drop(tcp);
+                                return;
+                            }
 
                             if matches!(injection, FaultInjection::ResetAfterFirst) && conn_idx == 0 {
                                 #[allow(deprecated)]
@@ -188,6 +217,9 @@ impl TlsDohServer {
                                 {
                                     let mut counts = conn_requests.lock().unwrap();
                                     counts[conn_idx] += 1;
+                                }
+                                if close_next_h2_request_once.swap(false, Ordering::AcqRel) {
+                                    break;
                                 }
                                 let mode = dynamic_mode.load(Ordering::Acquire);
                                 if mode == MODE_ALWAYS_FAIL_CLOSE {
@@ -256,6 +288,10 @@ impl TlsDohServer {
             conn_requests,
             seen_domains,
             dynamic_mode,
+            drop_before_tls,
+            first_drop_delay_ms,
+            pre_tls_delay_ms,
+            close_next_h2_request_once,
             trigger_fault,
             fault_injected,
             task,
@@ -558,6 +594,45 @@ impl NativeHarness {
     }
 }
 
+fn nearest_rank_p99(sorted_latencies: &[u128]) -> u128 {
+    if sorted_latencies.is_empty() {
+        return 0;
+    }
+    let rank = (99 * sorted_latencies.len()).div_ceil(100);
+    sorted_latencies[rank.saturating_sub(1)]
+}
+
+#[cfg(unix)]
+fn process_open_fd_or_handle_count() -> Option<usize> {
+    for path in ["/dev/fd", "/proc/self/fd"] {
+        if let Ok(entries) = std::fs::read_dir(path) {
+            return Some(entries.count());
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn process_open_fd_or_handle_count() -> Option<usize> {
+    extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn GetProcessHandleCount(
+            h_process: *mut core::ffi::c_void,
+            pdw_handle_count: *mut u32,
+        ) -> i32;
+    }
+    let mut count = 0u32;
+    // SAFETY: GetCurrentProcess returns a pseudo-handle valid for the current process,
+    // and `count` is a valid aligned out-pointer.
+    let ok = unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) };
+    (ok != 0).then_some(count as usize)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn process_open_fd_or_handle_count() -> Option<usize> {
+    None
+}
+
 #[derive(Debug)]
 struct LoadSummary {
     scenario: &'static str,
@@ -570,6 +645,9 @@ struct LoadSummary {
     p99_ms: u128,
     residual_leases: usize,
     residual_drivers: usize,
+    active_connections: usize,
+    fd_before: Option<usize>,
+    fd_after: Option<usize>,
 }
 
 async fn run_native_100_concurrent(
@@ -577,6 +655,7 @@ async fn run_native_100_concurrent(
     injection: FaultInjection,
     inject_during_burst: bool,
 ) -> LoadSummary {
+    let fd_before = process_open_fd_or_handle_count();
     let server = TlsDohServer::start(injection, [203, 0, 113, 88]).await;
     let egress = EgressInterfaceControl::default();
     let harness = NativeHarness::start(server.addr, 128, 4, 8, egress.clone()).await;
@@ -649,12 +728,16 @@ async fn run_native_100_concurrent(
         }
     }
     latencies.sort_unstable();
-    let p99_ms = latencies[(latencies.len() * 99) / 100];
+    let p99_ms = nearest_rank_p99(&latencies);
     let total_conns = server.accepted.load(Ordering::Acquire);
     let old_conn_requests = server.conn_request_count(0);
     harness.shutdown(&resolver).await;
     server.wait_active_connections(0).await;
+    let active_connections = server.active_connections.load(Ordering::Acquire);
     let witness = resolver.owner.test_witness();
+    drop(resolver);
+    drop(server);
+    let fd_after = process_open_fd_or_handle_count();
     LoadSummary {
         scenario,
         total: 100,
@@ -666,6 +749,9 @@ async fn run_native_100_concurrent(
         p99_ms,
         residual_leases: witness.active_leases,
         residual_drivers: witness.registered_driver_tasks,
+        active_connections,
+        fd_before,
+        fd_after,
     }
 }
 
@@ -706,19 +792,32 @@ async fn concurrent_100_queries_recover_from_idle_goaway_rst_and_custody_content
         ),
     ] {
         let summary = run_native_100_concurrent(name, injection, mid_burst).await;
-        eprintln!(
-            "[DOH160_AFTER] scenario={} ok={}/{} fail={} custody_lost={} rebuilds={} conn0_reqs={} p99_ms={} residual_leases={} residual_drivers={}",
-            summary.scenario,
-            summary.succeeded,
-            summary.total,
-            summary.failed,
-            summary.custody_lost,
-            summary.rebuilds,
-            summary.old_conn_requests,
-            summary.p99_ms,
-            summary.residual_leases,
-            summary.residual_drivers
-        );
+        let fd_delta = summary
+            .fd_before
+            .zip(summary.fd_after)
+            .map(|(b, a)| a as isize - b as isize);
+        let bench_sample = serde_json::json!({
+            "schema": "zero.perf.doh_resilience.v1",
+            "issue": "#160",
+            "benchmark_ref": "#155",
+            "scenario": summary.scenario,
+            "total_queries": summary.total,
+            "succeeded": summary.succeeded,
+            "failed": summary.failed,
+            "success_rate": (summary.succeeded as f64) / (summary.total as f64),
+            "failure_amplification": summary.failed,
+            "p99_ms_nearest_rank": summary.p99_ms,
+            "rebuilds": summary.rebuilds,
+            "conn0_reqs": summary.old_conn_requests,
+            "custody_lost": summary.custody_lost,
+            "residual_leases": summary.residual_leases,
+            "residual_drivers": summary.residual_drivers,
+            "residual_active_connections": summary.active_connections,
+            "process_fd_or_handle_before": summary.fd_before,
+            "process_fd_or_handle_after": summary.fd_after,
+            "process_fd_or_handle_delta": fd_delta,
+        });
+        eprintln!("[DOH160_BENCH_JSON] {bench_sample}");
         assert_eq!(summary.succeeded, 100, "{summary:?}");
         assert_eq!(summary.failed, 0, "{summary:?}");
         assert_eq!(summary.custody_lost, 0, "{summary:?}");
@@ -731,6 +830,7 @@ async fn concurrent_100_queries_recover_from_idle_goaway_rst_and_custody_content
         }
         assert_eq!(summary.residual_leases, 0, "{summary:?}");
         assert_eq!(summary.residual_drivers, 0, "{summary:?}");
+        assert_eq!(summary.active_connections, 0, "{summary:?}");
     }
 
     // Standalone TLS/H2 GOAWAY & RST with 100 concurrent queries.
@@ -1369,4 +1469,355 @@ async fn failure_telemetry_separates_upstream_servfail_transport_budget_and_loca
     let end = Instant::now() + Duration::from_secs(2);
     dns.shutdown_queries(end).await.unwrap();
     dns.shutdown_doh_pools(end).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sustained_pre_tls_failure_coalesces_rebuild_wave_without_redial_storm_and_recovers() {
+    // 1. Native path: 100 concurrent unique A queries after idle disconnect while
+    //    upstream drops TCP before TLS (120ms delay on first rebuild).
+    {
+        let server =
+            TlsDohServer::start(FaultInjection::CloseIdleAfterFirst, [203, 0, 113, 61]).await;
+        let egress = EgressInterfaceControl::default();
+        let harness = NativeHarness::start(server.addr, 128, 4, 8, egress.clone()).await;
+        let resolver = server.tls_resolver(egress.clone());
+
+        let warm_q =
+            crate::message::build_query("warm-storm-native.doh160.test", crate::message::TYPE_A)
+                .unwrap();
+        let (warm_res, _) = resolver
+            .exchange_native(
+                harness.provider.clone(),
+                None,
+                &warm_q,
+                Instant::now() + Duration::from_secs(3),
+            )
+            .await
+            .into_parts();
+        warm_res.expect("warmup query must succeed");
+        assert_eq!(server.accepted.load(Ordering::Acquire), 1);
+
+        let injected = server.fault_injected.notified();
+        tokio::pin!(injected);
+        injected.as_mut().enable();
+        server.trigger_fault.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), injected)
+            .await
+            .unwrap();
+        server.wait_active_connections(0).await;
+
+        server.first_drop_delay_ms.store(120, Ordering::Release);
+        server.drop_before_tls.store(true, Ordering::Release);
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(100));
+        let mut handles = Vec::with_capacity(100);
+        for i in 0..100usize {
+            let resolver = resolver.clone();
+            let provider = harness.provider.clone();
+            let barrier = barrier.clone();
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                let q = crate::message::build_query(
+                    &format!("storm-native-{i}.doh160.test"),
+                    crate::message::TYPE_A,
+                )
+                .unwrap();
+                let (res, _) = resolver
+                    .exchange_native(provider, None, &q, Instant::now() + Duration::from_secs(3))
+                    .await
+                    .into_parts();
+                res
+            }));
+        }
+        let mut failed = 0usize;
+        for h in handles {
+            assert!(h.await.unwrap().is_err());
+            failed += 1;
+        }
+        assert_eq!(failed, 100);
+        let native_redials = server.accepted.load(Ordering::Acquire).saturating_sub(1);
+        assert!(
+            native_redials <= 2,
+            "native same-wave rebuild failure must coalesce instead of redialing per waiter (got {native_redials} accepts)"
+        );
+
+        // Upstream recovers -> next query succeeds immediately without permanent negative caching.
+        server.drop_before_tls.store(false, Ordering::Release);
+        let rec_q =
+            crate::message::build_query("recover-storm-native.doh160.test", crate::message::TYPE_A)
+                .unwrap();
+        let (rec_res, _) = resolver
+            .exchange_native(
+                harness.provider.clone(),
+                None,
+                &rec_q,
+                Instant::now() + Duration::from_secs(3),
+            )
+            .await
+            .into_parts();
+        rec_res.expect("next query after upstream recovery must succeed");
+
+        harness.shutdown(&resolver).await;
+        server.wait_active_connections(0).await;
+    }
+
+    // 2. Standalone path: identical 100-concurrent pre-TLS drop wave + recovery.
+    {
+        let server =
+            TlsDohServer::start(FaultInjection::CloseIdleAfterFirst, [203, 0, 113, 62]).await;
+        let resolver = server.tls_resolver(EgressInterfaceControl::default());
+
+        let warm_q = crate::message::build_query(
+            "warm-storm-standalone.doh160.test",
+            crate::message::TYPE_A,
+        )
+        .unwrap();
+        resolver.exchange(&warm_q, None, None).await.unwrap();
+        assert_eq!(server.accepted.load(Ordering::Acquire), 1);
+
+        let injected = server.fault_injected.notified();
+        tokio::pin!(injected);
+        injected.as_mut().enable();
+        server.trigger_fault.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), injected)
+            .await
+            .unwrap();
+        server.wait_active_connections(0).await;
+
+        server.first_drop_delay_ms.store(120, Ordering::Release);
+        server.drop_before_tls.store(true, Ordering::Release);
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(100));
+        let mut handles = Vec::with_capacity(100);
+        for i in 0..100usize {
+            let resolver = resolver.clone();
+            let barrier = barrier.clone();
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                let q = crate::message::build_query(
+                    &format!("storm-standalone-{i}.doh160.test"),
+                    crate::message::TYPE_A,
+                )
+                .unwrap();
+                resolver.exchange(&q, None, None).await
+            }));
+        }
+        for h in handles {
+            assert!(h.await.unwrap().is_err());
+        }
+        let standalone_redials = server.accepted.load(Ordering::Acquire).saturating_sub(1);
+        assert!(
+            standalone_redials <= 2,
+            "standalone same-wave rebuild failure must coalesce instead of redialing per waiter (got {standalone_redials} accepts)"
+        );
+
+        server.drop_before_tls.store(false, Ordering::Release);
+        let rec_q = crate::message::build_query(
+            "recover-storm-standalone.doh160.test",
+            crate::message::TYPE_A,
+        )
+        .unwrap();
+        resolver
+            .exchange(&rec_q, None, None)
+            .await
+            .expect("standalone query after upstream recovery must succeed");
+
+        resolver
+            .owner
+            .shutdown(Instant::now() + Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(resolver.owner.drained());
+        server.wait_active_connections(0).await;
+    }
+
+    // 3. Independent deadline preservation: a leader with a short personal timeout
+    //    must not poison a follower with a longer deadline.
+    {
+        let server = TlsDohServer::start(FaultInjection::None, [203, 0, 113, 63]).await;
+        server.pre_tls_delay_ms.store(160, Ordering::Release);
+        let egress = EgressInterfaceControl::default();
+        let harness = NativeHarness::start(server.addr, 16, 4, 8, egress.clone()).await;
+        let resolver = server.tls_resolver(egress);
+
+        let leader = {
+            let resolver = resolver.clone();
+            let provider = harness.provider.clone();
+            tokio::spawn(async move {
+                let q =
+                    crate::message::build_query("leader-short.doh160.test", crate::message::TYPE_A)
+                        .unwrap();
+                let (res, _) = resolver
+                    .exchange_native(
+                        provider,
+                        None,
+                        &q,
+                        Instant::now() + Duration::from_millis(60),
+                    )
+                    .await
+                    .into_parts();
+                res
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let follower = {
+            let resolver = resolver.clone();
+            let provider = harness.provider.clone();
+            tokio::spawn(async move {
+                let q = crate::message::build_query(
+                    "follower-long.doh160.test",
+                    crate::message::TYPE_A,
+                )
+                .unwrap();
+                let (res, _) = resolver
+                    .exchange_native(provider, None, &q, Instant::now() + Duration::from_secs(3))
+                    .await
+                    .into_parts();
+                res
+            })
+        };
+        assert_eq!(
+            leader.await.unwrap().unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        follower
+            .await
+            .unwrap()
+            .expect("follower with longer deadline must succeed after leader timeout");
+        harness.shutdown(&resolver).await;
+        server.wait_active_connections(0).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn single_backend_stale_retry_recovery_and_coalesced_flights_update_unique_query_stats() {
+    // Case 1 & 2: single default_doh without fallback -> transparent stale retry recovery
+    // and coalesced multi-waiter flight de-duplication.
+    {
+        let server = TlsDohServer::start(FaultInjection::None, [203, 0, 113, 53]).await;
+        let config: zero_config::DnsConfig = serde_json::from_value(serde_json::json!({
+            "servers": { "default_doh": server.server_json() },
+            "default_server": "default_doh",
+            "policy": {
+                "address_family": "ipv4_only",
+                "timeout_ms": 3000
+            }
+        }))
+        .unwrap();
+        let dns = Arc::new(DnsSystem::build(Some(&config)).unwrap());
+        install_doh_ca(&dns, "default_doh", server.certificate.clone()).unwrap();
+
+        // Warmup connection 0.
+        assert_eq!(
+            dns.resolve_real("warm-single.stats.test").await.unwrap(),
+            vec![IpAddress::V4([203, 0, 113, 53])]
+        );
+        assert_eq!(dns.failure_stats().affected_unique_queries, 0);
+
+        // Close connection 0 on the very next accepted H2 request, then serve healthy on conn 1.
+        server
+            .close_next_h2_request_once
+            .store(true, Ordering::Release);
+        assert_eq!(
+            dns.resolve_real("single-stale-recover.stats.test")
+                .await
+                .unwrap(),
+            vec![IpAddress::V4([203, 0, 113, 53])]
+        );
+        let pool = dns.doh_pool_stats();
+        assert_eq!(pool.stale_retries, 1, "{pool:?}");
+        assert_eq!(pool.stale_retry_recoveries, 1, "{pool:?}");
+        let stats = dns.failure_stats();
+        assert_eq!(stats.affected_unique_queries, 1, "{stats:?}");
+        assert_eq!(stats.recovered_unique_queries, 1, "{stats:?}");
+        assert_eq!(stats.failed_unique_queries, 0, "{stats:?}");
+
+        // Coalesced waiters: 10 concurrent identical queries share 1 logical flight -> +1/+1/+0.
+        server
+            .close_next_h2_request_once
+            .store(true, Ordering::Release);
+        let barrier = Arc::new(tokio::sync::Barrier::new(10));
+        let mut handles = Vec::with_capacity(10);
+        for _ in 0..10 {
+            let dns = dns.clone();
+            let barrier = barrier.clone();
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                dns.resolve_real("coalesced-stale-recover.stats.test").await
+            }));
+        }
+        for h in handles {
+            assert_eq!(
+                h.await.unwrap().unwrap(),
+                vec![IpAddress::V4([203, 0, 113, 53])]
+            );
+        }
+        let stats2 = dns.failure_stats();
+        assert_eq!(
+            stats2.affected_unique_queries, 2,
+            "coalesced waiters must count as 1 logical unique query: {stats2:?}"
+        );
+        assert_eq!(stats2.recovered_unique_queries, 2, "{stats2:?}");
+        assert_eq!(stats2.failed_unique_queries, 0, "{stats2:?}");
+
+        // Final failure on single backend -> +1 affected, +1 failed, recovered unchanged.
+        server.set_dynamic_mode(MODE_ALWAYS_FAIL_CLOSE);
+        assert!(dns.resolve_real("final-fail.stats.test").await.is_err());
+        let stats3 = dns.failure_stats();
+        assert_eq!(stats3.affected_unique_queries, 3, "{stats3:?}");
+        assert_eq!(stats3.recovered_unique_queries, 2, "{stats3:?}");
+        assert_eq!(stats3.failed_unique_queries, 1, "{stats3:?}");
+
+        let end = Instant::now() + Duration::from_secs(2);
+        dns.shutdown_queries(end).await.unwrap();
+        dns.shutdown_doh_pools(end).await.unwrap();
+    }
+
+    // Case 3: primary stale retry hits upstream SERVFAIL -> fallback succeeds -> +1/+1/+0.
+    {
+        let primary = TlsDohServer::start(FaultInjection::None, [203, 0, 113, 11]).await;
+        let fallback = TlsDohServer::start(FaultInjection::None, [203, 0, 113, 22]).await;
+        let config: zero_config::DnsConfig = serde_json::from_value(serde_json::json!({
+            "servers": {
+                "primary_doh": primary.server_json(),
+                "fallback_doh": fallback.server_json()
+            },
+            "default_server": "primary_doh",
+            "policy": {
+                "address_family": "ipv4_only",
+                "fallback_servers": ["fallback_doh"],
+                "timeout_ms": 3000
+            }
+        }))
+        .unwrap();
+        let dns = DnsSystem::build(Some(&config)).unwrap();
+        install_doh_ca(&dns, "primary_doh", primary.certificate.clone()).unwrap();
+        install_doh_ca(&dns, "fallback_doh", fallback.certificate.clone()).unwrap();
+
+        assert_eq!(
+            dns.resolve_real("warm-fb.stats.test").await.unwrap(),
+            vec![IpAddress::V4([203, 0, 113, 11])]
+        );
+        // Primary closes conn 0 on next request AND returns upstream SERVFAIL on rebuild;
+        // fallback answers cleanly.
+        primary.set_dynamic_mode(MODE_UPSTREAM_SERVFAIL);
+        primary
+            .close_next_h2_request_once
+            .store(true, Ordering::Release);
+        assert_eq!(
+            dns.resolve_real("fallback-after-stale.stats.test")
+                .await
+                .unwrap(),
+            vec![IpAddress::V4([203, 0, 113, 22])]
+        );
+        let stats = dns.failure_stats();
+        assert_eq!(stats.upstream_servfail, 1, "{stats:?}");
+        assert_eq!(stats.affected_unique_queries, 1, "{stats:?}");
+        assert_eq!(stats.recovered_unique_queries, 1, "{stats:?}");
+        assert_eq!(stats.failed_unique_queries, 0, "{stats:?}");
+
+        let end = Instant::now() + Duration::from_secs(2);
+        dns.shutdown_queries(end).await.unwrap();
+        dns.shutdown_doh_pools(end).await.unwrap();
+    }
 }

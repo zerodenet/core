@@ -7,11 +7,24 @@ impl DohDnsResolver {
         detour: Option<&str>,
         connector: Option<&dyn crate::DnsOutboundConnector>,
     ) -> io::Result<Vec<u8>> {
+        self.exchange_tracked(query, detour, connector)
+            .await
+            .map(|(response, _)| response)
+    }
+
+    pub(crate) async fn exchange_tracked(
+        &self,
+        query: &[u8],
+        detour: Option<&str>,
+        connector: Option<&dyn crate::DnsOutboundConnector>,
+    ) -> io::Result<(Vec<u8>, bool)> {
         let addrs = self.endpoint_addresses();
         let mut last_error = None;
         for addr in addrs {
             match self.exchange_with(addr, query, detour, connector).await {
-                Ok(response) => return Ok(response),
+                Ok((response, stale_recovered)) => {
+                    return Ok((response, stale_recovered || last_error.is_some()))
+                }
                 // Only our own completed request + failed actual retirement
                 // constructs this top-level sealed payload. Another candidate
                 // cannot overtake that original owner or its retained source.
@@ -36,7 +49,7 @@ impl DohDnsResolver {
         query: &[u8],
         detour: Option<&str>,
         connector: Option<&dyn crate::DnsOutboundConnector>,
-    ) -> io::Result<Vec<u8>> {
+    ) -> io::Result<(Vec<u8>, bool)> {
         let initial_generation = self.egress.generation();
         let original_ceiling = tokio::time::Instant::now() + DNS_TIMEOUT;
         let deadline = super::super::ATTEMPT_DEADLINE
@@ -68,7 +81,7 @@ impl DohDnsResolver {
                             .stale_retry_recoveries
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
-                    return Ok(response);
+                    return Ok((response, attempt_idx > 0));
                 }
                 Err(opening) => {
                     let mut can_retry_stale = false;

@@ -1,8 +1,9 @@
+use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
-    Arc,
+    Arc, Mutex as StdMutex,
 };
 use std::time::Duration;
 
@@ -62,6 +63,7 @@ pub(crate) struct DohDnsResolver {
     clients: Arc<tokio::sync::Mutex<Vec<DohClient>>>,
     pub(crate) owner: Arc<owner::DriverOwner>,
     connect_lock: Arc<tokio::sync::Mutex<()>>,
+    rebuilds: Arc<StdMutex<HashMap<client::ConnectionKey, Arc<client::PendingRebuild>>>>,
     stats: Arc<DohPoolCounters>,
     #[cfg(feature = "test-support")]
     test_io_started: std::sync::atomic::AtomicBool,
@@ -146,6 +148,7 @@ impl DohDnsResolver {
             clients,
             owner,
             connect_lock,
+            rebuilds: Arc::default(),
             stats: Arc::default(),
             #[cfg(feature = "test-support")]
             test_io_started: std::sync::atomic::AtomicBool::new(false),

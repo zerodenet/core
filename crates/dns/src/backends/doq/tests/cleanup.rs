@@ -41,7 +41,7 @@ async fn unsettled_actual_endpoint_keeps_query_and_cleanup_errors_and_never_dial
         send.write_u16(1).await.unwrap();
         send.write_all(&[0]).await.unwrap();
         send.finish().unwrap();
-        let (result, permits_fallback) = caller.await.unwrap();
+        let (result, permits_fallback, _) = caller.await.unwrap();
         assert!(!permits_fallback, "an actual Unsettled endpoint also forbids the configured next backend");
         let returned = result.unwrap_err();
         assert_eq!(returned.kind(), io::ErrorKind::TimedOut);
