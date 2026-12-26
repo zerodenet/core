@@ -12,8 +12,17 @@ pub(crate) enum TransportFailureOrigin {
     Upstream,
 }
 
+/// Observed by the bidirectional copy, not inferred from the final I/O error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RelayOrder {
+    Unknown,
+    ClientFinFirst,
+    UpstreamFirst,
+}
+
 #[derive(Debug)]
 struct TransportFailure {
+    order: RelayOrder,
     origin: TransportFailureOrigin,
     operation: &'static str,
     source: io::Error,
@@ -36,14 +45,33 @@ pub(crate) fn attributed_error(
     operation: &'static str,
     source: io::Error,
 ) -> io::Error {
+    ordered_error(origin, operation, source, RelayOrder::Unknown)
+}
+
+pub(super) fn ordered_error(
+    origin: TransportFailureOrigin,
+    operation: &'static str,
+    source: io::Error,
+    order: RelayOrder,
+) -> io::Error {
     io::Error::new(
         source.kind(),
         TransportFailure {
+            order,
             origin,
             operation,
             source,
         },
     )
+}
+
+pub(crate) fn relay_order(error: &zero_engine::EngineError) -> RelayOrder {
+    let zero_engine::EngineError::Io(io) = error else {
+        return RelayOrder::Unknown;
+    };
+    io.get_ref()
+        .and_then(|inner| inner.downcast_ref::<TransportFailure>())
+        .map_or(RelayOrder::Unknown, |failure| failure.order)
 }
 
 /// `io::Error::source` can skip its immediate boxed error. Inspect `get_ref`

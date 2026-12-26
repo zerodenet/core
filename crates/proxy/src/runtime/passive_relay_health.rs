@@ -3,6 +3,7 @@ use zero_engine::{
 };
 
 use crate::runtime::relay_failure::classify_relay_failure;
+use crate::transport::{relay_order, RelayOrder};
 
 const EARLY_RELAY_FAILURE_LIMIT_MS: u64 = 3_000;
 
@@ -19,7 +20,7 @@ pub(crate) fn classify_relay_outcome(
 
     if record.duration_ms <= EARLY_RELAY_FAILURE_LIMIT_MS
         && record.outbound_tx_bytes > 0
-        && error.is_some_and(is_early_transport_failure)
+        && error.is_some_and(|error| is_early_transport_failure(record.network, error))
     {
         return PassiveRelayOutcome::Failure;
     }
@@ -112,13 +113,19 @@ fn local_establishment_message(message: &str) -> bool {
         || message.contains("dns backend")
 }
 
-fn is_early_transport_failure(error: &EngineError) -> bool {
-    if is_unexpected_eof(error) {
-        return true;
-    }
+fn is_early_transport_failure(network: zero_core::Network, error: &EngineError) -> bool {
     let message = error.to_string().to_ascii_lowercase();
-    message.contains("unexpected eof")
-        || message.contains("broken pipe")
+    let eof = is_unexpected_eof(error) || message.contains("unexpected eof");
+    if network == zero_core::Network::Tcp {
+        // Upstream I/O may fail in response to a forwarded FIN. An error
+        // without a bidirectional observation cannot establish EOF order.
+        match relay_order(error) {
+            RelayOrder::ClientFinFirst => return false,
+            RelayOrder::Unknown if eof => return false,
+            _ => {}
+        }
+    }
+    eof || message.contains("broken pipe")
         || message.contains("connection reset")
         || message.contains("forcibly closed")
         || message.contains("os error 10054")

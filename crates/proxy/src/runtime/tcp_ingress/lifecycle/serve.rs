@@ -89,12 +89,14 @@ async fn serve_with_identity_inner<P: InboundProtocol>(
     )?;
     let mut pipe = TcpPipe::new(runtime);
     let dispatch_result = tokio::select! {
-        result = pipe.dispatch(TcpPipeInput { session: &mut session, admitted: Some(demand) }) => result,
+        // A requested cancellation wins over a simultaneously ready I/O error.
+        biased;
         _ = &mut cancel_rx => {
             let reason = handle.cancellation_reason().unwrap_or_else(|| "cancelled".to_owned());
             let _ = handle.finish_with_reason(SessionOutcome::Cancelled, Some(reason));
             return Ok(());
         }
+        result = pipe.dispatch(TcpPipeInput { session: &mut session, admitted: Some(demand) }) => result,
     };
 
     match dispatch_result {
@@ -143,6 +145,13 @@ async fn serve_with_identity_inner<P: InboundProtocol>(
             let idle_timeout = runtime.idle_timeout();
             let activity = TcpRelayActivity::new();
             let relay_result = tokio::select! {
+                // A requested cancellation wins over a simultaneously ready I/O error.
+                biased;
+                _ = &mut cancel_rx => {
+                    let reason = handle.cancellation_reason().unwrap_or_else(|| "cancelled".to_owned());
+                    let _ = handle.finish_with_reason(SessionOutcome::Cancelled, Some(reason));
+                    return Ok(());
+                }
                 result = protocol.relay(
                     client,
                     result.upstream,
@@ -152,11 +161,6 @@ async fn serve_with_identity_inner<P: InboundProtocol>(
                     activity.clone(),
                 ) => Some(result),
                 _ = activity.wait_for_idle(idle_timeout) => None,
-                _ = &mut cancel_rx => {
-                    let reason = handle.cancellation_reason().unwrap_or_else(|| "cancelled".to_owned());
-                    let _ = handle.finish_with_reason(SessionOutcome::Cancelled, Some(reason));
-                    return Ok(());
-                }
             };
 
             match relay_result {

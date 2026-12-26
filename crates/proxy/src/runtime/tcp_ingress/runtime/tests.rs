@@ -411,3 +411,6 @@ async fn accepted_tcp_state_does_not_embed_the_complete_routing_and_dns_state() 
 
 #[cfg(feature = "socks5")]
 mod urltest;
+
+#[cfg(feature = "shadowsocks")]
+mod relay_eof;

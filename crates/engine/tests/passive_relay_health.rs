@@ -74,11 +74,11 @@ fn early_failures_move_only_the_affected_target_to_an_alternate() {
     assert_eq!(primary_identity.config_index(), 0);
     assert_eq!(primary_tag, "primary");
 
-    let selection = zero_engine::PassiveRelaySelection {
-        policy_tag: "auto".to_owned(),
-        member_tag: "primary".to_owned(),
-        half_open: false,
-    };
+    let selection = engine
+        .resolve_route_decision_for_flow(RouteDecision::Route("auto".into()), &target, 14788)
+        .unwrap()
+        .2
+        .remove(0);
     for _ in 0..3 {
         engine.record_passive_relay_outcome(
             &selection,
@@ -101,11 +101,11 @@ fn early_failures_move_only_the_affected_target_to_an_alternate() {
 fn quarantine_transition_is_visible_in_control_plane_events() {
     let engine = engine();
     let target = Address::Domain("landing.example".to_owned());
-    let selection = zero_engine::PassiveRelaySelection {
-        policy_tag: "auto".to_owned(),
-        member_tag: "primary".to_owned(),
-        half_open: false,
-    };
+    let selection = engine
+        .resolve_route_decision_for_flow(RouteDecision::Route("auto".into()), &target, 14788)
+        .unwrap()
+        .2
+        .remove(0);
 
     for _ in 0..3 {
         engine.record_passive_relay_outcome(

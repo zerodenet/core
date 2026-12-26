@@ -8,4 +8,4 @@ pub use passive_relay::{PassiveRelayHealthKey, PassiveRelayOutcome, PassiveRelay
 pub use probe::{ProbeTrigger, ProbeTriggerAck, ProbeTriggerRegistry};
 
 pub(crate) use outbound::OutboundHealth;
-pub(crate) use passive_relay::{PassiveRelayHealth, PassiveRelayHealthTransition};
+pub(crate) use passive_relay::{PassiveRelayHealth, PassiveRelayHealthTransition, RelayAdmission};

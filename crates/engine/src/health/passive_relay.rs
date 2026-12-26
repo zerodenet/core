@@ -1,7 +1,7 @@
 //! Passive relay health observation, quarantine, and half-open recovery.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use zero_core::Address;
@@ -26,6 +26,15 @@ pub struct PassiveRelaySelection {
     pub policy_tag: String,
     pub member_tag: String,
     pub half_open: bool,
+    pub(crate) admission: RelayAdmission,
+}
+
+/// Only a recovery trial allocates. The flow (including any clones) owns
+/// the lease; the health table must never keep a cancelled flow alive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RelayAdmission {
+    Regular,
+    Trial(Arc<()>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,7 +61,7 @@ struct Entry {
     observations: VecDeque<Observation>,
     quarantined_until: Option<Instant>,
     quarantine_duration: Duration,
-    half_open_in_flight: bool,
+    trial: Weak<()>,
 }
 
 impl Entry {
@@ -61,7 +70,7 @@ impl Entry {
             observations: VecDeque::new(),
             quarantined_until: None,
             quarantine_duration: INITIAL_QUARANTINE,
-            half_open_in_flight: false,
+            trial: Weak::new(),
         }
     }
 
@@ -76,29 +85,38 @@ impl Entry {
     }
 
     fn is_idle(&self) -> bool {
-        self.observations.is_empty()
-            && self.quarantined_until.is_none()
-            && !self.half_open_in_flight
+        self.observations.is_empty() && self.quarantined_until.is_none()
     }
 
-    fn allow_flow(&mut self, now: Instant) -> Option<bool> {
+    fn allow_flow(&mut self, now: Instant) -> Option<RelayAdmission> {
         self.retain_recent(now);
         let Some(until) = self.quarantined_until else {
-            return Some(false);
+            return Some(RelayAdmission::Regular);
         };
-        if now < until || self.half_open_in_flight {
+        if now < until || self.trial.strong_count() != 0 {
             return None;
         }
-        self.half_open_in_flight = true;
-        Some(true)
+        let trial = Arc::new(());
+        self.trial = Arc::downgrade(&trial);
+        Some(RelayAdmission::Trial(trial))
     }
 
     fn record(
         &mut self,
         now: Instant,
         outcome: PassiveRelayOutcome,
-        half_open: bool,
+        admission: &RelayAdmission,
     ) -> Option<PassiveRelayHealthTransition> {
+        // Only the current lease may end a trial, once. Late completions
+        // from pre-quarantine flows cannot extend or overwrite recovery.
+        let half_open = match admission {
+            RelayAdmission::Trial(trial) if self.trial.ptr_eq(&Arc::downgrade(trial)) => {
+                self.trial = Weak::new();
+                true
+            }
+            RelayAdmission::Regular if self.quarantined_until.is_none() => false,
+            _ => return None,
+        };
         self.retain_recent(now);
         match outcome {
             PassiveRelayOutcome::Success => {
@@ -108,7 +126,6 @@ impl Entry {
                 });
                 if half_open {
                     self.quarantined_until = None;
-                    self.half_open_in_flight = false;
                     self.quarantine_duration = INITIAL_QUARANTINE;
                     self.observations.clear();
                 }
@@ -116,7 +133,6 @@ impl Entry {
             }
             PassiveRelayOutcome::Neutral => {
                 if half_open {
-                    self.half_open_in_flight = false;
                     self.quarantined_until = Some(now + self.quarantine_duration);
                 }
                 None
@@ -127,18 +143,11 @@ impl Entry {
                     succeeded: false,
                 });
                 if half_open {
-                    self.half_open_in_flight = false;
                     self.quarantine_duration = (self.quarantine_duration * 2).min(MAX_QUARANTINE);
                     self.quarantined_until = Some(now + self.quarantine_duration);
                     return Some(PassiveRelayHealthTransition::Quarantined(
                         self.quarantine_duration,
                     ));
-                }
-
-                // Failures from flows that were already in flight when the member was
-                // quarantined must not extend the quarantine or repeat its warning.
-                if self.quarantined_until.is_some_and(|until| now < until) {
-                    return None;
                 }
 
                 let failures = self
@@ -203,7 +212,7 @@ impl Default for PassiveRelayHealth {
 }
 
 impl PassiveRelayHealth {
-    pub(crate) fn allow_flow(&self, key: &PassiveRelayHealthKey) -> Option<bool> {
+    pub(crate) fn allow_flow(&self, key: &PassiveRelayHealthKey) -> Option<RelayAdmission> {
         self.allow_flow_at(key, Instant::now())
     }
 
@@ -211,9 +220,9 @@ impl PassiveRelayHealth {
         &self,
         key: PassiveRelayHealthKey,
         outcome: PassiveRelayOutcome,
-        half_open: bool,
+        admission: &RelayAdmission,
     ) -> Option<PassiveRelayHealthTransition> {
-        let transition = self.record_at(key.clone(), outcome, half_open, Instant::now());
+        let transition = self.record_at(key.clone(), outcome, admission, Instant::now());
         if matches!(
             transition,
             Some(PassiveRelayHealthTransition::Quarantined(_))
@@ -237,29 +246,29 @@ impl PassiveRelayHealth {
             .clear();
     }
 
-    fn allow_flow_at(&self, key: &PassiveRelayHealthKey, now: Instant) -> Option<bool> {
+    fn allow_flow_at(&self, key: &PassiveRelayHealthKey, now: Instant) -> Option<RelayAdmission> {
         let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         inner.cleanup_if_due(now);
         inner
             .entries
             .get_mut(key)
-            .map_or(Some(false), |entry| entry.allow_flow(now))
+            .map_or(Some(RelayAdmission::Regular), |entry| entry.allow_flow(now))
     }
 
     fn record_at(
         &self,
         key: PassiveRelayHealthKey,
         outcome: PassiveRelayOutcome,
-        half_open: bool,
+        admission: &RelayAdmission,
         now: Instant,
     ) -> Option<PassiveRelayHealthTransition> {
         let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         inner.cleanup_if_due(now);
-        inner
-            .entries
-            .entry(key)
-            .or_insert_with(Entry::new)
-            .record(now, outcome, half_open)
+        let entry = match admission {
+            RelayAdmission::Regular => inner.entries.entry(key).or_insert_with(Entry::new),
+            RelayAdmission::Trial(_) => inner.entries.get_mut(&key)?,
+        };
+        entry.record(now, outcome, admission)
     }
 
     #[cfg(test)]

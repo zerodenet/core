@@ -27,7 +27,8 @@ pub(crate) use direct::{
     DirectConnector, DirectTargetResolution, DirectTcpConnectFailure, DirectTcpConnection,
 };
 pub(crate) use failure::{
-    attributed_error, channel_failure, failure_origin, TransportFailureOrigin,
+    attributed_error, channel_failure, failure_origin, relay_order, RelayOrder,
+    TransportFailureOrigin,
 };
 pub(crate) use tcp_outbound::{
     extract_tcp_stream, is_block_error, EstablishedTcpOutbound, TcpOutboundFailure, TcpRouteResult,

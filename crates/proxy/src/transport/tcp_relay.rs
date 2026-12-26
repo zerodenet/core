@@ -7,7 +7,9 @@ use zero_platform_tokio::{
     splice::{splice_bidirectional_metered_throttled, SpliceError, SpliceSide, SpliceTcpHandle},
 };
 
-use super::failure::{attributed_error, TransportFailureOrigin};
+#[cfg(target_os = "linux")]
+use super::failure::attributed_error;
+use super::failure::TransportFailureOrigin;
 use super::SharedRateLimiter;
 
 mod endpoint;
@@ -65,10 +67,19 @@ where
     F1: FnMut(u64),
     F2: FnMut(u64),
 {
-    let (left_read, left_write) =
-        tokio::io::split(RelayEndpoint::new(left, TransportFailureOrigin::Client));
-    let (right_read, right_write) =
-        tokio::io::split(RelayEndpoint::new(right, TransportFailureOrigin::Upstream));
+    // Both halves are polled by the same task. No heap allocation or
+    // shutdown coordination: a client FIN must still allow a response.
+    let client_fin = std::sync::atomic::AtomicBool::new(false);
+    let (left_read, left_write) = tokio::io::split(RelayEndpoint::new(
+        left,
+        TransportFailureOrigin::Client,
+        &client_fin,
+    ));
+    let (right_read, right_write) = tokio::io::split(RelayEndpoint::new(
+        right,
+        TransportFailureOrigin::Upstream,
+        &client_fin,
+    ));
 
     tokio::try_join!(
         copy_one_way(left_read, right_write, left_to_right, upload_limiter),

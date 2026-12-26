@@ -1,20 +1,31 @@
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use super::{attributed_error, TransportFailureOrigin};
-use crate::transport::failure::is_local_network_error;
+use crate::transport::failure::{
+    is_local_network_error, ordered_error, RelayOrder, TransportFailureOrigin,
+};
 
-pub(super) struct RelayEndpoint<S> {
+pub(super) struct RelayEndpoint<'a, S> {
+    client_fin: &'a AtomicBool,
     stream: S,
     origin: TransportFailureOrigin,
 }
 
-impl<S> RelayEndpoint<S> {
-    pub(super) fn new(stream: S, origin: TransportFailureOrigin) -> Self {
-        Self { stream, origin }
+impl<'a, S> RelayEndpoint<'a, S> {
+    pub(super) fn new(
+        stream: S,
+        origin: TransportFailureOrigin,
+        client_fin: &'a AtomicBool,
+    ) -> Self {
+        Self {
+            stream,
+            origin,
+            client_fin,
+        }
     }
 
     fn error(&self, operation: &'static str, error: io::Error) -> io::Error {
@@ -24,23 +35,39 @@ impl<S> RelayEndpoint<S> {
             } else {
                 self.origin
             };
-        attributed_error(origin, operation, error)
+        let order = if origin != TransportFailureOrigin::Upstream {
+            RelayOrder::Unknown
+        } else if self.client_fin.load(Ordering::Relaxed) {
+            RelayOrder::ClientFinFirst
+        } else {
+            RelayOrder::UpstreamFirst
+        };
+        ordered_error(origin, operation, error, order)
     }
 }
 
-impl<S: AsyncRead + Unpin> AsyncRead for RelayEndpoint<S> {
+impl<S: AsyncRead + Unpin> AsyncRead for RelayEndpoint<'_, S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream)
-            .poll_read(cx, buf)
-            .map_err(|error| self.error("TCP read failed", error))
+        let remaining = buf.remaining();
+        let result = Pin::new(&mut self.stream).poll_read(cx, buf);
+        if self.origin == TransportFailureOrigin::Client
+            && matches!(result, Poll::Ready(Ok(())))
+            && remaining != 0
+            && buf.remaining() == remaining
+        {
+            // Mark before copy_one_way shuts down the upstream writer: that
+            // shutdown can itself trigger the peer's unexpected EOF.
+            self.client_fin.store(true, Ordering::Relaxed);
+        }
+        result.map_err(|error| self.error("TCP read failed", error))
     }
 }
 
-impl<S: AsyncWrite + Unpin> AsyncWrite for RelayEndpoint<S> {
+impl<S: AsyncWrite + Unpin> AsyncWrite for RelayEndpoint<'_, S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,

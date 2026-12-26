@@ -71,12 +71,14 @@ impl TcpIngressRuntime {
         )?;
         let mut pipe = TcpPipe::new(self);
         let dispatch = tokio::select! {
-            result = pipe.dispatch(TcpPipeInput { session: &mut session, admitted: Some(demand) }) => result,
+            // A requested cancellation wins over a simultaneously ready I/O error.
+            biased;
             _ = &mut cancel_rx => {
                 let reason = handle.cancellation_reason().unwrap_or_else(|| "cancelled".to_owned());
                 let _ = handle.finish_with_reason(SessionOutcome::Cancelled, Some(reason));
                 return Ok(());
             }
+            result = pipe.dispatch(TcpPipeInput { session: &mut session, admitted: Some(demand) }) => result,
         };
         let result = match dispatch {
             Ok(result) => result,
@@ -177,13 +179,15 @@ impl TcpIngressRuntime {
             }
         };
         let relay = tokio::select! {
-            result = transfer => Some(result),
-            _ = activity.wait_for_idle(idle_timeout) => None,
+            // A requested cancellation wins over a simultaneously ready I/O error.
+            biased;
             _ = &mut cancel_rx => {
                 let reason = handle.cancellation_reason().unwrap_or_else(|| "cancelled".to_owned());
                 let _ = handle.finish_with_reason(SessionOutcome::Cancelled, Some(reason));
                 return Ok(());
             }
+            result = transfer => Some(result),
+            _ = activity.wait_for_idle(idle_timeout) => None,
         };
 
         match relay {

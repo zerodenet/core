@@ -92,11 +92,21 @@ fn record(network: Network, duration_ms: u64, tx: u64, rx: u64) -> CompletedSess
 }
 
 #[test]
-fn classifies_early_transport_failures_for_tcp_and_udp() {
-    let error = EngineError::Io(io::Error::other("shadowsocks unexpected EOF"));
-    for network in [Network::Tcp, Network::Udp] {
+fn tcp_eof_without_order_is_neutral_but_udp_keeps_its_existing_classification() {
+    for error in [
+        EngineError::Io(io::Error::other("shadowsocks unexpected EOF")),
+        EngineError::Io(attributed_error(
+            TransportFailureOrigin::Upstream,
+            "read",
+            io::ErrorKind::UnexpectedEof.into(),
+        )),
+    ] {
         assert_eq!(
-            classify_relay_outcome(&record(network, 459, 1749, 0), Some(&error)),
+            classify_relay_outcome(&record(Network::Tcp, 459, 1749, 0), Some(&error)),
+            PassiveRelayOutcome::Neutral
+        );
+        assert_eq!(
+            classify_relay_outcome(&record(Network::Udp, 459, 1749, 0), Some(&error)),
             PassiveRelayOutcome::Failure
         );
     }
