@@ -176,6 +176,12 @@ pub(crate) struct SubscriberRegistration {
     pub(super) registry: Weak<Mutex<SubscriberRegistry>>,
 }
 impl SubscriberRegistration {
+    pub(crate) fn pressure(&self) -> (usize, usize) {
+        (
+            self.original.pending.load(Ordering::Acquire),
+            self.original.missed.load(Ordering::Acquire),
+        )
+    }
     pub(crate) fn filter(&self) -> &zero_api::EventFilter {
         &self.original.filter
     }

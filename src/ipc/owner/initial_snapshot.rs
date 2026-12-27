@@ -18,7 +18,10 @@ pub(crate) fn prepare_initial_snapshot(
     ordered_work_bytes: usize,
 ) -> io::Result<(EncodedEvent, Option<ControlBudgetPermit>)> {
     // Both tickets are outside every actual Engine guard, on error/unwind too.
-    let mut workspace = budget.reserve(ControlCharge::ResponseBytes(0))?;
+    let mut workspace = match framing {
+        EventFraming::Ipc => budget.reserve_snapshot_bytes(0)?,
+        EventFraming::Sse => budget.reserve(ControlCharge::ResponseBytes(0))?,
+    };
     let mut output = None;
     let prepared = (|| -> io::Result<Vec<u8>> {
         let guard = engine.inner().control_flow_snapshot();

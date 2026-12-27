@@ -60,7 +60,8 @@ async fn actual_response_credit_precedes_pending_write_and_lasts_through_flush()
         },
         ..budget.limits()
     });
-    let mut sending = Box::pin(write_budgeted_response(&mut writer, &value, &budget));
+    let stop = CancellationToken::new();
+    let mut sending = Box::pin(write_budgeted_response(&mut writer, &value, &budget, &stop));
     std::future::poll_fn(|cx| {
         assert!(sending.as_mut().poll(cx).is_pending());
         Poll::Ready(())

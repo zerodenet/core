@@ -54,6 +54,7 @@ fn connection(
     let writer = logs.clone();
     let subscriber = tracing_subscriber::fmt()
         .json()
+        .with_max_level(tracing::Level::DEBUG)
         .with_writer(move || writer.clone())
         .finish();
     let task = tokio::spawn(
@@ -193,43 +194,99 @@ async fn ipc_budget_diagnostics_report_the_pending_queued_event_limit() {
 
 #[tokio::test]
 async fn ipc_budget_diagnostics_report_the_snapshot_response_workspace_growth() {
-    let (engine, handle) = super::events::handles();
-    for index in 0..12 {
-        let mut session = Session::new(
-            0,
-            Address::Domain(format!("flow-{index}.invalid")),
-            443,
-            Network::Tcp,
-            ProtocolType::new("test"),
-        );
-        engine
-            .inner()
-            .prepare_session(&mut session, "test")
-            .unwrap();
-    }
-    let mut limits = ControlBudgetLimits::from_runtime(&Default::default());
-    limits.messages.response_bytes_total = 4096;
-    let budget = ControlBudget::new(limits);
-    // The writer retains 1024 bytes, leaving 256 for the snapshot to grow or
-    // for the refusal ACK after the snapshot unwinds.
-    let held = budget.reserve(ControlCharge::ResponseBytes(2816)).unwrap();
-    let logs = Logs::default();
-    let (mut client, task) = connection(handle, budget.clone(), &logs);
+    // With the 1024-byte writer and a 2816-byte holder the ACK still fits.
+    // A small selection fits the physical book but crosses foreground
+    // headroom. A larger first allocation must still report the Root limit.
+    for (rows, charge, limit) in [
+        (12, "SnapshotResponseBytes", 3584),
+        (80, "ResponseBytes", 4096),
+    ] {
+        let (engine, handle) = super::events::handles();
+        for index in 0..rows {
+            let mut session = Session::new(
+                0,
+                Address::Domain(format!("flow-{index}.invalid")),
+                443,
+                Network::Tcp,
+                ProtocolType::new("test"),
+            );
+            engine
+                .inner()
+                .prepare_session(&mut session, "test")
+                .unwrap();
+        }
+        let mut limits = ControlBudgetLimits::from_runtime(&Default::default());
+        limits.messages.response_bytes_total = 4096;
+        let budget = ControlBudget::new(limits);
+        let held = budget.reserve(ControlCharge::ResponseBytes(2816)).unwrap();
+        let logs = Logs::default();
+        let (mut client, task) = connection(handle, budget.clone(), &logs);
 
-    assert_rejected(subscribe(&mut client, json!([])).await);
-    let rejected = logs.fields("IPC subscription budget rejected");
-    assert_eq!(rejected.len(), 1);
-    assert_eq!(rejected[0]["charge"], "ResponseBytes");
-    assert_eq!(rejected[0]["stage"], "initial_snapshot");
-    let used = rejected[0]["used"].as_u64().unwrap();
-    let requested = rejected[0]["requested"].as_u64().unwrap();
-    assert!(used >= 3840);
-    assert!(used + requested > 4096);
-    assert_eq!(rejected[0]["limit"], 4096);
-    assert_eq!(budget.usage().subscriptions, 0);
-    assert_eq!(budget.usage().queued_event_bytes, 0);
-    disconnect(client, task).await;
-    assert_eq!(budget.usage().response_bytes, 2816);
-    drop(held);
+        assert_rejected(subscribe(&mut client, json!([])).await);
+        let rejected = logs.fields("IPC subscription budget rejected");
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0]["charge"], charge);
+        assert_eq!(rejected[0]["stage"], "initial_snapshot");
+        let used = rejected[0]["used"].as_u64().unwrap();
+        let requested = rejected[0]["requested"].as_u64().unwrap();
+        assert!(used >= 3840);
+        assert!(used + requested > limit);
+        if charge == "SnapshotResponseBytes" {
+            assert!(used + requested <= 4096);
+        }
+        assert_eq!(rejected[0]["limit"], limit);
+        assert_eq!(budget.usage().subscriptions, 0);
+        assert_eq!(budget.usage().queued_event_bytes, 0);
+        disconnect(client, task).await;
+        assert_eq!(budget.usage().response_bytes, 2816);
+        drop(held);
+        assert_eq!(budget.usage(), ControlBudgetUsage::default());
+    }
+}
+
+#[tokio::test]
+async fn frame_timeline_correlates_ids_and_distinguishes_writer_wait_without_logging_bodies() {
+    let (engine, handle) = super::events::handles();
+    let budget = ControlBudget::new(ControlBudgetLimits::from_runtime(&Default::default()));
+    let logs = Logs::default();
+    let (mut peer, original) = connection(handle, budget.clone(), &logs);
+    for id in [
+        json!(159),
+        json!("caller-159"),
+        json!({"not-a-log-field":"sensitive"}),
+    ] {
+        let query = json!({"type":"query","request":{"health":{}},"id":id});
+        peer.get_mut()
+            .write_all(format!("{query}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut line = String::new();
+        peer.read_line(&mut line).await.unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["id"], id);
+    }
+    disconnect(peer, original).await;
+    let rows = logs.fields("IPC frame timeline");
+    assert_eq!(rows.len(), 3);
+    for (row, id) in rows.iter().zip(["159", "caller-159", "-"]) {
+        assert_eq!(row["request_id"], id);
+        assert_eq!(row["kind"], "health");
+        assert_eq!(row["core_instance_id"], engine.inner().core_instance_id());
+        assert_eq!(row["wrote"], true);
+        for key in [
+            "connection_id",
+            "receive_us",
+            "decode_us",
+            "queue_us",
+            "execute_us",
+            "writer_lock_us",
+            "serialize_us",
+            "write_us",
+            "pending_commands",
+            "queued_event_bytes",
+        ] {
+            assert!(row[key].is_u64(), "{key}: {row}");
+        }
+        assert!(!row.to_string().contains("sensitive"));
+    }
     assert_eq!(budget.usage(), ControlBudgetUsage::default());
 }

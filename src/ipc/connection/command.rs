@@ -1,5 +1,22 @@
 //! Existing acknowledged command dispatch and response wire format.
 use super::*;
+pub(super) fn background(command: &CommandRequest) -> bool {
+    matches!(
+        command,
+        CommandRequest::DiagnosticsProbeOutbound(_)
+            | CommandRequest::DiagnosticsProbeTarget(_)
+            | CommandRequest::DiagnosticsDnsLookup(_)
+            | CommandRequest::DiagnosticsDnsCache(_)
+            | CommandRequest::DiagnosticsFakeipLookup(_)
+            | CommandRequest::DiagnosticsTraceRoute(_)
+            | CommandRequest::PolicyProbe(_)
+            | CommandRequest::ProbesRun(_)
+            | CommandRequest::ProbesSnapshot(_)
+            | CommandRequest::EndpointDiagnose(_)
+            | CommandRequest::ConfigValidate(_)
+    )
+}
+
 pub(super) fn command_can_run_concurrently(command: &CommandRequest) -> bool {
     matches!(
         command,
@@ -33,27 +50,6 @@ pub(super) fn execute_ipc_command(
     })
 }
 
-pub(super) async fn write_budgeted_command_result<W>(
-    writer: Arc<TokioMutex<BufWriter<W>>>,
-    id: Option<serde_json::Value>,
-    result: zero_api::ApiResult<zero_api::CommandResponse>,
-    budget: &Arc<ControlBudget>,
-) -> io::Result<()>
-where
-    W: tokio::io::AsyncWrite + Unpin,
-{
-    match result {
-        Ok(command_response) => {
-            let response = ApiResponse::ok_with_id(id, command_response);
-            frames::write_budgeted_response(&mut *writer.lock().await, &response, budget).await
-        }
-        Err(error) => {
-            let response = super::super::owner::BorrowedErrorResponse::new(id.as_ref(), &error);
-            frames::write_budgeted_response(&mut *writer.lock().await, &response, budget).await
-        }
-    }
-}
-
 pub(super) async fn write_command_after_ack<W: tokio::io::AsyncWrite + Unpin>(
     writer: Arc<TokioMutex<BufWriter<W>>>,
     id: Option<serde_json::Value>,
@@ -61,8 +57,19 @@ pub(super) async fn write_command_after_ack<W: tokio::io::AsyncWrite + Unpin>(
     budget: &Arc<ControlBudget>,
     stop: &CancellationToken,
 ) -> io::Result<()> {
+    // The result is known even when the original caller has gone away.
+    timing::result(result.as_ref().is_ok_and(|reply| reply.accepted));
     // This helper receives the final operation result, never its pending future.
-    tokio::select! {biased;_=stop.cancelled()=>Ok(()),result=write_budgeted_command_result(writer,id,result,budget)=>result}
+    match result {
+        Ok(response) => {
+            let response = ApiResponse::ok_with_id(id, response);
+            frames::write_response_until(&writer, &response, budget, stop).await
+        }
+        Err(error) => {
+            let response = super::super::owner::BorrowedErrorResponse::new(id.as_ref(), &error);
+            frames::write_response_until(&writer, &response, budget, stop).await
+        }
+    }
 }
 
 #[cfg(test)]
@@ -77,5 +84,5 @@ where
     let budget = ControlBudget::new(ControlBudgetLimits::from_runtime(
         &zero_config::RuntimeOptionsConfig::default(),
     ));
-    write_budgeted_command_result(writer, id, result, &budget).await
+    write_command_after_ack(writer, id, result, &budget, &CancellationToken::new()).await
 }

@@ -6,8 +6,7 @@ pub(super) fn prepare(
     id: Option<serde_json::Value>,
     budget: &Arc<ControlBudget>,
 ) -> io::Result<super::super::super::owner::EncodedResponse> {
-    let mut workspace =
-        budget.reserve(zero_runtime::configuration::ControlCharge::ResponseBytes(0))?;
+    let mut workspace = budget.reserve_snapshot_bytes(0)?;
     let mut storage = None;
     let bytes = {
         let guard = handle
@@ -16,16 +15,14 @@ pub(super) fn prepare(
             .control_runtime_query(request)
             .expect("selected actual Engine owner");
         let encoded = match guard.freeze(&mut workspace)? {
-            Ok(view) => super::super::super::owner::encode_response(
+            Ok(view) => super::super::super::owner::encode_snapshot(
                 &ApiResponse::ok_with_id(id, view),
                 budget,
                 &mut storage,
-                false,
-                true,
             ),
             Err(missing) => {
                 let message = missing.message();
-                super::super::super::owner::encode_response(
+                super::super::super::owner::encode_snapshot(
                     &super::super::super::owner::BorrowedMessageResponse::new(
                         id.as_ref(),
                         zero_api::ApiErrorCode::NotFound,
@@ -33,8 +30,6 @@ pub(super) fn prepare(
                     ),
                     budget,
                     &mut storage,
-                    false,
-                    true,
                 )
             }
         };

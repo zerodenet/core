@@ -287,3 +287,59 @@ and runtime-ownership closure items on `develop` were completed:
 External release gates (privileged Linux/macOS TUN verification, 1 CPU / 1 GiB
 low-resource soak, and full cross-platform CI/consumer qualification) remain
 separate pre-RC acceptance obligations.
+
+## IPC under pressure (#159)
+
+Both local transports use the existing Host. [Priority admission](../crates/runtime/src/configuration/control_budget/priority.rs)
+is inside the active and pending ceilings, not a second allowance:
+
+* Diagnostic/probe work leaves the last command slot at Root and on its
+  connection for control (including probe cancellation). IPC subscriptions
+  cannot occupy the last connection by themselves. A ceiling of one stays
+  usable; it cannot provide two simultaneous slots. Unclassified or idle
+  sockets still count, so keep an independent control connection.
+* Health, TUN status and ping bypass the snapshot gate. Up to
+  `clamp(runtime_workers - 1, 1, 4)` synchronous snapshot producers can run
+  per book. Snapshot response storage leaves the smaller of 32 KiB and
+  one eighth of the total for other work. Busy snapshots return
+  `resource_exhausted` when the error envelope fits. Exhausted command
+  admission returns `conflict`. This does not guarantee service during
+  process-wide FD, memory or CPU exhaustion.
+* Live subscriber loss counts matching events refused by the Engine, not
+  global sequence jumps (filters can legitimately skip sequences).
+  On loss the IPC bridge ends that subscription. If writable, it first
+  sends an instance-qualified `zero.event.v2` event of type `ipc.gap`,
+  `sequence: null`, with `payload.reason`, `missed_at_least`,
+  `snapshot_required` and `resubscribe`. This is a transport marker, not a
+  replayable Engine event. Two seconds without write progress also ends the
+  connection; a partial line or EOF may be the only signal. Discard partial
+  frames, check `health.core_instance_id`, subscribe with `flow.snapshot`
+  (or no filter) and refresh other affected state before applying deltas.
+  A new instance invalidates all old cursors.
+* A request ID correlates a reply; it is **not** an idempotency key. After
+  losing a mutation reply, check instance and the authoritative generation,
+  operation or stats epoch. Never infer failure from a timeout or repeat a
+  non-idempotent operation merely because the response was lost.
+
+Set `RUST_LOG=error,zero_ipc=debug` for correlated server timelines. Use
+numeric or short ASCII correlation IDs, not credentials. Transport dispatch
+starts at native accept/connect completion; frame receive starts at the
+first readable chunk (not idle time). Queue time covers command admission
+and the ordered predecessor; immediate synchronous queries have no executor
+queue. Writer lock wait is separate from encoding and write/flush. Execution
+includes any internal domain lock wait. Depth counters are samples, not
+high-water marks. For the isolated Darwin/Linux UDS fixture, run:
+
+```sh
+python3 -B scripts/ipc-overload.py target/debug/zero idle ss slow budget reload mixed --check
+python3 -B scripts/tests/test-ipc-recovery.py target/debug/zero
+```
+
+The first command runs each phase for 300 s at 10 new health connections/s
+(one-second request deadline). The SS fixture bursts 166 SOCKS-to-SS TCP
+echoes over two seconds every ten seconds; a separate long-lived echo
+checks forwarding. Six parallel loopback HEAD probes compete for four command
+slots. Runtime snapshots and mutations have independent denominators.
+The second command forces a final-event gap, resubscribes, loses an apply
+reply and observes actual process exit and restart. Neither script attaches
+to a user instance or changes the host route.

@@ -17,9 +17,12 @@ impl ControlBudgetPermit {
         matches!(self.charge, ControlCharge::RequestBytes(_)) && Arc::ptr_eq(&self.owner, root)
     }
     pub fn command_custody(&self) -> Option<ControlCommandCustody> {
+        let PermitRole::Command(identity) = &self.role else {
+            return None;
+        };
         Some(ControlCommandCustody {
             owner: Arc::downgrade(&self.owner),
-            live: Arc::downgrade(self.command_identity.as_ref()?),
+            live: Arc::downgrade(identity),
         })
     }
 }

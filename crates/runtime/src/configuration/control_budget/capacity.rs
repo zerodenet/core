@@ -27,8 +27,7 @@ impl ControlBudgetPermit {
         Ok(ControlBudgetPermit {
             owner: self.owner.clone(),
             charge: ControlCharge::QueuedEventBytes(bytes),
-            connection: None,
-            command_identity: None,
+            role: self.role.storage(),
         })
     }
     /// Transfer already prepaid response storage to its actual retained byte
@@ -51,8 +50,7 @@ impl ControlBudgetPermit {
         Ok(ControlBudgetPermit {
             owner: self.owner.clone(),
             charge: ControlCharge::ResponseBytes(bytes),
-            connection: None,
-            command_identity: None,
+            role: self.role.storage(),
         })
     }
     /// Admit one concrete serialized output: retained encoder growth, its raw
@@ -118,13 +116,15 @@ impl ControlBudgetPermit {
         {
             return Err(capacity());
         }
+        if matches!(self.role, PermitRole::Background) {
+            state.check_headroom(self.charge, used)?;
+        }
         state.used = used;
         self.charge = ControlCharge::ResponseBytes(workspace);
         let permit = |charge| ControlBudgetPermit {
             owner: self.owner.clone(),
             charge,
-            connection: None,
-            command_identity: None,
+            role: self.role.storage(),
         };
         Ok((
             permit(raw),
@@ -159,7 +159,11 @@ impl ControlBudgetPermit {
                 "root control admission closed",
             ));
         }
-        state.used = state.admit_charge(charge)?;
+        let used = state.admit_charge(charge)?;
+        if matches!(self.role, PermitRole::Background) {
+            state.check_headroom(charge, used)?;
+        }
+        state.used = used;
         self.charge = byte_charge(total);
         Ok(())
     }

@@ -17,6 +17,7 @@ pub(super) async fn run_ipc_server(
         tokio::select! {
             _ = &mut shutdown => break,
             accept_result = listener.accept_with_admission(|| originals.before(&budget), || originals.no_native()) => {
+                let accepted = std::time::Instant::now();
                 let (mut pending, control) = match accept_result {
                     Ok(value) => value,
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -50,6 +51,11 @@ pub(super) async fn run_ipc_server(
                 let (start,started)=tokio::sync::oneshot::channel();
                 let task = connections.spawn(async move {
                     if started.await.is_err(){return Ok(());}
+                    tracing::debug!(target: "zero_ipc",
+                        core_instance_id = handle.engine_handle().inner().core_instance_id(),
+                        connection_id = local_budget.id(), active = active.load(Ordering::Relaxed),
+                        dispatch_us = accepted.elapsed().as_micros() as u64,
+                        "IPC transport dispatched");
                     let emit_handle = handle.clone();
                     let result = connection::handle_ipc_connection_with_connection_until(stream, handle, connection_stop, connection_budget,local_budget).await;
 

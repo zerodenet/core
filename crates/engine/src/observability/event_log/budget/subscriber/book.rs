@@ -16,6 +16,7 @@ use zero_api::{EventFilter, RawApiEvent};
 pub(super) struct Book {
     pub filter: EventFilter,
     pub pending: AtomicUsize,
+    pub missed: AtomicUsize,
     pub stats: Arc<AtomicUsize>,
     pub root: Arc<Totals>,
     pub filter_heap: usize,
@@ -59,6 +60,7 @@ impl Book {
         Ok(Arc::new(Self {
             filter,
             pending: AtomicUsize::new(0),
+            missed: AtomicUsize::new(0),
             stats: Arc::new(AtomicUsize::new(0)),
             root: root.clone(),
             filter_heap: heap,

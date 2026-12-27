@@ -5,7 +5,7 @@ mod initial_snapshot;
 pub(crate) use initial_snapshot::{prepare_initial_snapshot, EncodedEvent, EventFraming};
 mod error;
 mod message;
-pub(crate) use encoded::{encode_response, EncodedResponse};
+pub(crate) use encoded::{encode_response, encode_snapshot, EncodedResponse};
 pub(crate) use message::BorrowedMessageResponse;
 mod task;
 pub(crate) use error::BorrowedErrorResponse;
@@ -63,6 +63,7 @@ pub(crate) fn serialized_len(value: &impl serde::Serialize) -> io::Result<usize>
     Ok(count.0)
 }
 
+#[cfg(feature = "status-api")]
 pub(crate) fn reserve_event_bytes_blocking(
     budget: &Arc<zero_runtime::configuration::ControlBudget>,
     bytes: usize,

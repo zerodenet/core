@@ -10,6 +10,7 @@ mod source_memory;
 pub(in crate::configuration) use source_memory::SourceNotifications;
 mod capacity;
 mod custody;
+mod priority;
 pub use custody::ControlCommandCustody;
 mod connection;
 pub use connection::{ControlConnectionBudget, ControlConnectionCharge, ControlConnectionPermit};
@@ -78,6 +79,7 @@ pub struct ControlBudget(
     Arc<tokio::sync::Notify>,
     Arc<crate::EmbeddedCommandOwner>,
     source_memory::Notifications,
+    Arc<tokio::sync::Semaphore>,
 );
 /// Each live permit is retained by the actual original, not by a waiter. Its
 /// owner releases it only after matching native close / real worker and queue
@@ -85,8 +87,24 @@ pub struct ControlBudget(
 pub struct ControlBudgetPermit {
     owner: Arc<ControlBudget>,
     charge: ControlCharge,
-    connection: Option<ControlConnectionBudget>,
-    command_identity: Option<Arc<()>>,
+    role: PermitRole,
+}
+/// A permit can have only one original. Keep connection identity and its
+/// task cell together instead of growing every byte ticket for each role.
+enum PermitRole {
+    Ordinary,
+    Background,
+    Command(Arc<()>),
+    Connection(Arc<connection::Registration>),
+}
+impl PermitRole {
+    fn storage(&self) -> Self {
+        match self {
+            Self::Background => Self::Background,
+            Self::Ordinary => Self::Ordinary,
+            _ => unreachable!("only storage permits can be split"),
+        }
+    }
 }
 /// Exact finite host attempt; Drop deliberately does not authorize publication
 /// or retirement. The existing application attempt retains it across awaits.
@@ -146,6 +164,7 @@ impl ControlBudget {
             Arc::new(tokio::sync::Notify::new()),
             commands.clone(),
             Default::default(),
+            priority::snapshot_slots(),
         ));
         commands.bind_book(&owner);
         owner
@@ -163,6 +182,13 @@ impl ControlBudget {
             .used
     }
     pub fn reserve(self: &Arc<Self>, charge: ControlCharge) -> io::Result<ControlBudgetPermit> {
+        self.reserve_inner(charge, false)
+    }
+    fn reserve_inner(
+        self: &Arc<Self>,
+        charge: ControlCharge,
+        background: bool,
+    ) -> io::Result<ControlBudgetPermit> {
         let mut state = self
             .0
             .lock()
@@ -174,23 +200,28 @@ impl ControlBudget {
             ));
         }
         let used = state.admit_charge(charge)?;
-        let connection = if matches!(charge, ControlCharge::Connection) {
-            let id = state
-                .connection_serial
-                .checked_add(1)
-                .ok_or_else(capacity)?;
-            state.connection_serial = id;
-            state.connections.insert(id, connection::Usage::default());
-            Some(ControlConnectionBudget::issued(self.clone(), id))
-        } else {
-            None
+        if background {
+            state.check_headroom(charge, used)?;
+        }
+        let role = match charge {
+            ControlCharge::Connection => {
+                let id = state
+                    .connection_serial
+                    .checked_add(1)
+                    .ok_or_else(capacity)?;
+                state.connection_serial = id;
+                state.connections.insert(id, connection::Usage::default());
+                PermitRole::Connection(connection::Registration::new(id))
+            }
+            ControlCharge::PendingCommand => PermitRole::Command(Arc::new(())),
+            _ if background => PermitRole::Background,
+            _ => PermitRole::Ordinary,
         };
         state.used = used;
         Ok(ControlBudgetPermit {
             owner: self.clone(),
             charge,
-            connection,
-            command_identity: matches!(charge, ControlCharge::PendingCommand).then(|| Arc::new(())),
+            role,
         })
     }
     pub fn validate(&self, limits: ControlBudgetLimits) -> io::Result<()> {
@@ -318,7 +349,7 @@ impl Drop for ControlBudgetPermit {
         *counter = counter
             .checked_sub(cost)
             .expect("same root control charge returned once");
-        if let Some(connection) = &self.connection {
+        if let PermitRole::Connection(connection) = &self.role {
             connection::close(&mut state, connection);
         }
         drop(state);

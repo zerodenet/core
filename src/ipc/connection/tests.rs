@@ -150,4 +150,5 @@ async fn concurrent_command_queue_is_bounded_and_cancellable() {
 
 mod probe_stop;
 
+mod overload;
 mod owned_command;

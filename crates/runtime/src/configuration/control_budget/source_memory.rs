@@ -74,8 +74,7 @@ impl ControlBudget {
         Ok(ControlBudgetPermit {
             owner: self.clone(),
             charge: ControlCharge::ResponseBytes(bytes),
-            connection: None,
-            command_identity: None,
+            role: PermitRole::Ordinary,
         })
     }
 }

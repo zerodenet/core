@@ -30,6 +30,9 @@ impl Subscriber {
         let mut limits = self.limits;
         limits.stats = self.stats_limit;
         let Ok(reservation) = self.book.reserve(bytes, limits) else {
+            self.book
+                .missed
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
             return true;
         };
         let queued = QueuedEvent {
@@ -37,7 +40,13 @@ impl Subscriber {
             _reservation: reservation,
         };
         match self.tx.try_send(queued) {
-            Ok(()) | Err(TrySendError::Full(_)) => true,
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => {
+                self.book
+                    .missed
+                    .fetch_add(1, std::sync::atomic::Ordering::Release);
+                true
+            }
             Err(TrySendError::Disconnected(_)) => false,
         }
     }

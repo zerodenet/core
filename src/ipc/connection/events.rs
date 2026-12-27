@@ -5,13 +5,8 @@ struct QueuedFrame {
     _bytes: ControlBudgetPermit,
     _slot: zero_runtime::configuration::ControlConnectionPermit,
 }
-enum Pending {
-    Initial(
-        super::super::owner::EncodedEvent,
-        zero_runtime::configuration::ControlConnectionPermit,
-    ),
-    Original(zero_engine::RetainedEvent, usize, ControlBudgetPermit),
-}
+mod bridge;
+use frames::STALL;
 pub(super) struct EventJobs {
     bridge: Option<tokio::task::JoinHandle<()>>,
     writer: Option<tokio::task::JoinHandle<io::Result<()>>>,
@@ -30,14 +25,17 @@ impl EventJobs {
     pub(super) fn start<W>(
         &mut self,
         subscriber: <ProxyHandle as EventSource>::Stream,
-        mut initial: Option<(
+        initial: Option<(
             super::super::owner::EncodedEvent,
             zero_runtime::configuration::ControlConnectionPermit,
         )>,
         writer: Arc<TokioMutex<BufWriter<W>>>,
         stop: CancellationToken,
         budget: Arc<ControlBudget>,
-        local: zero_runtime::configuration::ControlConnectionBudget,
+        source: (
+            zero_runtime::configuration::ControlConnectionBudget,
+            Arc<str>,
+        ),
     ) where
         W: tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
@@ -46,81 +44,19 @@ impl EventJobs {
         // aborting it cancels at the await point immediately.
         let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(4096); // ceiling only; same Root local book admits live occupancy
 
-        let cancel_for_task = stop.clone();
-        let event_budget = budget.clone();
-        let event_local = local.clone();
-
-        // Drain ready events without throttling the subscription.
-        // Only idle polls sleep; the bounded bridge applies backpressure
-        // until the writer consumes events or drops its receiver.
-        self.bridge = Some(tokio::task::spawn_blocking(move || {
-            loop {
-                if cancel_for_task.is_cancelled() || event_tx.is_closed() {
-                    break;
-                }
-                let prepared = if let Some((initial, slot)) = initial.take() {
-                    Some(Pending::Initial(initial, slot))
-                } else if let Some(event) = subscriber.try_recv_retained() {
-                    // Serialize the full ApiEvent envelope (same format
-                    // as SSE) so consumers use one parsing code path
-                    // for both channels.
-                    let bytes = super::super::owner::serialized_len(&event)
-                        .expect("event envelope is serializable")
-                        + 1;
-                    let Some(charge) = super::super::owner::reserve_event_bytes_blocking(
-                        &event_budget,
-                        bytes,
-                        &cancel_for_task,
-                        || event_tx.is_closed(),
-                    ) else {
-                        break;
-                    };
-                    Some(Pending::Original(event, bytes, charge))
-                } else {
-                    None
-                };
-                if let Some(prepared) = prepared {
-                    let (prepared, frame_slot) = match prepared {
-                        Pending::Initial(frame, slot) => (frame, slot),
-                        Pending::Original(event, bytes, charge) => {
-                            let frame_slot = loop {
-                                if cancel_for_task.is_cancelled() || event_tx.is_closed() {
-                                    return;
-                                }
-                                match event_local.reserve(
-                            zero_runtime::configuration::ControlConnectionCharge::EventFrame,
-                        ) {
-                            Ok(slot) => break slot,
-                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                                std::thread::sleep(Duration::from_millis(25))
-                            }
-                            Err(_) => return,
-                        }
-                            };
-                            let frame = super::frames::serialize_measured(&event, bytes)
-                                .expect("measured event envelope serialization");
-                            (
-                                super::super::owner::EncodedEvent {
-                                    bytes: frame,
-                                    credit: charge,
-                                },
-                                frame_slot,
-                            )
-                        }
-                    };
-                    if event_tx
-                        .blocking_send(QueuedFrame {
-                            bytes: prepared.bytes,
-                            _bytes: prepared.credit,
-                            _slot: frame_slot,
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                    continue;
-                }
-                std::thread::sleep(Duration::from_millis(25));
+        let (local, instance) = source;
+        let connection_id = local.id();
+        let producer = bridge::Producer {
+            budget,
+            local,
+            instance: instance.clone(),
+            tx: event_tx,
+        };
+        let cancel = stop.clone();
+        self.bridge = Some(tokio::spawn(async move {
+            tokio::select! {biased;
+                _ = cancel.cancelled() => (),
+                _ = producer.run(subscriber, initial) => (),
             }
         }));
 
@@ -132,20 +68,22 @@ impl EventJobs {
         self.writer = Some(tokio::spawn(async move {
             let work = async {
                 loop {
-                    match tokio::time::timeout(Duration::from_secs(30), event_rx.recv()).await {
-                        Ok(Some(frame)) => {
-                            let mut w = event_writer.lock().await;
-                            w.write_all(&frame.bytes).await?;
-                            w.flush().await?;
-                        }
-                        Ok(None) => break, // sender dropped
-                        Err(_) => {
-                            // heartbeat (SSE comment line; clients ignore)
-                            let mut w = event_writer.lock().await;
-                            w.write_all(b":\n").await?;
-                            w.flush().await?;
-                        }
-                    }
+                    let frame = match tokio::time::timeout(Duration::from_secs(30), event_rx.recv())
+                        .await
+                    {
+                        Ok(Some(frame)) => Some(frame),
+                        Ok(None) => break,
+                        Err(_) => None, // heartbeat
+                    };
+                    let bytes = frame.as_ref().map_or(&b":\n"[..], |f| f.bytes.as_slice());
+                    let started = std::time::Instant::now();
+                    let mut w = event_writer.lock().await;
+                    let acquired = std::time::Instant::now();
+                    let result = frames::send(&mut *w, bytes, &event_stop).await;
+                    tracing::debug!(target:"zero_ipc",core_instance_id=%instance,connection_id,
+                        event_frames=event_rx.len(), writer_lock_us=acquired.duration_since(started).as_micros() as u64,
+                        write_us=acquired.elapsed().as_micros() as u64,wrote=result.is_ok(),"IPC event write");
+                    result?;
                 }
                 io::Result::Ok(())
             };

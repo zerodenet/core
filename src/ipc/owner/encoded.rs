@@ -26,6 +26,24 @@ pub(crate) fn encode_response(
     pretty: bool,
     newline: bool,
 ) -> io::Result<Vec<u8>> {
+    encode(value, budget, storage, pretty, newline, false)
+}
+pub(crate) fn encode_snapshot(
+    value: &impl serde::Serialize,
+    budget: &Arc<ControlBudget>,
+    storage: &mut Option<ControlBudgetPermit>,
+) -> io::Result<Vec<u8>> {
+    encode(value, budget, storage, false, true, true)
+}
+fn encode(
+    value: &impl serde::Serialize,
+    budget: &Arc<ControlBudget>,
+    storage: &mut Option<ControlBudgetPermit>,
+    pretty: bool,
+    newline: bool,
+    background: bool,
+) -> io::Result<Vec<u8>> {
+    let started = std::time::Instant::now();
     let mut count = Count {
         bytes: 0,
         limit: budget.limits().messages.response_bytes,
@@ -48,7 +66,11 @@ pub(crate) fn encode_response(
     if storage.is_some() {
         return Err(io::Error::other("response storage already reserved"));
     }
-    *storage = Some(budget.reserve(ControlCharge::ResponseBytes(count.bytes))?);
+    *storage = Some(if background {
+        budget.reserve_snapshot_bytes(count.bytes)?
+    } else {
+        budget.reserve(ControlCharge::ResponseBytes(count.bytes))?
+    });
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(count.bytes)
@@ -57,6 +79,7 @@ pub(crate) fn encode_response(
     if newline {
         bytes.push(b'\n');
     }
+    crate::ipc::connection::timing::encoded(started);
     Ok(bytes)
 }
 fn write_json(

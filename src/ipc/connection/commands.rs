@@ -42,6 +42,17 @@ impl CommandCredits {
     }
 }
 
+pub(super) fn reserve_command(
+    local: &zero_runtime::configuration::ControlConnectionBudget,
+    background: bool,
+) -> io::Result<zero_runtime::configuration::ControlConnectionPermit> {
+    if background {
+        local.reserve_background_command()
+    } else {
+        local.reserve(zero_runtime::configuration::ControlConnectionCharge::PendingCommand)
+    }
+}
+
 struct StopOnPanic(CancellationToken);
 impl Drop for StopOnPanic {
     fn drop(&mut self) {
@@ -140,7 +151,7 @@ impl ConcurrentCommandTasks {
         future: impl Future<Output = io::Result<()>> + Send + 'static,
         retained: Vec<ControlBudgetPermit>,
     ) -> bool {
-        self.try_spawn_command(future, retained, false)
+        self.try_spawn_command(future, retained, false, false)
     }
 
     pub(super) fn try_spawn_command(
@@ -148,6 +159,7 @@ impl ConcurrentCommandTasks {
         future: impl Future<Output = io::Result<()>> + Send + 'static,
         mut retained: Vec<ControlBudgetPermit>,
         ordered: bool,
+        background: bool,
     ) -> bool {
         self.reap_finished();
         if self.stop.is_cancelled()
@@ -157,10 +169,7 @@ impl ConcurrentCommandTasks {
             drop(future); // original DTO/future before its input permits
             return false;
         }
-        let Ok(command) = self
-            .local
-            .reserve(zero_runtime::configuration::ControlConnectionCharge::PendingCommand)
-        else {
+        let Ok(command) = reserve_command(&self.local, background) else {
             drop(future);
             return false;
         };

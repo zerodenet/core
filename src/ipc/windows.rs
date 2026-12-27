@@ -206,6 +206,7 @@ async fn run_server(
             tokio::select! {biased;
                 _=&mut shutdown=>break,
                 connected=async {if let Some((pipe,_))=&pending {pipe.connect().await} else {std::future::pending::<io::Result<()>>().await}}=>{
+                    let accepted = std::time::Instant::now();
                     connected?;
                     let (pipe,entry)=pending.take().unwrap();let handle=handle.clone();let active=active.clone();let path=path.clone();let stopped=stop.child_token();let budget=budget.clone();
                     let n=active.fetch_add(1,Ordering::AcqRel)+1;super::events::emit_connected(&handle,n,&path.to_string_lossy());
@@ -214,6 +215,11 @@ async fn run_server(
                     let (start,started)=tokio::sync::oneshot::channel();
                     let task=connections.spawn(async move {
                         if started.await.is_err(){return Ok(());}
+                        tracing::debug!(target: "zero_ipc",
+                            core_instance_id = handle.engine_handle().inner().core_instance_id(),
+                            connection_id = local.id(), active = active.load(Ordering::Relaxed),
+                            dispatch_us = accepted.elapsed().as_micros() as u64,
+                            "IPC transport dispatched");
                         let result=connection::handle_ipc_connection_with_connection_until(pipe,handle.clone(),stopped,budget,local).await;
                         let n=active.fetch_sub(1,Ordering::AcqRel)-1;let error=result.as_ref().err().map(ToString::to_string);
                         super::events::emit_disconnected(&handle,n,&path.to_string_lossy(),error.as_deref());result

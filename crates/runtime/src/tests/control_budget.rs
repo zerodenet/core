@@ -84,3 +84,75 @@ mod messages;
 
 #[path = "control_budget/connection.rs"]
 mod connection;
+
+#[test]
+fn ipc_background_respects_pending_shrink_and_leaves_real_foreground_capacity() {
+    let mut active = limits();
+    active.connections = 4;
+    active.subscriptions = 4;
+    active.messages.pending_commands = 4;
+    active.messages.ipc_pending_commands = 4;
+    active.messages.response_bytes_total = 2048;
+    let owner = ControlBudget::new(active);
+    let first = owner.reserve(ControlCharge::Connection).unwrap();
+    let local = first.connection_budget().unwrap();
+    let mut next = active;
+    next.connections = 2;
+    next.messages.pending_commands = 2;
+    next.messages.response_bytes_total = 1024;
+    let pending = owner.prepare(next).unwrap();
+    let subscription = owner.reserve_ipc_subscription().unwrap();
+    assert!(owner.reserve_ipc_subscription().is_err());
+    let second = owner.reserve(ControlCharge::Connection).unwrap();
+    let probe = local.reserve_background_command().unwrap();
+    assert!(second
+        .connection_budget()
+        .unwrap()
+        .reserve_background_command()
+        .is_err());
+    let control = local
+        .reserve(ControlConnectionCharge::PendingCommand)
+        .unwrap();
+    assert_eq!(owner.usage().pending_commands, 2);
+    let mut snapshot = owner.reserve_snapshot_bytes(896).unwrap();
+    assert!(snapshot.grow(1).is_err());
+    assert!(owner.reserve_snapshot_bytes(1).is_err());
+    let health = owner.reserve(ControlCharge::ResponseBytes(128)).unwrap();
+    assert_eq!(owner.usage().response_bytes, 1024);
+    assert!(owner.reserve(ControlCharge::ResponseBytes(1)).is_err());
+    pending.retire().unwrap();
+    snapshot.grow(1).unwrap();
+    drop((
+        snapshot,
+        health,
+        subscription,
+        control,
+        probe,
+        first,
+        second,
+    ));
+    owner.close_admission();
+    owner.confirm_released().unwrap();
+}
+
+#[test]
+fn single_slot_is_usable_and_local_probe_limit_cannot_starve_control() {
+    let mut active = limits();
+    active.messages.ipc_pending_commands = 1;
+    active.messages.pending_commands = 1;
+    let book = ControlBudget::new(active);
+    let socket = book.reserve(ControlCharge::Connection).unwrap();
+    let local = socket.connection_budget().unwrap();
+    let sub = book.reserve_ipc_subscription().unwrap();
+    drop(local.reserve_background_command().unwrap());
+    active.messages.ipc_pending_commands = 2;
+    active.messages.pending_commands = 8;
+    book.prepare(active).unwrap().commit().unwrap();
+    let probe = local.reserve_background_command().unwrap();
+    assert!(local.reserve_background_command().is_err());
+    let control = local
+        .reserve(ControlConnectionCharge::PendingCommand)
+        .unwrap();
+    drop((probe, control, sub, socket));
+    assert_eq!(book.usage(), ControlBudgetUsage::default());
+}

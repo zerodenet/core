@@ -31,6 +31,8 @@ mod frames;
 mod input;
 mod query;
 mod run;
+mod subscription;
+pub(crate) mod timing;
 #[cfg(test)]
 use command::write_command_result;
 use command::{command_can_run_concurrently, execute_ipc_command};

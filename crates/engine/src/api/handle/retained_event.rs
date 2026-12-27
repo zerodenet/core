@@ -43,6 +43,11 @@ impl RetainedEvent {
     }
 }
 impl EventSubscriber {
+    /// Outstanding originals (including borrowed events) and cumulative
+    /// matching events refused by this registration. Filtering is not a gap.
+    pub fn subscription_pressure(&self) -> (usize, usize) {
+        self.registration.pressure()
+    }
     fn retained_initial(&self) -> Option<RetainedEvent> {
         self.initial
             .lock()
