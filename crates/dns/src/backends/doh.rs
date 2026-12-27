@@ -18,6 +18,9 @@ const MAX_STALE_CONNECTION_RETRIES: usize = 1;
 pub struct DohPoolStats {
     pub connections_opened: u64,
     pub connections_reused: u64,
+    /// Exact removals from the reusable cache, not native close receipts.
+    /// Exclusive unbound detours contribute to opened but never enter this
+    /// cache. Opened minus retired is therefore not a live connection count.
     pub connections_retired: u64,
     pub stale_retries: u64,
     pub stale_retry_recoveries: u64,

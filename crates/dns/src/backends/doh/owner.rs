@@ -115,6 +115,10 @@ impl State {
     }
 }
 impl DriverOwner {
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn reap_exited_for_test(&self) {
+        self.reap();
+    }
     fn reap(&self) {
         let retired = self.state.lock().expect("DoH driver owner poisoned").reap();
         let had_retired = !retired.is_empty();

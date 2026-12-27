@@ -1,5 +1,6 @@
 //! Local TLS/H2 DoH fault-injection reproducers and resilience regressions for #160.
 use super::*;
+mod suspension;
 use crate::{
     native::{NativeDnsProvider, NativeDnsSource},
     test_support::{doh_pool_witness, install_doh_ca},
@@ -1973,6 +1974,8 @@ async fn standalone_detour_concurrent_unbound_and_bound_adapters_preserve_isolat
             );
         }
         let pool_stats = dns.doh_pool_stats();
+        assert_eq!(pool_stats.connections_opened, 10);
+        assert_eq!(pool_stats.connections_retired, 0);
         assert_eq!(pool_stats.stale_retries, 0, "{pool_stats:?}");
         assert_eq!(pool_stats.transport_failures, 0, "{pool_stats:?}");
         assert_eq!(pool_stats.budget_rejections, 0, "{pool_stats:?}");
