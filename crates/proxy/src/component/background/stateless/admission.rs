@@ -1,11 +1,22 @@
 //! Both demand classes consume one actual finite owner before first I/O.
 use super::*;
 use zero_platform_tokio::contract::scope::TaskJoinWitness;
+#[cfg(test)]
+use zero_platform_tokio::controlled_carrier::measurement;
 impl Outbound {
     pub(super) async fn reap(&self, context: &OpenContext) -> Result<(), ChannelError> {
         // One grace budget for the whole reap, not five seconds per old slot.
         let brief = Instant::now() + std::time::Duration::from_secs(5);
-        let pending = self.transfers.lock().unwrap().clone();
+        #[cfg(test)]
+        let start = std::time::Instant::now();
+        let pending = {
+            let guard = self.transfers.lock().unwrap();
+            #[cfg(test)]
+            measurement::locked(start);
+            guard.clone()
+        };
+        #[cfg(test)]
+        measurement::record(|s| s.transfer_rows += pending.len());
         for transfer in pending {
             let published = transfer
                 .published
@@ -44,13 +55,21 @@ impl Outbound {
         } else {
             self.grants.try_reap_returned()?;
         }
+        #[cfg(test)]
+        measurement::record(|s| s.cleanup_ns += start.elapsed().as_nanos() as u64);
         Ok(())
     }
     pub(super) fn reserve_transfer(
         &self,
         caller: Option<TaskJoinWitness>,
     ) -> Result<Arc<Transfer>, ChannelError> {
+        #[cfg(test)]
+        let start = std::time::Instant::now();
         let mut transfers = self.transfers.lock().unwrap();
+        #[cfg(test)]
+        measurement::locked(start);
+        #[cfg(test)]
+        measurement::record(|s| s.transfer_rows += transfers.len());
         transfers.retain(|transfer| !transfer.finished());
         // Native slots can finish while the real Business task still owes its
         // host ACK. The same original record keeps that credit occupied; no
@@ -60,6 +79,8 @@ impl Outbound {
             let mut active_published = 0usize;
             let mut closing_native = 0usize;
             let mut awaiting_caller_ack = 0usize;
+            #[cfg(test)]
+            measurement::record(|s| s.transfer_rows += transfers.len());
             for transfer in transfers.iter() {
                 if transfer.opening.load(std::sync::atomic::Ordering::Acquire) {
                     opening += 1;

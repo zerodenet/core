@@ -46,3 +46,6 @@ mod socket_fixture;
 mod wireguard_peer_fixture;
 
 pub use runtime::{ProxyEndpointQuery, ProxyEndpointQueryError, ProxyEndpointQueryGuard};
+
+#[cfg(test)]
+mod allocation;

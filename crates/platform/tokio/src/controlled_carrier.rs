@@ -178,3 +178,7 @@ mod retirement_progress;
 
 pub use crate::original_protocol::{CarrierProtocolRetirement, RejectedOriginalProtocolControl};
 mod protocol_control;
+
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub mod measurement;

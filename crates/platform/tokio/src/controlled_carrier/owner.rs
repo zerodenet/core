@@ -32,9 +32,15 @@ pub(super) struct State {
 }
 impl Shared {
     pub(super) fn state(&self) -> std::sync::MutexGuard<'_, State> {
-        self.state
+        #[cfg(feature = "test-support")]
+        let start = std::time::Instant::now();
+        let guard = self
+            .state
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .unwrap_or_else(|poison| poison.into_inner());
+        #[cfg(feature = "test-support")]
+        super::measurement::locked(start);
+        guard
     }
 }
 /// Sole cleanup owner. Construction is cold; explicit lifecycle start grants

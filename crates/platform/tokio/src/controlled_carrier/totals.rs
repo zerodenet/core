@@ -123,12 +123,21 @@ impl CarrierOriginalTotals {
         Ok(())
     }
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
-        self.state
+        #[cfg(feature = "test-support")]
+        let start = std::time::Instant::now();
+        let guard = self
+            .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(feature = "test-support")]
+        super::measurement::locked(start);
+        guard
     }
     fn originals(&self) -> Vec<(usize, Arc<fault::Retained<dyn custody::CarrierCustody>>)> {
-        self.lock()
+        let state = self.lock();
+        #[cfg(feature = "test-support")]
+        super::measurement::record(|s| s.root_rows += state.originals.len());
+        state
             .originals
             .iter()
             .map(|(id, value)| (*id, value.clone()))

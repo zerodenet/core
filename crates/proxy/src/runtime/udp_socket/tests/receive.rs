@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-mod allocation;
+use crate::allocation;
 
 async fn two_sockets() -> (
     crate::runtime::Proxy,

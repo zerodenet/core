@@ -180,6 +180,8 @@ impl CarrierGrants {
     ) -> Result<usize, ChannelError> {
         let slots = { self.0.state().slots.clone() };
         let mut retired = 0;
+        #[cfg(feature = "test-support")]
+        super::measurement::record(|s| s.grant_rows += slots.len());
         for slot in slots {
             let (idle, users, driver, auxiliary) = {
                 let state = slot.state();
@@ -215,6 +217,8 @@ impl CarrierGrants {
     pub fn try_reap_returned(&self) -> Result<usize, ChannelError> {
         let slots = { self.0.state().slots.clone() };
         let mut retired = 0;
+        #[cfg(feature = "test-support")]
+        super::measurement::record(|s| s.grant_rows += slots.len());
         for slot in slots {
             let (idle, users, driver, auxiliary) = {
                 let state = slot.state();
