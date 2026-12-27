@@ -69,6 +69,7 @@ impl Drop for CarrierIo {
         self.slot.state().view_live = false;
         self.slot.cancel.cancel();
         self.slot.notify();
+        self.slot.retirement_changed();
     }
 }
 

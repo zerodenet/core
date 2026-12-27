@@ -34,6 +34,7 @@ pub(crate) struct PreparationBudget {
     original: Arc<PreparationUsage>,
 }
 pub struct CarrierPreparationRequest {
+    slot: std::sync::Weak<Slot>,
     root: Arc<CarrierOriginalTotals>,
     original: Arc<PreparationUsage>,
 }
@@ -49,6 +50,15 @@ impl Drop for CarrierPreparationRequest {
     fn drop(&mut self) {
         let previous = self.original.requests.fetch_sub(1, Ordering::AcqRel);
         assert!(previous > 0, "one return per actual preparation request");
+        if previous == 1 {
+            if let Some(slot) = self
+                .slot
+                .upgrade()
+                .filter(|s| s.removed.load(Ordering::Acquire))
+            {
+                self.root.reconcile_return(&slot);
+            }
+        }
         self.root.changed.notify_waiters();
     }
 }
@@ -162,6 +172,7 @@ impl PreparationBudget {
                 if state.preparation_usage()[1] < state.preparation_limits[1].get() {
                     self.original.requests.fetch_add(1, Ordering::AcqRel);
                     return Ok(CarrierPreparationRequest {
+                        slot: self.slot.clone(),
                         root: self.root.clone(),
                         original: self.original.clone(),
                     });

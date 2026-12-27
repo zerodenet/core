@@ -29,7 +29,7 @@ async fn actual_business_deadline_expires_with_deferred_auxiliary_host_ack_witho
         let demand=Arc::new(Demand(CancellationToken::new(),Some(end)));
         let transport=UpstreamTransport::new(binding.clone(),Arc::new(Root{bound,host,peer,native_connect_timeout:None,binding,egress,
             caller:witness.clone(),demand:demand.clone(),facts:facts.clone()}));
-        let transfers=Arc::new(Mutex::new(Vec::new()));
+        let transfers=Transfers::default();
         let role=Outbound{control_only:false,inner:erase_stream(RawRole(endpoint.clone())),tasks:Some(scope.registrar()),
             cleanup_network:None,process:None,endpoint:endpoint.clone(),dial:Default::default(),grants:owner.grants(),transfers:transfers.clone(),limit:one};
         let opening=role.connect(ConnectRequest{destination:endpoint},OpenContext{identity:RequestIdentity::Business(facts),
@@ -53,7 +53,7 @@ async fn actual_business_deadline_expires_with_deferred_auxiliary_host_ack_witho
             source=current.source();
         }
         assert!(elapsed,"real deadline source survives");
-        let transfer=transfers.lock().unwrap()[0].clone();
+        let transfer=transfers.lock().snapshot()[0].clone();
         assert!(!transfer.preparation.as_ref().unwrap().is_published());
         assert!(!witness.is_joined(),"expired caller was never falsely joined");
         let native=transfer.adoption.retire_native(deadline()).await.unwrap();

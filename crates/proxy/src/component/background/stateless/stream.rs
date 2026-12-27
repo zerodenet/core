@@ -58,7 +58,6 @@ impl StreamOutbound for Outbound {
             ));
         }
         loop {
-            self.reap(&context).await?;
             let transfer = self.reserve_transfer(None)?;
             let opening = Opening(transfer.clone());
             if let Some(waiting) = context.upstream.observed_pending_carrier() {

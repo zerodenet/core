@@ -156,7 +156,7 @@ impl<F: ComponentFactory> ComponentFactory for Factory<F> {
         let tasks = context.tasks.clone();
         let endpoint = options.endpoint.clone();
         let dial = options.dial.clone();
-        let transfers = Arc::new(Mutex::new(Vec::new()));
+        let transfers = Transfers::default();
         let mut instance = self.0.build(options.inner.clone(), context)?;
         let inner = (if options.roles == WrappedRoles::Datagram {
             instance.roles.stream.clone()
@@ -218,7 +218,11 @@ impl<F: ComponentFactory> ComponentFactory for Factory<F> {
 #[cfg(any(test, feature = "managed-stream-runtime"))]
 mod transfer;
 #[cfg(any(test, feature = "managed-stream-runtime"))]
-use transfer::{Control, Opening, Transfer, Transfers};
+use transfer::{Control, Opening, Transfer};
+#[cfg(any(test, feature = "managed-stream-runtime"))]
+mod book;
+#[cfg(any(test, feature = "managed-stream-runtime"))]
+use book::Transfers;
 #[cfg(any(test, feature = "managed-stream-runtime"))]
 mod lifecycle;
 #[cfg(any(test, feature = "managed-stream-runtime"))]

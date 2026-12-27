@@ -188,7 +188,7 @@ async fn cancelled_setup(outcome: WaitOutcome) {
         let request_facts = facts(&endpoint);
         let entered = Arc::new(tokio::sync::Notify::new());
         let hold = Arc::new(tokio::sync::Notify::new());
-        let transfers = Arc::new(Mutex::new(Vec::new()));
+        let transfers = Transfers::default();
         let role = Outbound {
             control_only: false,
             inner: erase_stream(SuspendedHandshakeRole {
@@ -271,14 +271,12 @@ async fn cancelled_setup(outcome: WaitOutcome) {
         // No new native credit may be admitted during this explicit suspension.
         wait_aux_exit.await.unwrap();
         let reap_cancel = CancellationToken::new();
-        let reap_context = OpenContext {
-            identity: RequestIdentity::Business(request_facts.clone()),
-            deadline: None,
-            cancel: reap_cancel.clone(),
-            upstream: second_transport.clone(),
-            observer: None,
-        };
-        let mut reap = Box::pin(role.reap(&reap_context));
+        // Exercise the retained owner's explicit grace operation directly.
+        // New admissions no longer borrow this wait or its cancellation token.
+        let original = role.transfers.lock().snapshot()[0].clone();
+        let mut reap = Box::pin(original.close_with_grace(
+            &reap_cancel, Instant::now() + std::time::Duration::from_secs(5),
+        ));
         std::future::poll_fn(|cx| {
             assert!(reap.as_mut().poll(cx).is_pending(), "actual Aux ACK must suspend grace wait");
             Poll::Ready(())
@@ -288,7 +286,7 @@ async fn cancelled_setup(outcome: WaitOutcome) {
         match outcome {
             WaitOutcome::Release => {
                 release_aux_ack.send(()).unwrap();
-                reap.await.unwrap();
+                assert!(reap.await.unwrap().is_complete());
             }
             WaitOutcome::Expire => {
                 tokio::time::pause();
@@ -298,7 +296,8 @@ async fn cancelled_setup(outcome: WaitOutcome) {
                     Poll::Ready(())
                 }).await;
                 tokio::time::advance(std::time::Duration::from_secs(1)).await;
-                assert_eq!(reap.await.unwrap_err().reason, Reason::Capacity);
+                assert!(!reap.await.unwrap().is_complete());
+                assert_eq!(role.reserve_transfer(None).err().unwrap().reason, Reason::Capacity);
                 tokio::time::resume();
                 assert_eq!(owner.retained(), 1, "grace expiry is not native close proof");
                 release_aux_ack.send(()).unwrap();
@@ -310,6 +309,14 @@ async fn cancelled_setup(outcome: WaitOutcome) {
                 release_aux_ack.send(()).unwrap();
             }
         }
+        // A sent ACK is not a processed ACK. Drive the same original through
+        // the real Host observer until the actual registration was released.
+        std::future::poll_fn(|cx| {
+            owner.registration().poll_cancelled_retirements(cx, std::time::Duration::from_secs(5));
+            if original.adoption.is_retired() {Poll::Ready(())} else {Poll::Pending}
+        }).await;
+        assert!(original.finished());
+        assert_eq!(role.transfers.lock().len(),0);
         let mut second = role
             .connect(
                 ConnectRequest {

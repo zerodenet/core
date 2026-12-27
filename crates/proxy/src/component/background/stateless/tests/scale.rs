@@ -29,6 +29,11 @@ impl Samples {
         .await;
         let ns = begin.elapsed().as_nanos() as u64;
         let sample = measurement::take();
+        assert_eq!(
+            (sample.transfer_rows, sample.grant_rows, sample.root_rows),
+            (0, 0, 0)
+        );
+        assert_eq!(sample.cleanup_ns, 0);
         self.ns.push(ns);
         self.transfer += sample.transfer_rows;
         self.grant += sample.grant_rows;

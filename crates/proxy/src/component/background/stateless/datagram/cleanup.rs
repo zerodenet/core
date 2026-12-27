@@ -12,6 +12,11 @@ pub(in crate::component::background::stateless) struct Cleanup {
     receipt: Option<zero_platform_tokio::contract::CleanupFailureReceipt>,
 }
 impl Cleanup {
+    pub(in crate::component::background::stateless) fn fault_received(&self) -> bool {
+        self.receipt
+            .as_ref()
+            .is_none_or(|receipt| receipt.is_acknowledged())
+    }
     pub(in crate::component::background::stateless) fn completed(&self, index: usize) -> bool {
         self.parts[index].complete
     }

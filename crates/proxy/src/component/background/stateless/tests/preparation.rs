@@ -41,7 +41,7 @@ async fn unpublished_original_waits_for_real_auxiliary_ack_then_same_business_ca
         let transport = UpstreamTransport::new(binding.clone(), Arc::new(Root {
             bound, host, peer, native_connect_timeout: Some(std::time::Duration::from_secs(1)), binding, egress, caller: witness.clone(), demand: demand.clone(), facts: facts.clone(),
         }));
-        let transfers = Arc::new(Mutex::new(Vec::new()));
+        let transfers = Transfers::default();
         let role = Outbound { control_only:false, inner: erase_stream(RawRole(endpoint.clone())),
             tasks: Some(scope.registrar()),
             cleanup_network: None, process: None, endpoint: endpoint.clone(), dial: Default::default(),
@@ -57,7 +57,7 @@ async fn unpublished_original_waits_for_real_auxiliary_ack_then_same_business_ca
                 receipt = scope.next_receipt() => receipt.unwrap(),
             };
             assert!(receipt.result().is_err());
-            let transfer = transfers.lock().unwrap()[0].clone();
+            let transfer = transfers.lock().snapshot()[0].clone();
             let actual = transfer.adoption.accept_auxiliary().await.unwrap().unwrap();
             assert_eq!(actual.id(), receipt.id());
             assert!(!actual.registration_released());
@@ -100,13 +100,13 @@ async fn unpublished_original_waits_for_real_auxiliary_ack_then_same_business_ca
                 receipt = scope.next_receipt() => receipt.unwrap(),
             };
             assert!(receipt.result().is_ok());
-            let transfer = transfers.lock().unwrap().last().unwrap().clone();
+            let transfer = transfers.lock().snapshot().last().unwrap().clone();
             assert!(transfer.preparation.as_ref().unwrap().publish(&witness).is_err());
             assert!(!transfer.preparation.as_ref().unwrap().is_published());
             scope.acknowledge(&receipt).unwrap();
             opening.await.unwrap()
         };
-        let transfer = transfers.lock().unwrap().last().unwrap().clone();
+        let transfer = transfers.lock().snapshot().last().unwrap().clone();
         assert!(transfer.preparation.as_ref().unwrap().is_published());
         assert!(transfer.adoption.unpublished_preparation_closed_for(&witness).is_none(),
             "publication is irreversible; a live Business cannot return its native credit early");

@@ -30,6 +30,12 @@ impl CarrierAdoption {
         self.slot.root_bound
     }
 
+    /// True only after full local settlement. Native-only closure, cancellation
+    /// and a task exit without its actual registration ACK are insufficient.
+    pub fn is_retired(&self) -> bool {
+        self.slot.removed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Request stop only; this supplies no close/user/join receipt.
     pub fn request_retirement(&self) {
         let protocol = { self.slot.state().protocol.clone() };

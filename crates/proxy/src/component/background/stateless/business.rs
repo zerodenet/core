@@ -29,7 +29,6 @@ impl Outbound {
         // Business ticket for this same grant, facts and live caller.
         let caller = context.upstream.packet_caller(&context.identity, &call)?;
         loop {
-            self.reap(&context).await?;
             let transfer = self.reserve_transfer(Some(caller.clone()))?;
             let opening = Opening(transfer.clone());
             if let Some(waiting) = context.upstream.observed_pending_carrier() {

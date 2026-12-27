@@ -76,7 +76,7 @@ async fn same_taskless_record_keeps_n1_through_real_business_join_and_deferred_h
             facts: facts.clone(),
         });
         let transport = UpstreamTransport::new(binding, root);
-        let transfers = Arc::new(Mutex::new(Vec::new()));
+        let transfers = Transfers::default();
         let role = Outbound { control_only:false,
             inner: erase_stream(RawRole(endpoint.clone())),
             tasks: None,
@@ -117,7 +117,7 @@ async fn same_taskless_record_keeps_n1_through_real_business_join_and_deferred_h
         assert!(receipt.result().is_ok());
         let joined = witness.try_joined().unwrap();
         assert!(!joined.registration_released());
-        let original = transfers.lock().unwrap()[0].adoption.clone();
+        let original = transfers.lock().snapshot()[0].adoption.clone();
         let physical = original.retire_native(deadline()).await.unwrap();
         assert!(physical.report().is_complete());
         assert!(physical.closed().unwrap().matches(&original));
@@ -183,7 +183,7 @@ async fn same_taskless_record_keeps_n1_through_real_business_join_and_deferred_h
         let mut bytes = [0];
         loan.io.read_exact(&mut bytes).await.unwrap();
         assert_eq!(bytes, *b"s");
-        let next = transfers.lock().unwrap().last().unwrap().adoption.clone();
+        let next = transfers.lock().snapshot().last().unwrap().adoption.clone();
         assert!(!next.same_slot(&original));
         assert!(loan.owner.original().endpoints().unwrap().matches(&next));
         assert!(matches!(loan.owner.original().owner(), zero_platform_tokio::controlled_carrier::CarrierOriginOwner::Carrier(actual) if actual.same_owner(&owner.registration())));

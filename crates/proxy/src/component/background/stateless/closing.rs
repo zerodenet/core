@@ -38,7 +38,9 @@ impl Transfer {
             drop(duplicate);
         }
         let complete = self.finished();
-        self.cleanup.lock().unwrap().snapshot(complete)
+        let report = self.cleanup.lock().unwrap().snapshot(complete);
+        self.refresh();
+        report
     }
     pub(super) async fn close(&self, end: Instant) -> Result<CloseReport, ChannelError> {
         self.stop.cancel();
@@ -61,6 +63,8 @@ impl Transfer {
         };
         tokio::join!(original, foreign);
         let complete = self.finished();
-        self.cleanup.lock().unwrap().snapshot(complete)
+        let report = self.cleanup.lock().unwrap().snapshot(complete);
+        self.refresh();
+        report
     }
 }

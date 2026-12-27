@@ -19,24 +19,29 @@ impl ResourceLifecycle for Owner {
         self.inner.start(end).await
     }
     fn revoke(&self, reason: CloseReason) {
+        let transfers = self.transfers.lock().stop();
         self.inner.revoke(reason);
         self.carrier.revoke();
-        for transfer in self.transfers.lock().unwrap().iter() {
+        for transfer in transfers {
             transfer.stop.cancel();
+            transfer.refresh();
         }
     }
     async fn shutdown(&mut self, end: Instant) -> Result<CloseReport, BuildError> {
         self.revoke(CloseReason::Shutdown);
-        let transfers = self.transfers.lock().unwrap().clone();
+        let transfers = self.transfers.lock().snapshot();
         let mut report = self.inner.shutdown(end).await?;
         for transfer in transfers {
             report.append(transfer.close(end).await?);
         }
-        self.transfers
-            .lock()
-            .unwrap()
-            .retain(|transfer| !transfer.finished());
         report.append(self.carrier.shutdown(end).await?);
+        if report.is_complete() && self.transfers.lock().len() != 0 {
+            report.unfinished.push(
+                zero_platform_tokio::contract::lifecycle::Unfinished::Resource(
+                    "stateless transfer receipts still outstanding".into(),
+                ),
+            );
+        }
         Ok(report)
     }
 }

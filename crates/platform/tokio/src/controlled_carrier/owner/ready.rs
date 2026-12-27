@@ -129,6 +129,7 @@ pub(in crate::controlled_carrier) fn try_close_native_slot(
         state.pending_close = Some(report);
         drop(state);
         slot.notify();
+        slot.retirement_changed();
         // Keep the actual report for the later full native/users settlement.
         Ok(Default::default())
     } else {

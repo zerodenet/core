@@ -46,7 +46,7 @@ impl CarrierDriverRetained {
             let state = owner.state();
             if !state.live
                 || state.stopped
-                || !state.slots.iter().any(|actual| Arc::ptr_eq(actual, &slot))
+                || !state.contains(&slot)
                 || !state
                     .binding
                     .as_ref()

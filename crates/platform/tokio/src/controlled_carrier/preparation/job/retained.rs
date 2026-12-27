@@ -11,7 +11,7 @@ impl CarrierPreparationJobRetained {
         let owner = slot.owner.upgrade()?;
         let bound = {
             let state = owner.state();
-            if !state.slots.iter().any(|actual| Arc::ptr_eq(actual, &slot)) {
+            if !state.contains(&slot) {
                 return None;
             }
             state.binding.clone()?

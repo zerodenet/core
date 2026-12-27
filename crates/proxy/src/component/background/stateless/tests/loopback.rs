@@ -10,6 +10,8 @@ pub(super) struct Loopback {
     pub totals: Arc<CarrierOriginalTotals>,
     pub scope: TaskScope,
     pub transport: UpstreamTransport,
+    pub host: Arc<CancellationToken>,
+    pub egress: Arc<zero_platform_tokio::EgressInterfaceControl>,
 }
 impl Loopback {
     pub async fn new(n: usize, generation: u64) -> Self {
@@ -58,7 +60,7 @@ impl Loopback {
             endpoint,
             dial: Default::default(),
             grants: owner.grants(),
-            transfers: Arc::new(Mutex::new(Vec::new())),
+            transfers: Transfers::default(),
             limit,
         };
         Self {
@@ -68,6 +70,8 @@ impl Loopback {
             totals,
             scope,
             transport,
+            host,
+            egress,
         }
     }
     pub fn request(&self) -> ConnectRequest {
@@ -102,6 +106,7 @@ impl Loopback {
     pub async fn shutdown(mut self) {
         assert!(self.owner.shutdown(deadline()).await.unwrap().is_complete());
         assert_eq!(self.owner.retained(), 0);
+        assert_eq!(self.role.transfers.lock().len(), 0);
         assert_eq!(self.totals.snapshot().charged, 0);
         assert!(self.scope.shutdown(deadline()).await.is_complete());
     }

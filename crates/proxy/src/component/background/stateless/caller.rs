@@ -25,6 +25,7 @@ impl CallerIo {
             self.original.stop.cancel();
             self.original.request_pending_retirement();
             self.original.adoption.request_retirement();
+            self.original.refresh();
             return Err(io::ErrorKind::Interrupted.into());
         }
         Ok(())
@@ -64,5 +65,6 @@ impl Drop for CallerIo {
         self.original.stop.cancel();
         self.original.request_pending_retirement();
         self.original.adoption.request_retirement();
+        self.original.refresh();
     }
 }

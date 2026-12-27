@@ -14,6 +14,10 @@ pub(crate) struct Slot {
     pub(super) completion: Arc<std::sync::OnceLock<bool>>,
     pub(super) instance: ComponentInstanceId,
     pub(super) ordinal: u64,
+    // Dense positions are reusable, not identities. Read/write only under
+    // Shared::state; validating the Arc fences duplicate and late returns.
+    pub(super) index: std::sync::atomic::AtomicUsize,
+    pub(super) observer: std::sync::OnceLock<Weak<dyn super::CarrierRetirementObserver>>,
     pub(super) owner: Weak<Shared>,
     pub(super) cancel: CancellationToken,
     pub(super) protocol_stop: std::sync::OnceLock<CancellationToken>,
@@ -100,6 +104,11 @@ impl Slot {
             self.instance, self.ordinal
         )
     }
+    pub(super) fn retirement_changed(&self) {
+        if let Some(observer) = self.observer.get().and_then(Weak::upgrade) {
+            observer.retirement_changed();
+        }
+    }
     pub(super) fn notify(&self) {
         self.changed.notify_waiters();
     }
@@ -141,21 +150,31 @@ impl Slot {
         drop(state);
         let removed = self.owner.upgrade().and_then(|owner| {
             let mut state = owner.state();
-            state
-                .slots
-                .iter()
-                .position(|stored| Arc::ptr_eq(stored, self))
-                .map(|index| state.slots.remove(index))
+            if !state.contains(self) {
+                return None;
+            }
+            let index = self.index.load(std::sync::atomic::Ordering::Relaxed);
+            let removed = state.slots.swap_remove(index);
+            if let Some(moved) = state.slots.get(index) {
+                moved
+                    .index
+                    .store(index, std::sync::atomic::Ordering::Relaxed);
+            }
+            Some(removed)
         });
         let actually_removed = removed.is_some();
         drop(removed);
-        if actually_removed {
-            if let Some(owner) = self.owner.upgrade() {
-                owner.capacity_changed.notify_waiters();
-            }
-        }
         self.removed
             .store(true, std::sync::atomic::Ordering::Release);
+        if actually_removed {
+            if let Some(owner) = self.owner.upgrade() {
+                if let Some(root) = owner.totals.get() {
+                    root.reconcile_return(self);
+                }
+                owner.capacity_changed.notify_waiters();
+            }
+            self.retirement_changed();
+        }
         let protocol = self.state().protocol.clone();
         if actually_removed {
             if let Some(protocol) = protocol {

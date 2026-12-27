@@ -1,6 +1,7 @@
 //! Same-slot taskless transfer; native and logical completion stay separate.
 use super::*;
 pub(super) struct Transfer {
+    pub(super) ticket: super::book::Ticket,
     pub(super) driver_input:
         Mutex<Option<zero_platform_tokio::controlled_carrier::CarrierDriver<()>>>,
     pub(super) grant: Mutex<Option<CarrierGrant>>,
@@ -18,7 +19,7 @@ pub(super) struct Transfer {
     pub(super) published: std::sync::atomic::AtomicBool,
     pub(super) opening: std::sync::atomic::AtomicBool,
 }
-pub(super) type Transfers = Arc<Mutex<Vec<Arc<Transfer>>>>;
+
 impl Transfer {
     pub(super) async fn close_original(&self, end: Instant) -> Result<CloseReport, ChannelError> {
         self.stop.cancel();
@@ -85,7 +86,16 @@ impl Transfer {
         self.release_pending();
         self.pending.lock().unwrap().is_empty()
             && !self.opening.load(std::sync::atomic::Ordering::Acquire)
-            && self.owner.try_lock().is_ok_and(|owner| owner.is_none())
+            && self.owner.try_lock().is_ok_and(|owner| {
+                owner.as_ref().is_none_or(|owner| {
+                    // The Host may have settled the exact original before its
+                    // framing control is polled. Only a matching logical close
+                    // after real view return counts, never Drop or cancellation.
+                    self.adoption.is_retired()
+                        && owner.view_returned()
+                        && owner.closed().is_some_and(|receipt| receipt.matches(owner))
+                })
+            })
             && self
                 .adoption
                 .closed()
@@ -144,6 +154,7 @@ impl Drop for Opening {
             let metadata = self.0.preparing.lock().unwrap().take();
             drop(metadata);
         }
+        self.0.refresh();
     }
 }
 pub(super) struct Control(pub(super) Arc<Transfer>);
@@ -155,6 +166,7 @@ impl DynChannelControl for Control {
         self.0.stop.cancel();
         self.0.request_pending_retirement();
         self.0.adoption.request_retirement();
+        self.0.refresh();
     }
     fn wait_closed(&mut self, end: Instant) -> BoxFuture<'_, Result<CloseReport, ChannelError>> {
         Box::pin(self.0.close(end))

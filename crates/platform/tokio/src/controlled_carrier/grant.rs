@@ -48,9 +48,10 @@ impl CarrierGrants {
         // Error return happens after every original/owner/Root guard is gone.
         // The caller receives the still-inert unique control outside locks.
         let reserved = (|| {
-            // Real ACK observation can wake external code, before the owner lock.
+            // Stream returns reconcile their exact Root row at the receipt.
+            // Other custody classes still have their own retirement mechanisms.
             if let Some(totals) = self.0.totals.get() {
-                totals.reconcile();
+                totals.reconcile_other_if_full();
             }
             let mut state = self.0.state();
             if !state.live
@@ -92,6 +93,8 @@ impl CarrierGrants {
                 removed: Default::default(),
                 instance: self.0.instance,
                 ordinal: next,
+                index: state.slots.len().into(),
+                observer: Default::default(),
                 owner: Arc::downgrade(&self.0),
                 cancel: self.0.cancel.child_token(),
                 protocol_stop: Default::default(),
@@ -124,7 +127,27 @@ impl CarrierGrants {
         reserved.map_err(|error| (error, protocol))
     }
 }
+/// A weak, non-authorizing hint from this exact original. Recheck actual
+/// receipts: native closure can precede view return and registration ACK.
+pub trait CarrierRetirementObserver: Send + Sync {
+    fn retirement_changed(&self);
+}
 impl CarrierGrant {
+    /// Install before the unique grant can leave the framing owner.
+    pub fn observe_retirement(
+        &mut self,
+        observer: std::sync::Weak<dyn CarrierRetirementObserver>,
+    ) -> Result<(), ChannelError> {
+        self.slot.observer.set(observer).map_err(|_| {
+            error(
+                self.instance(),
+                Stage::Prepare,
+                Reason::StalePlan,
+                DeliveryState::NotSubmitted,
+            )
+        })
+    }
+
     /// Stop this exact reserved original and its driver, without cancelling the
     /// owning pool or granting any I/O, join or native-close acknowledgement.
     pub fn cancellation(&self) -> crate::contract::CancellationToken {

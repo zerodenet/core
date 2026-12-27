@@ -46,7 +46,6 @@ impl Datagram {
         };
         let mut selected = None;
         loop {
-            self.owner.reap(&context).await?;
             let transfer = self.owner.reserve_transfer(None)?;
             let opening = Opening(transfer.clone());
             waiting.retain(transfer.adoption.clone())?;
@@ -233,6 +232,7 @@ impl ChannelControl for Control {
         self.inner.cancel(reason);
         self.transfer.stop.cancel();
         self.transfer.adoption.request_retirement();
+        self.transfer.refresh();
     }
     fn try_close(&mut self) -> Result<CloseReport, ChannelError> {
         self.cancel(CloseReason::Shutdown);

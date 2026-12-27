@@ -278,7 +278,7 @@ async fn retry_case(literal: bool, reject_handshake: bool) {
             endpoint: endpoint.clone(),
             dial: Default::default(),
             grants: owner.grants(),
-            transfers: Arc::new(Mutex::new(Vec::new())),
+            transfers: Transfers::default(),
             limit: one,
         };
         // A bound but unconnected TCP socket can silently drop SYNs on macOS.
@@ -331,7 +331,7 @@ async fn retry_case(literal: bool, reject_handshake: bool) {
         caller.acknowledge(&receipt).unwrap();
         // Actual close receipts, transferred views and caller ACK are required,
         // not merely a free port or a dropped future.
-        let old = role.transfers.lock().unwrap().clone();
+        let old = role.transfers.lock().snapshot();
         for transfer in old {
             assert!(transfer.close(deadline()).await.unwrap().is_complete());
             assert!(transfer.adoption.closed().is_some());

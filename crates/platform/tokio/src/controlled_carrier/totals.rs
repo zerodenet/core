@@ -2,7 +2,7 @@
 use super::{error, owner::Shared, slot::Slot};
 use crate::contract::{BoxFuture, ChannelError, DeliveryState, Reason, Stage};
 use std::{
-    collections::BTreeMap,
+    collections::HashMap,
     num::NonZeroUsize,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -34,7 +34,7 @@ pub struct CarrierOriginalTotals {
 struct State {
     limit: NonZeroUsize,
     preparation_limits: [NonZeroUsize; 2],
-    originals: BTreeMap<usize, Arc<fault::Retained<dyn custody::CarrierCustody>>>,
+    originals: HashMap<usize, Arc<fault::Retained<dyn custody::CarrierCustody>>>,
     metadata: Vec<Arc<fault::Retained<dyn MetadataCustody>>>,
     bound: Vec<Arc<fault::Retained<dyn BoundCustody>>>,
     source: Vec<Arc<fault::Retained<dyn SourceCustody>>>,
@@ -60,7 +60,7 @@ impl Default for CarrierOriginalTotals {
                     NonZeroUsize::new(64).unwrap(),
                     NonZeroUsize::new(32).unwrap(),
                 ],
-                originals: BTreeMap::new(),
+                originals: HashMap::new(),
                 metadata: Vec::new(),
                 bound: Vec::new(),
                 source: Vec::new(),
@@ -86,7 +86,7 @@ impl CarrierOriginalTotals {
                     NonZeroUsize::new(64).unwrap(),
                     NonZeroUsize::new(32).unwrap(),
                 ],
-                originals: BTreeMap::new(),
+                originals: HashMap::new(),
                 metadata: Vec::new(),
                 bound: Vec::new(),
                 source: Vec::new(),
@@ -251,6 +251,29 @@ impl CarrierOriginalTotals {
             self.changed.notify_waiters();
         }
     }
+    // Slot::remove runs outside owner/slot metadata guards. Never resolve a
+    // fault, wake a waiter or drop the retained original under the Root lock.
+    pub(super) fn reconcile_return(&self, slot: &Arc<Slot>) {
+        let id = Arc::as_ptr(slot) as usize;
+        let original = self.lock().originals.get(&id).cloned();
+        if let Some(original) = original {
+            if original.received(original.failure(), original.resource_failure())
+                && original.released()
+            {
+                self.release(id, &original);
+            }
+        }
+    }
+
+    pub(super) fn reconcile_other_if_full(&self) {
+        let state = self.lock();
+        if state.charged() < state.limit.get() || state.originals.len() == state.charged() {
+            return;
+        }
+        drop(state);
+        self.reconcile_other();
+    }
+
     pub(crate) fn reconcile(&self) {
         for (id, original) in self.originals() {
             if original.received(original.failure(), original.resource_failure())
@@ -259,6 +282,10 @@ impl CarrierOriginalTotals {
                 self.release(id, &original);
             }
         }
+        self.reconcile_other();
+    }
+
+    fn reconcile_other(&self) {
         let metadata = self.lock().metadata.clone();
         for original in metadata {
             if original.received(original.failure(), original.resource_failure())

@@ -285,6 +285,7 @@ async fn close_slot_until(
                 state.pending_close = Some(report);
             }
             slot.notify();
+            slot.retirement_changed();
             continue;
         }
         return Ok(report);

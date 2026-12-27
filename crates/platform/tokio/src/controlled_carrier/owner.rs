@@ -30,6 +30,14 @@ pub(super) struct State {
     pub(super) slots: Vec<Arc<Slot>>,
     pub(super) confirmed: CloseReport,
 }
+impl State {
+    pub(super) fn contains(&self, slot: &Arc<Slot>) -> bool {
+        let index = slot.index.load(std::sync::atomic::Ordering::Relaxed);
+        self.slots
+            .get(index)
+            .is_some_and(|stored| Arc::ptr_eq(stored, slot))
+    }
+}
 impl Shared {
     pub(super) fn state(&self) -> std::sync::MutexGuard<'_, State> {
         #[cfg(feature = "test-support")]

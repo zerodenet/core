@@ -53,7 +53,7 @@ pub use adoption::{CarrierAdoption, CarrierClosed};
 pub use binding::CarrierOwnerBinding;
 pub use business::{CarrierBusinessDemand, CarrierBusinessGrant, CarrierBusinessIssuer};
 pub use endpoints::{CarrierEndpointObserver, CarrierEndpoints};
-pub use grant::{CarrierGrant, CarrierGrants};
+pub use grant::{CarrierGrant, CarrierGrants, CarrierRetirementObserver};
 pub use native::NativeCarrierOpener;
 pub use native_settlement::CarrierNativeSettlement;
 pub use origin::{
