@@ -33,6 +33,8 @@ pub enum CommandRequest {
     DiagnosticsProbeTarget(DiagnosticsProbeTargetCommand),
     #[serde(rename = "diagnostics.probe_outbound")]
     DiagnosticsProbeOutbound(DiagnosticsProbeOutboundCommand),
+    #[serde(rename = "diagnostics.probe_tcp_half_close")]
+    DiagnosticsProbeTcpHalfClose(DiagnosticsProbeTcpHalfCloseCommand),
     #[serde(rename = "diagnostics.dns_lookup")]
     DiagnosticsDnsLookup(DiagnosticsDnsLookupCommand),
     #[serde(rename = "diagnostics.dns_cache")]
@@ -82,6 +84,7 @@ impl CommandRequest {
             | Self::StatsReset(_)
             | Self::DiagnosticsProbeTarget(_)
             | Self::DiagnosticsProbeOutbound(_)
+            | Self::DiagnosticsProbeTcpHalfClose(_)
             | Self::DiagnosticsDnsLookup(_)
             | Self::DiagnosticsDnsCache(_)
             | Self::DiagnosticsFakeipLookup(_)
@@ -198,6 +201,17 @@ pub struct DiagnosticsProbeOutboundCommand {
     /// built-in default.
     #[serde(default)]
     pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+}
+
+/// Probe a single concrete outbound member for TCP half-close post-EOF response
+/// delivery against the deployer-configured controlled target.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosticsProbeTcpHalfCloseCommand {
+    /// Tag of the outbound member to probe.
+    #[serde(default)]
+    pub target_tag: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<String>,
 }

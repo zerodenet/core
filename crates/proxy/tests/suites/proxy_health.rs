@@ -7,6 +7,8 @@ mod dns_lookup_diagnostics;
 mod inbound_failure_budget_recovery;
 #[path = "../probe_outbound.rs"]
 mod probe_outbound;
+#[path = "../probe_tcp_half_close.rs"]
+mod probe_tcp_half_close;
 #[path = "../urltest_health_scope.rs"]
 mod urltest_health_scope;
 

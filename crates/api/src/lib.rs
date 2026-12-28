@@ -32,10 +32,10 @@ pub use capabilities::{
 pub use command::{
     CommandRequest, CommandResponse, ConfigApplyCommand, ConfigValidateCommand,
     DiagnosticsDnsCacheCommand, DiagnosticsDnsLookupCommand, DiagnosticsFakeipLookupCommand,
-    DiagnosticsProbeOutboundCommand, DiagnosticsProbeTargetCommand, DiagnosticsTraceRouteCommand,
-    DnsLookupRecordType, FakeIpClearCommand, FlowCloseCommand, ModeSetCommand, PolicyProbeCommand,
-    PolicySelectCommand, PrincipalRevokeCommand, TunRecoverCommand, TunStartCommand,
-    TunStopCommand,
+    DiagnosticsProbeOutboundCommand, DiagnosticsProbeTargetCommand,
+    DiagnosticsProbeTcpHalfCloseCommand, DiagnosticsTraceRouteCommand, DnsLookupRecordType,
+    FakeIpClearCommand, FlowCloseCommand, ModeSetCommand, PolicyProbeCommand, PolicySelectCommand,
+    PrincipalRevokeCommand, TunRecoverCommand, TunStartCommand, TunStopCommand,
 };
 pub use control_link::{ControlLinkPhase, ControlLinkStatus};
 pub use endpoint::{

@@ -73,6 +73,7 @@ fn proxy_exports_network_facts_and_stable_global_limitations() {
         "urltest_tolerance",
         "shared_probes_v1",
         "diagnostic_probe_health_isolation_v1",
+        "diagnostic_tcp_half_close_v1",
         "direct_tcp_dial_attempt_observability_v1",
         "direct_outbound_dial_policy_v1",
         "traffic_outbound_carrier_io_v1",

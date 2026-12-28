@@ -417,7 +417,8 @@ fn execute_engine_command(
         CommandRequest::ProbesRun(_)
         | CommandRequest::ProbesSnapshot(_)
         | CommandRequest::ProbesCancel(_)
-        | CommandRequest::DiagnosticsProbeOutbound(_) => Err(ApiError::new(
+        | CommandRequest::DiagnosticsProbeOutbound(_)
+        | CommandRequest::DiagnosticsProbeTcpHalfClose(_) => Err(ApiError::new(
             ApiErrorCode::Internal,
             "probe_outbound is handled by the proxy runtime, not the engine",
         )),

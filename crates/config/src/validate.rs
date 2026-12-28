@@ -970,6 +970,10 @@ fn validate_runtime(
         validate_latency_test_url("`runtime.latency_test_url`", url)?;
     }
 
+    if let Some(target) = &runtime.tcp_half_close_probe_target {
+        validate_tcp_half_close_probe_target("`runtime.tcp_half_close_probe_target`", target)?;
+    }
+
     if let Some(device) = &runtime.network.direct_packet_device {
         if device.write_queue.get() > 4096 {
             return Err(ConfigError::InvalidRuntime(
@@ -1235,6 +1239,68 @@ pub(crate) fn validate_latency_test_url(scope: &str, url: &str) -> Result<(), Co
     if !url.starts_with("http://") {
         return Err(ConfigError::InvalidRuntime(format!(
             "{scope} currently only supports `http://` URLs"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_tcp_half_close_probe_target(
+    scope: &str,
+    target: &str,
+) -> Result<(), ConfigError> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err(ConfigError::InvalidRuntime(format!(
+            "{scope} must not be empty"
+        )));
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err(ConfigError::InvalidRuntime(format!(
+            "{scope} must not contain whitespace"
+        )));
+    }
+    let authority = if let Some(rest) = trimmed.strip_prefix("tcp://") {
+        rest
+    } else if trimmed.contains("://") {
+        return Err(ConfigError::InvalidRuntime(format!(
+            "{scope} only supports `host:port`, `[ipv6]:port`, or `tcp://host:port`"
+        )));
+    } else {
+        trimmed
+    };
+    if authority.contains('/')
+        || authority.contains('?')
+        || authority.contains('#')
+        || authority.contains('@')
+    {
+        return Err(ConfigError::InvalidRuntime(format!(
+            "{scope} must only specify a TCP host and port without path, query, or userinfo"
+        )));
+    }
+    let (host, port_str) = if let Some(rest) = authority.strip_prefix('[') {
+        let (host, suffix) = rest.split_once(']').ok_or_else(|| {
+            ConfigError::InvalidRuntime(format!("{scope} has an unclosed IPv6 host bracket"))
+        })?;
+        let port = suffix.strip_prefix(':').ok_or_else(|| {
+            ConfigError::InvalidRuntime(format!("{scope} requires an explicit `:port`"))
+        })?;
+        (host, port)
+    } else {
+        authority.rsplit_once(':').ok_or_else(|| {
+            ConfigError::InvalidRuntime(format!("{scope} requires an explicit `host:port`"))
+        })?
+    };
+    if host.is_empty() || (!authority.starts_with('[') && host.contains(':')) {
+        return Err(ConfigError::InvalidRuntime(format!(
+            "{scope} has an invalid host"
+        )));
+    }
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| ConfigError::InvalidRuntime(format!("{scope} has an invalid TCP port")))?;
+    if port == 0 {
+        return Err(ConfigError::InvalidRuntime(format!(
+            "{scope} port must be between 1 and 65535"
         )));
     }
     Ok(())

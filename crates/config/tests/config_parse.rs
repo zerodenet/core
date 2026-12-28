@@ -1769,6 +1769,51 @@ fn rejects_invalid_global_latency_url_and_network_mtu() {
 }
 
 #[test]
+fn parses_and_validates_tcp_half_close_probe_target() {
+    for valid in [
+        "127.0.0.1:18080",
+        "diag.example.com:18080",
+        "[::1]:18080",
+        "tcp://127.0.0.1:18080",
+        "tcp://[2001:db8::1]:9443",
+    ] {
+        let raw = format!(
+            r#"{{
+                "runtime": {{ "tcp_half_close_probe_target": "{valid}" }},
+                "route": {{ "rules": [], "final": {{ "type": "direct" }} }}
+            }}"#
+        );
+        let config = RuntimeConfig::parse(&raw).expect("valid half-close target should parse");
+        assert_eq!(
+            config.runtime.tcp_half_close_probe_target.as_deref(),
+            Some(valid)
+        );
+    }
+
+    for invalid in [
+        "",
+        "   ",
+        "http://127.0.0.1:18080",
+        "https://diag.example.com:443",
+        "127.0.0.1",
+        "127.0.0.1:0",
+        "127.0.0.1:18080/path",
+        "tcp://user@127.0.0.1:18080",
+        "[::1]",
+        "diag.example.com:notaport",
+    ] {
+        let raw = format!(
+            r#"{{
+                "runtime": {{ "tcp_half_close_probe_target": "{invalid}" }},
+                "route": {{ "rules": [], "final": {{ "type": "direct" }} }}
+            }}"#
+        );
+        let error = RuntimeConfig::parse(&raw).expect_err("invalid half-close target must fail");
+        assert!(matches!(error, zero_config::ConfigError::InvalidRuntime(_)));
+    }
+}
+
+#[test]
 fn parses_declarative_tun_runtime_with_safe_defaults() {
     let config = RuntimeConfig::parse(
         r#"{

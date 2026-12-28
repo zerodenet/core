@@ -37,6 +37,7 @@ pub(in crate::runtime::handle) fn visit_codes(
     for code in [
         "shared_probes_v1",
         "diagnostic_probe_health_isolation_v1",
+        "diagnostic_tcp_half_close_v1",
         "network_endpoint_catalog_v1",
     ] {
         feature(code);

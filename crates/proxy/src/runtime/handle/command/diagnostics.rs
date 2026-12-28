@@ -201,6 +201,9 @@ pub(super) fn execute_diagnostics_fakeip_lookup(
 mod outbound;
 pub(super) use outbound::execute_diagnostics_probe_outbound;
 
+mod half_close;
+pub(super) use half_close::execute_diagnostics_probe_tcp_half_close;
+
 mod lookup;
 pub(super) use lookup::execute_diagnostics_dns_lookup;
 
@@ -263,6 +266,13 @@ pub(super) fn asynchronous(
                 .execute_diagnostics_probe_outbound_command(request)
                 .await
         })),
+        zero_api::CommandRequest::DiagnosticsProbeTcpHalfClose(request) => {
+            Ok(Box::pin(async move {
+                handle
+                    .execute_diagnostics_probe_tcp_half_close_command(request)
+                    .await
+            }))
+        }
         zero_api::CommandRequest::EndpointDiagnose(request) => Ok(Box::pin(async move {
             let config = handle.proxy.engine.config();
             let binding = config

@@ -2,7 +2,8 @@ use super::super::ProxyHandle;
 use super::diagnostics::{
     execute_diagnostics_dns_cache, execute_diagnostics_dns_lookup,
     execute_diagnostics_fakeip_lookup, execute_diagnostics_probe_outbound,
-    execute_diagnostics_probe_target, execute_diagnostics_trace_route, execute_endpoint_diagnose,
+    execute_diagnostics_probe_target, execute_diagnostics_probe_tcp_half_close,
+    execute_diagnostics_trace_route, execute_endpoint_diagnose,
 };
 use super::fake_ip::execute_fake_ip_clear;
 use super::tun::{execute_tun_recover, execute_tun_start, execute_tun_stop};
@@ -45,6 +46,9 @@ impl zero_api::CommandService for ProxyHandle {
             }
             zero_api::CommandRequest::DiagnosticsProbeOutbound(cmd) => {
                 execute_diagnostics_probe_outbound(self, cmd)
+            }
+            zero_api::CommandRequest::DiagnosticsProbeTcpHalfClose(cmd) => {
+                execute_diagnostics_probe_tcp_half_close(self, cmd)
             }
             zero_api::CommandRequest::DiagnosticsProbeTarget(cmd) => {
                 execute_diagnostics_probe_target(self, cmd)

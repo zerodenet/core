@@ -10,6 +10,8 @@ use zero_engine::{ResolvedOutbound, TargetId};
 use crate::protocol_registry::TcpRuntimeServices;
 
 mod execution;
+mod half_close;
+pub(crate) use half_close::TCP_HALF_CLOSE_PROTOCOL;
 fn completed_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

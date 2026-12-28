@@ -50,7 +50,9 @@ pub(super) fn request(
         IpcRequest::Command { id, method, .. } => (
             id,
             match method.as_str() {
-                "diagnostics.probe_outbound" | "probes.run" => "probe",
+                "diagnostics.probe_outbound"
+                | "diagnostics.probe_tcp_half_close"
+                | "probes.run" => "probe",
                 "config.apply" | "config.apply_runtime" => "apply",
                 _ => "command",
             },

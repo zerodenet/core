@@ -117,6 +117,7 @@ impl Default for RuntimeOptionsConfig {
             event_subscriber_max_filter_bytes: None,
             event_subscriber_total_max_storage_bytes: None,
             latency_test_url: None,
+            tcp_half_close_probe_target: None,
             principal_quota_state_path: None,
             principal_quota_total_max_storage_bytes: None,
             network: NetworkOptionsConfig::default(),

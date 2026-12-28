@@ -48,6 +48,40 @@ pub enum ResolvedOutbound<'a> {
     },
 }
 
+impl<'a> ResolvedOutbound<'a> {
+    /// Pin a resolved outbound to a single concrete member without fallback
+    /// switching. Returns `None` for relay chains or empty fallback groups.
+    pub fn pin_single(self) -> Option<Self> {
+        match self {
+            Self::Single(leaf) => Some(Self::Single(leaf)),
+            Self::Fallback { mut candidates } => candidates.drain(..).next().map(Self::Single),
+            Self::Relay { .. } => None,
+        }
+    }
+
+    /// Returns `true` when this outbound is a single `block` leaf.
+    pub fn is_single_block(&self) -> bool {
+        matches!(self, Self::Single(ResolvedLeafOutbound::Block { .. }))
+    }
+
+    /// Returns the concrete outbound tag when this outbound is pinned to a
+    /// single leaf member.
+    pub fn single_outbound_tag(&self, config: &zero_config::RuntimeConfig) -> Option<String> {
+        let Self::Single(leaf) = self else {
+            return None;
+        };
+        Some(match leaf {
+            ResolvedLeafOutbound::Direct { tag, .. } => (*tag).unwrap_or("direct").to_owned(),
+            ResolvedLeafOutbound::Block { tag } => (*tag).unwrap_or("block").to_owned(),
+            ResolvedLeafOutbound::Proxy { identity } => config
+                .outbounds
+                .get(identity.config_index())
+                .map(|outbound| outbound.tag.clone())
+                .unwrap_or_else(|| format!("outbound#{}", identity.config_index())),
+        })
+    }
+}
+
 pub(crate) fn resolve_target_id<'a>(
     plan: &'a EnginePlan,
     outbound_group_state: &OutboundGroupStateStore,

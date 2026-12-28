@@ -4,6 +4,7 @@ pub(super) fn background(command: &CommandRequest) -> bool {
     matches!(
         command,
         CommandRequest::DiagnosticsProbeOutbound(_)
+            | CommandRequest::DiagnosticsProbeTcpHalfClose(_)
             | CommandRequest::DiagnosticsProbeTarget(_)
             | CommandRequest::DiagnosticsDnsLookup(_)
             | CommandRequest::DiagnosticsDnsCache(_)
@@ -21,6 +22,7 @@ pub(super) fn command_can_run_concurrently(command: &CommandRequest) -> bool {
     matches!(
         command,
         CommandRequest::DiagnosticsProbeOutbound(_)
+            | CommandRequest::DiagnosticsProbeTcpHalfClose(_)
             | CommandRequest::ProbesRun(_)
             | CommandRequest::ProbesSnapshot(_)
             | CommandRequest::ProbesCancel(_)
@@ -40,6 +42,11 @@ pub(super) fn execute_ipc_command(
             CommandRequest::DiagnosticsProbeOutbound(command) => {
                 return command_handle
                     .execute_diagnostics_probe_outbound_command(command)
+                    .await;
+            }
+            CommandRequest::DiagnosticsProbeTcpHalfClose(command) => {
+                return command_handle
+                    .execute_diagnostics_probe_tcp_half_close_command(command)
                     .await;
             }
             command => command,

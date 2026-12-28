@@ -373,6 +373,10 @@ pub struct RuntimeOptionsConfig {
     /// Global URL used by end-to-end outbound latency probes.
     #[serde(default)]
     pub latency_test_url: Option<String>,
+    /// Deployer-configured controlled TCP endpoint (`host:port`, `[ipv6]:port`,
+    /// or `tcp://host:port`) used by `diagnostics.probe_tcp_half_close`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_half_close_probe_target: Option<String>,
     /// Optional crash-recovery snapshot for shared principal quota balances.
     /// Relative paths resolve beside the runtime config.
     #[serde(default)]

@@ -8,7 +8,7 @@ use tokio::io::{AsyncBufReadExt, BufReader, BufWriter};
 use tokio::sync::{oneshot, Mutex};
 use zero_api::{
     CommandRequest, CommandResponse, ConfigApplyCommand, DiagnosticsProbeOutboundCommand,
-    ModeSetCommand, RawResponse,
+    DiagnosticsProbeTcpHalfCloseCommand, ModeSetCommand, RawResponse,
 };
 use zero_platform_tokio::contract::CancellationToken;
 
@@ -23,6 +23,11 @@ mod tun_authorization;
 fn outbound_diagnostics_are_the_only_reordered_ipc_commands() {
     assert!(command_can_run_concurrently(
         &CommandRequest::DiagnosticsProbeOutbound(DiagnosticsProbeOutboundCommand::default())
+    ));
+    assert!(command_can_run_concurrently(
+        &CommandRequest::DiagnosticsProbeTcpHalfClose(
+            DiagnosticsProbeTcpHalfCloseCommand::default()
+        )
     ));
     assert!(!command_can_run_concurrently(&CommandRequest::ModeSet(
         ModeSetCommand::default()
