@@ -43,7 +43,10 @@ fn query_health_and_verify_stream_parity(handle: &ProxyHandle) -> HealthSnapshot
 
     let mut workspace = book.reserve(ControlCharge::ResponseBytes(0)).unwrap();
     let stream_diag = handle.control_diagnostics_query(&mut workspace).unwrap();
-    assert_eq!(serde_json::to_value(stream_diag.body()).unwrap(), diag);
+    crate::diagnostics_fixture::assert_parity(
+        serde_json::to_value(stream_diag.body()).unwrap(),
+        diag,
+    );
     drop(stream_diag);
     drop(workspace);
     assert_eq!(book.usage().response_bytes, 0);

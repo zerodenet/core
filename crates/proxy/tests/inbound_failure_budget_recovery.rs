@@ -1,6 +1,9 @@
 //! Regression tests for bounded accepted-task failure reclamation, cross-inbound
 //! metadata budget isolation, real readiness/health reporting, and reload/shutdown.
 
+#[path = "support/diagnostics.rs"]
+mod diagnostics_fixture;
+
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -259,7 +262,7 @@ async fn sustained_direct_inbound_failures_reclaim_budget_isolate_sibling_and_su
     assert_eq!(diag["forwarding_ready"], true);
     let mut workspace = book.reserve(ControlCharge::ResponseBytes(0)).unwrap();
     let stream_diag = handle.control_diagnostics_query(&mut workspace).unwrap();
-    assert_eq!(serde_json::to_value(stream_diag.body()).unwrap(), diag);
+    diagnostics_fixture::assert_parity(serde_json::to_value(stream_diag.body()).unwrap(), diag);
     drop(stream_diag);
     drop(workspace);
 

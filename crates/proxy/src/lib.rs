@@ -28,6 +28,9 @@ pub fn compiled_protocol_features() -> Vec<String> {
     register::compiled_protocol_features()
 }
 
+#[cfg(test)]
+#[path = "../tests/support/diagnostics.rs"]
+mod diagnostics_fixture;
 #[cfg(all(
     test,
     any(

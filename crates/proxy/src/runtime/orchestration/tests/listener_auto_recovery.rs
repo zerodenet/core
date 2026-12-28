@@ -308,7 +308,7 @@ fn query_health_with_budget_parity(handle: &ProxyHandle) -> HealthSnapshot {
     let mut query_diag_json = diag;
     normalize_volatile_health_fields(&mut stream_diag_json);
     normalize_volatile_health_fields(&mut query_diag_json);
-    assert_eq!(stream_diag_json, query_diag_json);
+    crate::diagnostics_fixture::assert_parity(stream_diag_json, query_diag_json);
     drop(stream_diag);
     drop(workspace);
     assert_eq!(book.usage().response_bytes, 0);

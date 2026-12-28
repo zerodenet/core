@@ -233,19 +233,10 @@ fn health_and_diagnostics_reflect_config_apply_failure_and_recovery_identically_
     let diag_view = handle.control_diagnostics_query(&mut workspace).unwrap();
     let mut prepared = serde_json::to_value(&diag_view).unwrap();
     let mut owned = diag;
-    for body in [&mut prepared, &mut owned] {
-        let resources = body["diagnostics"]["resource_usage"]
-            .as_object_mut()
-            .unwrap();
-        assert!(
-            resources
-                .remove("sampled_at_unix_ms")
-                .unwrap()
-                .as_u64()
-                .unwrap()
-                > 0
-        );
-    }
+    crate::diagnostics_fixture::assert_parity(
+        prepared["diagnostics"].take(),
+        owned["diagnostics"].take(),
+    );
     assert_eq!(prepared, owned);
     drop(diag_view);
     drop(workspace);
