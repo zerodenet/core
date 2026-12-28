@@ -351,30 +351,32 @@ where
             side: SpliceSide::Right,
             error: SpliceTcpHandle::retired_error(),
         }),
-        result = tokio::try_join!(
-            splice_one_way(
-                &left,
-                &right,
-                pipe_lr,
-                SpliceSide::Left,
-                SpliceSide::Right,
-                left_to_right,
-                upload_limiter,
-                activity.as_ref(),
-                &any_bytes_moved,
-            ),
-            splice_one_way(
-                &right,
-                &left,
-                pipe_rl,
-                SpliceSide::Right,
-                SpliceSide::Left,
-                right_to_left,
-                download_limiter,
-                activity.as_ref(),
-                &any_bytes_moved,
-            ),
-        ) => result,
+        result = async {
+            tokio::try_join!(
+                splice_one_way(
+                    &left,
+                    &right,
+                    pipe_lr,
+                    SpliceSide::Left,
+                    SpliceSide::Right,
+                    left_to_right,
+                    upload_limiter,
+                    activity.as_ref(),
+                    &any_bytes_moved,
+                ),
+                splice_one_way(
+                    &right,
+                    &left,
+                    pipe_rl,
+                    SpliceSide::Right,
+                    SpliceSide::Left,
+                    right_to_left,
+                    download_limiter,
+                    activity.as_ref(),
+                    &any_bytes_moved,
+                ),
+            )
+        } => result,
     };
     #[cfg(any(test, feature = "test-support"))]
     if any_bytes_moved.load(Ordering::Acquire) {
