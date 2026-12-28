@@ -16,13 +16,27 @@ use std::{
     io,
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     task::{Context, Poll, Waker},
 };
 
 const SPLICE_CHUNK_BYTES: usize = 64 * 1024;
+
+static SPLICE_RELAY_COUNT: AtomicU64 = AtomicU64::new(0);
+static SPLICE_BYTES_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Number of Linux `splice(2)` bidirectional relays that successfully moved at
+/// least one byte through the kernel zero-copy pipe path.
+pub fn splice_relay_count() -> u64 {
+    SPLICE_RELAY_COUNT.load(Ordering::Relaxed)
+}
+
+/// Total payload bytes transferred through Linux `splice(2)` relays.
+pub fn splice_bytes_total() -> u64 {
+    SPLICE_BYTES_TOTAL.load(Ordering::Relaxed)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpliceSide {
@@ -249,7 +263,7 @@ where
     })?;
 
     let any_bytes_moved = AtomicBool::new(false);
-    tokio::try_join!(
+    let result = tokio::try_join!(
         splice_one_way(
             &left,
             &right,
@@ -272,7 +286,11 @@ where
             activity.as_ref(),
             &any_bytes_moved,
         ),
-    )
+    );
+    if any_bytes_moved.load(Ordering::Acquire) {
+        SPLICE_RELAY_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+    result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -347,6 +365,7 @@ where
             }
             remaining -= written;
             total = total.saturating_add(written as u64);
+            SPLICE_BYTES_TOTAL.fetch_add(written as u64, Ordering::Relaxed);
             on_bytes(written as u64);
             if let Some(activity) = activity {
                 activity.touch();

@@ -9,3 +9,5 @@ mod shadowsocks_inbound;
 mod shadowsocks_isolation;
 #[path = "../shadowsocks_plugins.rs"]
 mod shadowsocks_plugins;
+#[path = "../tcp_half_close_e2e.rs"]
+mod tcp_half_close_e2e;
