@@ -16,7 +16,7 @@ use std::{
     io,
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc,
     },
     task::{Context, Poll, Waker},
@@ -24,16 +24,20 @@ use std::{
 
 const SPLICE_CHUNK_BYTES: usize = 64 * 1024;
 
-static SPLICE_RELAY_COUNT: AtomicU64 = AtomicU64::new(0);
-static SPLICE_BYTES_TOTAL: AtomicU64 = AtomicU64::new(0);
+#[cfg(any(test, feature = "test-support"))]
+static SPLICE_RELAY_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(any(test, feature = "test-support"))]
+static SPLICE_BYTES_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Number of Linux `splice(2)` bidirectional relays that successfully moved at
 /// least one byte through the kernel zero-copy pipe path.
+#[cfg(any(test, feature = "test-support"))]
 pub fn splice_relay_count() -> u64 {
     SPLICE_RELAY_COUNT.load(Ordering::Relaxed)
 }
 
 /// Total payload bytes transferred through Linux `splice(2)` relays.
+#[cfg(any(test, feature = "test-support"))]
 pub fn splice_bytes_total() -> u64 {
     SPLICE_BYTES_TOTAL.load(Ordering::Relaxed)
 }
@@ -287,6 +291,7 @@ where
             &any_bytes_moved,
         ),
     );
+    #[cfg(any(test, feature = "test-support"))]
     if any_bytes_moved.load(Ordering::Acquire) {
         SPLICE_RELAY_COUNT.fetch_add(1, Ordering::Relaxed);
     }
@@ -365,6 +370,7 @@ where
             }
             remaining -= written;
             total = total.saturating_add(written as u64);
+            #[cfg(any(test, feature = "test-support"))]
             SPLICE_BYTES_TOTAL.fetch_add(written as u64, Ordering::Relaxed);
             on_bytes(written as u64);
             if let Some(activity) = activity {

@@ -6,9 +6,12 @@ mod static_identity;
 pub use static_identity::OutboundStaticBinding;
 
 pub(crate) use resolve::{
-    resolve_target_chains, resolve_target_id, resolve_target_id_with_urltest_selector,
+    resolve_single_outbound_readonly, resolve_target_chains, resolve_target_id,
+    resolve_target_id_with_urltest_selector,
 };
-pub use resolve::{OutboundIdentity, ResolvedLeafOutbound, ResolvedOutbound};
+pub use resolve::{
+    DiagnosticSingleOutboundError, OutboundIdentity, ResolvedLeafOutbound, ResolvedOutbound,
+};
 
 use std::collections::HashMap;
 use std::time::Duration;

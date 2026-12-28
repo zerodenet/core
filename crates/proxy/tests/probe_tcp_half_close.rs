@@ -42,9 +42,22 @@ async fn wait_for_local_port(port: u16) {
 enum HalfCloseServerMode {
     Compliant,
     EarlyReplyBeforeEof,
+    PlainOkInsteadOfEofAck,
+    EofConfirmedFalse,
     PrematureEofAfterFin,
     StallAfterEof,
     FailControlWithEof,
+}
+
+fn parse_commit_nonce(rest: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(rest).ok()?;
+    let line = text.lines().next()?;
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    if parts.len() == 2 && parts[0] == "COMMIT" {
+        Some(parts[1].to_owned())
+    } else {
+        None
+    }
 }
 
 async fn spawn_controlled_half_close_server(
@@ -77,25 +90,27 @@ async fn spawn_controlled_half_close_server(
                 if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
                     return;
                 }
+                let head_bytes = line.len();
                 let trimmed = line.trim_end_matches(['\r', '\n']);
                 let parts: Vec<&str> = trimmed.split_whitespace().collect();
                 if parts.len() != 3 || parts[0] != "ZERO-HALF-CLOSE/1" {
                     return;
                 }
-                let kind = parts[1];
-                let nonce = parts[2];
-                let mut socket = reader.into_inner();
-                match kind {
+                let kind = parts[1].to_owned();
+                let nonce = parts[2].to_owned();
+                match kind.as_str() {
                     "CONTROL" => {
                         if matches!(mode, HalfCloseServerMode::FailControlWithEof) {
                             return;
                         }
-                        let response = format!("ZERO-HALF-CLOSE/1 OK CONTROL {nonce}\n");
+                        let mut socket = reader.into_inner();
+                        let response = format!("ZERO-HALF-CLOSE/1 CONTROL_ACK {nonce}\n");
                         let _ = socket.write_all(response.as_bytes()).await;
                         let _ = socket.flush().await;
                     }
                     "HALF_CLOSE" => match mode {
                         HalfCloseServerMode::EarlyReplyBeforeEof => {
+                            let mut socket = reader.into_inner();
                             let response = format!("ZERO-HALF-CLOSE/1 OK HALF_CLOSE {nonce}\n");
                             let _ = socket.write_all(response.as_bytes()).await;
                             let _ = socket.flush().await;
@@ -103,9 +118,44 @@ async fn spawn_controlled_half_close_server(
                         }
                         HalfCloseServerMode::Compliant => {
                             let mut rest = Vec::new();
-                            if socket.read_to_end(&mut rest).await.is_ok() {
+                            if reader.read_to_end(&mut rest).await.is_ok() {
                                 eof_flag.store(true, Ordering::SeqCst);
+                                let total_bytes = head_bytes + rest.len();
+                                let Some(commit_nonce) = parse_commit_nonce(&rest) else {
+                                    return;
+                                };
+                                let mut socket = reader.into_inner();
+                                let response = format!(
+                                    "ZERO-HALF-CLOSE/1 EOF_ACK {nonce} {commit_nonce} rx_bytes={total_bytes} eof_confirmed=true\n"
+                                );
+                                let _ = socket.write_all(response.as_bytes()).await;
+                                let _ = socket.flush().await;
+                                let _ = socket.shutdown().await;
+                            }
+                        }
+                        HalfCloseServerMode::PlainOkInsteadOfEofAck => {
+                            let mut rest = Vec::new();
+                            if reader.read_to_end(&mut rest).await.is_ok() {
+                                eof_flag.store(true, Ordering::SeqCst);
+                                let mut socket = reader.into_inner();
                                 let response = format!("ZERO-HALF-CLOSE/1 OK HALF_CLOSE {nonce}\n");
+                                let _ = socket.write_all(response.as_bytes()).await;
+                                let _ = socket.flush().await;
+                                let _ = socket.shutdown().await;
+                            }
+                        }
+                        HalfCloseServerMode::EofConfirmedFalse => {
+                            let mut rest = Vec::new();
+                            if reader.read_to_end(&mut rest).await.is_ok() {
+                                eof_flag.store(true, Ordering::SeqCst);
+                                let total_bytes = head_bytes + rest.len();
+                                let Some(commit_nonce) = parse_commit_nonce(&rest) else {
+                                    return;
+                                };
+                                let mut socket = reader.into_inner();
+                                let response = format!(
+                                    "ZERO-HALF-CLOSE/1 EOF_ACK {nonce} {commit_nonce} rx_bytes={total_bytes} eof_confirmed=false\n"
+                                );
                                 let _ = socket.write_all(response.as_bytes()).await;
                                 let _ = socket.flush().await;
                                 let _ = socket.shutdown().await;
@@ -113,14 +163,14 @@ async fn spawn_controlled_half_close_server(
                         }
                         HalfCloseServerMode::PrematureEofAfterFin => {
                             let mut rest = Vec::new();
-                            if socket.read_to_end(&mut rest).await.is_ok() {
+                            if reader.read_to_end(&mut rest).await.is_ok() {
                                 eof_flag.store(true, Ordering::SeqCst);
                             }
                             // Drop immediately without sending any response bytes.
                         }
                         HalfCloseServerMode::StallAfterEof => {
                             let mut rest = Vec::new();
-                            if socket.read_to_end(&mut rest).await.is_ok() {
+                            if reader.read_to_end(&mut rest).await.is_ok() {
                                 eof_flag.store(true, Ordering::SeqCst);
                             }
                             tokio::time::sleep(Duration::from_secs(10)).await;
@@ -234,6 +284,230 @@ async fn tcp_half_close_diagnostic_rejects_early_response_before_eof() {
     assert_eq!(result["half_close"]["status"], "failed");
     assert_eq!(result["half_close"]["early_response_detected"], true);
     assert!(!eof_confirmed.load(Ordering::SeqCst));
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tcp_half_close_diagnostic_rejects_plain_ok_false_attestation_and_relay_buffered_pre_fin_reply(
+) {
+    // 1. Plain `OK HALF_CLOSE <nonce>` after EOF must not pass.
+    for mode in [
+        HalfCloseServerMode::PlainOkInsteadOfEofAck,
+        HalfCloseServerMode::EofConfirmedFalse,
+    ] {
+        let (target_addr, eof_confirmed, _, server) =
+            spawn_controlled_half_close_server(mode).await;
+        let config = RuntimeConfig::parse(&format!(
+            r#"{{
+                "runtime": {{
+                    "tcp_half_close_probe_target": "{target_addr}"
+                }},
+                "inbounds": [],
+                "outbounds": [
+                    {{ "tag": "direct-node", "protocol": {{ "type": "direct" }} }}
+                ],
+                "route": {{ "rules": [], "final": {{ "type": "direct" }} }}
+            }}"#
+        ))
+        .expect("parse config");
+        let proxy = Proxy::new(config).expect("build proxy");
+        let handle = ProxyHandle::new(EngineHandle::new(proxy.engine().clone()), proxy);
+        let response = handle
+            .execute_acknowledged(CommandRequest::DiagnosticsProbeTcpHalfClose(
+                DiagnosticsProbeTcpHalfCloseCommand {
+                    target_tag: "direct-node".to_owned(),
+                    operation_id: Some("half-close-invalid-receipt".to_owned()),
+                },
+            ))
+            .await
+            .expect("execute diagnostic");
+        let result = response.result.expect("result");
+        assert_eq!(result["verdict"], "failed", "{result}");
+        assert_eq!(result["failure_stage"], "half_close_read");
+        assert_eq!(result["error_code"], "invalid_response");
+        assert_eq!(result["control"]["status"], "passed");
+        assert_eq!(result["half_close"]["status"], "failed");
+        assert!(eof_confirmed.load(Ordering::SeqCst));
+        server.abort();
+    }
+
+    // 2. Relay-buffered pre-FIN reply:
+    //    Connection #1 (CONTROL) passes normally.
+    //    Connection #2: an intermediary forwards line 1 (`HALF_CLOSE <nonce>`)
+    //    to an early-replying target WITHOUT forwarding FIN, reads and buffers
+    //    the premature reply, then waits for client COMMIT+FIN, forwards FIN,
+    //    and only releases the buffered reply AFTER client FIN. Even though the
+    //    reply arrives after client FIN, it lacks the post-guard COMMIT token
+    //    and EOF_ACK receipt and MUST fail.
+    let (early_target_addr, _, _, early_target) =
+        spawn_controlled_half_close_server(HalfCloseServerMode::EarlyReplyBeforeEof).await;
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap();
+    let relay_task = tokio::spawn(async move {
+        let mut conn_idx = 0usize;
+        loop {
+            let Ok((client_io, _)) = relay_listener.accept().await else {
+                break;
+            };
+            conn_idx += 1;
+            let idx = conn_idx;
+            tokio::spawn(async move {
+                let mut upstream = tokio::net::TcpStream::connect(early_target_addr)
+                    .await
+                    .unwrap();
+                if idx == 1 {
+                    let mut client_io = client_io;
+                    let _ = tokio::io::copy_bidirectional(&mut client_io, &mut upstream).await;
+                    return;
+                }
+                let mut client_reader = BufReader::new(client_io);
+                let mut line1 = String::new();
+                if client_reader.read_line(&mut line1).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                // Forward only line 1 (no FIN yet) and capture the target's premature reply.
+                upstream.write_all(line1.as_bytes()).await.unwrap();
+                upstream.flush().await.unwrap();
+                let mut buffered_early_reply = Vec::new();
+                upstream
+                    .read_to_end(&mut buffered_early_reply)
+                    .await
+                    .unwrap();
+
+                // Now wait until client sends COMMIT + FIN before releasing the buffered reply.
+                let mut rest_from_client = Vec::new();
+                client_reader
+                    .read_to_end(&mut rest_from_client)
+                    .await
+                    .unwrap();
+                let _ = upstream.shutdown().await;
+                let mut client_io = client_reader.into_inner();
+                let _ = client_io.write_all(&buffered_early_reply).await;
+                let _ = client_io.flush().await;
+                let _ = client_io.shutdown().await;
+            });
+        }
+    });
+
+    let config = RuntimeConfig::parse(&format!(
+        r#"{{
+            "runtime": {{
+                "tcp_half_close_probe_target": "{relay_addr}"
+            }},
+            "inbounds": [],
+            "outbounds": [
+                {{ "tag": "direct-node", "protocol": {{ "type": "direct" }} }}
+            ],
+            "route": {{ "rules": [], "final": {{ "type": "direct" }} }}
+        }}"#
+    ))
+    .expect("parse config");
+    let proxy = Proxy::new(config).expect("build proxy");
+    let handle = ProxyHandle::new(EngineHandle::new(proxy.engine().clone()), proxy);
+    let response = handle
+        .execute_acknowledged(CommandRequest::DiagnosticsProbeTcpHalfClose(
+            DiagnosticsProbeTcpHalfCloseCommand {
+                target_tag: "direct-node".to_owned(),
+                operation_id: Some("half-close-buffered-relay".to_owned()),
+            },
+        ))
+        .await
+        .expect("execute diagnostic");
+    let result = response.result.expect("result");
+    assert_eq!(result["control"]["status"], "passed", "{result}");
+    assert_eq!(result["verdict"], "failed", "{result}");
+    assert_eq!(result["terminal_status"], "failed");
+    assert_eq!(result["failure_stage"], "half_close_read");
+    assert_eq!(result["error_code"], "invalid_response");
+    assert_eq!(result["half_close"]["status"], "failed");
+
+    relay_task.abort();
+    early_target.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tcp_half_close_diagnostic_does_not_advance_round_robin_or_nested_load_balance() {
+    let (target_addr, _, connections, server) =
+        spawn_controlled_half_close_server(HalfCloseServerMode::Compliant).await;
+
+    let config = RuntimeConfig::parse(&format!(
+        r#"{{
+            "runtime": {{
+                "tcp_half_close_probe_target": "{target_addr}"
+            }},
+            "inbounds": [],
+            "outbounds": [
+                {{ "tag": "a", "protocol": {{ "type": "direct" }} }},
+                {{ "tag": "b", "protocol": {{ "type": "direct" }} }}
+            ],
+            "outbound_groups": [
+                {{
+                    "tag": "balance",
+                    "type": "load_balance",
+                    "strategy": "round_robin",
+                    "outbounds": ["a", "b"]
+                }},
+                {{
+                    "tag": "nested-selector",
+                    "type": "selector",
+                    "outbounds": ["balance", "a"],
+                    "default": "balance"
+                }},
+                {{
+                    "tag": "nested-fallback",
+                    "type": "fallback",
+                    "outbounds": ["balance", "a"]
+                }}
+            ],
+            "route": {{ "rules": [], "final": {{ "type": "direct" }} }}
+        }}"#
+    ))
+    .expect("parse load-balance config");
+    let proxy = Proxy::new(config).expect("build proxy");
+    let engine = proxy.engine().clone();
+    let handle = ProxyHandle::new(EngineHandle::new(engine.clone()), proxy);
+
+    let pick_business = || {
+        let snapshot = engine.runtime_snapshot();
+        let target_id = snapshot.plan().target_id("balance").unwrap();
+        let (resolved, _plan) = engine
+            .resolve_target_id_in_snapshot(&snapshot, target_id)
+            .unwrap();
+        resolved
+            .pin_single()
+            .unwrap()
+            .single_outbound_tag(snapshot.config())
+            .unwrap()
+    };
+
+    // Business pick #1 must select "a".
+    assert_eq!(pick_business(), "a");
+
+    // Diagnostics targeting round_robin directly or through nested groups must
+    // return inconclusive/unsupported_target without advancing the shared cursor.
+    for tag in ["balance", "nested-selector", "nested-fallback"] {
+        let response = handle
+            .execute_acknowledged(CommandRequest::DiagnosticsProbeTcpHalfClose(
+                DiagnosticsProbeTcpHalfCloseCommand {
+                    target_tag: tag.to_owned(),
+                    operation_id: Some(format!("lb-readonly-{tag}")),
+                },
+            ))
+            .await
+            .expect("execute load-balance diagnostic");
+        let result = response.result.expect("result");
+        assert_eq!(result["verdict"], "inconclusive", "{tag}: {result}");
+        assert_eq!(result["terminal_status"], "inconclusive");
+        assert_eq!(result["failure_stage"], "target_resolution");
+        assert_eq!(result["error_code"], "unsupported_target");
+        assert_eq!(result["control"]["status"], "skipped");
+        assert_eq!(result["half_close"]["status"], "skipped");
+        assert_eq!(result["affects_policy_selection"], false);
+    }
+
+    // Business pick #2 MUST select "b" (proving cursor stayed strictly a -> b).
+    assert_eq!(pick_business(), "b");
+    assert_eq!(connections.load(Ordering::SeqCst), 0);
     server.abort();
 }
 
@@ -702,7 +976,7 @@ async fn tcp_half_close_diagnostic_cancellation_releases_host_resources() {
             let nonce = parts[2].to_owned();
             if kind == "CONTROL" {
                 let mut socket = reader.into_inner();
-                let response = format!("ZERO-HALF-CLOSE/1 OK CONTROL {nonce}\n");
+                let response = format!("ZERO-HALF-CLOSE/1 CONTROL_ACK {nonce}\n");
                 let _ = socket.write_all(response.as_bytes()).await;
                 let _ = socket.flush().await;
             } else if kind == "HALF_CLOSE" {
@@ -716,7 +990,7 @@ async fn tcp_half_close_diagnostic_cancellation_releases_host_resources() {
                 let mut probe_write = tokio::time::interval(Duration::from_millis(25));
                 loop {
                     probe_write.tick().await;
-                    if socket.write_all(b"x").await.is_err() {
+                    if socket.write_all(b"x").await.is_err() || socket.flush().await.is_err() {
                         if let Some(tx) = peer_closed_tx.take() {
                             let _ = tx.send(());
                         }
@@ -780,7 +1054,10 @@ async fn tcp_half_close_diagnostic_cancellation_releases_host_resources() {
     assert_eq!(result["failure_stage"], "cancelled");
     assert_eq!(result["error_code"], "probe_cancelled");
 
-    let _ = timeout(Duration::from_secs(2), peer_closed_rx).await;
+    timeout(Duration::from_secs(2), peer_closed_rx)
+        .await
+        .expect("server must observe peer close after cancellation")
+        .expect("peer close channel must report close");
     running.shutdown().await.expect("shutdown proxy");
     server.abort();
 }

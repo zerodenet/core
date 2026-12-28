@@ -1,5 +1,41 @@
 //! Two-step TCP half-close post-EOF response diagnostic over a single pinned
 //! concrete outbound member.
+//!
+//! ## Wire Protocol (`zero-tcp-half-close/v1`)
+//!
+//! - **Step 1 (Control connection, write half stays open)**:
+//!   - Client sends: `ZERO-HALF-CLOSE/1 CONTROL <nonce>\n` (no `shutdown()`).
+//!   - Controlled endpoint immediately replies without waiting for EOF:
+//!     `ZERO-HALF-CLOSE/1 CONTROL_ACK <nonce>\n`.
+//! - **Step 2 (Half-close connection, EOF-delimited request on same member)**:
+//!   - Client sends line 1: `ZERO-HALF-CLOSE/1 HALF_CLOSE <nonce>\n` and flushes.
+//!   - Client enforces a pre-FIN early-response guard window (`30–200 ms`): any
+//!     bytes received before the client sends `COMMIT` and closes its write half
+//!     are immediately rejected as `early_response`.
+//!   - Client sends line 2 with a fresh unpredictable token:
+//!     `COMMIT <commit_nonce>\n`, flushes, and immediately calls `shutdown()`
+//!     (write half-close FIN) while keeping the read half open.
+//!   - Compliant controlled endpoint drains the EOF-delimited stream until
+//!     `read() == 0` (EOF confirmed) and **only after observing EOF** emits the
+//!     dedicated post-EOF receipt:
+//!     `ZERO-HALF-CLOSE/1 EOF_ACK <nonce> <commit_nonce> rx_bytes=<total_bytes> eof_confirmed=true\n`
+//!     and closes its write half.
+//!   - Ordinary `OK` replies, buffered line-1 replies released after client FIN,
+//!     missing/false `eof_confirmed`, wrong `rx_bytes`, or mismatched tokens are
+//!     all rejected.
+//!
+//! ## Controlled-Endpoint Trust Boundary
+//!
+//! Because TCP FIN carries no cryptographic payload secret, the diagnostic
+//! trusts the deployer-configured controlled endpoint
+//! (`runtime.tcp_half_close_probe_target`) to honor the protocol rule of only
+//! generating `EOF_ACK ... eof_confirmed=true` after observing `read() == 0`.
+//! The client enforces:
+//!
+//! - only the deployer-configured target and fixed synthetic requests are used;
+//! - no premature bytes arrive before `COMMIT` + `shutdown()`;
+//! - full receipt verification (`EOF_ACK`, `<nonce>`, post-guard `<commit_nonce>`,
+//!   exact `rx_bytes`, and `eof_confirmed=true`).
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::io;
@@ -10,7 +46,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout_at;
 use zero_core::{Network, ProtocolType, Session};
-use zero_engine::{EngineError, ResolvedOutbound};
+use zero_engine::{DiagnosticSingleOutboundError, EngineError, ResolvedOutbound};
 use zero_platform_tokio::contract::CancellationToken;
 
 use super::{OutboundProbeError, OutboundProbeRuntime, ProbeOriginal};
@@ -263,39 +299,54 @@ impl OutboundProbeRuntime {
             );
         };
 
-        let Some((resolved, plan_guard)) = self
+        // Resolve strictly read-only without advancing any load-balance cursor
+        // or mutating group selection state (including across nested groups).
+        let (pinned_outbound, plan_guard) = match self
             .services
             .engine()
-            .resolve_target_id_in_snapshot(snapshot, target_id)
-        else {
-            return TcpHalfCloseProbeReport::inconclusive(
-                None,
-                Some(target.display),
-                "target_resolution",
-                "target_resolution_failed",
-                format!("failed to resolve outbound probe target `{target_tag}`"),
-            );
-        };
-
-        // Pin to one concrete member before connection #1 so the control
-        // request and the half-close request can never switch members.
-        if matches!(resolved, ResolvedOutbound::Relay { .. }) {
-            return TcpHalfCloseProbeReport::inconclusive(
-                None,
-                Some(target.display),
-                "target_resolution",
-                "unsupported_target",
-                "relay chain cannot be used as a TCP half-close diagnostic target",
-            );
-        }
-        let Some(pinned_outbound) = resolved.pin_single() else {
-            return TcpHalfCloseProbeReport::inconclusive(
-                None,
-                Some(target.display),
-                "target_resolution",
-                "target_resolution_failed",
-                format!("outbound `{target_tag}` has no concrete member"),
-            );
+            .resolve_diagnostic_single_outbound_in_snapshot(snapshot, target_id)
+        {
+            Ok(resolved) => resolved,
+            Err(DiagnosticSingleOutboundError::RelayUnsupported) => {
+                return TcpHalfCloseProbeReport::inconclusive(
+                    None,
+                    Some(target.display),
+                    "target_resolution",
+                    "unsupported_target",
+                    "relay chain cannot be used as a TCP half-close diagnostic target",
+                );
+            }
+            Err(DiagnosticSingleOutboundError::LoadBalanceUnsupported) => {
+                return TcpHalfCloseProbeReport::inconclusive(
+                    None,
+                    Some(target.display),
+                    "target_resolution",
+                    "unsupported_target",
+                    "load-balance group has no single fixed member; specify a concrete outbound member tag",
+                );
+            }
+            Err(DiagnosticSingleOutboundError::NotFound) => {
+                return TcpHalfCloseProbeReport::inconclusive(
+                    None,
+                    Some(target.display),
+                    "target_resolution",
+                    "target_not_found",
+                    format!("outbound probe target `{target_tag}` was not found"),
+                );
+            }
+            Err(
+                DiagnosticSingleOutboundError::Cycle
+                | DiagnosticSingleOutboundError::EmptyGroup
+                | DiagnosticSingleOutboundError::EndpointUnadmitted,
+            ) => {
+                return TcpHalfCloseProbeReport::inconclusive(
+                    None,
+                    Some(target.display),
+                    "target_resolution",
+                    "target_resolution_failed",
+                    format!("failed to resolve outbound probe target `{target_tag}`"),
+                );
+            }
         };
 
         let actual_outbound_tag = pinned_outbound
@@ -450,7 +501,7 @@ async fn execute_two_step_half_close(
     // ── Step 1: Ordinary control request (keep write half open) ──────────
     let control_nonce = next_nonce(&actual_outbound_tag);
     let control_request = format!("{WIRE_PREFIX} CONTROL {control_nonce}\n");
-    let expected_control_response = format!("{WIRE_PREFIX} OK CONTROL {control_nonce}\n");
+    let expected_control_response = format!("{WIRE_PREFIX} CONTROL_ACK {control_nonce}\n");
     let control_started = Instant::now();
 
     let mut control_socket = match open_pinned_stream(
@@ -517,7 +568,7 @@ async fn execute_two_step_half_close(
                     received,
                     "control_read",
                     "invalid_response",
-                    "control response did not match the expected request token and format",
+                    "control response did not match the expected CONTROL_ACK token and format",
                 );
             }
             (latency_ms, received)
@@ -600,8 +651,7 @@ async fn execute_two_step_half_close(
 
     // ── Step 2: Half-close request on a fresh connection via the same member ─
     let half_close_nonce = next_nonce(&actual_outbound_tag);
-    let half_close_request = format!("{WIRE_PREFIX} HALF_CLOSE {half_close_nonce}\n");
-    let expected_half_close_response = format!("{WIRE_PREFIX} OK HALF_CLOSE {half_close_nonce}\n");
+    let half_close_head = format!("{WIRE_PREFIX} HALF_CLOSE {half_close_nonce}\n");
     let half_close_started = Instant::now();
 
     let mut half_close_socket = match open_pinned_stream(
@@ -646,10 +696,10 @@ async fn execute_two_step_half_close(
         }
     };
 
-    let half_close_sent = half_close_request.len() as u64;
+    let head_sent = half_close_head.len() as u64;
     if let Err(error) = write_and_flush(
         &mut half_close_socket,
-        half_close_request.as_bytes(),
+        half_close_head.as_bytes(),
         deadline,
         timeout_ms,
     )
@@ -685,7 +735,8 @@ async fn execute_two_step_half_close(
         };
     }
 
-    // Verify no premature response arrives before the client closes its write half.
+    // Guard window before COMMIT + FIN: any bytes received now prove the remote
+    // side responded prematurely without waiting for EOF.
     let guard_ms = control_latency_ms
         .saturating_mul(2)
         .clamp(MIN_EARLY_RESPONSE_GUARD_MS, MAX_EARLY_RESPONSE_GUARD_MS);
@@ -709,7 +760,7 @@ async fn execute_two_step_half_close(
                     half_close: HalfCloseStepOutcome {
                         status: "failed",
                         latency_ms: Some(half_close_started.elapsed().as_millis() as u64),
-                        bytes_sent: half_close_sent,
+                        bytes_sent: head_sent,
                         bytes_received: n as u64,
                         early_response_detected: true,
                         eof_before_response: false,
@@ -737,7 +788,7 @@ async fn execute_two_step_half_close(
                     half_close: HalfCloseStepOutcome {
                         status: "failed",
                         latency_ms: Some(half_close_started.elapsed().as_millis() as u64),
-                        bytes_sent: half_close_sent,
+                        bytes_sent: head_sent,
                         bytes_received: 0,
                         early_response_detected: false,
                         eof_before_response: true,
@@ -765,7 +816,7 @@ async fn execute_two_step_half_close(
                     half_close: HalfCloseStepOutcome {
                         status: "failed",
                         latency_ms: Some(half_close_started.elapsed().as_millis() as u64),
-                        bytes_sent: half_close_sent,
+                        bytes_sent: head_sent,
                         bytes_received: 0,
                         early_response_detected: false,
                         eof_before_response: true,
@@ -795,7 +846,7 @@ async fn execute_two_step_half_close(
                     half_close: HalfCloseStepOutcome {
                         status: "failed",
                         latency_ms: Some(half_close_started.elapsed().as_millis() as u64),
-                        bytes_sent: half_close_sent,
+                        bytes_sent: head_sent,
                         bytes_received: 0,
                         early_response_detected: false,
                         eof_before_response: false,
@@ -807,9 +858,57 @@ async fn execute_two_step_half_close(
                 };
             }
             Err(_) => {
-                // Expected: compliant target waits for client EOF before replying.
+                // Expected: compliant target waits for EOF before emitting EOF_ACK.
             }
         }
+    }
+
+    // Send a fresh post-guard COMMIT token right before write half-close so a
+    // reply pre-generated after line 1 and buffered by an intermediary cannot
+    // match the final EOF_ACK receipt.
+    let commit_nonce = next_nonce(&actual_outbound_tag);
+    let commit_line = format!("COMMIT {commit_nonce}\n");
+    let half_close_sent = head_sent + commit_line.len() as u64;
+    let expected_half_close_response = format!(
+        "{WIRE_PREFIX} EOF_ACK {half_close_nonce} {commit_nonce} rx_bytes={half_close_sent} eof_confirmed=true\n"
+    );
+
+    if let Err(error) = write_and_flush(
+        &mut half_close_socket,
+        commit_line.as_bytes(),
+        deadline,
+        timeout_ms,
+    )
+    .await
+    {
+        drop(half_close_socket);
+        let timed_out = error.code() == "probe_timeout";
+        let reason = format!(
+            "control request succeeded, but writing the half-close commit line failed: {}",
+            error.message()
+        );
+        return TcpHalfCloseProbeReport {
+            actual_outbound_tag: Some(actual_outbound_tag),
+            probe_target: Some(target.display),
+            verdict: "failed",
+            terminal_status: "failed",
+            failure_stage: Some("half_close_write"),
+            error_code: Some(error.code()),
+            reason: Some(reason.clone()),
+            control: control_step,
+            half_close: HalfCloseStepOutcome {
+                status: "failed",
+                latency_ms: Some(half_close_started.elapsed().as_millis() as u64),
+                bytes_sent: head_sent,
+                bytes_received: 0,
+                early_response_detected: false,
+                eof_before_response: false,
+                timed_out,
+                stage: Some("half_close_write"),
+                error_code: Some(error.code()),
+                reason: Some(reason),
+            },
+        };
     }
 
     // Half-close write direction only, keeping the read direction open.
@@ -907,7 +1006,7 @@ async fn execute_two_step_half_close(
                     },
                 }
             } else {
-                let reason = "control request succeeded, but post-EOF response did not match the expected request token and format".to_owned();
+                let reason = "control request succeeded, but post-EOF response did not match the required EOF_ACK receipt (nonce, commit token, rx_bytes, and eof_confirmed=true)".to_owned();
                 TcpHalfCloseProbeReport {
                     actual_outbound_tag: Some(actual_outbound_tag),
                     probe_target: Some(target.display),

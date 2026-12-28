@@ -82,6 +82,69 @@ impl<'a> ResolvedOutbound<'a> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiagnosticSingleOutboundError {
+    NotFound,
+    Cycle,
+    RelayUnsupported,
+    LoadBalanceUnsupported,
+    EmptyGroup,
+    EndpointUnadmitted,
+}
+
+pub(crate) fn resolve_single_outbound_readonly<'a>(
+    plan: &'a EnginePlan,
+    outbound_group_state: &OutboundGroupStateStore,
+    target_id: TargetId,
+) -> Result<ResolvedOutbound<'a>, DiagnosticSingleOutboundError> {
+    let mut stack = Vec::new();
+    resolve_single_outbound_readonly_inner(plan, outbound_group_state, target_id, &mut stack)
+}
+
+fn resolve_single_outbound_readonly_inner<'a>(
+    plan: &'a EnginePlan,
+    outbound_group_state: &OutboundGroupStateStore,
+    target_id: TargetId,
+    stack: &mut Vec<TargetId>,
+) -> Result<ResolvedOutbound<'a>, DiagnosticSingleOutboundError> {
+    if stack.contains(&target_id) {
+        return Err(DiagnosticSingleOutboundError::Cycle);
+    }
+    let target = plan
+        .target(target_id)
+        .ok_or(DiagnosticSingleOutboundError::NotFound)?;
+    stack.push(target_id);
+    let resolved = match target.kind() {
+        TargetKind::Outbound(outbound) => Ok(ResolvedOutbound::Single(resolve_leaf_outbound(
+            target.tag(),
+            outbound,
+        ))),
+        TargetKind::Selector(selector) => {
+            let selected = outbound_group_state
+                .selector_selected_target(target_id)
+                .unwrap_or_else(|| selector.initial_member());
+            resolve_single_outbound_readonly_inner(plan, outbound_group_state, selected, stack)
+        }
+        TargetKind::UrlTest(urltest) => {
+            let selected = outbound_group_state
+                .selected_target(target_id)
+                .unwrap_or_else(|| urltest.initial_member());
+            resolve_single_outbound_readonly_inner(plan, outbound_group_state, selected, stack)
+        }
+        TargetKind::Fallback(fallback) => {
+            let Some(&first) = fallback.members().first() else {
+                stack.pop();
+                return Err(DiagnosticSingleOutboundError::EmptyGroup);
+            };
+            resolve_single_outbound_readonly_inner(plan, outbound_group_state, first, stack)
+        }
+        TargetKind::Relay(_) => Err(DiagnosticSingleOutboundError::RelayUnsupported),
+        TargetKind::LoadBalance(_) => Err(DiagnosticSingleOutboundError::LoadBalanceUnsupported),
+    };
+    stack.pop();
+    resolved
+}
+
 pub(crate) fn resolve_target_id<'a>(
     plan: &'a EnginePlan,
     outbound_group_state: &OutboundGroupStateStore,
