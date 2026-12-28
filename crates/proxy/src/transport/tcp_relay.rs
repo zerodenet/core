@@ -19,17 +19,28 @@ use endpoint::RelayEndpoint;
 pub(crate) fn extract_box_stream_splice_handle(stream: &BoxStream) -> Option<SpliceTcpHandle> {
     let mut current: &dyn zero_platform_tokio::contract::stream::StreamIo =
         stream.as_ref().get_ref();
-    // Peel only transparent BoxStream erasures; never penetrate ReplayStream,
+    let mut revocation_tokens = Vec::new();
+    // Peel only transparent BoxStream and component-lease Transferred wrappers
+    // (preserving their revocation tokens); never penetrate ReplayStream,
     // MeteredStream, TLS, or protocol framing layers.
     for _ in 0..8 {
         if let Some(handle) = current.zero_copy_tcp_handle() {
-            return Some(handle);
+            return Some(handle.with_revocation_tokens(revocation_tokens));
         }
         if let Some(direct) = current
             .as_any()
             .downcast_ref::<crate::component::direct_bridge::controlled::DirectIo>()
         {
-            return direct.zero_copy_tcp_handle();
+            return direct
+                .zero_copy_tcp_handle()
+                .map(|handle| handle.with_revocation_tokens(revocation_tokens));
+        }
+        if let Some((inner, tokens)) =
+            zero_runtime::component::inspect_transferred_stream_for_splice(current.as_any())
+        {
+            revocation_tokens.extend(tokens);
+            current = inner.as_ref().get_ref();
+            continue;
         }
         if let Some(nested) = current.as_any().downcast_ref::<BoxStream>() {
             current = nested.as_ref().get_ref();

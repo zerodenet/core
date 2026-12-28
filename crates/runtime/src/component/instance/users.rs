@@ -8,6 +8,8 @@ mod census;
 mod datagram;
 mod packet;
 mod stream;
+#[cfg(target_os = "linux")]
+pub use stream::inspect_transferred_stream_for_splice;
 
 pub(in crate::component) struct Users {
     component: ComponentId,
@@ -214,6 +216,19 @@ impl Lease {
             owner.cancel.is_cancelled()
                 || self.session.is_some() && owner.business_cancel.is_cancelled()
         })
+    }
+    #[cfg(target_os = "linux")]
+    fn revocation_tokens(&self) -> Vec<CancellationToken> {
+        self.owners
+            .iter()
+            .flat_map(|owner| {
+                std::iter::once(owner.cancel.clone()).chain(
+                    self.session
+                        .is_some()
+                        .then(|| owner.business_cancel.clone()),
+                )
+            })
+            .collect()
     }
     pub(in crate::component) async fn revoked(&self) {
         // Pending opens have not handed a loan to its retained receiver yet.

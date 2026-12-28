@@ -43,6 +43,8 @@ use tokio::{
     sync::{Mutex, OnceCell},
     time::Instant,
 };
+#[cfg(target_os = "linux")]
+pub use users::inspect_transferred_stream_for_splice;
 pub(in crate::component) use users::PausedUsers;
 use zero_core::component::*;
 use zero_platform_tokio::contract::{

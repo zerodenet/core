@@ -4,7 +4,7 @@
 //! checks `Shared::cancel` and acquires a synchronous `Shared::lease()` so
 //! `ControlledTcpControl::wait_closed` can never race with an in-flight splice.
 use crate::{
-    contract::{inbound::StreamActivity, stream::BoxStream},
+    contract::{inbound::StreamActivity, stream::BoxStream, CancellationToken},
     controlled_carrier::slot::Slot,
     controlled_tcp::{closed, Shared},
     rate_limit::SharedRateLimiter,
@@ -12,7 +12,7 @@ use crate::{
 };
 use std::{
     any::Any,
-    future::poll_fn,
+    future::{poll_fn, Future},
     io,
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     sync::{
@@ -60,11 +60,13 @@ pub enum SpliceError {
 }
 
 /// Opaque host-owned zero-copy TCP handle bound to the original `ControlledTcpStream`
-/// lease/cancellation state and optional `CarrierIo` slot fence.
+/// lease/cancellation state, optional `CarrierIo` slot fence, and any attached
+/// transparent component-lease revocation tokens.
 #[derive(Clone)]
 pub struct SpliceTcpHandle {
     shared: Arc<Shared>,
     carrier_slot: Option<Arc<Slot>>,
+    revocation_tokens: Vec<CancellationToken>,
 }
 
 impl SpliceTcpHandle {
@@ -72,12 +74,31 @@ impl SpliceTcpHandle {
         Self {
             shared,
             carrier_slot: None,
+            revocation_tokens: Vec::new(),
         }
     }
 
     pub(crate) fn with_carrier_slot(mut self, slot: Arc<Slot>) -> Self {
         self.carrier_slot = Some(slot);
         self
+    }
+
+    /// Attach host-owned revocation/cancellation tokens from a transparent
+    /// wrapper (such as a transferred component user lease) so in-flight
+    /// `splice(2)` operations abort immediately on revocation.
+    pub fn with_revocation_tokens(
+        mut self,
+        tokens: impl IntoIterator<Item = CancellationToken>,
+    ) -> Self {
+        self.revocation_tokens.extend(tokens);
+        self
+    }
+
+    fn retired_error() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "component resource retired",
+        )
     }
 
     fn check_fences(&self) -> io::Result<()> {
@@ -87,7 +108,35 @@ impl SpliceTcpHandle {
         if self.shared.cancel.is_cancelled() {
             return Err(closed());
         }
+        if self
+            .revocation_tokens
+            .iter()
+            .any(CancellationToken::is_cancelled)
+        {
+            return Err(Self::retired_error());
+        }
         Ok(())
+    }
+
+    async fn wait_revoked(&self) {
+        if self.revocation_tokens.is_empty() {
+            std::future::pending::<()>().await;
+        }
+        let mut waits: Vec<_> = self
+            .revocation_tokens
+            .iter()
+            .cloned()
+            .map(|token| Box::pin(token.cancelled_owned()))
+            .collect();
+        poll_fn(|cx| {
+            for wait in &mut waits {
+                if wait.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(());
+                }
+            }
+            Poll::Pending
+        })
+        .await;
     }
 
     async fn splice_to_pipe(&self, pipe_wr: RawFd, len: usize) -> io::Result<usize> {
@@ -96,6 +145,7 @@ impl SpliceTcpHandle {
         tokio::select! {
             biased;
             _ = self.shared.cancel.cancelled() => Err(closed()),
+            _ = self.wait_revoked() => Err(Self::retired_error()),
             result = poll_fn(|cx| {
                 if let Err(error) = self.check_fences() {
                     return Poll::Ready(Err(error));
@@ -114,6 +164,7 @@ impl SpliceTcpHandle {
         tokio::select! {
             biased;
             _ = self.shared.cancel.cancelled() => Err(closed()),
+            _ = self.wait_revoked() => Err(Self::retired_error()),
             result = poll_fn(|cx| {
                 if let Err(error) = self.check_fences() {
                     return Poll::Ready(Err(error));
@@ -376,6 +427,76 @@ where
             if let Some(activity) = activity {
                 activity.touch();
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[tokio::test]
+    async fn splice_handle_revocation_token_aborts_inflight_relay() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let accept = tokio::spawn(async move {
+            let (p1, _) = listener.accept().await.unwrap();
+            let (p2, _) = listener.accept().await.unwrap();
+            (p1, p2)
+        });
+
+        let c1 = TcpStream::connect(addr).await.unwrap();
+        let c2 = TcpStream::connect(addr).await.unwrap();
+        let (_p1, _p2) = accept.await.unwrap();
+
+        let (left, _left_ctl) =
+            ControlledTcpStream::new(TokioSocket::new(c1), CancellationToken::new())
+                .ok()
+                .expect("wrap left controlled tcp");
+        let (right, _right_ctl) =
+            ControlledTcpStream::new(TokioSocket::new(c2), CancellationToken::new())
+                .ok()
+                .expect("wrap right controlled tcp");
+
+        let revoked = CancellationToken::new();
+        let left_handle = left.zero_copy_tcp_handle().expect("left splice handle");
+        let right_handle = right
+            .zero_copy_tcp_handle()
+            .expect("right splice handle")
+            .with_revocation_tokens([revoked.clone()]);
+
+        let relay = tokio::spawn(async move {
+            splice_bidirectional_metered_throttled(
+                left_handle,
+                right_handle,
+                |_| {},
+                |_| {},
+                None,
+                None,
+                None,
+            )
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        revoked.cancel();
+
+        let result = tokio::time::timeout(Duration::from_secs(2), relay)
+            .await
+            .expect("revoked splice must abort promptly")
+            .expect("splice task must not panic");
+
+        match result {
+            Err(SpliceError::Io {
+                side: SpliceSide::Right,
+                error,
+            }) => {
+                assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+            }
+            other => panic!("expected Right ConnectionAborted on revocation, got {other:?}"),
         }
     }
 }

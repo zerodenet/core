@@ -36,17 +36,25 @@ async fn separate_tcp_copies_observe_one_shared_upload_timeline() {
 #[tokio::test]
 async fn extract_box_stream_splice_handle_peels_only_transparent_box_streams() {
     use tokio::net::{TcpListener, TcpStream};
-    use zero_platform_tokio::contract::stream::BoxStream;
-    use zero_platform_tokio::TokioSocket;
+    use zero_platform_tokio::{
+        contract::{stream::BoxStream, CancellationToken},
+        ControlledTcpStream, TokioSocket,
+    };
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let accept = tokio::spawn(async move { listener.accept().await.unwrap() });
+    let accept = tokio::spawn(async move {
+        let _first = listener.accept().await.unwrap();
+        let _second = listener.accept().await.unwrap();
+    });
     let client = TcpStream::connect(addr).await.unwrap();
-    let _peer = accept.await.unwrap();
+    let (controlled, _control) =
+        ControlledTcpStream::new(TokioSocket::new(client), CancellationToken::new())
+            .ok()
+            .expect("wrap native client socket in ControlledTcpStream");
 
-    // Nested BoxStream around transparent TokioSocket(TcpStream) yields Some(handle).
-    let inner: BoxStream = Box::pin(TokioSocket::new(client));
+    // Nested BoxStream around host-controlled TCP yields Some(handle).
+    let inner: BoxStream = Box::pin(controlled);
     let nested: BoxStream = Box::pin(inner);
     assert!(
         super::extract_box_stream_splice_handle(&nested).is_some(),
@@ -62,10 +70,16 @@ async fn extract_box_stream_splice_handle_peels_only_transparent_box_streams() {
 
     // MeteredStream must NEVER be penetrated.
     let client2 = TcpStream::connect(addr).await.unwrap();
-    let metered_inner: BoxStream = Box::pin(TokioSocket::new(client2));
+    let (controlled2, _control2) =
+        ControlledTcpStream::new(TokioSocket::new(client2), CancellationToken::new())
+            .ok()
+            .expect("wrap second native client socket in ControlledTcpStream");
+    let metered_inner: BoxStream = Box::pin(controlled2);
     let metered: BoxStream = Box::pin(zero_transport::MeteredStream::new(metered_inner));
     assert!(
         super::extract_box_stream_splice_handle(&metered).is_none(),
         "MeteredStream must not be bypassed by splice"
     );
+
+    accept.await.unwrap();
 }

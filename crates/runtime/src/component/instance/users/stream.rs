@@ -13,6 +13,24 @@ pub(super) struct Transferred {
     pub(super) _lease: Arc<Lease>,
     pub(super) revoked: BoxFuture<'static, ()>,
 }
+
+/// Inspect a transparent component-lease `Transferred` stream wrapper for
+/// Linux `splice(2)` zero-copy forwarding while preserving its revocation
+/// boundary. Returns `None` for any other stream type or an already-revoked
+/// lease.
+#[cfg(target_os = "linux")]
+pub fn inspect_transferred_stream_for_splice(
+    stream: &dyn std::any::Any,
+) -> Option<(
+    &BoxStream,
+    Vec<zero_platform_tokio::contract::CancellationToken>,
+)> {
+    let transferred = stream.downcast_ref::<Transferred>()?;
+    if transferred._lease.is_revoked() {
+        return None;
+    }
+    Some((&transferred.io, transferred._lease.revocation_tokens()))
+}
 impl Transferred {
     fn check(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
         if self._lease.is_revoked() || self.revoked.as_mut().poll(cx).is_ready() {

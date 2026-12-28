@@ -11,6 +11,8 @@ mod preparation;
 mod recipe;
 mod registry;
 pub use admission::ServiceAdmission;
+#[cfg(target_os = "linux")]
+pub use instance::inspect_transferred_stream_for_splice;
 pub use preparation::{
     PreparedSharedResource, ResourcePreparation, SharedResourceIdentities,
     SourceDependencyDeclarations,
