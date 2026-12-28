@@ -454,11 +454,9 @@ mod tests {
 
         let (left, _left_ctl) =
             ControlledTcpStream::new(TokioSocket::new(c1), CancellationToken::new())
-                .ok()
                 .expect("wrap left controlled tcp");
         let (right, _right_ctl) =
             ControlledTcpStream::new(TokioSocket::new(c2), CancellationToken::new())
-                .ok()
                 .expect("wrap right controlled tcp");
 
         let revoked = CancellationToken::new();

@@ -50,7 +50,6 @@ async fn extract_box_stream_splice_handle_peels_only_transparent_box_streams() {
     let client = TcpStream::connect(addr).await.unwrap();
     let (controlled, _control) =
         ControlledTcpStream::new(TokioSocket::new(client), CancellationToken::new())
-            .ok()
             .expect("wrap native client socket in ControlledTcpStream");
 
     // Nested BoxStream around host-controlled TCP yields Some(handle).
@@ -72,7 +71,6 @@ async fn extract_box_stream_splice_handle_peels_only_transparent_box_streams() {
     let client2 = TcpStream::connect(addr).await.unwrap();
     let (controlled2, _control2) =
         ControlledTcpStream::new(TokioSocket::new(client2), CancellationToken::new())
-            .ok()
             .expect("wrap second native client socket in ControlledTcpStream");
     let metered_inner: BoxStream = Box::pin(controlled2);
     let metered: BoxStream = Box::pin(zero_transport::MeteredStream::new(metered_inner));
