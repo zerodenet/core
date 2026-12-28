@@ -188,4 +188,5 @@ fn facts(endpoint: &Destination) -> Arc<RequestFacts> {
 mod admission;
 mod isolation;
 mod loopback;
+mod metrics;
 mod scale;

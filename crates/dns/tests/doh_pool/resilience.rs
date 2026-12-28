@@ -1085,26 +1085,38 @@ async fn small_budget_saturates_queries_and_drivers_independently_and_holds_quot
     );
     scope.enable_registration().unwrap();
 
+    use zero_platform_tokio::resource_metrics::{Kind, Registry};
+    let registry = Registry::default();
+    let instance = |id| ComponentInstanceId {
+        component: ComponentId(id),
+        generation: zero_core::component::ResourceGeneration(1),
+    };
+    let samples = || registry.snapshot(32).unwrap().0;
+    let shared = |kind| samples().into_iter().find(|row| row.kind == kind).unwrap();
     // Small independent budgets: 1 query task, 1 blocking job, 1 DoH driver.
     let budget = OwnedDnsQueryBudget::with_limits(
         NonZeroUsize::new(1).unwrap(),
         NonZeroUsize::new(1).unwrap(),
         NonZeroUsize::new(1).unwrap(),
     );
-    let tasks = OwnedDnsQueryTasks::new_critical_with_budget(
+    let tasks = OwnedDnsQueryTasks::new_observed_critical_with_budget(
         &scope.registrar(),
         NonZeroUsize::new(2).unwrap(),
         budget.clone(),
+        registry.recorder(),
+        instance(2),
     );
     let mut sibling_scope = TaskScope::suspended_hosted(
         tokio::runtime::Handle::current(),
         Some(NonZeroUsize::new(4).unwrap()),
     );
     sibling_scope.enable_registration().unwrap();
-    let sibling_tasks = OwnedDnsQueryTasks::new_critical_with_budget(
+    let sibling_tasks = OwnedDnsQueryTasks::new_observed_critical_with_budget(
         &sibling_scope.registrar(),
         NonZeroUsize::new(2).unwrap(),
         budget.clone(),
+        registry.recorder(),
+        instance(4),
     );
     let root_cancel = Arc::new(CancellationToken::new());
     let mut owner = CarrierOwner::new(
@@ -1180,6 +1192,12 @@ async fn small_budget_saturates_queries_and_drivers_independently_and_holds_quot
         "{err}"
     );
 
+    assert_eq!(shared(Kind::DnsQuery).rejections, [1, 0, 0, 0]);
+    assert!(samples()
+        .iter()
+        .filter(|r| r.kind != Kind::DnsQuery)
+        .all(|r| r.rejections == [0; 4]));
+
     // Cancel query 1 -> task finishes and Host receives receipt, but BEFORE ACK quota stays held.
     q_cancel.cancel();
     let receipt = tokio::time::timeout(Duration::from_secs(2), scope.next_receipt())
@@ -1208,6 +1226,12 @@ async fn small_budget_saturates_queries_and_drivers_independently_and_holds_quot
         "sibling scope sharing the same budget must not reuse quota before native close is confirmed"
     );
 
+    let held = shared(Kind::DnsQuery);
+    assert_eq!(
+        (held.rejections, held.current, held.last_rejected_by),
+        ([2, 0, 0, 0], 1, Some(instance(4)))
+    );
+
     // Once native close is confirmed, quota is reclaimed immediately and sibling can spawn.
     close_confirmed.store(true, Ordering::Release);
     assert_eq!(budget.available_query_permits(), 1);
@@ -1227,10 +1251,12 @@ async fn small_budget_saturates_queries_and_drivers_independently_and_holds_quot
         Some(NonZeroUsize::new(8).unwrap()),
     );
     driver_scope.enable_registration().unwrap();
-    let driver_tasks = OwnedDnsQueryTasks::new_critical_with_budget(
+    let driver_tasks = OwnedDnsQueryTasks::new_observed_critical_with_budget(
         &driver_scope.registrar(),
         NonZeroUsize::new(2).unwrap(),
         budget.clone(),
+        registry.recorder(),
+        instance(3),
     );
     let driver_root_cancel = Arc::new(CancellationToken::new());
     let mut driver_owner = CarrierOwner::new(
@@ -1312,6 +1338,23 @@ async fn small_budget_saturates_queries_and_drivers_independently_and_holds_quot
     );
     assert_eq!(resolver_b.stats_snapshot().budget_rejections, 1);
 
+    let driver = shared(Kind::DohDriverTask);
+    assert_eq!(
+        (driver.current, driver.peak, driver.rejections),
+        (1, 1, [1, 0, 0, 0])
+    );
+    assert_eq!(driver.last_rejected_by, Some(instance(3)));
+    assert_eq!(shared(Kind::DnsQuery).rejections, [2, 0, 0, 0]);
+    let pools: Vec<_> = samples()
+        .into_iter()
+        .filter(|r| r.kind == Kind::DohDriver)
+        .collect();
+    assert_eq!(pools.len(), 2);
+    assert_eq!(pools.iter().map(|r| r.current).sum::<usize>(), 1);
+    assert!(pools
+        .iter()
+        .all(|r| r.rejections == [0; 4] && r.instance == Some(instance(3))));
+
     // Inject native close delay -> shutdown times out and driver quota stays held until close & ACK finish.
     *driver_provider.close_delay.lock().unwrap() = Some(Duration::from_millis(120));
     let short_end = Instant::now() + Duration::from_millis(25);
@@ -1326,6 +1369,11 @@ async fn small_budget_saturates_queries_and_drivers_independently_and_holds_quot
         0,
         "timed-out native close must not return driver quota prematurely"
     );
+
+    assert_eq!(shared(Kind::DohDriverTask).current, 1);
+    assert!(samples()
+        .iter()
+        .any(|r| r.kind == Kind::DohDriver && r.current == 1));
 
     // Now pump Host receipt & complete shutdown with adequate deadline -> quota returns!
     *driver_provider.close_delay.lock().unwrap() = None;
@@ -1345,6 +1393,12 @@ async fn small_budget_saturates_queries_and_drivers_independently_and_holds_quot
         1,
         "driver quota must return once native close and Host ACK are both confirmed"
     );
+
+    assert_eq!(shared(Kind::DohDriverTask).current, 0);
+    assert!(samples()
+        .iter()
+        .filter(|r| r.kind == Kind::DohDriver)
+        .all(|r| r.current == 0));
 
     // Now resolver_b can open its driver cleanly using the reclaimed quota!
     let (res_b2, _) = resolver_b

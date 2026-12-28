@@ -16,6 +16,7 @@ pub mod packet_route;
 pub use packet_route::*;
 pub mod query;
 pub mod request;
+pub mod resource_usage;
 pub mod response;
 pub mod sanitize;
 pub mod sink;

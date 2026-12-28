@@ -22,6 +22,7 @@ impl CallerIo {
     }
     fn check(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
         if self.cancelled.as_mut().poll(cx).is_ready() {
+            self.original.begin_close();
             self.original.stop.cancel();
             self.original.request_pending_retirement();
             self.original.adoption.request_retirement();
@@ -62,6 +63,7 @@ impl AsyncWrite for CallerIo {
 
 impl Drop for CallerIo {
     fn drop(&mut self) {
+        self.original.begin_close();
         self.original.stop.cancel();
         self.original.request_pending_retirement();
         self.original.adoption.request_retirement();

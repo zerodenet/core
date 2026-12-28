@@ -266,6 +266,7 @@ async fn retry_case(literal: bool, reject_handshake: bool) {
             candidates: tokio::sync::Mutex::new(None),
             attempts: AtomicUsize::new(0),
         });
+        let registry = zero_platform_tokio::resource_metrics::Registry::default();
         let role = Outbound {
             control_only: false,
             inner: erase_stream(Handshake {
@@ -278,7 +279,7 @@ async fn retry_case(literal: bool, reject_handshake: bool) {
             endpoint: endpoint.clone(),
             dial: Default::default(),
             grants: owner.grants(),
-            transfers: Transfers::default(),
+            transfers: Transfers::observed(&registry.recorder(), instance, one),
             limit: one,
         };
         // A bound but unconnected TCP socket can silently drop SYNs on macOS.
@@ -339,6 +340,9 @@ async fn retry_case(literal: bool, reject_handshake: bool) {
         }
         assert!(owner.shutdown(deadline()).await.unwrap().is_complete());
         assert_eq!(owner.retained(), 0);
+        let row = registry.snapshot(1).unwrap().0[0];
+        assert_eq!((row.current, row.peak, row.rejections), (0, 1, [0; 4]));
+        assert_eq!(row.phases, Some([0; 4]));
         drop(role);
         drop(registrar);
         stop_ack.send(()).unwrap();

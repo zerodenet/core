@@ -59,7 +59,7 @@ impl OwnedDnsQueryTasks {
                         failed = Some(joined);
                     }
                 }
-                (state.records.remove(index), failed)
+                (state.remove_record(&self.0, index), failed)
             };
             let _ = retired.retirement.release_joined();
             if let Some(joined) = failed {

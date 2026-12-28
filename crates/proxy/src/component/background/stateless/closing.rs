@@ -25,6 +25,7 @@ impl Transfer {
         }
     }
     pub(super) fn try_close(&self) -> Result<CloseReport, ChannelError> {
+        self.begin_close();
         self.stop.cancel();
         self.request_pending_retirement();
         if !self.cleanup.lock().unwrap().completed(0) {
@@ -43,6 +44,7 @@ impl Transfer {
         report
     }
     pub(super) async fn close(&self, end: Instant) -> Result<CloseReport, ChannelError> {
+        self.begin_close();
         self.stop.cancel();
         self.request_pending_retirement();
         let original = async {

@@ -31,7 +31,7 @@ impl OwnedDnsQueryTasks {
         let retirement = Retirement::new(
             kind,
             ancestors.clone(),
-            self.0.budget.reserve(kind)?,
+            self.0.budget.reserve(kind, self.0.metrics.instance)?,
             self.0.finalizer.get().cloned(),
         );
         let cold = retirement.preparing();
@@ -91,22 +91,8 @@ impl OwnedDnsQueryTasks {
                     "actual DNS query admission paused",
                 ));
             }
-            if state
-                .records
-                .iter()
-                .filter(|record| record.kind == kind)
-                .count()
-                >= self.0.limit.get()
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "DNS query task capacity exhausted",
-                ));
-            }
-            state.records.try_reserve(1).map_err(io::Error::other)?;
-            // Install before the original actual spawn; an unjoined record is
-            // never discarded by cancellation or a shutdown waiter timeout.
-            state.records.push(record.clone());
+            // Install before the actual spawn. Keep the record through real join.
+            state.insert_record(&self.0, record.clone(), "DNS query task capacity exhausted")?;
         }
         let (sender, receiver) = oneshot::channel::<TaskJoinWitness>();
         let parent = self.0.parent.clone();
@@ -234,7 +220,7 @@ impl OwnedDnsQueryTasks {
                         .records
                         .iter()
                         .position(|current| Arc::ptr_eq(current, &record));
-                    index.map(|index| state.records.remove(index))
+                    index.map(|index| state.remove_record(&self.0, index))
                 };
                 record.cancel.cancel();
                 drop(retired);

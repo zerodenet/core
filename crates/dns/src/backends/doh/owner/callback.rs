@@ -39,8 +39,26 @@ async fn original_driver_retirement_wakes_only_after_releasing_the_same_pool_sta
             let (sender, connection) = h2::client::handshake(socket).await.unwrap();
             let egress = zero_platform_tokio::EgressInterfaceControl::default();
             let owner = Arc::new(DriverOwner::new(Arc::default(), Arc::default(), 1));
+            let registry = zero_platform_tokio::resource_metrics::Registry::default();
+            owner.state.lock().unwrap().meter = registry.recorder().register(
+                zero_platform_tokio::resource_metrics::Kind::DohDriver,
+                None,
+                1,
+            );
             let client = owner.client(None, true, egress.clone(), egress.generation());
             owner.spawn(client.clone(), connection).unwrap();
+            let refused = owner
+                .spawn(
+                    owner.client(None, true, egress.clone(), egress.generation()),
+                    std::future::pending(),
+                )
+                .unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::WouldBlock);
+            let full = registry.snapshot(1).unwrap().0[0];
+            assert_eq!(
+                (full.current, full.peak, full.rejections),
+                (1, 1, [1, 0, 0, 0])
+            );
             let reenter = Arc::new(Reenter {
                 owner: Arc::downgrade(&owner),
                 calls: AtomicUsize::new(0),
@@ -81,6 +99,11 @@ async fn original_driver_retirement_wakes_only_after_releasing_the_same_pool_sta
                 .await
                 .unwrap();
             assert!(owner.drained());
+            let idle = registry.snapshot(1).unwrap().0[0];
+            assert_eq!(
+                (idle.current, idle.peak, idle.rejections),
+                (0, 1, [1, 0, 0, 0])
+            );
             assert!(owner.state.lock().unwrap().tasks.is_empty());
             if whole_pool {
                 // The actual canceled driver returned its real socket view.

@@ -1,5 +1,6 @@
 //! Real metadata owners/locks/counters, not an actual TUN native qualification.
 use super::*;
+mod resource_usage;
 use crate::runtime::{Proxy, TunInfo};
 use std::sync::{
     atomic::{AtomicU64, Ordering},

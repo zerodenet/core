@@ -230,6 +230,7 @@ impl ChannelControl for Control {
     }
     fn cancel(&self, reason: CloseReason) {
         self.inner.cancel(reason);
+        self.transfer.begin_close();
         self.transfer.stop.cancel();
         self.transfer.adoption.request_retirement();
         self.transfer.refresh();

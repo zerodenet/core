@@ -156,7 +156,11 @@ impl<F: ComponentFactory> ComponentFactory for Factory<F> {
         let tasks = context.tasks.clone();
         let endpoint = options.endpoint.clone();
         let dial = options.dial.clone();
-        let transfers = Transfers::default();
+        let transfers = Transfers::observed(
+            &resources.resource_recorder(),
+            context.instance(),
+            options.limit,
+        );
         let mut instance = self.0.build(options.inner.clone(), context)?;
         let inner = (if options.roles == WrappedRoles::Datagram {
             instance.roles.stream.clone()

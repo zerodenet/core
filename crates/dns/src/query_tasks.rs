@@ -23,6 +23,7 @@ mod driver;
 mod ech;
 mod faults;
 mod lifecycle;
+mod metrics;
 pub use faults::{OwnedDnsQueryFault, OwnedDnsQueryFaults};
 mod network;
 mod observation;
@@ -44,6 +45,7 @@ mod storage;
 #[derive(Debug)]
 struct Shared {
     registrar: WeakTaskRegistrar,
+    metrics: metrics::ScopeMetrics,
     parent: CancellationToken,
     limit: NonZeroUsize,
     class: TaskClass,
@@ -58,6 +60,7 @@ struct State {
     pauses: usize,
     identity_fault: bool,
     records: Vec<Arc<Record>>,
+    counts: [usize; 3],
     first_failure: Option<Arc<ChannelError>>,
     faults: std::collections::BTreeMap<TaskId, Arc<Retirement>>,
 }
@@ -100,10 +103,10 @@ struct QueryRegistration {
 /// registration retains its permit until the original task is joined/reaped.
 #[derive(Clone, Debug)]
 pub struct OwnedDnsQueryBudget {
-    query: Arc<Semaphore>,
-    blocking: Arc<Semaphore>,
+    query: Arc<metrics::Lane>,
+    blocking: Arc<metrics::Lane>,
     #[cfg(feature = "doh")]
-    driver: Arc<Semaphore>,
+    driver: Arc<metrics::Lane>,
     retained: Arc<Mutex<Vec<Arc<Retirement>>>>,
 }
 impl OwnedDnsQueryBudget {
@@ -112,10 +115,10 @@ impl OwnedDnsQueryBudget {
     }
     pub fn with_limits(query: NonZeroUsize, blocking: NonZeroUsize, _driver: NonZeroUsize) -> Self {
         Self {
-            query: Arc::new(Semaphore::new(query.get())),
-            blocking: Arc::new(Semaphore::new(blocking.get())),
+            query: metrics::Lane::new(query),
+            blocking: metrics::Lane::new(blocking),
             #[cfg(feature = "doh")]
-            driver: Arc::new(Semaphore::new(_driver.get())),
+            driver: metrics::Lane::new(_driver),
             retained: Arc::default(),
         }
     }
@@ -163,7 +166,11 @@ impl OwnedDnsQueryBudget {
         self.reap_released_permits();
         self.driver.available_permits()
     }
-    fn reserve(&self, kind: TaskKind) -> io::Result<OwnedSemaphorePermit> {
+    fn reserve(
+        &self,
+        kind: TaskKind,
+        by: Option<zero_core::component::ComponentInstanceId>,
+    ) -> io::Result<metrics::Permit> {
         self.reap_released_permits();
         let (capacity, message) = match kind {
             TaskKind::Query => (
@@ -180,10 +187,7 @@ impl OwnedDnsQueryBudget {
                 "shared native DNS DoH driver capacity exhausted",
             ),
         };
-        capacity
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, message))
+        capacity.acquire(by, message)
     }
 }
 impl OwnedDnsQueryTasks {
@@ -217,6 +221,7 @@ impl OwnedDnsQueryTasks {
             max_queries,
             class,
             OwnedDnsQueryBudget::new(max_queries),
+            Default::default(),
         )
     }
     pub fn new_critical_with_budget(
@@ -224,16 +229,24 @@ impl OwnedDnsQueryTasks {
         max_queries: NonZeroUsize,
         budget: OwnedDnsQueryBudget,
     ) -> Self {
-        Self::with_budget(registrar, max_queries, TaskClass::Critical, budget)
+        Self::with_budget(
+            registrar,
+            max_queries,
+            TaskClass::Critical,
+            budget,
+            Default::default(),
+        )
     }
     fn with_budget(
         registrar: &TaskRegistrar,
         max_queries: NonZeroUsize,
         class: TaskClass,
         budget: OwnedDnsQueryBudget,
+        metrics: metrics::ScopeMetrics,
     ) -> Self {
         Self(storage::Storage::new(Shared {
             registrar: registrar.downgrade(),
+            metrics,
             parent: registrar.cancellation(),
             limit: max_queries,
             class,

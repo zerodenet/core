@@ -1,5 +1,7 @@
 //! Ordinary Direct configuration owns the actual original and replacement.
 use crate::{Proxy, ProxyHandle};
+#[cfg(feature = "http")]
+mod resource_usage;
 use std::{sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},

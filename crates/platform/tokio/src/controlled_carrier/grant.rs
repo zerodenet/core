@@ -25,7 +25,16 @@ impl CarrierGrants {
         self.0.instance
     }
     pub fn reserve(&self) -> Result<CarrierGrant, ChannelError> {
-        self.reserve_with_protocol(None)
+        self.reserve_observed(&crate::resource_metrics::Meter::default())
+    }
+
+    /// Report only local owner exhaustion here. A refusal from the shared
+    /// Host root has already been counted by that root.
+    pub fn reserve_observed(
+        &self,
+        local: &crate::resource_metrics::Meter,
+    ) -> Result<CarrierGrant, ChannelError> {
+        self.reserve_with_protocol(None, local)
             .map_err(|(error, returned)| {
                 drop(returned);
                 error
@@ -38,6 +47,7 @@ impl CarrierGrants {
     pub(in crate::controlled_carrier) fn reserve_with_protocol(
         &self,
         mut protocol: Option<crate::contract::lifecycle::BoxChannelControl>,
+        local: &crate::resource_metrics::Meter,
     ) -> Result<
         CarrierGrant,
         (
@@ -70,6 +80,10 @@ impl CarrierGrants {
                 ));
             }
             if state.slots.len() >= self.0.limit.get() {
+                local.reject(
+                    crate::resource_metrics::Rejection::LocalGrant,
+                    Some(self.0.instance),
+                );
                 return Err(error(
                     self.0.instance,
                     Stage::Prepare,

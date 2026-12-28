@@ -102,6 +102,7 @@ async fn deferred_business_ack_does_not_stall_live_or_new_service_sockets() {
         .await;
         assert!(!old.adoption.is_retired());
         assert_eq!(f.role.transfers.lock().counts(), [0, 1, 0, 1]);
+        assert_eq!(f.stream_sample().phases, Some([0, 1, 0, 1]));
         let (new, remote) = timeout(Duration::from_secs(1), async {
             let (pair, ()) = tokio::join!(
                 async {
@@ -128,12 +129,16 @@ async fn deferred_business_ack_does_not_stall_live_or_new_service_sockets() {
             .await
             .registration_released());
         assert!(old.adoption.is_retired());
+        let after_ack = f.stream_sample();
+        assert_eq!(after_ack.caller_ack.iter().sum::<u64>(), 1);
+        assert_eq!(after_ack.current, 2);
         let (mut replacement, mut next) = f.open().await;
         for _ in 0..3 {
             old.refresh();
             assert!(old.adoption.try_retire().unwrap().is_complete());
         }
         assert_eq!(f.role.transfers.lock().counts(), [0, 3, 0, 0]);
+        assert_eq!(f.stream_sample().phases, Some([0, 3, 0, 0]));
         full(&f).await;
         exchange(&mut replacement, &mut next).await;
         close(replacement, next).await;
@@ -170,6 +175,7 @@ async fn held_service_view_blocks_retirement_not_its_sibling_and_stop_old_fences
         full(&f).await;
         drop(closing);
         assert_eq!(f.role.transfers.lock().counts(), [0, 1, 1, 0]);
+        assert_eq!(f.stream_sample().phases, Some([0, 1, 1, 0]));
         assert!(!f
             .owner
             .shutdown(Instant::now() + Duration::from_millis(10))

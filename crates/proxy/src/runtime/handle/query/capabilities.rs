@@ -38,6 +38,7 @@ pub(in crate::runtime::handle) fn visit_codes(
         "shared_probes_v1",
         "diagnostic_probe_health_isolation_v1",
         "diagnostic_tcp_half_close_v1",
+        zero_api::resource_usage::CAPABILITY,
         "network_endpoint_catalog_v1",
     ] {
         feature(code);

@@ -164,6 +164,7 @@ impl std::fmt::Debug for ProxyHealthQuery<'_> {
 }
 
 pub struct ProxyDiagnosticsQuery<'a> {
+    resources: zero_api::resource_usage::ResourceUsage,
     _engine: &'a zero_engine::Engine,
     stats: zero_api::StatsSnapshot,
     metadata_budget: MetadataBudgetHealthSnapshot,
@@ -370,6 +371,7 @@ impl ProxyHandle {
         }
         let stats = engine.stats_snapshot();
         Ok(ProxyDiagnosticsQuery {
+            resources: super::super::resource_usage::snapshot(&self.proxy, Some(workspace))?,
             _engine: engine,
             stats,
             metadata_budget,
@@ -518,6 +520,7 @@ impl Serialize for DiagnosticsBody<'_> {
         out.serialize_entry("completed_sessions", &view.stats.completed_sessions)?;
         out.serialize_entry("failed_sessions", &view.stats.failed_sessions)?;
         out.serialize_entry("udp_upstream", &view.stats.udp_upstream)?;
+        out.serialize_entry("resource_usage", &view.resources)?;
         out.serialize_entry("metadata_budget", &view.metadata_budget)?;
         if !view.inbound_listeners.is_empty() {
             out.serialize_entry("inbound_listeners", &view.inbound_listeners)?;

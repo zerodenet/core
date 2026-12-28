@@ -503,6 +503,10 @@ pub trait ResourceAccess: Send + Sync {
             super::Impact::Component,
         ))
     }
+    /// Passive, per-owner diagnostic counters only. No resource authority.
+    fn resource_recorder(&self) -> crate::resource_metrics::Recorder {
+        Default::default()
+    }
     /// The same Host's pure buffer accounting. This confers no acquisition,
     /// IO, task, native-close, logical-user or Scope authority. Missing actual
     /// production accounting cannot fall back to an independent local book.

@@ -376,6 +376,10 @@ impl ResourceAccess for HostResources {
         )
     }
 
+    fn resource_recorder(&self) -> zero_platform_tokio::resource_metrics::Recorder {
+        self.originals.carrier.metrics().recorder()
+    }
+
     fn carrier_buffer_budget(
         &self,
     ) -> Option<zero_platform_tokio::controlled_carrier::CarrierBufferBudget> {

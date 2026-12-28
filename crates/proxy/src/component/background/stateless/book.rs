@@ -2,13 +2,20 @@
 //! notification is proof of return. Only the same Transfer can free its row.
 use super::*;
 use std::sync::{atomic::Ordering, Weak};
+use std::time::Instant as Clock;
 use zero_platform_tokio::controlled_carrier::CarrierRetirementObserver;
+use zero_platform_tokio::resource_metrics::{Kind, Meter, Recorder, Rejection};
 
 #[derive(Clone, Default)]
-pub(super) struct Transfers(Arc<Mutex<Book>>);
+pub(super) struct Transfers(Arc<Table>);
+#[derive(Default)]
+struct Table {
+    book: Mutex<Book>,
+    meter: Meter,
+}
 #[derive(Default)]
 pub(super) struct Ticket {
-    book: Weak<Mutex<Book>>,
+    book: Weak<Table>,
     index: usize,
 }
 #[derive(Default)]
@@ -25,6 +32,7 @@ pub(super) struct Book {
 struct Row {
     transfer: Arc<Transfer>,
     phase: Phase,
+    since: Option<Clock>,
     closing: Option<usize>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -36,10 +44,25 @@ enum Phase {
 }
 
 impl Transfers {
+    pub(super) fn observed(
+        recorder: &Recorder,
+        instance: zero_core::component::ComponentInstanceId,
+        limit: NonZeroUsize,
+    ) -> Self {
+        Self(Arc::new(Table {
+            book: Mutex::default(),
+            meter: recorder.register(Kind::Stream, Some(instance), limit.get()),
+        }))
+    }
+
+    pub(super) fn meter(&self) -> &Meter {
+        &self.0.meter
+    }
+
     pub(super) fn lock(&self) -> std::sync::MutexGuard<'_, Book> {
         #[cfg(test)]
         let start = std::time::Instant::now();
-        let guard = self.0.lock().unwrap();
+        let guard = self.0.book.lock().unwrap();
         #[cfg(test)]
         zero_platform_tokio::controlled_carrier::measurement::locked(start);
         guard
@@ -59,7 +82,7 @@ impl Transfers {
         let transfer = {
             let mut book = self.lock();
             if book.stopped || book.len() < limit || book.closing.is_empty() {
-                return book.check(limit);
+                return book.check(limit, self.meter());
             }
             let pos = book.cursor % book.closing.len();
             book.cursor = pos + 1;
@@ -82,7 +105,7 @@ impl Transfers {
         zero_platform_tokio::controlled_carrier::measurement::record(|s| {
             s.cleanup_ns += start.elapsed().as_nanos() as u64;
         });
-        self.lock().check(limit)
+        self.lock().check(limit, self.meter())
     }
 }
 
@@ -96,14 +119,16 @@ impl Book {
         self.rows.len() - self.free.len()
     }
 
-    pub(super) fn check(&self, limit: usize) -> Result<(), ChannelError> {
+    pub(super) fn check(&self, limit: usize, meter: &Meter) -> Result<(), ChannelError> {
         if self.stopped {
+            meter.reject(Rejection::Stopped, None);
             return Err(crate::component::instance::invalid(
                 Reason::Revoked,
                 "stateless carrier owner stopped",
             ));
         }
         if self.len() >= limit {
+            meter.reject(Rejection::Capacity, None);
             let [opening, active_published, closing_native, awaiting_caller_ack] = self.counts;
             return Err(crate::component::instance::invalid(
                 Reason::Capacity,
@@ -116,10 +141,16 @@ impl Book {
         Ok(())
     }
 
-    pub(super) fn insert(&mut self, transfer: Arc<Transfer>) {
+    pub(super) fn insert(
+        &mut self,
+        transfer: Arc<Transfer>,
+        meter: &Meter,
+        admitted: Option<Clock>,
+    ) {
         let row = Some(Row {
             transfer,
             phase: Phase::Opening,
+            since: None,
             closing: None,
         });
         if let Some(index) = self.free.pop() {
@@ -128,9 +159,16 @@ impl Book {
             self.rows.push(row);
         }
         self.counts[Phase::Opening as usize] += 1;
+        meter.stream(self.counts, admitted, None, None);
     }
 
-    fn update(&mut self, transfer: &Transfer, phase: Phase, complete: bool) -> Option<Row> {
+    fn update(
+        &mut self,
+        transfer: &Transfer,
+        phase: Phase,
+        complete: bool,
+        meter: &Meter,
+    ) -> Option<Row> {
         let index = transfer.ticket.index;
         let row = self.rows.get_mut(index)?.as_mut()?;
         if !std::ptr::eq(Arc::as_ptr(&row.transfer), transfer) {
@@ -143,6 +181,25 @@ impl Book {
         self.counts[row.phase as usize] -= 1;
         if !complete {
             self.counts[phase as usize] += 1;
+        }
+        let now = meter.start();
+        let elapsed = now
+            .zip(row.since)
+            .map(|(end, start)| end.duration_since(start));
+        meter.stream(
+            self.counts,
+            None,
+            elapsed.filter(|_| {
+                row.phase < Phase::AwaitingAck && (complete || phase == Phase::AwaitingAck)
+            }),
+            elapsed.filter(|_| row.phase == Phase::AwaitingAck && transfer.caller.is_some()),
+        );
+        if !complete {
+            row.since = match phase {
+                Phase::AwaitingAck => now,
+                Phase::Closing => row.since.or(now),
+                _ => row.since,
+            };
             row.phase = phase;
             if phase >= Phase::Closing && row.closing.is_none() {
                 row.closing = Some(self.closing.len());
@@ -184,6 +241,25 @@ impl CarrierRetirementObserver for Transfer {
     }
 }
 impl Transfer {
+    // Mark the start before synchronous retirement can deliver its final
+    // receipt. Late/repeated close notifications cannot restart a timer.
+    pub(super) fn begin_close(&self) {
+        let Some(table) = self.ticket.book.upgrade() else {
+            return;
+        };
+        let Some(now) = table.meter.start() else {
+            return;
+        };
+        let mut book = table.book.lock().unwrap();
+        if let Some(Some(row)) = book.rows.get_mut(self.ticket.index) {
+            // Do not advance the admission book's cleanup cursor or qualify
+            // a still-opening row for inline retirement just to time a close.
+            if std::ptr::eq(Arc::as_ptr(&row.transfer), self) && row.phase < Phase::AwaitingAck {
+                row.since.get_or_insert(now);
+            }
+        }
+    }
+
     pub(super) fn refresh(&self) {
         let Some(book) = self.ticket.book.upgrade() else {
             return;
@@ -203,7 +279,11 @@ impl Transfer {
         let complete = self.adoption.is_retired()
             && self.finished()
             && self.cleanup.lock().unwrap().fault_received();
-        let removed = book.lock().unwrap().update(self, phase, complete);
+        let removed = book
+            .book
+            .lock()
+            .unwrap()
+            .update(self, phase, complete, &book.meter);
         drop(removed);
     }
 }

@@ -96,6 +96,7 @@ async fn concurrent_rejections_and_aborted_openings_return_only_unused_grants() 
         }
         all_open.wait().await;
         assert_eq!(role.transfers.lock().counts(), [8, 0, 0, 0]);
+        assert_eq!(f.stream_sample().phases, Some([8, 0, 0, 0]));
         let retained = role.transfers.lock().snapshot();
         assert_eq!(
             role.reserve_transfer(None).err().unwrap().reason,
@@ -107,6 +108,7 @@ async fn concurrent_rejections_and_aborted_openings_return_only_unused_grants() 
             assert!(task.await.unwrap_err().is_cancelled());
         }
         assert_eq!(role.transfers.lock().counts(), [4, 0, 0, 0]);
+        assert_eq!(f.stream_sample().phases, Some([4, 0, 0, 0]));
         release.notify_waiters();
         for task in tasks {
             assert_eq!(task.await.unwrap(), Reason::InvalidConfig);
@@ -117,6 +119,11 @@ async fn concurrent_rejections_and_aborted_openings_return_only_unused_grants() 
             assert!(t.adoption.users_closed().unwrap().matches(&t.adoption));
         }
         assert_eq!(role.transfers.lock().len(), 0);
+        let idle = f.stream_sample();
+        assert_eq!(
+            (idle.current, idle.peak, idle.rejections),
+            (0, 8, [1, 0, 0, 0])
+        );
         assert_eq!(f.owner.retained(), 0);
         assert_eq!(f.totals.snapshot().charged, 0);
         let (loan, peer) = f.open().await;

@@ -139,6 +139,7 @@ impl Drop for Opening {
         if !self.0.published.load(std::sync::atomic::Ordering::Acquire)
             && self.0.adoption.retained_preparation_job().is_none()
         {
+            self.0.begin_close();
             self.0.stop.cancel();
             self.0.request_pending_retirement();
             // If no opener consumed the unique grant, return its actual view
@@ -163,6 +164,7 @@ impl DynChannelControl for Control {
         self.0.try_close()
     }
     fn cancel(&self, _: CloseReason) {
+        self.0.begin_close();
         self.0.stop.cancel();
         self.0.request_pending_retirement();
         self.0.adoption.request_retirement();

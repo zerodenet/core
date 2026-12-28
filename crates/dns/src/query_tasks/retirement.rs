@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub(crate) struct Retirement {
     pub(super) kind: TaskKind,
     pub(super) registration: Arc<OnceLock<Option<QueryRegistration>>>,
-    pub(super) capacity: Arc<Mutex<Option<OwnedSemaphorePermit>>>,
+    pub(super) capacity: Arc<Mutex<Option<metrics::Permit>>>,
     pub(super) ancestors: Vec<TaskJoinWitness>,
     finalizer: Option<std::sync::Weak<dyn crate::native::NativeDnsProvider>>,
     native_returned: AtomicBool,
@@ -22,7 +22,7 @@ impl Retirement {
     pub(super) fn new(
         kind: TaskKind,
         ancestors: Vec<TaskJoinWitness>,
-        capacity: OwnedSemaphorePermit,
+        capacity: metrics::Permit,
         finalizer: Option<std::sync::Weak<dyn crate::native::NativeDnsProvider>>,
     ) -> Arc<Self> {
         Arc::new(Self {

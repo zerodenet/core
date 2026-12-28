@@ -7,6 +7,11 @@ impl DriverOwner {
         let state = self.state.lock().expect("DoH driver owner poisoned");
         state.native.len() >= self.limit
     }
+    pub(in super::super) fn slot_timeout(&self) {
+        let state = self.state.lock().expect("DoH driver owner poisoned");
+        state.meter.reject(Rejection::WaitTimeout, None);
+    }
+
     pub(in super::super) fn original_changes(&self) -> &tokio::sync::Notify {
         self.changed.as_ref()
     }
@@ -53,6 +58,7 @@ impl DriverOwner {
             match &state.mode {
                 PoolMode::Unused => {
                     *original = Some(Arc::downgrade(&provider));
+                    state.meter = tasks.driver_meter(self.limit);
                     state.mode = PoolMode::Host(tasks);
                     return Ok(provider);
                 }
@@ -109,11 +115,13 @@ impl DriverOwner {
             ));
         }
         if state.native.len() >= self.limit {
+            state.meter.reject(Rejection::Capacity, None);
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "DoH native endpoint driver capacity exhausted",
             ));
         }
+        let admitted = state.meter.start();
         state.native.push(client.clone());
         #[cfg(feature = "test-support")]
         let job = {
@@ -134,6 +142,8 @@ impl DriverOwner {
                     .task
                     .set(witness)
                     .expect("original task bound once");
+                // Only commit after the independent task budget also accepted.
+                state.meter.set(state.native.len(), admitted);
                 drop(state);
                 self.changed.notify_waiters();
                 Ok(())

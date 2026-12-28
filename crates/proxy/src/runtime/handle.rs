@@ -8,6 +8,7 @@ pub(in crate::runtime) mod configuration;
 mod event;
 mod model;
 mod query;
+mod resource_usage;
 mod util;
 
 pub use configuration::{ConfigApplyReconciler, ConfigReconcileResult};

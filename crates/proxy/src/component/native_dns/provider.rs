@@ -62,7 +62,7 @@ impl Provider {
             purpose: options.purpose,
             memory,
             resources: context.resources.clone(),
-            tasks: OwnedDnsQueryTasks::new_critical_with_budget(
+            tasks: OwnedDnsQueryTasks::new_observed_critical_with_budget(
                 &context.tasks,
                 NonZeroUsize::new(
                     options
@@ -75,6 +75,8 @@ impl Provider {
                 )
                 .unwrap(),
                 options.budget.tasks(),
+                context.resources.resource_recorder(),
+                context.instance(),
             ),
             budget: options.budget.clone(),
             registrar: context.tasks.clone(),

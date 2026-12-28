@@ -29,7 +29,9 @@ impl CarrierOriginalTotals {
         original: Arc<dyn SourceCustody>,
     ) -> Result<(), ChannelError> {
         let mut state = self.lock();
+        let admitted = state.meter.start();
         if state.charged() >= state.limit.get() {
+            state.meter.reject(Rejection::Capacity, Some(instance));
             return Err(error(
                 instance,
                 Stage::Prepare,
@@ -39,6 +41,7 @@ impl CarrierOriginalTotals {
         }
         let instance = original.instance();
         state.source.push(fault::Retained::new(original, instance));
+        state.meter.set(state.charged(), admitted);
         Ok(())
     }
     pub(crate) fn release_source_if_settled(&self, original: &Arc<dyn SourceCustody>) {
@@ -59,11 +62,15 @@ impl CarrierOriginalTotals {
     pub(super) fn release_source(&self, original: &Arc<fault::Retained<dyn SourceCustody>>) {
         let removed = {
             let mut state = self.lock();
-            state
+            let removed = state
                 .source
                 .iter()
                 .position(|actual| Arc::ptr_eq(actual, original))
-                .map(|index| state.source.swap_remove(index))
+                .map(|index| state.source.swap_remove(index));
+            if removed.is_some() {
+                state.meter.set(state.charged(), None);
+            }
+            removed
         };
         let changed = removed.is_some();
         if let Some(actual) = &removed {

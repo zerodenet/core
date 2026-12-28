@@ -85,7 +85,7 @@ impl CarrierGrants {
                 ),
             });
         }
-        match self.reserve_with_protocol(Some(control)) {
+        match self.reserve_with_protocol(Some(control), &Default::default()) {
             Ok(grant) => {
                 let retirement = grant
                     .slot
@@ -131,7 +131,7 @@ impl CarrierGrants {
                 ),
             });
         }
-        match self.reserve_with_protocol(Some(control)) {
+        match self.reserve_with_protocol(Some(control), &Default::default()) {
             Ok(grant) => {
                 let retirement = grant
                     .slot

@@ -1,6 +1,7 @@
 //! One Host's finite custody of exact Carrier originals, not another carrier pool.
 use super::{error, owner::Shared, slot::Slot};
 use crate::contract::{BoxFuture, ChannelError, DeliveryState, Reason, Stage};
+use crate::resource_metrics::{Kind, Meter, Registry, Rejection};
 use std::{
     collections::HashMap,
     num::NonZeroUsize,
@@ -27,11 +28,13 @@ pub struct CarrierOriginalTotalsSnapshot {
     pub charged: usize,
 }
 pub struct CarrierOriginalTotals {
+    metrics: Registry,
     state: Mutex<State>,
     changed: tokio::sync::Notify,
     buffers: super::CarrierBufferBudget,
 }
 struct State {
+    meter: Meter,
     limit: NonZeroUsize,
     preparation_limits: [NonZeroUsize; 2],
     originals: HashMap<usize, Arc<fault::Retained<dyn custody::CarrierCustody>>>,
@@ -51,21 +54,10 @@ struct Original {
 }
 impl Default for CarrierOriginalTotals {
     fn default() -> Self {
-        Self {
-            changed: tokio::sync::Notify::new(),
-            buffers: Default::default(),
-            state: Mutex::new(State {
-                limit: NonZeroUsize::new(1024).expect("nonzero kernel policy"),
-                preparation_limits: [
-                    NonZeroUsize::new(64).unwrap(),
-                    NonZeroUsize::new(32).unwrap(),
-                ],
-                originals: HashMap::new(),
-                metadata: Vec::new(),
-                bound: Vec::new(),
-                source: Vec::new(),
-            }),
-        }
+        Self::with_limit(
+            NonZeroUsize::new(1024).expect("nonzero kernel policy"),
+            true,
+        )
     }
 }
 impl std::fmt::Debug for CarrierOriginalTotals {
@@ -77,10 +69,33 @@ impl std::fmt::Debug for CarrierOriginalTotals {
 }
 impl CarrierOriginalTotals {
     pub fn new(limit: NonZeroUsize) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new(Self::with_limit(limit, true))
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn unobserved_for_test(limit: NonZeroUsize) -> Arc<Self> {
+        Arc::new(Self::with_limit(limit, false))
+    }
+
+    pub fn metrics(&self) -> &Registry {
+        &self.metrics
+    }
+
+    fn with_limit(limit: NonZeroUsize, enabled: bool) -> Self {
+        let metrics = Registry::default();
+        let meter = if enabled {
+            metrics
+                .recorder()
+                .register(Kind::HostCarrier, None, limit.get())
+        } else {
+            Meter::default()
+        };
+        Self {
+            metrics,
             changed: tokio::sync::Notify::new(),
             buffers: Default::default(),
             state: Mutex::new(State {
+                meter,
                 limit,
                 preparation_limits: [
                     NonZeroUsize::new(64).unwrap(),
@@ -91,8 +106,9 @@ impl CarrierOriginalTotals {
                 bound: Vec::new(),
                 source: Vec::new(),
             }),
-        })
+        }
     }
+
     /// All actual protocol queues receive this one pure byte book.
     pub fn buffer_budget(&self) -> super::CarrierBufferBudget {
         self.buffers.clone()
@@ -159,7 +175,13 @@ impl CarrierOriginalTotals {
                 "original Carrier native/users/registration debts remain retained",
             ));
         }
-        state.limit = limit;
+        if state.limit != limit {
+            state.meter = self
+                .metrics
+                .recorder()
+                .register(Kind::HostCarrier, None, limit.get());
+            state.limit = limit;
+        }
         drop(state);
         self.changed.notify_waiters();
         Ok(())
@@ -198,7 +220,11 @@ impl CarrierOriginalTotals {
         // Caller holds the actual owner lock. No witness getter, external wake,
         // source Drop or close operation occurs while this root lock is held.
         let mut state = self.lock();
+        let admitted = state.meter.start();
         if state.charged() >= state.limit.get() {
+            state
+                .meter
+                .reject(Rejection::Capacity, Some(owner.instance));
             return Err(error(
                 owner.instance,
                 Stage::Prepare,
@@ -225,6 +251,7 @@ impl CarrierOriginalTotals {
                 Some(owner.instance),
             ),
         );
+        state.meter.set(state.charged(), admitted);
         Ok(())
     }
     fn release(&self, id: usize, original: &Arc<fault::Retained<dyn custody::CarrierCustody>>) {
@@ -235,7 +262,9 @@ impl CarrierOriginalTotals {
                 .get(&id)
                 .is_some_and(|actual| Arc::ptr_eq(actual, original))
             {
-                state.originals.remove(&id)
+                let removed = state.originals.remove(&id);
+                state.meter.set(state.charged(), None);
+                removed
             } else {
                 None
             }

@@ -194,6 +194,13 @@ impl zero_api::QueryService for ProxyHandle {
                 serde_json::json!(stats.failed_sessions),
             );
             body.insert("udp_upstream".into(), serde_json::json!(stats.udp_upstream));
+            let resources = super::resource_usage::snapshot(&self.proxy, None).map_err(|_| {
+                zero_api::ApiError::new(
+                    zero_api::ApiErrorCode::Internal,
+                    "resource diagnostics unavailable",
+                )
+            })?;
+            body.insert("resource_usage".into(), serde_json::json!(resources));
             body.insert("metadata_budget".into(), serde_json::json!(metadata_budget));
             if !inbound_listeners.is_empty() {
                 body.insert(

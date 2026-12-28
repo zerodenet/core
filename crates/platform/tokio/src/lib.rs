@@ -8,6 +8,7 @@ pub use zero_tun::packet_memory;
 pub mod contract;
 pub mod controlled_icmp;
 pub mod rate_limit;
+pub mod resource_metrics;
 mod tokio_listener;
 mod tokio_socket;
 pub use tokio_listener::TokioListener;

@@ -35,7 +35,10 @@ impl DohDnsResolver {
             }
             tokio::time::timeout_at(end, changed)
                 .await
-                .map_err(|source| io::Error::new(io::ErrorKind::TimedOut, source))?;
+                .map_err(|source| {
+                    self.owner.slot_timeout();
+                    io::Error::new(io::ErrorKind::TimedOut, source)
+                })?;
         }
     }
 }

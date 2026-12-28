@@ -231,7 +231,22 @@ fn health_and_diagnostics_reflect_config_apply_failure_and_recovery_identically_
     );
     let mut workspace = book.reserve(ControlCharge::ResponseBytes(0)).unwrap();
     let diag_view = handle.control_diagnostics_query(&mut workspace).unwrap();
-    assert_eq!(serde_json::to_value(&diag_view).unwrap(), diag);
+    let mut prepared = serde_json::to_value(&diag_view).unwrap();
+    let mut owned = diag;
+    for body in [&mut prepared, &mut owned] {
+        let resources = body["diagnostics"]["resource_usage"]
+            .as_object_mut()
+            .unwrap();
+        assert!(
+            resources
+                .remove("sampled_at_unix_ms")
+                .unwrap()
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+    }
+    assert_eq!(prepared, owned);
     drop(diag_view);
     drop(workspace);
     assert_eq!(book.usage().response_bytes, 0);

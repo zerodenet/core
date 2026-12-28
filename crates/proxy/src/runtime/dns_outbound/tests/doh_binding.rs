@@ -41,6 +41,21 @@ async fn selector_change_drains_actual_doh_users_and_driver_before_opening_the_n
         .unwrap();
     let active = doh_pool_witness(&fixture.proxy.resolver, "query").unwrap();
     assert_eq!(active.registered_driver_tasks, 1);
+    let roots = fixture.proxy.protocols.runtime_host().original_budgets();
+    let (samples, truncated) = roots.carrier.metrics().snapshot(64).unwrap();
+    assert!(!truncated);
+    use zero_platform_tokio::resource_metrics::Kind;
+    for kind in [Kind::DnsQuery, Kind::DohDriverTask, Kind::DohDriver] {
+        let sample = samples
+            .iter()
+            .find(|row| row.kind == kind && row.current > 0)
+            .unwrap();
+        assert_eq!(sample.rejections, [0; 4]);
+        if kind == Kind::DohDriver {
+            assert!(sample.instance.is_some());
+            assert_eq!(sample.current, active.registered_driver_tasks);
+        }
+    }
     assert_eq!(active.active_leases, 1);
     fixture
         .proxy
@@ -87,6 +102,9 @@ async fn selector_change_drains_actual_doh_users_and_driver_before_opening_the_n
     );
     fixture.assert_no_business_sessions();
     fixture.finish().await;
+    let (samples, truncated) = roots.carrier.metrics().snapshot(64).unwrap();
+    assert!(!truncated);
+    assert!(samples.iter().all(|row| row.current == 0), "{samples:?}");
 }
 
 #[tokio::test]

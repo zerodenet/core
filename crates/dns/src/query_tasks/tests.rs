@@ -3,6 +3,8 @@ use super::*;
 mod callbacks;
 #[path = "tests/descendants.rs"]
 mod descendants;
+#[path = "tests/metrics.rs"]
+mod metrics;
 #[path = "tests/system.rs"]
 mod system;
 use std::{

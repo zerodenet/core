@@ -110,7 +110,10 @@ impl DriverOwner {
                 }
             })
             .await
-            .map_err(|source| io::Error::new(io::ErrorKind::TimedOut, source))?;
+            .map_err(|source| {
+                self.slot_timeout();
+                io::Error::new(io::ErrorKind::TimedOut, source)
+            })?;
         }
     }
     /// Reaps actual exits during ordinary replacement, before a new socket is

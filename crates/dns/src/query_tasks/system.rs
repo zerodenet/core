@@ -75,7 +75,9 @@ impl OwnedDnsQueryTasks {
         let retirement = Retirement::new(
             TaskKind::Blocking,
             ancestors.clone(),
-            self.0.budget.reserve(TaskKind::Blocking)?,
+            self.0
+                .budget
+                .reserve(TaskKind::Blocking, self.0.metrics.instance)?,
             self.0.finalizer.get().cloned(),
         );
         let cold = retirement.preparing();
@@ -116,20 +118,12 @@ impl OwnedDnsQueryTasks {
                     "actual DNS query admission paused",
                 ));
             }
-            if state
-                .records
-                .iter()
-                .filter(|record| record.kind == TaskKind::Blocking)
-                .count()
-                >= self.0.limit.get()
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "system DNS lookup capacity exhausted",
-                ));
-            }
-            state.records.try_reserve(1).map_err(io::Error::other)?;
-            state.records.push(record.clone());
+            // Install before the actual spawn. Keep the record through real join.
+            state.insert_record(
+                &self.0,
+                record.clone(),
+                "system DNS lookup capacity exhausted",
+            )?;
         }
         let (bound, begin) = std::sync::mpsc::sync_channel(1);
         let (completed, result) = oneshot::channel();
@@ -155,12 +149,15 @@ impl OwnedDnsQueryTasks {
                     .set(None)
                     .expect("failed lookup bound once");
                 record.bound.notify_waiters();
-                self.0
-                    .state
-                    .lock()
-                    .expect("DNS query tasks poisoned")
-                    .records
-                    .retain(|current| !Arc::ptr_eq(current, &record));
+                let retired = {
+                    let mut state = self.0.state.lock().expect("DNS query tasks poisoned");
+                    let index = state
+                        .records
+                        .iter()
+                        .position(|current| Arc::ptr_eq(current, &record));
+                    index.map(|index| state.remove_record(&self.0, index))
+                };
+                drop(retired);
                 drop(callbacks);
                 return Err(io::Error::other(source));
             }
