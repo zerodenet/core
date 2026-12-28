@@ -219,13 +219,15 @@ impl Lease {
     }
     #[cfg(target_os = "linux")]
     fn revocation_tokens(&self) -> Vec<CancellationToken> {
+        // Return child observation tokens so callers can react to component or
+        // business revocation without gaining authority to cancel sibling flows.
         self.owners
             .iter()
             .flat_map(|owner| {
-                std::iter::once(owner.cancel.clone()).chain(
+                std::iter::once(owner.cancel.child_token()).chain(
                     self.session
                         .is_some()
-                        .then(|| owner.business_cancel.clone()),
+                        .then(|| owner.business_cancel.child_token()),
                 )
             })
             .collect()

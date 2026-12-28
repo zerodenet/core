@@ -101,6 +101,12 @@ impl SpliceTcpHandle {
         )
     }
 
+    fn is_revoked(&self) -> bool {
+        self.revocation_tokens
+            .iter()
+            .any(CancellationToken::is_cancelled)
+    }
+
     fn check_fences(&self) -> io::Result<()> {
         if let Some(slot) = &self.carrier_slot {
             slot.check_process_endpoint()?;
@@ -108,11 +114,7 @@ impl SpliceTcpHandle {
         if self.shared.cancel.is_cancelled() {
             return Err(closed());
         }
-        if self
-            .revocation_tokens
-            .iter()
-            .any(CancellationToken::is_cancelled)
-        {
+        if self.is_revoked() {
             return Err(Self::retired_error());
         }
         Ok(())
@@ -178,20 +180,29 @@ impl SpliceTcpHandle {
     }
 
     async fn shutdown_write(&self) -> io::Result<()> {
+        if self.is_revoked() {
+            return Err(Self::retired_error());
+        }
         if self.shared.cancel.is_cancelled() {
             return Ok(());
         }
         let waiter = self.shared.wakes.write.waiter();
-        let result = poll_fn(|cx| {
-            if self.shared.cancel.is_cancelled() {
-                return Poll::Ready(Ok(()));
-            }
-            waiter.publish(cx.waker());
-            let waker = Waker::from(self.shared.wakes.write.clone());
-            let mut native = Context::from_waker(&waker);
-            self.shared.poll_shutdown_write(&mut native)
-        })
-        .await;
+        let result = tokio::select! {
+            biased;
+            _ = self.wait_revoked() => Err(Self::retired_error()),
+            result = poll_fn(|cx| {
+                if self.is_revoked() {
+                    return Poll::Ready(Err(Self::retired_error()));
+                }
+                if self.shared.cancel.is_cancelled() {
+                    return Poll::Ready(Ok(()));
+                }
+                waiter.publish(cx.waker());
+                let waker = Waker::from(self.shared.wakes.write.clone());
+                let mut native = Context::from_waker(&waker);
+                self.shared.poll_shutdown_write(&mut native)
+            }) => result,
+        };
         match result {
             Ok(()) => Ok(()),
             Err(error)
@@ -296,6 +307,15 @@ where
     F1: FnMut(u64),
     F2: FnMut(u64),
 {
+    left.check_fences().map_err(|error| SpliceError::Io {
+        side: SpliceSide::Left,
+        error,
+    })?;
+    right.check_fences().map_err(|error| SpliceError::Io {
+        side: SpliceSide::Right,
+        error,
+    })?;
+
     let pipe_lr = SplicePipe::new().map_err(|error| {
         if is_splice_unsupported(&error) {
             SpliceError::Unsupported
@@ -318,30 +338,44 @@ where
     })?;
 
     let any_bytes_moved = AtomicBool::new(false);
-    let result = tokio::try_join!(
-        splice_one_way(
-            &left,
-            &right,
-            pipe_lr,
-            SpliceSide::Left,
-            SpliceSide::Right,
-            left_to_right,
-            upload_limiter,
-            activity.as_ref(),
-            &any_bytes_moved,
-        ),
-        splice_one_way(
-            &right,
-            &left,
-            pipe_rl,
-            SpliceSide::Right,
-            SpliceSide::Left,
-            right_to_left,
-            download_limiter,
-            activity.as_ref(),
-            &any_bytes_moved,
-        ),
-    );
+    // Keep observing both sides' component revocation tokens across the entire
+    // bidirectional relay lifetime (including after one direction reaches EOF
+    // or while either direction is paused in rate-limiter backpressure).
+    let result = tokio::select! {
+        biased;
+        _ = left.wait_revoked() => Err(SpliceError::Io {
+            side: SpliceSide::Left,
+            error: SpliceTcpHandle::retired_error(),
+        }),
+        _ = right.wait_revoked() => Err(SpliceError::Io {
+            side: SpliceSide::Right,
+            error: SpliceTcpHandle::retired_error(),
+        }),
+        result = tokio::try_join!(
+            splice_one_way(
+                &left,
+                &right,
+                pipe_lr,
+                SpliceSide::Left,
+                SpliceSide::Right,
+                left_to_right,
+                upload_limiter,
+                activity.as_ref(),
+                &any_bytes_moved,
+            ),
+            splice_one_way(
+                &right,
+                &left,
+                pipe_rl,
+                SpliceSide::Right,
+                SpliceSide::Left,
+                right_to_left,
+                download_limiter,
+                activity.as_ref(),
+                &any_bytes_moved,
+            ),
+        ) => result,
+    };
     #[cfg(any(test, feature = "test-support"))]
     if any_bytes_moved.load(Ordering::Acquire) {
         SPLICE_RELAY_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -435,7 +469,10 @@ where
 mod tests {
     use super::*;
     use std::time::Duration;
-    use tokio::net::{TcpListener, TcpStream};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+    };
 
     #[tokio::test]
     async fn splice_handle_revocation_token_aborts_inflight_relay() {
@@ -443,14 +480,14 @@ mod tests {
         let addr = listener.local_addr().unwrap();
 
         let accept = tokio::spawn(async move {
-            let (p1, _) = listener.accept().await.unwrap();
-            let (p2, _) = listener.accept().await.unwrap();
-            (p1, p2)
+            let (left_peer, _) = listener.accept().await.unwrap();
+            let (right_peer, _) = listener.accept().await.unwrap();
+            (left_peer, right_peer)
         });
 
         let c1 = TcpStream::connect(addr).await.unwrap();
         let c2 = TcpStream::connect(addr).await.unwrap();
-        let (_p1, _p2) = accept.await.unwrap();
+        let (mut left_peer, mut right_peer) = accept.await.unwrap();
 
         let (left, _left_ctl) =
             ControlledTcpStream::new(TokioSocket::new(c1), CancellationToken::new())
@@ -464,7 +501,7 @@ mod tests {
         let right_handle = right
             .zero_copy_tcp_handle()
             .expect("right splice handle")
-            .with_revocation_tokens([revoked.clone()]);
+            .with_revocation_tokens([revoked.child_token()]);
 
         let relay = tokio::spawn(async move {
             splice_bidirectional_metered_throttled(
@@ -479,7 +516,13 @@ mod tests {
             .await
         });
 
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Synchronize on a real relayed byte so we know splice is actively running.
+        left_peer.write_all(b"p").await.unwrap();
+        let mut ping = [0_u8; 1];
+        right_peer.read_exact(&mut ping).await.unwrap();
+        assert_eq!(&ping, b"p");
+        assert!(!relay.is_finished(), "relay must remain live before revoke");
+
         revoked.cancel();
 
         let result = tokio::time::timeout(Duration::from_secs(2), relay)
@@ -495,6 +538,82 @@ mod tests {
                 assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
             }
             other => panic!("expected Right ConnectionAborted on revocation, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn splice_handle_revocation_token_aborts_after_peer_half_close_eof() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let accept = tokio::spawn(async move {
+            let (left_peer, _) = listener.accept().await.unwrap();
+            let (right_peer, _) = listener.accept().await.unwrap();
+            (left_peer, right_peer)
+        });
+
+        let c1 = TcpStream::connect(addr).await.unwrap();
+        let c2 = TcpStream::connect(addr).await.unwrap();
+        let (mut left_peer, mut right_peer) = accept.await.unwrap();
+
+        let (left, _left_ctl) =
+            ControlledTcpStream::new(TokioSocket::new(c1), CancellationToken::new())
+                .expect("wrap left controlled tcp");
+        let (right, _right_ctl) =
+            ControlledTcpStream::new(TokioSocket::new(c2), CancellationToken::new())
+                .expect("wrap right controlled tcp");
+
+        let revoked = CancellationToken::new();
+        let left_handle = left.zero_copy_tcp_handle().expect("left splice handle");
+        let right_handle = right
+            .zero_copy_tcp_handle()
+            .expect("right splice handle")
+            .with_revocation_tokens([revoked.child_token()]);
+
+        let relay = tokio::spawn(async move {
+            splice_bidirectional_metered_throttled(
+                left_handle,
+                right_handle,
+                |_| {},
+                |_| {},
+                None,
+                None,
+                None,
+            )
+            .await
+        });
+
+        // Keep left_peer write half completely open; close right_peer write half
+        // and synchronize on left_peer observing the forwarded TCP FIN (read == 0).
+        right_peer.shutdown().await.unwrap();
+        let mut eof_buf = [0_u8; 1];
+        let n = tokio::time::timeout(Duration::from_secs(2), left_peer.read(&mut eof_buf))
+            .await
+            .expect("left peer must receive forwarded FIN promptly")
+            .unwrap();
+        assert_eq!(n, 0, "expected real FIN/EOF forwarded from right_peer");
+        assert!(
+            !relay.is_finished(),
+            "relay must stay alive while left->right half remains open"
+        );
+
+        revoked.cancel();
+
+        let result = tokio::time::timeout(Duration::from_secs(2), relay)
+            .await
+            .expect("revocation after right->left EOF must still abort relay promptly")
+            .expect("splice task must not panic");
+
+        match result {
+            Err(SpliceError::Io {
+                side: SpliceSide::Right,
+                error,
+            }) => {
+                assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+            }
+            other => {
+                panic!("expected Right ConnectionAborted on post-EOF revocation, got {other:?}")
+            }
         }
     }
 }

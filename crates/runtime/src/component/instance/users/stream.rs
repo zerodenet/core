@@ -16,7 +16,8 @@ pub(super) struct Transferred {
 
 /// Inspect a transparent component-lease `Transferred` stream wrapper for
 /// Linux `splice(2)` zero-copy forwarding while preserving its revocation
-/// boundary. Returns `None` for any other stream type or an already-revoked
+/// boundary via child observation tokens (never handing out parent cancel
+/// authority). Returns `None` for any other stream type or an already-revoked
 /// lease.
 #[cfg(target_os = "linux")]
 pub fn inspect_transferred_stream_for_splice(
