@@ -10,7 +10,7 @@ use super::{candidate::dispatch_prepared_tcp_candidate, TcpDispatchIntent};
 pub(crate) async fn dispatch_tcp_outbound(
     services: TcpRuntimeServices,
     session: &Session,
-    resolved: ResolvedOutbound<'static>,
+    resolved: ResolvedOutbound<'_>,
     mode: RouteMode,
     intent: TcpDispatchIntent,
 ) -> Result<EstablishedTcpOutbound, TcpOutboundFailure> {

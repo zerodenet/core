@@ -92,6 +92,92 @@ pub enum DiagnosticSingleOutboundError {
     EndpointUnadmitted,
 }
 
+/// Owned, concrete single-outbound descriptor resolved strictly read-only for
+/// diagnostics. Holds owned tag strings so callers can carry it across async
+/// boundaries without extending borrowed plan lifetimes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiagnosticPinnedOutbound {
+    Direct {
+        tag: Option<String>,
+        dial_policy: zero_traits::DialPolicy,
+        dial_generation: u64,
+    },
+    Block {
+        tag: Option<String>,
+    },
+    Proxy {
+        tag: String,
+        identity: OutboundIdentity,
+    },
+}
+
+impl DiagnosticPinnedOutbound {
+    pub(crate) fn from_single_resolved(
+        resolved: ResolvedOutbound<'_>,
+        config: &zero_config::RuntimeConfig,
+    ) -> Result<Self, DiagnosticSingleOutboundError> {
+        let ResolvedOutbound::Single(leaf) = resolved else {
+            return Err(DiagnosticSingleOutboundError::EmptyGroup);
+        };
+        Ok(match leaf {
+            ResolvedLeafOutbound::Direct {
+                tag,
+                dial_policy,
+                dial_generation,
+            } => Self::Direct {
+                tag: tag.map(str::to_owned),
+                dial_policy,
+                dial_generation,
+            },
+            ResolvedLeafOutbound::Block { tag } => Self::Block {
+                tag: tag.map(str::to_owned),
+            },
+            ResolvedLeafOutbound::Proxy { identity } => {
+                let tag = config
+                    .outbounds
+                    .get(identity.config_index())
+                    .map(|outbound| outbound.tag.clone())
+                    .unwrap_or_else(|| format!("outbound#{}", identity.config_index()));
+                Self::Proxy { tag, identity }
+            }
+        })
+    }
+
+    pub fn actual_outbound_tag(&self) -> &str {
+        match self {
+            Self::Direct { tag, .. } => tag.as_deref().unwrap_or("direct"),
+            Self::Block { tag } => tag.as_deref().unwrap_or("block"),
+            Self::Proxy { tag, .. } => tag.as_str(),
+        }
+    }
+
+    pub fn is_block(&self) -> bool {
+        matches!(self, Self::Block { .. })
+    }
+
+    /// Borrow as a concrete single `ResolvedOutbound<'_>` strictly tied to
+    /// `&self`'s lifetime.
+    pub fn as_resolved(&self) -> ResolvedOutbound<'_> {
+        match self {
+            Self::Direct {
+                tag,
+                dial_policy,
+                dial_generation,
+            } => ResolvedOutbound::Single(ResolvedLeafOutbound::Direct {
+                tag: tag.as_deref(),
+                dial_policy: dial_policy.clone(),
+                dial_generation: *dial_generation,
+            }),
+            Self::Block { tag } => ResolvedOutbound::Single(ResolvedLeafOutbound::Block {
+                tag: tag.as_deref(),
+            }),
+            Self::Proxy { identity, .. } => ResolvedOutbound::Single(ResolvedLeafOutbound::Proxy {
+                identity: *identity,
+            }),
+        }
+    }
+}
+
 pub(crate) fn resolve_single_outbound_readonly<'a>(
     plan: &'a EnginePlan,
     outbound_group_state: &OutboundGroupStateStore,

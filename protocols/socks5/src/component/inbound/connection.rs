@@ -61,7 +61,7 @@ impl InboundHandshake for Connection {
                     command.auth,
                 )?;
                 Ok(AcceptedRequest::Stream(accept_stream(
-                    super::ConnectReply::new(io, facts)?,
+                    super::ConnectReply::new(io.into_inner(), facts)?,
                 )))
             }
             crate::Socks5Command::UdpAssociate(request) => {

@@ -738,26 +738,22 @@ impl Engine {
 
     /// Strictly side-effect-free single-outbound resolution for read-only
     /// diagnostics. Never advances load-balance cursors or mutates group state,
-    /// including through nested groups.
+    /// including through nested groups. Returns an owned pinned member with no
+    /// borrowed plan lifetime extension.
     pub fn resolve_diagnostic_single_outbound_in_snapshot(
         &self,
         snapshot: &EngineRuntimeSnapshot,
         target_id: TargetId,
-    ) -> Result<(ResolvedOutbound<'static>, Arc<EnginePlan>), crate::DiagnosticSingleOutboundError>
-    {
-        let plan = snapshot.plan.clone();
+    ) -> Result<crate::DiagnosticPinnedOutbound, crate::DiagnosticSingleOutboundError> {
         let resolved = crate::plan::resolve_single_outbound_readonly(
-            &plan,
+            &snapshot.plan,
             &snapshot.outbound_group_state,
             target_id,
         )?;
         let admitted = snapshot
             .admit_endpoint_outbound(resolved)
             .map_err(|_| crate::DiagnosticSingleOutboundError::EndpointUnadmitted)?;
-        // SAFETY: `plan` is returned alongside `admitted`, keeping all borrowed
-        // tag slices inside `plan` alive for as long as the tuple lives.
-        let resolved: ResolvedOutbound<'static> = unsafe { std::mem::transmute(admitted) };
-        Ok((resolved, plan))
+        crate::DiagnosticPinnedOutbound::from_single_resolved(admitted, snapshot.config())
     }
 
     pub fn resolve_target_chains(&self, target_id: TargetId) -> Vec<Vec<TargetId>> {

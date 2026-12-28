@@ -10,7 +10,8 @@ pub(crate) use resolve::{
     resolve_target_id_with_urltest_selector,
 };
 pub use resolve::{
-    DiagnosticSingleOutboundError, OutboundIdentity, ResolvedLeafOutbound, ResolvedOutbound,
+    DiagnosticPinnedOutbound, DiagnosticSingleOutboundError, OutboundIdentity,
+    ResolvedLeafOutbound, ResolvedOutbound,
 };
 
 use std::collections::HashMap;

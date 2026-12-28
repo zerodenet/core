@@ -46,7 +46,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout_at;
 use zero_core::{Network, ProtocolType, Session};
-use zero_engine::{DiagnosticSingleOutboundError, EngineError, ResolvedOutbound};
+use zero_engine::{DiagnosticPinnedOutbound, DiagnosticSingleOutboundError, EngineError};
 use zero_platform_tokio::contract::CancellationToken;
 
 use super::{OutboundProbeError, OutboundProbeRuntime, ProbeOriginal};
@@ -301,7 +301,7 @@ impl OutboundProbeRuntime {
 
         // Resolve strictly read-only without advancing any load-balance cursor
         // or mutating group selection state (including across nested groups).
-        let (pinned_outbound, plan_guard) = match self
+        let pinned_outbound = match self
             .services
             .engine()
             .resolve_diagnostic_single_outbound_in_snapshot(snapshot, target_id)
@@ -349,10 +349,8 @@ impl OutboundProbeRuntime {
             }
         };
 
-        let actual_outbound_tag = pinned_outbound
-            .single_outbound_tag(snapshot.config())
-            .unwrap_or_else(|| target_tag.to_owned());
-        if pinned_outbound.is_single_block() {
+        let actual_outbound_tag = pinned_outbound.actual_outbound_tag().to_owned();
+        if pinned_outbound.is_block() {
             return TcpHalfCloseProbeReport::inconclusive(
                 Some(actual_outbound_tag),
                 Some(target.display),
@@ -410,7 +408,6 @@ impl OutboundProbeRuntime {
             zero_core::request::ServicePurpose::DiagnosticProbe,
             deadline,
             move |call| async move {
-                let _keep_plan_alive = plan_guard;
                 accepted.install(call.clone());
                 drop(accepted);
                 if let Err(source) = call.check_open() {
@@ -490,7 +487,7 @@ impl OutboundProbeRuntime {
 
 async fn execute_two_step_half_close(
     services: crate::protocol_registry::TcpRuntimeServices,
-    pinned_outbound: ResolvedOutbound<'static>,
+    pinned_outbound: DiagnosticPinnedOutbound,
     actual_outbound_tag: String,
     target: TcpHalfCloseProbeTarget,
     timeout_ms: u64,
@@ -506,7 +503,7 @@ async fn execute_two_step_half_close(
 
     let mut control_socket = match open_pinned_stream(
         services.clone(),
-        pinned_outbound.clone(),
+        &pinned_outbound,
         &target.destination,
         call.clone(),
         deadline,
@@ -656,7 +653,7 @@ async fn execute_two_step_half_close(
 
     let mut half_close_socket = match open_pinned_stream(
         services,
-        pinned_outbound,
+        &pinned_outbound,
         &target.destination,
         call,
         deadline,
@@ -1170,7 +1167,7 @@ async fn execute_two_step_half_close(
 
 async fn open_pinned_stream(
     services: crate::protocol_registry::TcpRuntimeServices,
-    pinned_outbound: ResolvedOutbound<'static>,
+    pinned_outbound: &DiagnosticPinnedOutbound,
     destination: &zero_core::request::Destination,
     call: zero_runtime::ProbeCall,
     deadline: tokio::time::Instant,
@@ -1191,7 +1188,7 @@ async fn open_pinned_stream(
                 purpose: zero_core::request::ServicePurpose::DiagnosticProbe,
             }),
             &session,
-            pinned_outbound,
+            pinned_outbound.as_resolved(),
             zero_engine::RouteMode::Auto,
             crate::runtime::tcp_dispatch::TcpDispatchIntent::DiagnosticProbe,
         )

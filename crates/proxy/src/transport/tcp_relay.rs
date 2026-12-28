@@ -17,15 +17,25 @@ use endpoint::RelayEndpoint;
 
 #[cfg(target_os = "linux")]
 pub(crate) fn extract_box_stream_splice_handle(stream: &BoxStream) -> Option<SpliceTcpHandle> {
-    let inner = stream.as_ref().get_ref();
-    if let Some(handle) = inner.zero_copy_tcp_handle() {
-        return Some(handle);
-    }
-    if let Some(direct) = inner
-        .as_any()
-        .downcast_ref::<crate::component::direct_bridge::controlled::DirectIo>()
-    {
-        return direct.zero_copy_tcp_handle();
+    let mut current: &dyn zero_platform_tokio::contract::stream::StreamIo =
+        stream.as_ref().get_ref();
+    // Peel only transparent BoxStream erasures; never penetrate ReplayStream,
+    // MeteredStream, TLS, or protocol framing layers.
+    for _ in 0..8 {
+        if let Some(handle) = current.zero_copy_tcp_handle() {
+            return Some(handle);
+        }
+        if let Some(direct) = current
+            .as_any()
+            .downcast_ref::<crate::component::direct_bridge::controlled::DirectIo>()
+        {
+            return direct.zero_copy_tcp_handle();
+        }
+        if let Some(nested) = current.as_any().downcast_ref::<BoxStream>() {
+            current = nested.as_ref().get_ref();
+            continue;
+        }
+        break;
     }
     None
 }

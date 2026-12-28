@@ -34,10 +34,10 @@ pub use health::{
 };
 pub use observability::{EndpointTransitionReporter, SessionOutcome};
 pub use plan::{
-    DiagnosticSingleOutboundError, EnginePlan, FallbackGroupPlan, LoadBalanceGroupPlan,
-    OutboundIdentity, OutboundStaticBinding, OutboundTarget, ResolvedLeafOutbound,
-    ResolvedOutbound, SelectorGroupPlan, TargetId, TargetKind, TargetNode, UrlTestGroupPlan,
-    UrlTestSelection, UrlTestSelectionReason,
+    DiagnosticPinnedOutbound, DiagnosticSingleOutboundError, EnginePlan, FallbackGroupPlan,
+    LoadBalanceGroupPlan, OutboundIdentity, OutboundStaticBinding, OutboundTarget,
+    ResolvedLeafOutbound, ResolvedOutbound, SelectorGroupPlan, TargetId, TargetKind, TargetNode,
+    UrlTestGroupPlan, UrlTestSelection, UrlTestSelectionReason,
 };
 pub use principal::{
     inspect_principal_quota_state, inspect_principal_quota_state_with_source,
