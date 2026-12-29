@@ -71,6 +71,8 @@ impl FakeIpAllocator {
                     .ipv6_network
                     .map(|network| u128::from(network.network())),
                 clock: 0,
+                expiry: Default::default(),
+                reuse: Default::default(),
                 forward: HashMap::new(),
                 reverse: HashMap::new(),
                 retired: HashMap::new(),

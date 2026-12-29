@@ -196,6 +196,7 @@ pub(super) fn restore_mappings(
             .min(now + Duration::from_millis(remaining_ms));
         mapping.expires_at_unix_ms = mapping.expires_at_unix_ms.min(expires_at_unix_ms);
         mapping.last_used = clock;
+        state.expiry.include(mapping.expires_at);
         state.reverse.insert(persisted.ip, domain);
     }
     if state.forward.len() > max_entries {

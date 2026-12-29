@@ -97,6 +97,8 @@ impl FakeIpAllocator {
             next_ipv4: u32::from(ipv4_network.network()) + 1,
             next_ipv6: ipv6_network.map(|network| u128::from(network.network())),
             clock: 0,
+            expiry: Default::default(),
+            reuse: Default::default(),
             forward: HashMap::new(),
             reverse: HashMap::new(),
             retired: HashMap::new(),

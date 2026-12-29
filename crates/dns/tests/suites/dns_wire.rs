@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 //! Related integration cases share one executable; feature gates stay on cases.
 
 #[path = "../ipv6_udp.rs"]

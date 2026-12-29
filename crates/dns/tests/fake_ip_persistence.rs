@@ -542,3 +542,64 @@ fn dns_query(domain: &str, query_type: u16) -> Vec<u8> {
     query.extend_from_slice(&1_u16.to_be_bytes());
     query
 }
+
+#[tokio::test]
+async fn dual_stack_survives_reload_discard_and_reopen_with_both_retirements() {
+    use zero_traits::IpAddress;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dual.jsonl");
+    let mut original = config("198.18.0.0/24", 3600);
+    if let DnsAnswerConfig::FakeIp { ipv6_cidr, .. } = &mut original.answer {
+        *ipv6_cidr = Some("fd00::/120".into());
+    }
+    let dns = build(&original, &path);
+    let live = [
+        IpAddress::V4([198, 18, 0, 1]),
+        IpAddress::V6("fd00::".parse::<std::net::Ipv6Addr>().unwrap().octets()),
+    ];
+    let retired = [
+        IpAddress::V4([198, 18, 0, 2]),
+        IpAddress::V6("fd00::1".parse::<std::net::Ipv6Addr>().unwrap().octets()),
+    ];
+    for name in ["live.example", "old.example"] {
+        for kind in [1, 28, 1] {
+            let reply = dns.answer_udp_query(&dns_query(name, kind)).await.unwrap();
+            assert_eq!(&reply[6..8], &[0, 1]);
+        }
+    }
+    dns.clear_fake_ip(zero_dns::FakeIpClearTarget::Address(retired[1]))
+        .await
+        .unwrap()
+        .unwrap();
+    dns.reload(Some(&original)).unwrap();
+    let candidate = config("198.19.0.0/24", 3600);
+    dns.prepare_reload_with_dispatch(
+        Some(&candidate),
+        Some(candidate.compile_dispatch(&[], None).unwrap()),
+    )
+    .unwrap();
+    dns.discard_prepared_reload();
+    for ip in live {
+        assert_eq!(
+            dns.lookup_fake_ip(&ip).await.as_deref(),
+            Some("live.example")
+        );
+    }
+    assert!(dns.close_standalone_fake_ip_journal().unwrap());
+    drop(dns);
+    let restarted = build(&original, &path);
+    for ip in live {
+        assert_eq!(
+            restarted.lookup_fake_ip(&ip).await.as_deref(),
+            Some("live.example")
+        );
+    }
+    for ip in retired {
+        assert!(restarted.lookup_fake_ip(&ip).await.is_none());
+    }
+    assert_eq!(
+        restarted.fake_ip_stats().await.unwrap().retired_addresses,
+        2
+    );
+    assert!(restarted.close_standalone_fake_ip_journal().unwrap());
+}

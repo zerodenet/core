@@ -69,7 +69,7 @@ pub(in crate::fake_ip) fn rewrite(
         Ok(())
     };
     let bytes = measured(encode)?;
-    journal.replace(bytes, encode)?;
+    journal.replace(bytes, |writer| buffered(writer, bytes, encode))?;
     Ok(bytes)
 }
 #[derive(Default)]
@@ -87,4 +87,17 @@ impl Write for Count {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+}
+
+// Coalesce serde's token-sized writes, not transactions. Never retry a failed
+// partial write from BufWriter::drop after the grant reports an I/O error.
+pub(super) fn buffered(
+    writer: &mut dyn Write,
+    bytes: usize,
+    encode: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut buffer = io::BufWriter::with_capacity(bytes.min(8192), writer);
+    let result = encode(&mut buffer).and_then(|()| buffer.flush());
+    let _ = buffer.into_parts();
+    result
 }

@@ -44,12 +44,15 @@ impl FakeIpAllocator {
             .get(&domain)
             .and_then(|mapping| mapping.address(family))
         {
-            let addresses = state
-                .forward
-                .get(&domain)
-                .map(|mapping| mapping.addresses().collect::<Vec<_>>())
-                .unwrap_or_default();
-            persist_addresses(&mut state, &domain, &addresses, expires_at_unix_ms)?;
+            if state.persistence.is_some() {
+                let addresses = state
+                    .forward
+                    .get(&domain)
+                    .map(|mapping| mapping.addresses().collect::<Vec<_>>())
+                    .unwrap_or_default();
+                persist_addresses(&mut state, &domain, &addresses, expires_at_unix_ms)?;
+            }
+            state.expiry.include(now + self.ttl);
             if let Some(mapping) = state.forward.get_mut(&domain) {
                 mapping.expires_at = now + self.ttl;
                 mapping.expires_at_unix_ms = expires_at_unix_ms;
@@ -79,20 +82,22 @@ impl FakeIpAllocator {
             } else {
                 None
             };
-        let mut persisted_addresses = state
-            .forward
-            .get(&domain)
-            .map(|mapping| mapping.addresses().collect::<Vec<_>>())
-            .unwrap_or_default();
-        persisted_addresses.push(address);
-        let persisted = checkpoint::persist_allocation(
-            &state,
-            &domain,
-            &persisted_addresses,
-            expires_at_unix_ms,
-            victim.as_deref(),
-            now_unix_ms.saturating_add(duration_millis(self.ttl)),
-        )?;
+        if state.persistence.is_some() {
+            let mut persisted_addresses = state
+                .forward
+                .get(&domain)
+                .map(|mapping| mapping.addresses().collect::<Vec<_>>())
+                .unwrap_or_default();
+            persisted_addresses.push(address);
+            checkpoint::persist_allocation(
+                &state,
+                &domain,
+                &persisted_addresses,
+                expires_at_unix_ms,
+                victim.as_deref(),
+                now_unix_ms.saturating_add(duration_millis(self.ttl)),
+            )?;
+        }
         if let Some(victim) = &victim {
             retire_domain_in_memory(
                 &mut state,
@@ -105,15 +110,7 @@ impl FakeIpAllocator {
             self.stats.evictions.fetch_add(1, Ordering::Relaxed);
         }
 
-        if !persisted {
-            persist_addresses(
-                &mut state,
-                &domain,
-                &persisted_addresses,
-                expires_at_unix_ms,
-            )?;
-        }
-
+        state.expiry.include(now + self.ttl);
         state.reverse.insert(address, domain.clone());
         match state.forward.entry(domain) {
             std::collections::hash_map::Entry::Occupied(mut entry) => {

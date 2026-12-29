@@ -54,6 +54,8 @@ struct AllocatorState {
     next_ipv4: u32,
     next_ipv6: Option<u128>,
     clock: u64,
+    expiry: crate::sweep::Sweep,
+    reuse: crate::sweep::Sweep,
     forward: HashMap<String, Mapping>,
     reverse: HashMap<IpAddr, String>,
     retired: HashMap<IpAddr, RetiredAddress>,

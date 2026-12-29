@@ -195,3 +195,35 @@ async fn native_node_answers_are_isolated_under_the_one_total_cache_capacity() {
         Some(vec![IpAddress::V4([192, 0, 2, 2])])
     );
 }
+
+#[tokio::test]
+async fn earlier_expiry_is_swept_before_evicting_a_live_lru() {
+    let cache = cache(2);
+    let scope = QueryScope::new(DnsQueryRole::Default, 1);
+    cache.put(scope, "live.test", 1, vec![], 3600).await;
+    cache.put(scope, "short.test", 1, vec![], 1).await;
+    {
+        let mut state = cache.inner.state.lock().await;
+        let deadline = state
+            .entries
+            .iter()
+            .find(|(key, _)| key.domain == "short.test")
+            .unwrap()
+            .1
+            .expires_at;
+        assert!(state.expiry.due(deadline));
+        let past = Instant::now();
+        state
+            .entries
+            .iter_mut()
+            .find(|(key, _)| key.domain == "short.test")
+            .unwrap()
+            .1
+            .expires_at = past;
+        state.expiry.include(past);
+    }
+    cache.put(scope, "new.test", 1, vec![], 60).await;
+    assert!(cache.get(scope, "live.test", 1).await.is_some());
+    assert!(cache.get(scope, "short.test", 1).await.is_none());
+    assert!(cache.get(scope, "new.test", 1).await.is_some());
+}

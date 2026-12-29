@@ -102,7 +102,7 @@ pub(super) struct QueryCoordinator<T> {
 }
 
 mod state;
-use state::{CachedFailure, CoordinatorState};
+use state::CoordinatorState;
 
 impl<T> Default for QueryCoordinator<T> {
     fn default() -> Self {
@@ -135,6 +135,7 @@ impl<T> QueryCoordinator<T> {
                 observed_egress_generation: None,
                 in_flight: HashMap::new(),
                 failures: HashMap::new(),
+                failure_expiry: Default::default(),
                 tasks: JoinSet::new(),
                 task_failure: None,
                 #[cfg(test)]
@@ -166,6 +167,7 @@ where
         let flights = {
             let mut state = self.state.lock().expect("DNS coordinator poisoned");
             state.failures.clear();
+            state.failure_expiry = Default::default();
             state
                 .in_flight
                 .drain()
@@ -248,8 +250,9 @@ where
                     ));
                 }
                 state.failures.clear();
+                state.failure_expiry = Default::default();
             } else {
-                state.failures.retain(|_, failure| failure.expires_at > now);
+                state.prune_failures(now);
             }
             if let Some(failure) = state.failures.get(&key) {
                 return Err(failure.error.to_io_error());
@@ -303,19 +306,13 @@ where
                 {
                     state.in_flight.remove(&key);
                 }
-                if state.observed_egress_generation == Some(key.scope.egress_generation) {
-                    if let Err(error) = result {
-                        // Do not negative-cache transient budget rejections (`WouldBlock`)
-                        // so subsequent queries succeed immediately once capacity frees up.
-                        if error.kind() != io::ErrorKind::WouldBlock {
-                            state.failures.insert(
-                                key,
-                                CachedFailure {
-                                    expires_at: Instant::now() + negative_ttl(error.kind()),
-                                    error,
-                                },
-                            );
-                        }
+                // A notified caller can drop before the worker reacquires this
+                // lock. Preserve backoff but never shadow a replacement flight.
+                if let Err(error) = result {
+                    if state.observed_egress_generation == Some(key.scope.egress_generation)
+                        && !state.in_flight.contains_key(&key)
+                    {
+                        state.remember_failure(key, error);
                     }
                 }
             });

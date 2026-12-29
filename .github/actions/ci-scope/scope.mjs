@@ -52,7 +52,7 @@ export function selectScope(paths) {
   // It still covers every layer that participates in capture, routing, protocol
   // dispatch, packet handling, or native socket setup.
   const tun = buildChanged || relevant.some(path => startsWithAny(path, [
-    'crates/config/', 'crates/platform/', 'crates/proxy/', 'crates/runtime/', 'crates/router/',
+    'crates/config/', 'crates/dns/src/', 'crates/platform/', 'crates/proxy/', 'crates/runtime/', 'crates/router/',
     'crates/stack/', 'crates/traits/', 'crates/transport/', 'crates/tun/',
     'vendor/', 'crates/ztls/', 'protocols/', 'proto/', 'src/application/tun', 'tests/tun',
   ])) || relevant.includes('scripts/prepare-wintun.ps1')

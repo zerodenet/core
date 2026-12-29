@@ -73,6 +73,7 @@ impl FakeIpAllocator {
                 )?;
                 persistence.compact_checkpoint(&checkpoint)?;
             }
+            state.reuse.include(retirement.reusable_at);
             let super::AllocatorState {
                 forward,
                 reverse,

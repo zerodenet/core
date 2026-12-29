@@ -1227,3 +1227,6 @@ async fn fake_ip_exclusion_forwards_real_a_and_aaaa() {
         .is_none());
     server.await.unwrap();
 }
+
+#[path = "wire/comparison.rs"]
+mod comparison;

@@ -50,6 +50,7 @@ pub(crate) struct DnsWireCacheValue {
 #[derive(Default)]
 struct CacheState {
     entries: HashMap<CacheKey, CacheEntry>,
+    expiry: crate::sweep::Sweep,
     clock: u64,
 }
 
@@ -432,6 +433,7 @@ impl DnsCache {
         // so would restart a response's age without receiving a fresh wire
         // response from the backend.
         let now = Instant::now();
+        state.expiry.include(now + effective_ttl);
         state.entries.insert(
             key,
             CacheEntry {
@@ -449,7 +451,9 @@ impl DnsCache {
 
 fn remove_expired(state: &mut CacheState) {
     let now = Instant::now();
-    state.entries.retain(|_, entry| entry.expires_at > now);
+    state
+        .expiry
+        .prune(&mut state.entries, now, |entry| entry.expires_at);
 }
 
 fn duration_seconds_ceiling(duration: Duration) -> u32 {

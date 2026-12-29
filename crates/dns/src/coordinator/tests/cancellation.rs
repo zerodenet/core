@@ -100,3 +100,75 @@ async fn last_waiter_cancellation_retires_and_actually_joins_its_worker_without_
         .unwrap();
     assert!(coordinator.state.lock().unwrap().tasks.is_empty());
 }
+
+#[tokio::test]
+async fn timed_out_last_waiter_leaves_no_placeholder_or_negative_result() {
+    let coordinator = QueryCoordinator::<u16>::default();
+    let (started, entered) = tokio::sync::oneshot::channel();
+    let mut caller = Box::pin(coordinator.resolve(key(7), async move {
+        started.send(()).unwrap();
+        std::future::pending().await
+    }));
+    tokio::select! {
+        result = &mut caller => panic!("unexpected resolution: {result:?}"),
+        ready = entered => ready.unwrap(),
+    }
+    assert!(tokio::time::timeout(Duration::ZERO, caller).await.is_err());
+    {
+        let state = coordinator.state.lock().unwrap();
+        assert!(state.in_flight.is_empty() && state.failures.is_empty());
+    }
+    assert_eq!(
+        coordinator.resolve(key(7), async { Ok(42) }).await.unwrap(),
+        42
+    );
+    coordinator
+        .shutdown(Deadline::now() + Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert!(coordinator.state.lock().unwrap().tasks.is_empty());
+}
+
+#[tokio::test]
+async fn suspended_flight_does_not_capture_other_roles_policies_or_wire_semantics() {
+    let coordinator = QueryCoordinator::<u16>::default();
+    let (started, entered) = tokio::sync::oneshot::channel();
+    let (release, finish) = tokio::sync::oneshot::channel();
+    let base = key(7).with_wire_query(&[0, 1, 1, 0]);
+    let leader = {
+        let coordinator = coordinator.clone();
+        let query = base.clone();
+        tokio::spawn(async move {
+            coordinator
+                .resolve(query, async move {
+                    started.send(()).unwrap();
+                    finish.await.unwrap();
+                    Ok(1)
+                })
+                .await
+        })
+    };
+    entered.await.unwrap();
+    let mut variants = vec![base.clone(); 5];
+    variants[0].scope.role = DnsQueryRole::Node;
+    variants[1].scope.family = AddressFamily::OnlyIpv4;
+    variants[2].scope.config_generation += 1;
+    variants[3].query_type = 28;
+    variants[4] = key(7).with_wire_query(&[0, 2, 0, 0]);
+    for variant in variants {
+        let reply = tokio::time::timeout(
+            Duration::from_secs(2),
+            coordinator.resolve(variant, async { Ok(2) }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(reply, 2);
+    }
+    release.send(()).unwrap();
+    assert_eq!(leader.await.unwrap().unwrap(), 1);
+    coordinator
+        .shutdown(Deadline::now() + Duration::from_secs(2))
+        .await
+        .unwrap();
+}

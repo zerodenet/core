@@ -13,12 +13,18 @@ pub(super) fn expire_mappings(
     retirement_ttl: Duration,
     stats: &FakeIpCounters,
 ) -> io::Result<()> {
-    let expired = state
-        .forward
-        .iter()
-        .filter(|(_, mapping)| mapping.expires_at <= now)
-        .map(|(domain, _)| domain.clone())
-        .collect::<Vec<_>>();
+    if !state.expiry.due(now) {
+        return Ok(());
+    }
+    let mut next = crate::sweep::Sweep::default();
+    let mut expired = Vec::new();
+    for (domain, mapping) in &state.forward {
+        if mapping.expires_at <= now {
+            expired.push(domain.clone());
+        } else {
+            next.include(mapping.expires_at);
+        }
+    }
     let mut first_error = None;
     for domain in expired {
         match retire_domain(state, &domain, now, now_unix_ms, retirement_ttl) {
@@ -32,7 +38,11 @@ pub(super) fn expire_mappings(
     }
     match first_error {
         Some(error) => Err(error),
-        None => Ok(()),
+        // On failure leave the old deadline due so retirement will retry.
+        None => {
+            state.expiry = next;
+            Ok(())
+        }
     }
 }
 
@@ -83,6 +93,7 @@ pub(super) fn retire_domain_in_memory(
         return 0;
     };
     let addresses = mapping.addresses().collect::<Vec<_>>();
+    state.reuse.include(retirement.reusable_at);
     for address in &addresses {
         state.reverse.remove(address);
         state.retired.insert(*address, retirement);
@@ -91,7 +102,9 @@ pub(super) fn retire_domain_in_memory(
 }
 
 pub(super) fn prune_retired(state: &mut AllocatorState, now: Instant) {
-    state.retired.retain(|_, retired| retired.reusable_at > now);
+    state
+        .reuse
+        .prune(&mut state.retired, now, |entry| entry.reusable_at);
 }
 
 pub(super) fn restore_retired_addresses(
@@ -125,6 +138,9 @@ pub(super) fn restore_retired_addresses(
         if remaining_ms == 0 {
             continue;
         }
+        state
+            .reuse
+            .include(now + Duration::from_millis(remaining_ms));
         state.retired.insert(
             retired.ip,
             RetiredAddress {

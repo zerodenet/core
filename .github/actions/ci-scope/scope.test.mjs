@@ -22,6 +22,7 @@ test('documentation-only changes skip Rust jobs', () => {
 test('every TUN-participating layer retains privileged coverage', () => {
   for (const path of [
     'crates/tun/src/route.rs', 'crates/config/src/lib.rs',
+    'crates/dns/src/fake_ip/allocation.rs', 'crates/dns/src/coordinator/flight.rs',
     'crates/proxy/src/runtime/tcp_dispatch.rs', 'crates/platform/tokio/src/egress.rs',
     'crates/router/src/lib.rs', 'crates/stack/src/lib.rs', 'crates/traits/src/lib.rs',
     'protocols/vless/src/lib.rs', 'src/application/tun.rs',

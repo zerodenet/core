@@ -15,19 +15,39 @@ async fn coalesces_identical_concurrent_queries() {
     let coordinator = QueryCoordinator::<Vec<IpAddress>>::default();
     let calls = Arc::new(AtomicUsize::new(0));
     let mut tasks = Vec::new();
-    for _ in 0..16 {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    for _ in 0..100 {
+        let gate = gate.clone();
         let coordinator = coordinator.clone();
         let calls = Arc::clone(&calls);
         tasks.push(tokio::spawn(async move {
             coordinator
                 .resolve(key(7), async move {
                     calls.fetch_add(1, Ordering::SeqCst);
-                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    gate.notified().await;
                     Ok(vec![IpAddress::V4([192, 0, 2, 1])])
                 })
                 .await
         }));
     }
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let attached = coordinator
+                .state
+                .lock()
+                .unwrap()
+                .in_flight
+                .get(&key(7))
+                .is_some_and(|flight| flight.waiters.load(Ordering::Acquire) == 100);
+            if attached && calls.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("100 attached observers on one suspended worker");
+    gate.notify_one();
     for task in tasks {
         assert_eq!(
             task.await.unwrap().unwrap(),
@@ -35,6 +55,11 @@ async fn coalesces_identical_concurrent_queries() {
         );
     }
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(coordinator.state.lock().unwrap().in_flight.is_empty());
+    coordinator
+        .shutdown(Deadline::now() + Duration::from_secs(2))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -181,4 +206,36 @@ pub(super) async fn before_spawn<T>(coordinator: &QueryCoordinator<T>) {
         let _ = gate.entered.send(());
         let _ = gate.resume.await;
     }
+}
+
+#[tokio::test]
+async fn high_cardinality_failure_wave_is_bounded_and_does_not_block_other_names() {
+    let coordinator = QueryCoordinator::<u16>::default();
+    let started = Instant::now();
+    for i in 0..1024 {
+        let mut query = key(7);
+        query.domain = format!("failed-{i}.test");
+        let result = coordinator
+            .resolve(query, async { Err(io::ErrorKind::NotFound.into()) })
+            .await;
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
+    {
+        let state = coordinator.state.lock().unwrap();
+        println!(
+            "1024 upstream failures: {:?}, {} retained",
+            started.elapsed(),
+            state.failures.len()
+        );
+        assert!(state.in_flight.is_empty());
+        assert!(state.failures.len() <= 256);
+    }
+    assert_eq!(
+        coordinator.resolve(key(7), async { Ok(1) }).await.unwrap(),
+        1
+    );
+    coordinator
+        .shutdown(Deadline::now() + Duration::from_secs(2))
+        .await
+        .unwrap();
 }

@@ -126,3 +126,93 @@ fn exclusion_matching_is_normalized_and_suffix_aware() {
     assert!(allocator.is_excluded("exact.test."));
     assert!(!allocator.is_excluded("notinternal.example"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "manual release-profile lock and durable journal comparison"]
+async fn bench_journal() {
+    fn report(label: &str, mut samples: Vec<Duration>) {
+        samples.sort_unstable();
+        let n = samples.len();
+        println!(
+            "{label}: n={n} p50_ns={} p99_ns={}",
+            samples[n / 2].as_nanos(),
+            samples[(99 * n).div_ceil(100) - 1].as_nanos()
+        );
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let lease = StateLease::acquire(directory.path().join("journal")).unwrap();
+    let allocator = Arc::new(
+        FakeIpAllocator::new_with_state(config("198.18.0.0/15", &[]), Some(lease.clone())).unwrap(),
+    );
+    for i in 0..1024 {
+        allocator
+            .alloc_ipv4(&format!("host-{i}.test"))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let mut forward = vec![];
+    let mut reverse = vec![];
+    let mut refresh = vec![];
+    let mut checkpoint = vec![];
+    let mut rewrite = vec![];
+    for _ in 0..256 {
+        let start = Instant::now();
+        let ip = allocator.lookup_domain("host-1.test").await.unwrap();
+        forward.push(start.elapsed());
+        let start = Instant::now();
+        let name = allocator.lookup(&ip).await.unwrap();
+        reverse.push(start.elapsed());
+        assert_eq!(name, "host-1.test");
+        let start = Instant::now();
+        assert_eq!(allocator.alloc_ipv4(&name).await.unwrap(), Some(ip));
+        refresh.push(start.elapsed());
+    }
+    {
+        let state = allocator.inner.lock().await;
+        let storage = state.persistence.as_ref().unwrap();
+        for _ in 0..10 {
+            let start = Instant::now();
+            let snapshot = checkpoint::Checkpoint::new(&state, None, None).unwrap();
+            let size = storage.checkpoint_bytes(&snapshot).unwrap();
+            checkpoint.push(start.elapsed());
+            let start = Instant::now();
+            storage.compact_checkpoint(&snapshot).unwrap();
+            rewrite.push(start.elapsed());
+            assert_eq!(storage.bytes(), size);
+        }
+    }
+    report("forward", forward);
+    report("reverse", reverse);
+    report("refresh+append", refresh);
+    report("snapshot+measure", checkpoint);
+    report("measure+replace", rewrite);
+
+    let mut tasks = tokio::task::JoinSet::new();
+    let start = Arc::new(tokio::sync::Barrier::new(9));
+    for i in 0..8 {
+        let allocator = allocator.clone();
+        let gate = start.clone();
+        tasks.spawn(async move {
+            let name = format!("host-{i}.test");
+            gate.wait().await;
+            for _ in 0..128 {
+                allocator.alloc_ipv4(&name).await.unwrap().unwrap();
+            }
+        });
+    }
+    start.wait().await;
+    let mut waits = Vec::new();
+    for _ in 0..128 {
+        tokio::task::yield_now().await;
+        let started = Instant::now();
+        let guard = allocator.inner.lock().await;
+        waits.push(started.elapsed());
+        drop(guard);
+    }
+    while let Some(task) = tasks.join_next().await {
+        task.unwrap();
+    }
+    report("allocator-lock/8-writers", waits);
+    assert!(lease.close_standalone().unwrap());
+}
