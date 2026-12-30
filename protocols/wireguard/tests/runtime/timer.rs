@@ -650,3 +650,80 @@ fn timer_observation_tracks_failure_rounds_backoff_and_recovery() {
     assert!(!recovered.backoff_active);
     assert_eq!(recovered.next_probe_in, None);
 }
+
+#[test]
+fn cold_and_warm_traffic_first_exhaustion_without_intermediate_tick_exposes_failed_round() {
+    let source = Some("127.0.0.1:51820".parse().unwrap());
+    let ip = sample_ipv4_packet();
+
+    for warm in [false, true] {
+        let mut client =
+            tunnel_with_keepalive(91 + u8::from(warm) * 2, 92 + u8::from(warm) * 2, 20);
+        let mut server =
+            tunnel_with_keepalive(92 + u8::from(warm) * 2, 91 + u8::from(warm) * 2, 20);
+
+        if warm {
+            complete_handshake(&mut client, &mut server);
+            // Send unanswered outbound data and wait past new_handshake_timeout to enter Retrying.
+            let _dropped_data = wire(client.send_ip_packet(&ip).unwrap());
+            client.advance_clock_for_test(Duration::from_secs(16));
+            let _dropped_rekey = wire(client.tick().unwrap());
+            assert_eq!(
+                client.timer_phase(),
+                (PeerTimerPhase::Retrying, "unanswered_outbound_data")
+            );
+        } else {
+            let _dropped_init = wire(client.initiate_handshake().unwrap());
+            assert_eq!(client.timer_phase().0, PeerTimerPhase::Retrying);
+        }
+
+        // Retry for 14 x 6s dropping all initiations, then advance 7s so REKEY_ATTEMPT_TIME elapses.
+        for _ in 0..14 {
+            client.advance_clock_for_test(Duration::from_secs(6));
+            let retry = wire(client.tick().unwrap());
+            assert_eq!(retry.len(), 148);
+            assert_eq!(client.timer_observation().consecutive_failed_rounds, 0);
+        }
+        client.advance_clock_for_test(Duration::from_secs(7));
+        assert_eq!(client.next_timer_delay(), Some(Duration::ZERO));
+
+        // Outbound business packet arrives BEFORE tick(): defer_outbound() exhausts the round
+        // and handle_outgoing_packet() immediately revives in the same call without ever
+        // exposing an intermediate KeepaliveProbing/ParkedExpired observation.
+        let revived_init = wire(client.send_ip_packet(&ip).unwrap());
+        assert_eq!(revived_init.len(), 148);
+        let obs = client.timer_observation();
+        assert_eq!(obs.phase, PeerTimerPhase::Retrying);
+        assert_eq!(obs.reason, "outbound_demand_revived");
+        assert_eq!(obs.consecutive_failed_rounds, 1);
+        assert!(!obs.backoff_active);
+        assert_eq!(obs.next_probe_in, None);
+
+        // Deliver the revived initiation to the real remote peer and complete authenticated recovery.
+        server.advance_clock_for_test(Duration::from_secs(120));
+        let response = wire(server.receive_datagram(source, &revived_init).unwrap());
+        let after_resp = client.receive_datagram(source, &response).unwrap();
+        let recovered = client.timer_observation();
+        assert_eq!(recovered.phase, PeerTimerPhase::Active);
+        assert_eq!(recovered.reason, "authenticated_handshake_response");
+        assert_eq!(recovered.consecutive_failed_rounds, 0);
+        assert!(!recovered.backoff_active);
+        assert_eq!(recovered.next_probe_in, None);
+
+        let mut delivered_ip = false;
+        for action in after_resp {
+            if let TunnelAction::SendNetwork(packet) = action {
+                for server_action in server.receive_datagram(source, &packet).unwrap() {
+                    if let TunnelAction::ReceiveIp { packet: plain, .. } = server_action {
+                        assert_eq!(plain.as_ref(), ip.as_slice());
+                        delivered_ip = true;
+                    }
+                }
+            }
+        }
+        assert!(
+            delivered_ip,
+            "queued inner IP must be delivered after traffic-first revival (warm={warm})"
+        );
+    }
+}

@@ -728,6 +728,7 @@ fn observe_peer_timer_transition(
         prev,
         next_phase,
         reason,
+        newly_degraded,
         recovery_health,
         handshake_age_ms,
         peer_id,
@@ -741,7 +742,7 @@ fn observe_peer_timer_transition(
         .snapshot
         .next_probe_in
         .map(|delay| delay.as_millis() as u64);
-    if matches!(next_phase, "parked_expired" | "keepalive_probing") {
+    if newly_degraded || matches!(next_phase, "parked_expired" | "keepalive_probing") {
         tracing::warn!(
             endpoint_id = endpoint.0,
             peer,
@@ -758,26 +759,28 @@ fn observe_peer_timer_transition(
             last_authenticated_rx_age_ms = ?last_authenticated_rx_age_ms,
             "raw-IP peer timer state transitioned"
         );
-        if let Some(shared) = peer_device {
-            shared.report_transition(
-                zero_api::EndpointRuntimeState::Running,
-                zero_api::EndpointHealthState::Degraded,
-                "peer_degraded",
-                serde_json::json!({
-                    "peer_index": peer,
-                    "peer_id": peer_id,
-                    "peer_endpoint": peer_endpoint.map(|a| a.to_string()),
-                    "from_phase": prev.unwrap_or("initial"),
-                    "to_phase": next_phase,
-                    "reason": reason,
-                    "handshake_age_ms": handshake_age_ms,
-                    "consecutive_failed_rounds": consecutive_failed_rounds,
-                    "backoff_active": backoff_active,
-                    "next_probe_in_ms": next_probe_in_ms,
-                    "last_outer_tx_age_ms": last_outer_tx_age_ms,
-                    "last_authenticated_rx_age_ms": last_authenticated_rx_age_ms,
-                }),
-            );
+        if newly_degraded {
+            if let Some(shared) = peer_device {
+                shared.report_transition(
+                    zero_api::EndpointRuntimeState::Running,
+                    zero_api::EndpointHealthState::Degraded,
+                    "peer_degraded",
+                    serde_json::json!({
+                        "peer_index": peer,
+                        "peer_id": peer_id,
+                        "peer_endpoint": peer_endpoint.map(|a| a.to_string()),
+                        "from_phase": prev.unwrap_or("initial"),
+                        "to_phase": next_phase,
+                        "reason": reason,
+                        "handshake_age_ms": handshake_age_ms,
+                        "consecutive_failed_rounds": consecutive_failed_rounds,
+                        "backoff_active": backoff_active,
+                        "next_probe_in_ms": next_probe_in_ms,
+                        "last_outer_tx_age_ms": last_outer_tx_age_ms,
+                        "last_authenticated_rx_age_ms": last_authenticated_rx_age_ms,
+                    }),
+                );
+            }
         }
     } else {
         tracing::info!(

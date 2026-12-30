@@ -198,9 +198,12 @@ impl Device {
             .or_else(|| self.tunnel.timer_phase());
         let transition = phase_pair.map(|(next_phase, reason)| {
             let prev = self.last_timer_phase.phase;
-            let recovered = self.last_timer_phase.observe(next_phase, reason);
+            let failures = timer_snapshot.map_or(0, |snap| snap.consecutive_failed_rounds);
+            let outcome = self
+                .last_timer_phase
+                .observe_with_failures(next_phase, reason, failures);
             let degraded = self.last_timer_phase.is_degraded();
-            (prev, next_phase, reason, recovered, degraded)
+            (prev, next_phase, reason, outcome, degraded)
         });
         let (last_outer_tx_age_ms, last_authenticated_rx_age_ms) = {
             let mut health = self
@@ -226,9 +229,12 @@ impl Device {
             }
             health.wire_activity_ages()
         };
-        if let Some((prev, next_phase, reason, recovered, _)) = transition {
-            let initial_active = prev.is_none() && next_phase == "active";
-            if (prev != Some(next_phase) || recovered) && !initial_active {
+        if let Some((prev, next_phase, reason, outcome, _)) = transition {
+            let initial_active =
+                prev.is_none() && next_phase == "active" && !outcome.newly_degraded;
+            if (prev != Some(next_phase) || outcome.newly_degraded || outcome.recovered)
+                && !initial_active
+            {
                 let handshake_age_ms = handshake_age.map(|age| age.as_millis() as u64);
                 let consecutive_failed_rounds =
                     timer_snapshot.map(|snap| snap.consecutive_failed_rounds);
@@ -236,7 +242,9 @@ impl Device {
                 let next_probe_in_ms = timer_snapshot
                     .and_then(|snap| snap.next_probe_in)
                     .map(|delay| delay.as_millis() as u64);
-                if matches!(next_phase, "parked_expired" | "keepalive_probing") {
+                if outcome.newly_degraded
+                    || matches!(next_phase, "parked_expired" | "keepalive_probing")
+                {
                     tracing::warn!(
                         endpoint = %self.endpoint,
                         from_phase = prev.unwrap_or("initial"),
@@ -250,23 +258,25 @@ impl Device {
                         last_authenticated_rx_age_ms = ?last_authenticated_rx_age_ms,
                         "raw-IP standalone peer timer state transitioned"
                     );
-                    self.traffic.report_transition(
-                        zero_api::EndpointRuntimeState::Running,
-                        zero_api::EndpointHealthState::Degraded,
-                        "peer_degraded",
-                        serde_json::json!({
-                            "peer_endpoint": self.endpoint.to_string(),
-                            "from_phase": prev.unwrap_or("initial"),
-                            "to_phase": next_phase,
-                            "reason": reason,
-                            "handshake_age_ms": handshake_age_ms,
-                            "consecutive_failed_rounds": consecutive_failed_rounds,
-                            "backoff_active": backoff_active,
-                            "next_probe_in_ms": next_probe_in_ms,
-                            "last_outer_tx_age_ms": last_outer_tx_age_ms,
-                            "last_authenticated_rx_age_ms": last_authenticated_rx_age_ms,
-                        }),
-                    );
+                    if outcome.newly_degraded {
+                        self.traffic.report_transition(
+                            zero_api::EndpointRuntimeState::Running,
+                            zero_api::EndpointHealthState::Degraded,
+                            "peer_degraded",
+                            serde_json::json!({
+                                "peer_endpoint": self.endpoint.to_string(),
+                                "from_phase": prev.unwrap_or("initial"),
+                                "to_phase": next_phase,
+                                "reason": reason,
+                                "handshake_age_ms": handshake_age_ms,
+                                "consecutive_failed_rounds": consecutive_failed_rounds,
+                                "backoff_active": backoff_active,
+                                "next_probe_in_ms": next_probe_in_ms,
+                                "last_outer_tx_age_ms": last_outer_tx_age_ms,
+                                "last_authenticated_rx_age_ms": last_authenticated_rx_age_ms,
+                            }),
+                        );
+                    }
                 } else {
                     tracing::info!(
                         endpoint = %self.endpoint,
@@ -281,7 +291,7 @@ impl Device {
                         last_authenticated_rx_age_ms = ?last_authenticated_rx_age_ms,
                         "raw-IP standalone peer timer state transitioned"
                     );
-                    if recovered {
+                    if outcome.recovered {
                         self.traffic.report_transition(
                             zero_api::EndpointRuntimeState::Running,
                             zero_api::EndpointHealthState::Healthy,

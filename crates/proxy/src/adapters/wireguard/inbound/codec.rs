@@ -281,13 +281,15 @@ impl RawIpInboundDevice for WireguardInboundDevice {
             |i| device.peer_timer_instance(i),
             next_phase,
             obs.reason,
+            obs.consecutive_failed_rounds,
             seed,
         )
-        .map(|(prev, recovery_health)| PeerTransition {
-            prev,
+        .map(|observed| PeerTransition {
+            prev: observed.prev,
             next_phase,
             reason: obs.reason,
-            recovery_health,
+            newly_degraded: observed.newly_degraded,
+            recovery_health: observed.recovery_health,
             handshake_age_ms: device
                 .time_since_last_handshake(peer)
                 .map(|age| age.as_millis() as u64),
