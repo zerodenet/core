@@ -153,6 +153,10 @@ pub(crate) struct PeerRecovery {
     degraded: bool,
 }
 impl PeerRecovery {
+    pub(crate) fn is_degraded(&self) -> bool {
+        self.degraded
+    }
+
     pub(crate) fn observe(&mut self, next: &'static str, reason: &str) -> bool {
         self.phase = Some(next);
         if matches!(next, "parked_expired" | "keepalive_probing") {
@@ -174,6 +178,34 @@ impl PeerRecovery {
         false
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PeerTimerSnapshot {
+    pub(crate) phase: zero_api::OutboundDeviceTimerPhase,
+    pub(crate) reason: &'static str,
+    pub(crate) consecutive_failed_rounds: u32,
+    pub(crate) backoff_active: bool,
+    pub(crate) next_probe_in: Option<Duration>,
+}
+
+impl PeerTimerSnapshot {
+    pub(crate) const fn phase_str(self) -> &'static str {
+        match self.phase {
+            zero_api::OutboundDeviceTimerPhase::Active => "active",
+            zero_api::OutboundDeviceTimerPhase::Retrying => "retrying",
+            zero_api::OutboundDeviceTimerPhase::ParkedExpired => "parked_expired",
+            zero_api::OutboundDeviceTimerPhase::KeepaliveProbing => "keepalive_probing",
+            zero_api::OutboundDeviceTimerPhase::Unknown => "unknown",
+        }
+    }
+}
+
+#[cfg(feature = "peer-raw-ip-runtime")]
+pub(crate) struct PeerTimerSync {
+    pub(crate) snapshot: PeerTimerSnapshot,
+    pub(crate) degraded: bool,
+    pub(crate) transition: Option<PeerTransition>,
+}
+
 pub(crate) struct PeerTransition {
     pub prev: Option<&'static str>,
     pub next_phase: &'static str,

@@ -18,6 +18,11 @@ impl PeerTunnel {
         self.engine.recovery_schedule()
     }
 
+    /// Secret-free snapshot of timer phase, failure rounds, and backoff schedule.
+    pub fn timer_observation(&self) -> crate::engine::PeerTimerObservation {
+        self.engine.timer_observation()
+    }
+
     pub fn tick(&mut self) -> Result<Vec<TunnelAction>, TunnelError> {
         let result = self.engine.update_timers();
         self.collect_timer_result(result)

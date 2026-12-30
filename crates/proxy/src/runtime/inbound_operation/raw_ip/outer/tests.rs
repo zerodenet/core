@@ -269,6 +269,7 @@ async fn send_network_actions_preempts_stalled_carrier_send_on_shutdown() {
         target,
         &actions,
         &observed,
+        None,
         &mut shutdown_rx,
         &cancel,
     );

@@ -76,7 +76,7 @@ impl SharedRawIpDevice {
             OutboundDeviceCarrierKind::EndpointShared,
             wire::Carrier::kind,
         );
-        zero_api::OutboundDeviceDiagnosticsSnapshot {
+        let mut diagnostics = zero_api::OutboundDeviceDiagnosticsSnapshot {
             incarnation: self.incarnation,
             retired: self.retired.load(Ordering::Acquire),
             closed: self.is_closed(),
@@ -93,6 +93,12 @@ impl SharedRawIpDevice {
             tcp_active_connections,
             tcp_control_packets_pending,
             quiescence_blocker,
-        }
+            ..Default::default()
+        };
+        self.health
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .apply_diagnostics(&mut diagnostics);
+        diagnostics
     }
 }

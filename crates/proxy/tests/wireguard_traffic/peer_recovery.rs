@@ -326,8 +326,22 @@ async fn bidirectional_machome_keepalive_health_alignment_and_peer_isolation() {
         assert!(h["last_handshake_age_ms"].as_u64().unwrap() < 10_000);
         assert!(h["last_authenticated_packet_age_ms"].as_u64().unwrap() < 10_000);
         assert!(d["last_authenticated_packet_age_ms"].as_u64().unwrap() < 10_000);
+        for diag in [&h["diagnostics"], &d["health"]["diagnostics"]] {
+            assert_eq!(diag["timer_phase"], "active");
+            assert_eq!(diag["consecutive_failed_rounds"], 0);
+            assert_eq!(diag["backoff_active"], false);
+            assert!(diag["outer_tx_packets"].as_u64().unwrap() >= 1);
+            assert!(diag["authenticated_rx_packets"].as_u64().unwrap() >= 1);
+            assert!(diag["last_outer_tx_age_ms"].as_u64().unwrap() < 10_000);
+            assert!(diag["last_authenticated_rx_age_ms"].as_u64().unwrap() < 10_000);
+        }
     }
-    assert_eq!(peer_health(&health, 2)["state"], "awaiting_handshake");
+    let p2_health = peer_health(&health, 2);
+    assert_eq!(p2_health["state"], "awaiting_handshake");
+    assert_eq!(p2_health["diagnostics"]["timer_phase"], "active");
+    assert_eq!(p2_health["diagnostics"]["outer_tx_packets"], 0);
+    assert_eq!(p2_health["diagnostics"]["authenticated_rx_packets"], 0);
+    assert!(p2_health["diagnostics"]["last_outer_tx_age_ms"].is_null());
     assert!(detail_peers[2]["last_authenticated_packet_age_ms"].is_null());
 
     // Keepalives must not inflate inner traffic counters.

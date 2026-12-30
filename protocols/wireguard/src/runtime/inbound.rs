@@ -405,6 +405,10 @@ impl InboundDevice {
         Some(self.peers.get(peer_index)?.timer_phase())
     }
 
+    pub fn peer_timer_observation(&self, peer_index: usize) -> Option<super::PeerTimerObservation> {
+        Some(self.peers.get(peer_index)?.timer_observation())
+    }
+
     fn register_indices(&mut self, peer_index: usize, actions: &[TunnelAction]) {
         for action in actions {
             let TunnelAction::SendNetwork(packet) = action else {

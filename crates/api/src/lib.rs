@@ -67,8 +67,8 @@ pub use query::{
     InboundListenerRecoveryPhase, InboundListenerRecoverySnapshot, InboundListenerState,
     MetadataBudgetHealthSnapshot, OutboundDeviceCarrierKind, OutboundDeviceDiagnosticsSnapshot,
     OutboundDeviceHealthSnapshot, OutboundDeviceHealthState, OutboundDeviceQuiescenceBlocker,
-    PoliciesQuery, PolicyGetQuery, PrincipalFlowsQuery, PrincipalsQuery, QueryRequest,
-    QueryResponse, RuntimeQuery, SinkStatusSnapshot, SinksQuery, StatsQuery,
+    OutboundDeviceTimerPhase, PoliciesQuery, PolicyGetQuery, PrincipalFlowsQuery, PrincipalsQuery,
+    QueryRequest, QueryResponse, RuntimeQuery, SinkStatusSnapshot, SinksQuery, StatsQuery,
     TunFamilyEgressAvailability, TunFamilyEgressSnapshot, TunLifecyclePhase, TunStatusQuery,
     TunStatusSnapshot,
 };

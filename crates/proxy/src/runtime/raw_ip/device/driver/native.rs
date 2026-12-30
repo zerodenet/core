@@ -157,7 +157,14 @@ pub(super) async fn run(
                 };
                 let Some((actions,authenticated))=prepared::finish(device,received,sender,&reads.reads[0]).await? else {continue;};
                 tracing::trace!(wire_bytes=size, direction="rx", authenticated, "standalone outer datagram processed");
-                if authenticated { device.traffic.peer_rx(TrafficPlane::Outer, size); }
+                if authenticated {
+                    device.traffic.peer_rx(TrafficPlane::Outer, size);
+                    device
+                        .health
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .observe_authenticated_rx(Instant::now());
+                }
                 if let Some(sender) = sender.filter(|sender| *sender != device.endpoint) {
                     if !authenticated || sender.is_ipv4() != device.endpoint.is_ipv4() {
                         device.traffic.dropped_reason(TrafficPlane::Outer, authenticated, zero_api::TrafficDropReason::SourceRejected);

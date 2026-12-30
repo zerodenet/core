@@ -288,6 +288,7 @@ impl Tunn {
                     Err(err) => return TunnResult::Err(err),
                 };
                 if was_expired {
+                    self.handshake.disarm_initiator_timer();
                     self.timers.reset_for_revival(now);
                 }
                 let next_slot = (self.current + 1) % N_SESSIONS;
@@ -420,6 +421,15 @@ impl Tunn {
         if self.next == Some(commit.slot) {
             self.current = commit.slot;
             self.next = None;
+            if self.handshake.timer().is_some() {
+                self.handshake.disarm_initiator_timer();
+                if !matches!(
+                    self.timers.last_transition_reason,
+                    "authenticated_handshake_init" | "authenticated_handshake_init_revived"
+                ) {
+                    self.timers.last_transition_reason = "authenticated_handshake_init";
+                }
+            }
             self.timers.session_established(commit.slot, now, false);
         }
         self.rx_bytes = self.rx_bytes.saturating_add(commit.plain_len);

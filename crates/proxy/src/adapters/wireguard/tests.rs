@@ -129,3 +129,210 @@ fn wireguard_health_reports_configured_peer_before_device_start() {
         zero_api::OutboundDeviceHealthState::NotStarted
     );
 }
+
+#[tokio::test]
+async fn shared_endpoint_health_stays_degraded_when_any_peer_exhausts_without_prior_handshake() {
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::{mpsc, watch, OnceCell};
+    use zero_api::{EndpointHealthState, OutboundDeviceHealthState, OutboundDeviceTimerPhase};
+    use zero_config::RuntimeConfig;
+    use zero_runtime::configuration::{ControlBudget, ControlBudgetLimits, ControlCharge};
+
+    use crate::protocol_registry::EndpointObservationCapability;
+    use crate::runtime::raw_ip::timer::PeerTimerSnapshot;
+
+    let peer0_pub = STANDARD.encode(PublicKey::from(&StaticSecret::from([21; 32])).as_bytes());
+    let peer1_pub = STANDARD.encode(PublicKey::from(&StaticSecret::from([22; 32])).as_bytes());
+    let config = RuntimeConfig::parse(
+        &serde_json::json!({
+            "endpoints": [{
+                "tag": "shared-wg",
+                "directions": { "inbound": true, "outbound": true },
+                "listen": { "address": "127.0.0.1", "port": 0 },
+                "protocol": {
+                    "type": "wireguard",
+                    "private_key": STANDARD.encode([20; 32]),
+                    "addresses": ["10.0.0.1/32"],
+                    "mtu": 1420,
+                    "peers": [
+                        {
+                            "public_key": peer0_pub,
+                            "endpoint": "127.0.0.1:51821",
+                            "allowed_ips": ["10.0.0.2/32"],
+                            "keepalive_secs": 20
+                        },
+                        {
+                            "public_key": peer1_pub,
+                            "endpoint": "127.0.0.1:51822",
+                            "allowed_ips": ["10.0.0.3/32"],
+                            "keepalive_secs": 20
+                        }
+                    ]
+                }
+            }],
+            "route": { "rules": [], "final": { "type": "direct" } }
+        })
+        .to_string(),
+    )
+    .expect("parse shared endpoint config");
+
+    let binding = config
+        .endpoint_bindings()
+        .into_iter()
+        .find(|b| b.tag == "shared-wg")
+        .expect("canonical endpoint binding");
+    let outbound = config
+        .outbounds
+        .iter()
+        .find(|o| binding.outbound_tags.contains(&o.tag))
+        .expect("derived outbound");
+    let identity = super::protocol_identity(&outbound.protocol).expect("wireguard identity");
+
+    let (tx0, _rx0) = mpsc::channel(4);
+    let (_ep0, ep0_rx) = watch::channel(tx0);
+    let dev0 =
+        SharedRawIpDevice::start_on_endpoint(vec!["10.0.0.1".parse().unwrap()], 1420, 0, ep0_rx)
+            .unwrap();
+    let (tx1, _rx1) = mpsc::channel(4);
+    let (_ep1, ep1_rx) = watch::channel(tx1);
+    let dev1 =
+        SharedRawIpDevice::start_on_endpoint(vec!["10.0.0.1".parse().unwrap()], 1420, 1, ep1_rx)
+            .unwrap();
+
+    let adapter = WireguardAdapter::default();
+    let mut staged = adapter.pool.begin_stage();
+    for (idx, dev) in [(0usize, dev0.clone()), (1usize, dev1.clone())] {
+        let cell = Arc::new(OnceCell::new());
+        cell.set(dev).ok().expect("empty cell");
+        staged
+            .insert(outbound.tag.clone(), idx, identity, 0, cell, true)
+            .unwrap();
+    }
+    let _ = adapter.pool.publish(staged);
+
+    // Peer 1 is healthy/reachable; Peer 0 starts cleanly in initial AwaitingHandshake.
+    dev1.observe_outer_tx();
+    dev1.observe_authenticated_rx();
+    dev1.observe_handshake(Some(Duration::from_secs(1)));
+    dev1.observe_authenticated_packet();
+    dev1.observe_timer_state(
+        PeerTimerSnapshot {
+            phase: OutboundDeviceTimerPhase::Active,
+            reason: "authenticated_handshake_response",
+            consecutive_failed_rounds: 0,
+            backoff_active: false,
+            next_probe_in: None,
+        },
+        false,
+    );
+    dev0.observe_timer_state(
+        PeerTimerSnapshot {
+            phase: OutboundDeviceTimerPhase::Active,
+            reason: "initial",
+            consecutive_failed_rounds: 0,
+            backoff_active: false,
+            next_probe_in: None,
+        },
+        false,
+    );
+
+    let budget = ControlBudget::new(ControlBudgetLimits::from_runtime(&Default::default()));
+    let query_both = || {
+        let observed = adapter
+            .observe_endpoint(&binding, &config)
+            .expect("observe_endpoint");
+        let mut permit = budget.reserve(ControlCharge::ResponseBytes(0)).unwrap();
+        let rows = adapter
+            .control_endpoint_rows(&binding, &config, &mut permit)
+            .expect("control_endpoint_rows");
+        assert_eq!(observed.health, rows.health);
+        (observed, rows)
+    };
+
+    // Before exhaustion: Peer 0 is AwaitingHandshake, Peer 1 is Reachable => endpoint Healthy.
+    let (_, rows) = query_both();
+    assert_eq!(rows.health, EndpointHealthState::Healthy);
+    assert_eq!(
+        rows.peers[0].health.as_ref().unwrap().state,
+        OutboundDeviceHealthState::AwaitingHandshake
+    );
+    assert_eq!(
+        rows.peers[1].health.as_ref().unwrap().state,
+        OutboundDeviceHealthState::Reachable
+    );
+
+    // Peer 0 exhausts its initial handshake attempts without ever completing a handshake.
+    dev0.observe_outer_tx();
+    dev0.observe_timer_state(
+        PeerTimerSnapshot {
+            phase: OutboundDeviceTimerPhase::KeepaliveProbing,
+            reason: "rekey_attempts_exhausted",
+            consecutive_failed_rounds: 2,
+            backoff_active: true,
+            next_probe_in: Some(Duration::from_secs(10)),
+        },
+        true,
+    );
+    let (_, rows) = query_both();
+    assert_eq!(rows.health, EndpointHealthState::Degraded);
+    let p0 = rows.peers[0].health.as_ref().unwrap();
+    assert_eq!(p0.state, OutboundDeviceHealthState::Degraded);
+    let diag0 = p0.diagnostics.expect("peer 0 diagnostics");
+    assert_eq!(
+        diag0.timer_phase,
+        Some(OutboundDeviceTimerPhase::KeepaliveProbing)
+    );
+    assert_eq!(diag0.consecutive_failed_rounds, Some(2));
+    assert_eq!(diag0.backoff_active, Some(true));
+    assert!(diag0.next_probe_in_ms.is_some());
+    assert_eq!(diag0.outer_tx_packets, Some(1));
+    assert!(diag0.last_outer_tx_age_ms.is_some());
+    assert_eq!(diag0.authenticated_rx_packets, Some(0));
+
+    // Peer 0 re-enters Retrying due to outbound demand without authenticated recovery: stays Degraded.
+    dev0.observe_timer_state(
+        PeerTimerSnapshot {
+            phase: OutboundDeviceTimerPhase::Retrying,
+            reason: "outbound_demand_revived",
+            consecutive_failed_rounds: 1,
+            backoff_active: false,
+            next_probe_in: None,
+        },
+        true,
+    );
+    let (_, rows) = query_both();
+    assert_eq!(rows.health, EndpointHealthState::Degraded);
+    assert_eq!(
+        rows.peers[0].health.as_ref().unwrap().state,
+        OutboundDeviceHealthState::Degraded
+    );
+
+    // Peer 0 completes authenticated handshake recovery => both query paths return Healthy.
+    dev0.observe_authenticated_rx();
+    dev0.observe_handshake(Some(Duration::from_millis(5)));
+    dev0.observe_timer_state(
+        PeerTimerSnapshot {
+            phase: OutboundDeviceTimerPhase::Active,
+            reason: "authenticated_handshake_response_revived",
+            consecutive_failed_rounds: 0,
+            backoff_active: false,
+            next_probe_in: None,
+        },
+        false,
+    );
+    let (_, rows) = query_both();
+    assert_eq!(rows.health, EndpointHealthState::Healthy);
+    let p0 = rows.peers[0].health.as_ref().unwrap();
+    assert_eq!(p0.state, OutboundDeviceHealthState::RecentlyHandshaken);
+    let diag0 = p0.diagnostics.expect("peer 0 recovered diagnostics");
+    assert_eq!(diag0.timer_phase, Some(OutboundDeviceTimerPhase::Active));
+    assert_eq!(diag0.consecutive_failed_rounds, Some(0));
+    assert_eq!(diag0.backoff_active, Some(false));
+    assert_eq!(diag0.authenticated_rx_packets, Some(1));
+
+    dev0.close_now();
+    dev1.close_now();
+    dev0.wait_workers_stopped().await.unwrap();
+    dev1.wait_workers_stopped().await.unwrap();
+}

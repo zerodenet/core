@@ -243,32 +243,63 @@ impl RawIpInboundDevice for WireguardInboundDevice {
         peer: usize,
         slots: &mut [(u64, crate::runtime::raw_ip::timer::PeerRecovery)],
         seed: bool,
-    ) -> Option<crate::runtime::raw_ip::timer::PeerTransition> {
-        use crate::runtime::raw_ip::timer::{observe_shared, PeerTransition};
+    ) -> Option<crate::runtime::raw_ip::timer::PeerTimerSync> {
+        use crate::runtime::raw_ip::timer::{
+            observe_shared, PeerTimerSnapshot, PeerTimerSync, PeerTransition,
+        };
         let device = self
             .0
             .device
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let (phase, reason) = device.peer_timer_phase(peer)?;
-        let next_phase = phase.as_str();
-        let (prev, recovery_health) = observe_shared(
+        let obs = device.peer_timer_observation(peer)?;
+        let next_phase = obs.phase.as_str();
+        let phase = match obs.phase {
+            wireguard::runtime::PeerTimerPhase::Active => {
+                zero_api::OutboundDeviceTimerPhase::Active
+            }
+            wireguard::runtime::PeerTimerPhase::Retrying => {
+                zero_api::OutboundDeviceTimerPhase::Retrying
+            }
+            wireguard::runtime::PeerTimerPhase::ParkedExpired => {
+                zero_api::OutboundDeviceTimerPhase::ParkedExpired
+            }
+            wireguard::runtime::PeerTimerPhase::KeepaliveProbing => {
+                zero_api::OutboundDeviceTimerPhase::KeepaliveProbing
+            }
+        };
+        let snapshot = PeerTimerSnapshot {
+            phase,
+            reason: obs.reason,
+            consecutive_failed_rounds: obs.consecutive_failed_rounds,
+            backoff_active: obs.backoff_active,
+            next_probe_in: obs.next_probe_in,
+        };
+        let transition = observe_shared(
             slots,
             peer,
             |i| device.peer_timer_instance(i),
             next_phase,
-            reason,
+            obs.reason,
             seed,
-        )?;
-        Some(PeerTransition {
+        )
+        .map(|(prev, recovery_health)| PeerTransition {
             prev,
             next_phase,
-            reason,
+            reason: obs.reason,
             recovery_health,
             handshake_age_ms: device
                 .time_since_last_handshake(peer)
                 .map(|age| age.as_millis() as u64),
             peer_id: device.public_peer_id(peer),
+        });
+        let degraded = slots
+            .get(peer)
+            .is_some_and(|(_, state)| state.is_degraded());
+        Some(PeerTimerSync {
+            snapshot,
+            degraded,
+            transition,
         })
     }
 

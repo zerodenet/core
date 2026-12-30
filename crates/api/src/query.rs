@@ -450,6 +450,37 @@ pub struct OutboundDeviceDiagnosticsSnapshot {
     pub tcp_control_packets_pending: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quiescence_blocker: Option<OutboundDeviceQuiescenceBlocker>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timer_phase: Option<OutboundDeviceTimerPhase>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consecutive_failed_rounds: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backoff_active: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_probe_in_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_outer_tx_age_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_outer_tx_error_age_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_authenticated_rx_age_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outer_tx_packets: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outer_tx_errors: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authenticated_rx_packets: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboundDeviceTimerPhase {
+    Active,
+    Retrying,
+    ParkedExpired,
+    KeepaliveProbing,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

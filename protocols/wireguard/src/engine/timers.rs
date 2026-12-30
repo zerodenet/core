@@ -40,6 +40,16 @@ impl PeerTimerPhase {
     }
 }
 
+/// Secret-free snapshot of a peer's timer phase, failure rounds, and backoff schedule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerTimerObservation {
+    pub phase: PeerTimerPhase,
+    pub reason: &'static str,
+    pub consecutive_failed_rounds: u32,
+    pub backoff_active: bool,
+    pub next_probe_in: Option<Duration>,
+}
+
 pub(crate) struct Timers {
     origin: Instant,
     failures: u32,
@@ -285,6 +295,22 @@ impl Tunn {
             PeerTimerPhase::Active
         };
         (phase, self.timers.last_transition_reason)
+    }
+
+    pub(crate) fn timer_observation(&self) -> PeerTimerObservation {
+        let (phase, reason) = self.timer_phase();
+        let next_probe_in = if self.handshake.is_expired() {
+            self.next_timer_delay()
+        } else {
+            None
+        };
+        PeerTimerObservation {
+            phase,
+            reason,
+            consecutive_failed_rounds: self.timers.failures,
+            backoff_active: self.timers.probe_at.is_some(),
+            next_probe_in,
+        }
     }
 
     fn wipe_expired_sessions(&mut self, now: Duration) {

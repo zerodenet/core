@@ -474,3 +474,179 @@ fn repeated_exhaustion_coalesces_busy_demand_until_one_authenticated_probe() {
         }
     }
 }
+
+#[test]
+fn expired_probe_followed_by_incoming_handshake_revives_to_active_without_retry_storm() {
+    let source = Some("127.0.0.1:51820".parse().unwrap());
+    let mut client = tunnel_with_keepalive(81, 82, 20);
+    let mut server = tunnel_with_keepalive(82, 81, 20);
+
+    // Exhaust the first handshake attempt window and emit an expired keepalive probe.
+    let _ = wire(client.initiate_handshake().unwrap());
+    client.advance_clock_for_test(Duration::from_secs(91));
+    assert!(client.tick().unwrap().is_empty());
+    assert_eq!(
+        client.timer_phase(),
+        (PeerTimerPhase::KeepaliveProbing, "rekey_attempts_exhausted")
+    );
+
+    client.advance_clock_for_test(Duration::from_secs(20));
+    let expired_probe = wire(client.tick().unwrap());
+    assert_eq!(expired_probe.len(), 148);
+    // Advance past rekey_timeout so a leaked initiator timer would fire immediately on revival.
+    client.advance_clock_for_test(Duration::from_secs(10));
+
+    // Remote peer initiates a fresh valid handshake to the expired peer.
+    let remote_init = wire(server.initiate_handshake().unwrap());
+    let resp_recv = client
+        .receive_datagram_with_authentication(source, &remote_init)
+        .unwrap();
+    assert!(resp_recv.authenticated);
+    let response = wire(resp_recv.actions);
+
+    // Revival must enter Active immediately (not Retrying) with cleared failure/backoff state.
+    assert_eq!(
+        client.timer_phase(),
+        (
+            PeerTimerPhase::Active,
+            "authenticated_handshake_init_revived"
+        )
+    );
+    let obs = client.timer_observation();
+    assert_eq!(obs.phase, PeerTimerPhase::Active);
+    assert_eq!(obs.consecutive_failed_rounds, 0);
+    assert!(!obs.backoff_active);
+    assert_eq!(obs.next_probe_in, None);
+    // No immediate spurious rekey_timeout_retry storm.
+    assert!(client.tick().unwrap().is_empty());
+
+    // Remote confirms responder session; session stays alive past the 90s rekey-attempt mark.
+    let confirm = wire(server.receive_datagram(source, &response).unwrap());
+    assert!(client
+        .receive_datagram(source, &confirm)
+        .unwrap()
+        .is_empty());
+    client.advance_clock_for_test(Duration::from_secs(95));
+    server.advance_clock_for_test(Duration::from_secs(95));
+    assert_eq!(client.timer_phase().0, PeerTimerPhase::Active);
+    let ip = sample_ipv4_packet();
+    let encrypted = wire(client.send_ip_packet(&ip).unwrap());
+    let received = server.receive_datagram(source, &encrypted).unwrap();
+    assert!(matches!(
+        received.as_slice(),
+        [TunnelAction::ReceiveIp { packet, .. }] if packet.as_ref() == ip
+    ));
+}
+
+#[test]
+fn crossed_handshake_responder_promotion_clears_pending_initiator_and_survives_90s() {
+    let source = Some("127.0.0.1:51820".parse().unwrap());
+    let mut client = tunnel_with_keepalive(83, 84, 0);
+    let mut server = tunnel_with_keepalive(84, 83, 0);
+
+    // Client initiates first (delayed in flight), leaving client in Retrying.
+    let delayed_client_init = wire(client.initiate_handshake().unwrap());
+    assert_eq!(client.timer_phase().0, PeerTimerPhase::Retrying);
+
+    // Crossed initiation from server arrives while client still has an in-flight initiator.
+    let server_init = wire(server.initiate_handshake().unwrap());
+    let client_resp = wire(client.receive_datagram(source, &server_init).unwrap());
+    // While awaiting confirmation, crossed initiator remains intact so either side can win.
+    assert_eq!(client.timer_phase().0, PeerTimerPhase::Retrying);
+
+    // Server confirms responder session with its encrypted keepalive.
+    let confirm = wire(server.receive_datagram(source, &client_resp).unwrap());
+    assert_eq!(confirm.len(), 32);
+    assert!(client
+        .receive_datagram(source, &confirm)
+        .unwrap()
+        .is_empty());
+
+    // Responder promotion must disarm the superseded initiator retry timer so Active is reached
+    // and the 90s rekey-attempt timer does not destroy the live session.
+    assert_eq!(
+        client.timer_phase(),
+        (PeerTimerPhase::Active, "authenticated_handshake_init")
+    );
+    client.advance_clock_for_test(Duration::from_secs(10));
+    assert!(
+        client.tick().unwrap().is_empty(),
+        "confirmed responder session must not emit spurious handshake retries"
+    );
+
+    client.advance_clock_for_test(Duration::from_secs(85));
+    server.advance_clock_for_test(Duration::from_secs(95));
+    assert!(client.tick().unwrap().is_empty());
+    assert_eq!(client.timer_phase().0, PeerTimerPhase::Active);
+
+    let ip = sample_ipv4_packet();
+    let encrypted = wire(client.send_ip_packet(&ip).unwrap());
+    let received = server.receive_datagram(source, &encrypted).unwrap();
+    assert!(matches!(
+        received.as_slice(),
+        [TunnelAction::ReceiveIp { packet, .. }] if packet.as_ref() == ip
+    ));
+
+    // A late in-flight HandshakeResp for the disarmed crossed initiation must still be accepted
+    // cleanly rather than failing with UnexpectedPacket.
+    let late_server_resp = wire(
+        server
+            .receive_datagram(source, &delayed_client_init)
+            .unwrap(),
+    );
+    let late_confirm = wire(client.receive_datagram(source, &late_server_resp).unwrap());
+    assert_eq!(late_confirm.len(), 32);
+    assert!(server
+        .receive_datagram(source, &late_confirm)
+        .unwrap()
+        .is_empty());
+    assert_eq!(client.timer_phase().0, PeerTimerPhase::Active);
+}
+
+#[test]
+fn timer_observation_tracks_failure_rounds_backoff_and_recovery() {
+    let source = Some("127.0.0.1:51820".parse().unwrap());
+    let ip = sample_ipv4_packet();
+    let mut client = tunnel_with_keepalive(85, 86, 20);
+    let mut server = tunnel_with_keepalive(86, 85, 20);
+
+    let initial = client.timer_observation();
+    assert_eq!(initial.phase, PeerTimerPhase::Active);
+    assert_eq!(initial.consecutive_failed_rounds, 0);
+    assert!(!initial.backoff_active);
+    assert_eq!(initial.next_probe_in, None);
+
+    // First round exhaustion: failures=1, not yet in backoff, keepalive probe scheduled.
+    let _ = wire(client.initiate_handshake().unwrap());
+    client.advance_clock_for_test(Duration::from_secs(91));
+    assert!(client.tick().unwrap().is_empty());
+    let first_exhaust = client.timer_observation();
+    assert_eq!(first_exhaust.phase, PeerTimerPhase::KeepaliveProbing);
+    assert_eq!(first_exhaust.reason, "rekey_attempts_exhausted");
+    assert_eq!(first_exhaust.consecutive_failed_rounds, 1);
+    assert!(!first_exhaust.backoff_active);
+    assert!(first_exhaust.next_probe_in.is_some());
+
+    // Second round exhaustion enters backoff with failures=2 and bounded silence probe.
+    let _ = wire(client.send_ip_packet(&ip).unwrap());
+    client.advance_clock_for_test(Duration::from_secs(91));
+    assert!(client.tick().unwrap().is_empty());
+    let backoff = client.timer_observation();
+    assert_eq!(backoff.phase, PeerTimerPhase::KeepaliveProbing);
+    assert_eq!(backoff.reason, "handshake_backoff");
+    assert_eq!(backoff.consecutive_failed_rounds, 2);
+    assert!(backoff.backoff_active);
+    let probe_delay = backoff.next_probe_in.expect("backoff probe scheduled");
+    assert!(probe_delay <= Duration::from_secs(10));
+
+    // Advance to probe and complete authenticated handshake; observation resets cleanly.
+    client.advance_clock_for_test(probe_delay + Duration::from_millis(1));
+    let probe = wire(client.tick().unwrap());
+    let response = wire(server.receive_datagram(source, &probe).unwrap());
+    let _ = wire(client.receive_datagram(source, &response).unwrap());
+    let recovered = client.timer_observation();
+    assert_eq!(recovered.phase, PeerTimerPhase::Active);
+    assert_eq!(recovered.consecutive_failed_rounds, 0);
+    assert!(!recovered.backoff_active);
+    assert_eq!(recovered.next_probe_in, None);
+}

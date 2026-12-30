@@ -139,7 +139,14 @@ async fn run_device_inner(
                     device.traffic.dropped_reason(TrafficPlane::Outer, false, zero_api::TrafficDropReason::InvalidPacket);
                     continue;
                 };
-                if authenticated { device.traffic.peer_rx(TrafficPlane::Outer, size); }
+                if authenticated {
+                    device.traffic.peer_rx(TrafficPlane::Outer, size);
+                    device
+                        .health
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .observe_authenticated_rx(Instant::now());
+                }
                 if let Some(sender) = sender {
                     if sender != device.endpoint {
                         if !authenticated || sender.is_ipv4() != device.endpoint.is_ipv4() {
@@ -185,7 +192,17 @@ impl Device {
         let now = Instant::now();
         let handshake_age = self.tunnel.time_since_last_handshake();
         let keepalive_age = self.tunnel.time_since_last_authenticated_keepalive();
-        if handshake_age.is_some() || keepalive_age.is_some() {
+        let timer_snapshot = self.tunnel.timer_snapshot();
+        let phase_pair = timer_snapshot
+            .map(|snap| (snap.phase_str(), snap.reason))
+            .or_else(|| self.tunnel.timer_phase());
+        let transition = phase_pair.map(|(next_phase, reason)| {
+            let prev = self.last_timer_phase.phase;
+            let recovered = self.last_timer_phase.observe(next_phase, reason);
+            let degraded = self.last_timer_phase.is_degraded();
+            (prev, next_phase, reason, recovered, degraded)
+        });
+        let (last_outer_tx_age_ms, last_authenticated_rx_age_ms) = {
             let mut health = self
                 .health
                 .lock()
@@ -203,13 +220,22 @@ impl Device {
                     }
                 }
             }
-        }
-        if let Some((next_phase, reason)) = self.tunnel.timer_phase() {
-            let prev = self.last_timer_phase.phase;
-            let recovered = self.last_timer_phase.observe(next_phase, reason);
+            if let Some(snapshot) = timer_snapshot {
+                let degraded = transition.is_some_and(|(_, _, _, _, d)| d);
+                health.observe_timer(snapshot, degraded, now);
+            }
+            health.wire_activity_ages()
+        };
+        if let Some((prev, next_phase, reason, recovered, _)) = transition {
             let initial_active = prev.is_none() && next_phase == "active";
             if (prev != Some(next_phase) || recovered) && !initial_active {
                 let handshake_age_ms = handshake_age.map(|age| age.as_millis() as u64);
+                let consecutive_failed_rounds =
+                    timer_snapshot.map(|snap| snap.consecutive_failed_rounds);
+                let backoff_active = timer_snapshot.map(|snap| snap.backoff_active);
+                let next_probe_in_ms = timer_snapshot
+                    .and_then(|snap| snap.next_probe_in)
+                    .map(|delay| delay.as_millis() as u64);
                 if matches!(next_phase, "parked_expired" | "keepalive_probing") {
                     tracing::warn!(
                         endpoint = %self.endpoint,
@@ -217,6 +243,11 @@ impl Device {
                         to_phase = next_phase,
                         reason,
                         handshake_age_ms = ?handshake_age_ms,
+                        consecutive_failed_rounds = ?consecutive_failed_rounds,
+                        backoff_active = ?backoff_active,
+                        next_probe_in_ms = ?next_probe_in_ms,
+                        last_outer_tx_age_ms = ?last_outer_tx_age_ms,
+                        last_authenticated_rx_age_ms = ?last_authenticated_rx_age_ms,
                         "raw-IP standalone peer timer state transitioned"
                     );
                     self.traffic.report_transition(
@@ -229,6 +260,11 @@ impl Device {
                             "to_phase": next_phase,
                             "reason": reason,
                             "handshake_age_ms": handshake_age_ms,
+                            "consecutive_failed_rounds": consecutive_failed_rounds,
+                            "backoff_active": backoff_active,
+                            "next_probe_in_ms": next_probe_in_ms,
+                            "last_outer_tx_age_ms": last_outer_tx_age_ms,
+                            "last_authenticated_rx_age_ms": last_authenticated_rx_age_ms,
                         }),
                     );
                 } else {
@@ -238,6 +274,11 @@ impl Device {
                         to_phase = next_phase,
                         reason,
                         handshake_age_ms = ?handshake_age_ms,
+                        consecutive_failed_rounds = ?consecutive_failed_rounds,
+                        backoff_active = ?backoff_active,
+                        next_probe_in_ms = ?next_probe_in_ms,
+                        last_outer_tx_age_ms = ?last_outer_tx_age_ms,
+                        last_authenticated_rx_age_ms = ?last_authenticated_rx_age_ms,
                         "raw-IP standalone peer timer state transitioned"
                     );
                     if recovered {
@@ -251,6 +292,11 @@ impl Device {
                                 "to_phase": next_phase,
                                 "reason": reason,
                                 "handshake_age_ms": handshake_age_ms,
+                                "consecutive_failed_rounds": consecutive_failed_rounds,
+                                "backoff_active": backoff_active,
+                                "next_probe_in_ms": next_probe_in_ms,
+                                "last_outer_tx_age_ms": last_outer_tx_age_ms,
+                                "last_authenticated_rx_age_ms": last_authenticated_rx_age_ms,
                             }),
                         );
                     }
@@ -267,6 +313,10 @@ impl Device {
                     direction = "tx",
                     "standalone outer datagram submitted"
                 );
+                self.health
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .observe_outer_tx(Instant::now());
                 self.traffic.tx(TrafficPlane::Outer, packet.len());
                 Ok(())
             }
@@ -274,6 +324,10 @@ impl Device {
                 Err(EngineError::Io(error))
             }
             Err(error) if outer_error::is_unsubmitted_stale_wire_error(&error) => {
+                self.health
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .observe_outer_tx_error(Instant::now());
                 self.traffic.dropped_reason(
                     TrafficPlane::Outer,
                     true,
@@ -298,6 +352,10 @@ impl Device {
                 Ok(())
             }
             Err(error) if outer_error::is_transient_outer_network_error(&error) => {
+                self.health
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .observe_outer_tx_error(Instant::now());
                 self.traffic.error(TrafficPlane::Outer, true);
                 self.traffic.dropped_reason(
                     TrafficPlane::Outer,
@@ -313,6 +371,10 @@ impl Device {
                 Ok(())
             }
             Err(error) => {
+                self.health
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .observe_outer_tx_error(Instant::now());
                 self.traffic.error(TrafficPlane::Outer, true);
                 self.traffic.dropped_reason(
                     TrafficPlane::Outer,

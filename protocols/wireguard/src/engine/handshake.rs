@@ -56,7 +56,7 @@ struct InitiatorState {
     ephemeral_private: StaticSecret,
     chaining_key: Zeroizing<[u8; KEY_LEN]>,
     hash: [u8; KEY_LEN],
-    sent_at: Instant,
+    sent_at: Option<Instant>,
 }
 
 pub(crate) struct Handshake {
@@ -121,8 +121,14 @@ impl Handshake {
         self.expired = false;
     }
 
+    pub(crate) fn disarm_initiator_timer(&mut self) {
+        if let Some(state) = &mut self.initiator {
+            state.sent_at = None;
+        }
+    }
+
     pub(crate) fn timer(&self) -> Option<Instant> {
-        self.initiator.as_ref().map(|state| state.sent_at)
+        self.initiator.as_ref().and_then(|state| state.sent_at)
     }
 
     pub(crate) fn has_cookie(&self) -> bool {
@@ -140,7 +146,9 @@ impl Handshake {
     #[cfg(test)]
     pub(crate) fn advance_clock_for_test(&mut self, delta: Duration) {
         if let Some(state) = &mut self.initiator {
-            state.sent_at = state.sent_at.checked_sub(delta).unwrap_or(state.sent_at);
+            if let Some(sent_at) = &mut state.sent_at {
+                *sent_at = sent_at.checked_sub(delta).unwrap_or(*sent_at);
+            }
         }
         if let Some(completed) = &mut self.last_handshake_completed {
             *completed = completed.checked_sub(delta).unwrap_or(*completed);
@@ -227,7 +235,7 @@ impl Handshake {
             ephemeral_private,
             chaining_key: c,
             hash: h,
-            sent_at: Instant::now(),
+            sent_at: Some(Instant::now()),
         });
 
         Ok(WgHandshakeInit(packet))

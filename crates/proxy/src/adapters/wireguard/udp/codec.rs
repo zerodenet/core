@@ -200,6 +200,31 @@ impl RawIpTunnel for WireguardRawIpTunnel {
         let (phase, reason) = self.tunnel.timer_phase();
         Some((phase.as_str(), reason))
     }
+
+    fn timer_snapshot(&self) -> Option<crate::runtime::raw_ip::timer::PeerTimerSnapshot> {
+        let obs = self.tunnel.timer_observation();
+        let phase = match obs.phase {
+            wireguard::runtime::PeerTimerPhase::Active => {
+                zero_api::OutboundDeviceTimerPhase::Active
+            }
+            wireguard::runtime::PeerTimerPhase::Retrying => {
+                zero_api::OutboundDeviceTimerPhase::Retrying
+            }
+            wireguard::runtime::PeerTimerPhase::ParkedExpired => {
+                zero_api::OutboundDeviceTimerPhase::ParkedExpired
+            }
+            wireguard::runtime::PeerTimerPhase::KeepaliveProbing => {
+                zero_api::OutboundDeviceTimerPhase::KeepaliveProbing
+            }
+        };
+        Some(crate::runtime::raw_ip::timer::PeerTimerSnapshot {
+            phase,
+            reason: obs.reason,
+            consecutive_failed_rounds: obs.consecutive_failed_rounds,
+            backoff_active: obs.backoff_active,
+            next_probe_in: obs.next_probe_in,
+        })
+    }
 }
 
 fn convert(actions: Vec<TunnelAction>) -> Vec<RawIpAction> {

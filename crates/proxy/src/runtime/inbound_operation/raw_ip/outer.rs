@@ -156,12 +156,14 @@ async fn wait_shutdown(shutdown: &mut watch::Receiver<bool>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn send_network_actions(
     socket: &mut zero_platform_tokio::PacketSocketSender,
     carrier: Option<Arc<dyn RawIpWireCarrier>>,
     endpoint: SocketAddr,
     actions: &[RawIpInboundAction],
     traffic: &super::observation::ObservedTraffic,
+    peer_device: Option<&super::SharedRawIpDevice>,
     shutdown: &mut watch::Receiver<bool>,
     cancel: &zero_platform_tokio::contract::CancellationToken,
 ) -> bool {
@@ -184,6 +186,9 @@ pub(super) async fn send_network_actions(
                 result = send => result,
             };
             if let Err(error) = result {
+                if let Some(device) = peer_device {
+                    device.observe_outer_tx_error();
+                }
                 traffic.error(zero_api::TrafficPlane::Outer, true);
                 traffic.dropped_reason(
                     zero_api::TrafficPlane::Outer,
@@ -192,6 +197,9 @@ pub(super) async fn send_network_actions(
                 );
                 tracing::debug!(%error, %endpoint, "raw-IP outer datagram send failed");
             } else {
+                if let Some(device) = peer_device {
+                    device.observe_outer_tx();
+                }
                 traffic.tx(zero_api::TrafficPlane::Outer, packet.len());
             }
         }

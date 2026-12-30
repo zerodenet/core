@@ -11,6 +11,10 @@ fn strip_volatile_ages(value: &mut Value) {
         Value::Object(map) => {
             map.remove("last_handshake_age_ms");
             map.remove("last_authenticated_packet_age_ms");
+            map.remove("last_outer_tx_age_ms");
+            map.remove("last_outer_tx_error_age_ms");
+            map.remove("last_authenticated_rx_age_ms");
+            map.remove("next_probe_in_ms");
             map.remove("observed_at_unix_ms");
             for child in map.values_mut() {
                 strip_volatile_ages(child);
@@ -107,6 +111,16 @@ async fn live_wireguard_health_and_endpoint_details_expose_matching_diagnostics_
     assert!(!active_diag.closed);
     assert!(!active_diag.retired);
     assert_eq!(active_diag.tcp_active_connections, Some(1));
+    assert_eq!(
+        active_diag.timer_phase,
+        Some(zero_api::OutboundDeviceTimerPhase::Active)
+    );
+    assert_eq!(active_diag.consecutive_failed_rounds, Some(0));
+    assert_eq!(active_diag.backoff_active, Some(false));
+    assert!(active_diag.outer_tx_packets.unwrap_or(0) >= 1);
+    assert!(active_diag.authenticated_rx_packets.unwrap_or(0) >= 1);
+    assert!(active_diag.last_outer_tx_age_ms.is_some());
+    assert!(active_diag.last_authenticated_rx_age_ms.is_some());
     assert!(
         active_diag.quiescence_blocker.is_some(),
         "active TCP stream must report a quiescence blocker"

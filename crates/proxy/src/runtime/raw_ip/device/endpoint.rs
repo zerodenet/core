@@ -61,6 +61,45 @@ impl SharedRawIpDevice {
             .last_authenticated_packet = Some(Instant::now());
     }
 
+    pub(crate) fn observe_outer_tx(&self) {
+        self.health
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .observe_outer_tx(Instant::now());
+    }
+
+    pub(crate) fn observe_outer_tx_error(&self) {
+        self.health
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .observe_outer_tx_error(Instant::now());
+    }
+
+    pub(crate) fn observe_authenticated_rx(&self) {
+        self.health
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .observe_authenticated_rx(Instant::now());
+    }
+
+    pub(crate) fn observe_timer_state(
+        &self,
+        snapshot: super::super::timer::PeerTimerSnapshot,
+        degraded: bool,
+    ) {
+        self.health
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .observe_timer(snapshot, degraded, Instant::now());
+    }
+
+    pub(crate) fn wire_activity_ages(&self) -> (Option<u64>, Option<u64>) {
+        self.health
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .wire_activity_ages()
+    }
+
     #[cfg(test)]
     pub(crate) fn start_on_endpoint(
         local_addresses: Vec<IpAddr>,

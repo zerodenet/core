@@ -361,6 +361,16 @@ fn health_snapshot_accepts_outbound_device_diagnostics_and_unknown_enum_variants
                     "tcp_active_connections": 1,
                     "tcp_control_packets_pending": 0,
                     "quiescence_blocker": "packet_returns",
+                    "timer_phase": "keepalive_probing",
+                    "consecutive_failed_rounds": 3,
+                    "backoff_active": true,
+                    "next_probe_in_ms": 18500,
+                    "last_outer_tx_age_ms": 420,
+                    "last_outer_tx_error_age_ms": 910,
+                    "last_authenticated_rx_age_ms": 120000,
+                    "outer_tx_packets": 19,
+                    "outer_tx_errors": 2,
+                    "authenticated_rx_packets": 7,
                     "future_diagnostic_metric": 999
                 }
             },
@@ -370,7 +380,8 @@ fn health_snapshot_accepts_outbound_device_diagnostics_and_unknown_enum_variants
                 "state": "reachable",
                 "diagnostics": {
                     "carrier_kind": "future_kernel_carrier_v2",
-                    "quiescence_blocker": "future_custom_blocker"
+                    "quiescence_blocker": "future_custom_blocker",
+                    "timer_phase": "future_timer_phase_v2"
                 }
             }
         ]
@@ -394,6 +405,19 @@ fn health_snapshot_accepts_outbound_device_diagnostics_and_unknown_enum_variants
         known.quiescence_blocker,
         Some(zero_api::OutboundDeviceQuiescenceBlocker::PacketReturns)
     );
+    assert_eq!(
+        known.timer_phase,
+        Some(zero_api::OutboundDeviceTimerPhase::KeepaliveProbing)
+    );
+    assert_eq!(known.consecutive_failed_rounds, Some(3));
+    assert_eq!(known.backoff_active, Some(true));
+    assert_eq!(known.next_probe_in_ms, Some(18500));
+    assert_eq!(known.last_outer_tx_age_ms, Some(420));
+    assert_eq!(known.last_outer_tx_error_age_ms, Some(910));
+    assert_eq!(known.last_authenticated_rx_age_ms, Some(120000));
+    assert_eq!(known.outer_tx_packets, Some(19));
+    assert_eq!(known.outer_tx_errors, Some(2));
+    assert_eq!(known.authenticated_rx_packets, Some(7));
 
     let future = parsed.outbound_devices[1]
         .diagnostics
@@ -406,6 +430,12 @@ fn health_snapshot_accepts_outbound_device_diagnostics_and_unknown_enum_variants
         future.quiescence_blocker,
         Some(zero_api::OutboundDeviceQuiescenceBlocker::Other)
     );
+    assert_eq!(
+        future.timer_phase,
+        Some(zero_api::OutboundDeviceTimerPhase::Unknown)
+    );
+    assert_eq!(future.consecutive_failed_rounds, None);
+    assert_eq!(future.outer_tx_packets, None);
 }
 
 #[test]

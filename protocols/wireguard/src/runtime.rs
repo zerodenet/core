@@ -25,7 +25,7 @@ mod profile;
 mod timer;
 use buffer::owned_packet;
 
-pub use crate::engine::PeerTimerPhase;
+pub use crate::engine::{PeerTimerObservation, PeerTimerPhase};
 pub use dynamic::{DynamicDevice, DynamicDispatch};
 pub use inbound::{InboundDevice, InboundDispatch, PeerSourceObservation, PreparedInbound};
 pub use profile::{PreparedOutbound, PreparedPeer};

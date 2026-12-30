@@ -116,6 +116,9 @@ pub(crate) trait RawIpTunnel: Send {
     fn timer_phase(&self) -> Option<(&'static str, &'static str)> {
         None
     }
+    fn timer_snapshot(&self) -> Option<super::timer::PeerTimerSnapshot> {
+        None
+    }
 }
 
 pub(crate) struct RawIpPeerPlan {

@@ -164,7 +164,7 @@ pub(crate) trait RawIpInboundDevice: Send {
         _peer: usize,
         _slots: &mut [(u64, crate::runtime::raw_ip::timer::PeerRecovery)],
         _seed: bool,
-    ) -> Option<crate::runtime::raw_ip::timer::PeerTransition> {
+    ) -> Option<crate::runtime::raw_ip::timer::PeerTimerSync> {
         None
     }
 }

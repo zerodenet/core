@@ -201,6 +201,7 @@ fn authenticated_data_and_stale_handshake_have_distinct_states() {
     let mut health = DeviceHealth {
         last_handshake: now.checked_sub(Duration::from_secs(181)),
         last_authenticated_packet: None,
+        ..Default::default()
     };
     assert_eq!(
         health.snapshot("wg".to_owned(), 0, false).state,
@@ -217,6 +218,101 @@ fn authenticated_data_and_stale_handshake_have_distinct_states() {
     assert_eq!(
         health.snapshot("wg".to_owned(), 0, false).state,
         OutboundDeviceHealthState::RecentlyHandshaken
+    );
+}
+
+#[test]
+fn timer_degraded_overrides_awaiting_handshake_and_fresh_session_until_recovery() {
+    use super::super::timer::PeerTimerSnapshot;
+    use zero_api::{OutboundDeviceDiagnosticsSnapshot, OutboundDeviceTimerPhase};
+
+    let now = Instant::now();
+    let mut health = DeviceHealth::default();
+    assert_eq!(
+        health.snapshot("wg".to_owned(), 0, false).state,
+        OutboundDeviceHealthState::AwaitingHandshake
+    );
+
+    // First-ever handshake attempt exhausts without ever establishing a session:
+    // peer must report Degraded (not AwaitingHandshake) so shared-endpoint health degrades too.
+    health.observe_outer_tx(now);
+    health.observe_outer_tx_error(now);
+    health.observe_timer(
+        PeerTimerSnapshot {
+            phase: OutboundDeviceTimerPhase::KeepaliveProbing,
+            reason: "rekey_attempts_exhausted",
+            consecutive_failed_rounds: 2,
+            backoff_active: true,
+            next_probe_in: Some(Duration::from_secs(10)),
+        },
+        true,
+        now,
+    );
+    assert_eq!(
+        health.snapshot("wg".to_owned(), 0, false).state,
+        OutboundDeviceHealthState::Degraded
+    );
+
+    // Re-entering Retrying via outbound demand while still degraded must stay Degraded.
+    health.observe_timer(
+        PeerTimerSnapshot {
+            phase: OutboundDeviceTimerPhase::Retrying,
+            reason: "outbound_demand_revived",
+            consecutive_failed_rounds: 1,
+            backoff_active: false,
+            next_probe_in: None,
+        },
+        true,
+        now,
+    );
+    assert_eq!(
+        health.snapshot("wg".to_owned(), 0, false).state,
+        OutboundDeviceHealthState::Degraded
+    );
+
+    // Even when a previous session was established < 180s ago, timer expiration wipes keys
+    // and must immediately report Degraded rather than Reachable.
+    health.last_handshake = now.checked_sub(Duration::from_secs(105));
+    health.last_authenticated_packet = now.checked_sub(Duration::from_secs(100));
+    assert_eq!(
+        health.snapshot("wg".to_owned(), 0, false).state,
+        OutboundDeviceHealthState::Degraded
+    );
+
+    let mut diag = OutboundDeviceDiagnosticsSnapshot::default();
+    health.observe_authenticated_rx(now);
+    health.apply_diagnostics(&mut diag);
+    assert_eq!(diag.timer_phase, Some(OutboundDeviceTimerPhase::Retrying));
+    assert_eq!(diag.consecutive_failed_rounds, Some(1));
+    assert_eq!(diag.backoff_active, Some(false));
+    assert_eq!(diag.outer_tx_packets, Some(1));
+    assert_eq!(diag.outer_tx_errors, Some(1));
+    assert_eq!(diag.authenticated_rx_packets, Some(1));
+    assert!(diag.last_outer_tx_age_ms.is_some());
+    assert!(diag.last_outer_tx_error_age_ms.is_some());
+    assert!(diag.last_authenticated_rx_age_ms.is_some());
+
+    // Authenticated handshake recovery clears timer_degraded and restores health projection.
+    health.last_handshake = Some(Instant::now());
+    health.observe_timer(
+        PeerTimerSnapshot {
+            phase: OutboundDeviceTimerPhase::Active,
+            reason: "authenticated_handshake_response_revived",
+            consecutive_failed_rounds: 0,
+            backoff_active: false,
+            next_probe_in: None,
+        },
+        false,
+        Instant::now(),
+    );
+    assert_eq!(
+        health.snapshot("wg".to_owned(), 0, false).state,
+        OutboundDeviceHealthState::RecentlyHandshaken
+    );
+    health.last_authenticated_packet = Some(Instant::now());
+    assert_eq!(
+        health.snapshot("wg".to_owned(), 0, false).state,
+        OutboundDeviceHealthState::Reachable
     );
 }
 mod timer;
