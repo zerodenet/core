@@ -115,6 +115,43 @@ impl PendingTcpConnect {
             error,
         })
     }
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn connect_on_egress(
+        &mut self,
+        deadline: Instant,
+        egress: &crate::EgressInterfaceControl,
+        generation: u64,
+        automatic: bool,
+    ) -> Result<ControlledTcpStream, Arc<TcpConnectError>> {
+        // Bind only on a new, already owned original. In particular, a second
+        // network transition during bind cannot strand an unowned descriptor.
+        if automatic
+            && !self.started
+            && !self.shared.cancel.is_cancelled()
+            && Instant::now() < deadline
+        {
+            if let Some(source) = egress.recovery_source(self.peer, generation) {
+                let result = match self.shared.lease().as_deref() {
+                    Some(Socket::Native(socket)) => socket.bind_source(source),
+                    _ => Err(super::closed()),
+                };
+                if let Err(error) = result {
+                    let failure = self.error("bind_source", error);
+                    self.failure = Some(failure.clone());
+                    self.shared.cancel.cancel();
+                    return Err(failure);
+                }
+            }
+        }
+        let result = self.connect(deadline).await;
+        if automatic {
+            if let Err(error) = &result {
+                egress.note_failed_source(self.peer, generation, error);
+            }
+        }
+        result
+    }
+
     /// One connect attempt. A dropped attempt is terminal; retained native I/O
     /// must be explicitly closed rather than retried or reconstructed.
     pub async fn connect(

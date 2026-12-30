@@ -85,6 +85,15 @@ impl NativeSocket {
         let local = socket.local_addr()?;
         crate::dial::transparent::original_dst_from_sockref(&socket2::SockRef::from(socket), local)
     }
+    #[cfg(target_os = "macos")]
+    pub(in crate::controlled_tcp) fn bind_source(&self, source: SocketAddr) -> io::Result<()> {
+        let guard = self
+            .original
+            .0
+            .lock()
+            .expect("TCP descriptor owner poisoned");
+        socket2::SockRef::from(guard.as_ref().expect("owned descriptor")).bind(&source.into())
+    }
     pub(in crate::controlled_tcp) fn begin_connect(
         &mut self,
         peer: SocketAddr,

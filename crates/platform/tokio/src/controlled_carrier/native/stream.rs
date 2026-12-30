@@ -200,6 +200,8 @@ impl NativeCarrierOpener {
         grant.transferred = true;
         Ok(PreparedCarrier {
             pending,
+            #[cfg(target_os = "macos")]
+            auto_source: selection.automatic_ipv4(self.peer),
             slot: grant.slot.clone(),
             egress: self.egress.clone(),
             generation: binding.network_generation,

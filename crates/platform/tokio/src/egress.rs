@@ -10,6 +10,8 @@ mod process_endpoint;
 pub(crate) use process_endpoint::process_endpoint_selection;
 mod packet_selection;
 mod route_probe;
+#[cfg(target_os = "macos")]
+mod source_recovery;
 use route_probe::route_source_for;
 
 /// Stable identity of the physical interface that must bypass an active TUN
@@ -218,6 +220,8 @@ struct EgressInterfaces {
     generation: u64,
     generation_updates: Option<tokio::sync::watch::Sender<u64>>,
     ipv6_to_ipv4_fallbacks: u64,
+    #[cfg(target_os = "macos")]
+    failed_sources: source_recovery::FailedSources,
 }
 
 #[derive(Debug, Clone)]
@@ -544,6 +548,8 @@ impl EgressInterfaceControl {
 }
 
 fn bump_generation(interfaces: &mut EgressInterfaces) {
+    #[cfg(target_os = "macos")]
+    interfaces.failed_sources.clear();
     interfaces.generation = interfaces
         .generation
         .checked_add(1)

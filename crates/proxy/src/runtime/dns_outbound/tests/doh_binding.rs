@@ -292,3 +292,7 @@ async fn detour_candidate_failure_confirms_its_original_before_the_same_driver_t
     assert_eq!(fixture.connector.opens.load(Ordering::Acquire), 0);
     fixture.finish().await;
 }
+
+#[cfg(feature = "dns")]
+#[path = "doh_binding/recovery.rs"]
+mod recovery;

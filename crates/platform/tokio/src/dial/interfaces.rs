@@ -93,7 +93,7 @@ pub(crate) fn invalid_policy(error: zero_traits::DialPolicyError) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, error)
 }
 #[cfg(unix)]
-fn read() -> io::Result<Vec<LocalInterface>> {
+pub(crate) fn read() -> io::Result<Vec<LocalInterface>> {
     use std::ffi::CStr;
     let mut head = std::ptr::null_mut();
     // SAFETY: getifaddrs writes a list owned by the guard below.

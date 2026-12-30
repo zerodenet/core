@@ -21,6 +21,8 @@ pub type CarrierStreamPreparation = Arc<
 pub struct PreparedCarrier {
     pub(super) preparation: Option<CarrierStreamPreparation>,
     pub(super) pending: PendingTcpConnect,
+    #[cfg(target_os = "macos")]
+    pub(super) auto_source: bool,
     pub(super) slot: Arc<Slot>,
     pub(super) egress: Arc<EgressInterfaceControl>,
     pub(super) generation: NetworkGeneration,
@@ -165,11 +167,17 @@ impl PreparedCarrier {
             }
         };
         let peer = self.pending.selected_peer();
+        #[cfg(target_os = "macos")]
+        let connect =
+            self.pending
+                .connect_on_egress(end, &self.egress, self.generation.0, self.auto_source);
+        #[cfg(not(target_os = "macos"))]
+        let connect = self.pending.connect(end);
         let socket = tokio::select! {biased;
             _ = cancelled => return Err(error(self.slot.instance, Stage::Dial, Reason::Cancelled, DeliveryState::Unknown)),
             _ = revoked => return Err(error(self.slot.instance, Stage::Dial, Reason::Revoked, DeliveryState::Unknown)),
             _ = self.cancel.cancelled() => return Err(error(self.slot.instance, Stage::Dial, Reason::Cancelled, DeliveryState::Unknown)),
-            result = self.pending.connect(end) => match result {
+            result = connect => match result {
                 Ok(socket) => socket,
                 Err(source) => return Err(rejection::reject_connect(&self.slot, peer, source, end).await),
             },
