@@ -43,8 +43,15 @@ impl Outbound {
         let admitted = meter.start();
         let limit = self.limit.get();
         let max_opening = self.max_opening.get().min(limit);
-        self.transfers
-            .check_capacity(limit, max_opening, self.tasks.is_none())?;
+        if let Err(err) = self
+            .transfers
+            .check_capacity(limit, max_opening, self.tasks.is_none())
+        {
+            if err.reason == Reason::Capacity {
+                self.grants.clear_fair_contender();
+            }
+            return Err(err);
+        }
         // The Host book may wake unrelated owners. Never call grant admission
         // or drop a refused reservation under the Transfer book lock.
         let mut grant = self
@@ -62,35 +69,66 @@ impl Outbound {
             }
             (None, None) => (grant.claim_transferred_view()?, None),
         };
-        let mut book = self.transfers.lock();
-        book.check(limit, max_opening, meter)?;
-        let transfer = Arc::new(Transfer {
-            ticket: self.transfers.ticket(&book),
-            driver_input: Mutex::new(None),
-            stop: grant.cancellation(),
-            adoption: grant.adoption(),
-            grant: Mutex::new(Some(grant)),
-            view: Mutex::new(Some(view)),
-            owner: Arc::new(tokio::sync::Mutex::new(None)),
-            caller,
-            preparation,
-            pending: Mutex::new(Vec::new()),
-            preparing: Mutex::new(None),
-            cleanup: Default::default(),
-            cleanup_network: self.cleanup_network.clone(),
-            retained_prefix: Default::default(),
-            published: false.into(),
-            opening: true.into(),
-        });
-        let observer: Arc<dyn CarrierRetirementObserver> = transfer.clone();
-        transfer
-            .grant
-            .lock()
-            .unwrap()
-            .as_mut()
-            .unwrap()
-            .observe_retirement(Arc::downgrade(&observer))?;
-        book.insert(transfer.clone(), meter, admitted);
+        let inserted = {
+            let mut book = self.transfers.lock();
+            if let Err(err) = book.check(limit, max_opening, meter) {
+                Err((err, grant, view))
+            } else {
+                let transfer = Arc::new(Transfer {
+                    ticket: self.transfers.ticket(&book),
+                    driver_input: Mutex::new(None),
+                    stop: grant.cancellation(),
+                    adoption: grant.adoption(),
+                    grant: Mutex::new(Some(grant)),
+                    view: Mutex::new(Some(view)),
+                    owner: Arc::new(tokio::sync::Mutex::new(None)),
+                    caller,
+                    preparation,
+                    pending: Mutex::new(Vec::new()),
+                    preparing: Mutex::new(None),
+                    cleanup: Default::default(),
+                    cleanup_network: self.cleanup_network.clone(),
+                    retained_prefix: Default::default(),
+                    published: false.into(),
+                    opening: true.into(),
+                });
+                let observer: Arc<dyn CarrierRetirementObserver> = transfer.clone();
+                let observed = transfer
+                    .grant
+                    .lock()
+                    .unwrap()
+                    .as_mut()
+                    .unwrap()
+                    .observe_retirement(Arc::downgrade(&observer));
+                if let Err(err) = observed {
+                    let grant = transfer.grant.lock().unwrap().take();
+                    let view = transfer.view.lock().unwrap().take();
+                    Err((err, grant.unwrap(), view.unwrap()))
+                } else {
+                    book.insert(transfer.clone(), meter, admitted);
+                    let reached_local_cap =
+                        book.len() >= limit || book.opening_count() >= max_opening;
+                    Ok((transfer, reached_local_cap))
+                }
+            }
+        };
+        let (transfer, reached_local_cap) = match inserted {
+            Ok(pair) => pair,
+            Err((err, grant, view)) => {
+                drop(grant);
+                drop(view);
+                if err.reason == Reason::Capacity {
+                    self.grants.clear_fair_contender();
+                }
+                return Err(err);
+            }
+        };
+        // Outside the Transfer book lock, relinquish fair-handover head status
+        // if this owner is currently full (explicit local limit or opening cap)
+        // so eligible siblings behind it are not blocked until CONTENDER_TTL.
+        if reached_local_cap && self.transfers.is_at_capacity(limit, max_opening) {
+            self.grants.clear_fair_contender();
+        }
         Ok(transfer)
     }
 }

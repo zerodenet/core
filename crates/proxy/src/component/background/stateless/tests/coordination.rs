@@ -11,6 +11,7 @@ use zero_platform_tokio::controlled_carrier::{
 
 mod contention;
 mod fairness;
+mod ineligible_head;
 mod mixed_pressure;
 
 struct CoordinatedNode {

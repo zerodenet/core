@@ -75,6 +75,11 @@ impl Transfers {
         }
     }
 
+    pub(super) fn is_at_capacity(&self, limit: usize, max_opening: usize) -> bool {
+        let book = self.lock();
+        book.len() >= limit || book.opening_count() >= max_opening
+    }
+
     // The Host already drives cancelled native originals, including actual
     // Scope ACKs. A library may have no Host poller, and the final ACK may
     // race a dial. Only at capacity, try one notified row without waiting.
@@ -124,6 +129,10 @@ impl Book {
 
     pub(super) fn len(&self) -> usize {
         self.rows.len() - self.free.len()
+    }
+
+    pub(super) fn opening_count(&self) -> usize {
+        self.counts[Phase::Opening as usize]
     }
 
     pub(super) fn check(

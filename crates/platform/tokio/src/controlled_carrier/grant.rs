@@ -24,6 +24,17 @@ impl CarrierGrants {
     pub fn instance(&self) -> ComponentInstanceId {
         self.0.instance
     }
+
+    /// Relinquish any pending fair-handover queue position when an outer
+    /// admission book (such as a local opening-burst cap) cannot currently
+    /// accept another standard admission for this owner. Callers must invoke
+    /// this outside any outer transfer book lock to preserve lock ordering.
+    pub fn clear_fair_contender(&self) {
+        if let Some(totals) = self.0.totals.get() {
+            totals.clear_contender(Arc::as_ptr(&self.0) as usize);
+        }
+    }
+
     pub fn reserve(&self) -> Result<CarrierGrant, ChannelError> {
         self.reserve_observed(&crate::resource_metrics::Meter::default())
     }
@@ -182,7 +193,15 @@ impl CarrierGrants {
                 transferred: false,
             })
         })();
-        reserved.map_err(|error| (error, protocol))
+        reserved.map_err(|error| {
+            if error.reason == Reason::Capacity {
+                let at_limit = self.0.state().slots.len() >= self.0.limit.get();
+                if at_limit {
+                    self.clear_fair_contender();
+                }
+            }
+            (error, protocol)
+        })
     }
 }
 /// A weak, non-authorizing hint from this exact original. Recheck actual

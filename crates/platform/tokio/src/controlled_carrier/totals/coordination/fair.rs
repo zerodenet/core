@@ -17,11 +17,20 @@ struct OwnerUsage {
     standard_in_use: usize,
     critical_in_use: usize,
     soft_limit: usize,
+    hard_limit: usize,
 }
 
 impl OwnerUsage {
     fn total(self) -> usize {
         self.standard_in_use + self.critical_in_use
+    }
+}
+
+fn effective_hard_limit(owner_policy: CarrierOwnerPolicy, owner_hard_limit: usize) -> usize {
+    if owner_policy.borrowable {
+        owner_hard_limit
+    } else {
+        owner_hard_limit.min(owner_policy.soft_limit.get())
     }
 }
 
@@ -116,11 +125,19 @@ impl FairCoordinator {
         (standard_ceiling / self.active_standard_owners(incoming)).max(1)
     }
 
+    fn contender_deficit(&self, owner_key: usize, share: usize) -> usize {
+        let Some(usage) = self.owners.get(&owner_key) else {
+            return share;
+        };
+        let headroom = usage.hard_limit.saturating_sub(usage.critical_in_use);
+        share.min(headroom).saturating_sub(usage.standard_in_use)
+    }
+
     fn total_contender_deficit(&self, standard_ceiling: usize) -> usize {
         let share = self.fair_share(standard_ceiling, None);
         self.contenders
             .iter()
-            .map(|entry| share.saturating_sub(self.standard_in_use(entry.owner_key)))
+            .map(|entry| self.contender_deficit(entry.owner_key, share))
             .sum()
     }
 
@@ -143,10 +160,11 @@ impl FairCoordinator {
         let share = self.fair_share(standard_ceiling, None);
         let owners = &self.owners;
         self.contenders.retain(|entry| {
-            let in_use = owners
-                .get(&entry.owner_key)
-                .map_or(0, |usage| usage.standard_in_use);
-            now.saturating_duration_since(entry.last_seen_at) <= CONTENDER_TTL && in_use < share
+            let deficit = owners.get(&entry.owner_key).map_or(share, |usage| {
+                let headroom = usage.hard_limit.saturating_sub(usage.critical_in_use);
+                share.min(headroom).saturating_sub(usage.standard_in_use)
+            });
+            now.saturating_duration_since(entry.last_seen_at) <= CONTENDER_TTL && deficit > 0
         });
         if self.contenders.is_empty() {
             self.returns_since_contention = 0;
@@ -177,6 +195,7 @@ impl FairCoordinator {
         owner_key: usize,
         request_class: CarrierAdmissionClass,
         owner_policy: CarrierOwnerPolicy,
+        owner_hard_limit: usize,
         totals_policy: CarrierTotalsPolicy,
         total_charged: usize,
     ) -> Result<(), LocalCapacityDenial> {
@@ -184,9 +203,9 @@ impl FairCoordinator {
         let standard_ceiling = totals_policy.standard_ceiling();
         let rounds = totals_policy.fair_rebalance_rounds.get();
         let is_standard = request_class == CarrierAdmissionClass::Standard;
+        let hard_limit = effective_hard_limit(owner_policy, owner_hard_limit);
         let owner_total = self.total_in_use(owner_key);
-        let at_local_hard_limit =
-            !owner_policy.borrowable && owner_total >= owner_policy.soft_limit.get();
+        let at_local_hard_limit = owner_total >= hard_limit;
 
         if is_standard && at_local_hard_limit {
             let now = Instant::now();
@@ -195,7 +214,7 @@ impl FairCoordinator {
             let share = self.fair_share(standard_ceiling, Some(owner_key));
             return Err(LocalCapacityDenial {
                 scope: CapacityDenialScope::LocalHardLimit,
-                limit: owner_policy.soft_limit.get(),
+                limit: hard_limit,
                 in_use: owner_total,
                 fair_share: Some(share),
                 rebalance_rounds: Some(rounds),
@@ -231,12 +250,20 @@ impl FairCoordinator {
         }
 
         if !is_standard {
-            let entry = self.owners.entry(owner_key).or_insert(OwnerUsage {
-                standard_in_use: 0,
-                critical_in_use: 0,
-                soft_limit: owner_policy.soft_limit.get(),
-            });
-            entry.critical_in_use += 1;
+            let new_total = {
+                let entry = self.owners.entry(owner_key).or_insert(OwnerUsage {
+                    standard_in_use: 0,
+                    critical_in_use: 0,
+                    soft_limit: owner_policy.soft_limit.get(),
+                    hard_limit,
+                });
+                entry.hard_limit = hard_limit;
+                entry.critical_in_use += 1;
+                entry.total()
+            };
+            if new_total >= hard_limit {
+                self.clear_contender(owner_key, standard_ceiling);
+            }
             return Ok(());
         }
 
@@ -286,14 +313,18 @@ impl FairCoordinator {
             });
         }
 
-        let entry = self.owners.entry(owner_key).or_insert(OwnerUsage {
-            standard_in_use: 0,
-            critical_in_use: 0,
-            soft_limit: owner_policy.soft_limit.get(),
-        });
-        entry.standard_in_use += 1;
-        let new_std = entry.standard_in_use;
-        let soft_limit = entry.soft_limit;
+        let (new_std, new_total, soft_limit) = {
+            let entry = self.owners.entry(owner_key).or_insert(OwnerUsage {
+                standard_in_use: 0,
+                critical_in_use: 0,
+                soft_limit: owner_policy.soft_limit.get(),
+                hard_limit,
+            });
+            entry.hard_limit = hard_limit;
+            entry.standard_in_use += 1;
+            (entry.standard_in_use, entry.total(), entry.soft_limit)
+        };
+        let can_remain_contender = new_std < share && new_total < hard_limit;
 
         if new_std > soft_limit {
             self.total_borrowed_admissions = self.total_borrowed_admissions.saturating_add(1);
@@ -302,7 +333,7 @@ impl FairCoordinator {
             self.pending_handovers = self.pending_handovers.saturating_sub(1);
             self.total_handovers = self.total_handovers.saturating_add(1);
             let mut head = self.contenders.pop_front().unwrap();
-            if new_std < share {
+            if can_remain_contender {
                 head.last_seen_at = now;
                 self.contenders.push_back(head);
             }
@@ -314,7 +345,7 @@ impl FairCoordinator {
                 self.pending_handovers = self.pending_handovers.min(deficit);
             }
         } else if let Some(idx) = self.contender_index(owner_key) {
-            if new_std >= share {
+            if !can_remain_contender {
                 self.contenders.remove(idx);
                 if self.contenders.is_empty() {
                     self.returns_since_contention = 0;
