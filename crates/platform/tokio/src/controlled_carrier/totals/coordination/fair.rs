@@ -1,7 +1,8 @@
 //! Bounded return-round fair admission coordinator coupled to `CarrierOriginalTotals`.
-//! Uses a rotating FIFO queue of assigned handover recipients so neither
-//! intermediate owners nor sibling under-share outbounds can starve or deadlock
-//! one another, while preserving strict per-request critical/standard accounting.
+//! Uses a strict FIFO rotating contender queue gated by live redeemable
+//! standard capacity (`free_standard`), preventing intermediate owners or
+//! concurrent critical occupancy (before or after returns) from starving the
+//! head recipient while preserving per-request critical/standard accounting.
 use super::*;
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -28,7 +29,6 @@ impl OwnerUsage {
 struct Contender {
     owner_key: usize,
     last_seen_at: Instant,
-    assigned_credits: usize,
 }
 
 #[derive(Default)]
@@ -36,6 +36,7 @@ pub(in crate::controlled_carrier::totals) struct FairCoordinator {
     owners: HashMap<usize, OwnerUsage>,
     contenders: VecDeque<Contender>,
     returns_since_contention: usize,
+    pending_handovers: usize,
     total_handovers: u64,
     total_borrowed_admissions: u64,
 }
@@ -45,6 +46,7 @@ impl FairCoordinator {
         self.owners.clear();
         self.contenders.clear();
         self.returns_since_contention = 0;
+        self.pending_handovers = 0;
         self.total_handovers = 0;
         self.total_borrowed_admissions = 0;
     }
@@ -54,16 +56,14 @@ impl FairCoordinator {
         owner_key: usize,
         standard_ceiling: usize,
     ) {
-        if let Some(pos) = self
-            .contenders
-            .iter()
-            .position(|entry| entry.owner_key == owner_key)
-        {
-            let removed = self.contenders.remove(pos).unwrap();
+        if let Some(pos) = self.contender_index(owner_key) {
+            self.contenders.remove(pos);
             if self.contenders.is_empty() {
                 self.returns_since_contention = 0;
-            } else if removed.assigned_credits > 0 {
-                self.redistribute_credits(removed.assigned_credits, standard_ceiling);
+                self.pending_handovers = 0;
+            } else {
+                let deficit = self.total_contender_deficit(standard_ceiling);
+                self.pending_handovers = self.pending_handovers.min(deficit);
             }
         }
     }
@@ -76,10 +76,6 @@ impl FairCoordinator {
 
     fn total_in_use(&self, owner_key: usize) -> usize {
         self.owners.get(&owner_key).map_or(0, |usage| usage.total())
-    }
-
-    fn total_assigned_credits(&self) -> usize {
-        self.contenders.iter().map(|c| c.assigned_credits).sum()
     }
 
     fn contender_index(&self, owner_key: usize) -> Option<usize> {
@@ -120,57 +116,44 @@ impl FairCoordinator {
         (standard_ceiling / self.active_standard_owners(incoming)).max(1)
     }
 
-    fn redistribute_credits(&mut self, mut credits: usize, standard_ceiling: usize) {
-        while credits > 0 && !self.contenders.is_empty() {
-            if !self.assign_one_round_robin(standard_ceiling) {
-                break;
-            }
-            credits -= 1;
-        }
+    fn total_contender_deficit(&self, standard_ceiling: usize) -> usize {
+        let share = self.fair_share(standard_ceiling, None);
+        self.contenders
+            .iter()
+            .map(|entry| share.saturating_sub(self.standard_in_use(entry.owner_key)))
+            .sum()
     }
 
-    fn assign_one_round_robin(&mut self, standard_ceiling: usize) -> bool {
-        let share = self.fair_share(standard_ceiling, None);
-        let len = self.contenders.len();
-        for offset in 0..len {
-            let entry = self.contenders[offset];
-            let deficit = share.saturating_sub(self.standard_in_use(entry.owner_key));
-            if entry.assigned_credits < deficit {
-                let mut recipient = self.contenders.remove(offset).unwrap();
-                recipient.assigned_credits += 1;
-                self.contenders.push_back(recipient);
-                return true;
-            }
+    /// Handover slots currently redeemable against live standard headroom.
+    fn redeemable_handovers(&self, standard_ceiling: usize, total_charged: usize) -> usize {
+        if self.contenders.is_empty() || self.pending_handovers == 0 {
+            return 0;
         }
-        false
+        let free_standard = standard_ceiling.saturating_sub(total_charged);
+        let deficit = self.total_contender_deficit(standard_ceiling);
+        self.pending_handovers.min(free_standard).min(deficit)
     }
 
     fn prune_contenders(&mut self, now: Instant, standard_ceiling: usize) {
         if self.contenders.is_empty() {
+            self.returns_since_contention = 0;
+            self.pending_handovers = 0;
             return;
         }
         let share = self.fair_share(standard_ceiling, None);
-        let mut reclaimed = 0usize;
-        let mut retained = VecDeque::with_capacity(self.contenders.len());
-        while let Some(mut entry) = self.contenders.pop_front() {
-            let in_use = self.standard_in_use(entry.owner_key);
-            let fresh = now.saturating_duration_since(entry.last_seen_at) <= CONTENDER_TTL;
-            if fresh && in_use < share {
-                let deficit = share - in_use;
-                if entry.assigned_credits > deficit {
-                    reclaimed += entry.assigned_credits - deficit;
-                    entry.assigned_credits = deficit;
-                }
-                retained.push_back(entry);
-            } else {
-                reclaimed += entry.assigned_credits;
-            }
-        }
-        self.contenders = retained;
+        let owners = &self.owners;
+        self.contenders.retain(|entry| {
+            let in_use = owners
+                .get(&entry.owner_key)
+                .map_or(0, |usage| usage.standard_in_use);
+            now.saturating_duration_since(entry.last_seen_at) <= CONTENDER_TTL && in_use < share
+        });
         if self.contenders.is_empty() {
             self.returns_since_contention = 0;
-        } else if reclaimed > 0 {
-            self.redistribute_credits(reclaimed, standard_ceiling);
+            self.pending_handovers = 0;
+        } else {
+            let deficit = self.total_contender_deficit(standard_ceiling);
+            self.pending_handovers = self.pending_handovers.min(deficit);
         }
     }
 
@@ -181,7 +164,6 @@ impl FairCoordinator {
             self.contenders.push_back(Contender {
                 owner_key,
                 last_seen_at: now,
-                assigned_credits: 0,
             });
         }
     }
@@ -202,6 +184,24 @@ impl FairCoordinator {
         let standard_ceiling = totals_policy.standard_ceiling();
         let rounds = totals_policy.fair_rebalance_rounds.get();
         let is_standard = request_class == CarrierAdmissionClass::Standard;
+        let owner_total = self.total_in_use(owner_key);
+        let at_local_hard_limit =
+            !owner_policy.borrowable && owner_total >= owner_policy.soft_limit.get();
+
+        if is_standard && at_local_hard_limit {
+            let now = Instant::now();
+            self.prune_contenders(now, standard_ceiling);
+            self.clear_contender(owner_key, standard_ceiling);
+            let share = self.fair_share(standard_ceiling, Some(owner_key));
+            return Err(LocalCapacityDenial {
+                scope: CapacityDenialScope::LocalHardLimit,
+                limit: owner_policy.soft_limit.get(),
+                in_use: owner_total,
+                fair_share: Some(share),
+                rebalance_rounds: Some(rounds),
+                breakdown: None,
+            });
+        }
 
         if total_charged >= host_limit {
             if is_standard {
@@ -243,19 +243,7 @@ impl FairCoordinator {
         let now = Instant::now();
         self.prune_contenders(now, standard_ceiling);
         let owner_std = self.standard_in_use(owner_key);
-        let owner_total = self.total_in_use(owner_key);
         let share = self.fair_share(standard_ceiling, Some(owner_key));
-
-        if !owner_policy.borrowable && owner_total >= owner_policy.soft_limit.get() {
-            return Err(LocalCapacityDenial {
-                scope: CapacityDenialScope::LocalHardLimit,
-                limit: owner_policy.soft_limit.get(),
-                in_use: owner_total,
-                fair_share: Some(share),
-                rebalance_rounds: Some(rounds),
-                breakdown: None,
-            });
-        }
 
         if total_charged >= standard_ceiling {
             if owner_std < share {
@@ -276,13 +264,15 @@ impl FairCoordinator {
             });
         }
 
-        let assigned_idx = self
-            .contender_index(owner_key)
-            .filter(|&idx| self.contenders[idx].assigned_credits > 0);
-        let total_assigned = self.total_assigned_credits();
         let free_standard = standard_ceiling.saturating_sub(total_charged);
+        let redeemable = self.redeemable_handovers(standard_ceiling, total_charged);
+        let is_head_recipient = redeemable > 0
+            && self
+                .contenders
+                .front()
+                .is_some_and(|head| head.owner_key == owner_key);
 
-        if assigned_idx.is_none() && total_assigned > 0 && free_standard <= total_assigned {
+        if !is_head_recipient && redeemable > 0 && free_standard <= redeemable {
             if owner_std < share {
                 self.record_contender(owner_key, now);
             }
@@ -308,17 +298,30 @@ impl FairCoordinator {
         if new_std > soft_limit {
             self.total_borrowed_admissions = self.total_borrowed_admissions.saturating_add(1);
         }
-        if let Some(idx) = assigned_idx {
-            self.contenders[idx].assigned_credits -= 1;
+        if is_head_recipient {
+            self.pending_handovers = self.pending_handovers.saturating_sub(1);
             self.total_handovers = self.total_handovers.saturating_add(1);
-        }
-        if let Some(idx) = self.contender_index(owner_key) {
+            let mut head = self.contenders.pop_front().unwrap();
+            if new_std < share {
+                head.last_seen_at = now;
+                self.contenders.push_back(head);
+            }
+            if self.contenders.is_empty() {
+                self.returns_since_contention = 0;
+                self.pending_handovers = 0;
+            } else {
+                let deficit = self.total_contender_deficit(standard_ceiling);
+                self.pending_handovers = self.pending_handovers.min(deficit);
+            }
+        } else if let Some(idx) = self.contender_index(owner_key) {
             if new_std >= share {
-                let removed = self.contenders.remove(idx).unwrap();
+                self.contenders.remove(idx);
                 if self.contenders.is_empty() {
                     self.returns_since_contention = 0;
-                } else if removed.assigned_credits > 0 {
-                    self.redistribute_credits(removed.assigned_credits, standard_ceiling);
+                    self.pending_handovers = 0;
+                } else {
+                    let deficit = self.total_contender_deficit(standard_ceiling);
+                    self.pending_handovers = self.pending_handovers.min(deficit);
                 }
             } else {
                 self.contenders[idx].last_seen_at = now;
@@ -363,7 +366,8 @@ impl FairCoordinator {
                 let rounds = totals_policy.fair_rebalance_rounds.get();
                 if self.returns_since_contention >= rounds {
                     self.returns_since_contention = 0;
-                    let _ = self.assign_one_round_robin(standard_ceiling);
+                    let deficit = self.total_contender_deficit(standard_ceiling);
+                    self.pending_handovers = (self.pending_handovers + 1).min(deficit);
                 }
             }
         }
@@ -395,7 +399,7 @@ impl FairCoordinator {
             standard_charged,
             active_standard_owners,
             contending_owners: self.contenders.len(),
-            handover_credits: self.total_assigned_credits(),
+            handover_credits: self.redeemable_handovers(policy.standard_ceiling(), charged),
             total_handovers: self.total_handovers,
             total_borrowed_admissions: self.total_borrowed_admissions,
         }

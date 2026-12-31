@@ -377,11 +377,14 @@ original close/ACK receipt rules:
   bypassing explicit local/Host hard caps.
 - **Fair return-round handover**: Under multi-outbound contention, established
   connections on hot outbounds are never evicted. Under-share contending
-  outbounds enter an ordered FIFO rotation queue; every
+  outbounds enter a strict FIFO rotation queue; every
   `carrier_fair_rebalance_rounds` (default `1`, range `1..=64`) confirmed
-  standard return assigns a protected handover slot to the next eligible
-  recipient and rotates it to the tail, blocking non-recipient recapture while
-  reclaiming and redistributing credits on contender expiry or revocation.
+  standard return arms a handover slot, and live redeemable handover capacity
+  is bounded by current free standard headroom (`standard_ceiling - charged`)
+  so only the head recipient can claim the next protected slot before rotating
+  to the tail—preventing starvation even under concurrent critical-work
+  occupancy before or after returns, while reclaiming pending claims on
+  contender expiry or revocation.
 - **Structured local-capacity errors**: Local saturation always returns
   `ChannelError` with `Reason::Capacity` carrying `LocalCapacityDenial`
   (`local_hard_limit`, `opening_burst`, `host_hard_limit`, `critical_reserve`,
