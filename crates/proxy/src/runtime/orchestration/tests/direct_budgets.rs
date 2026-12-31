@@ -1,5 +1,6 @@
 //! Ordinary Direct configuration owns the actual original and replacement.
 use crate::{Proxy, ProxyHandle};
+mod carrier_policy;
 #[cfg(feature = "http")]
 mod resource_usage;
 use std::{sync::Arc, time::Duration};

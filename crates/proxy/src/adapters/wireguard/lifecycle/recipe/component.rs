@@ -23,7 +23,7 @@ pub(in crate::adapters::wireguard) struct LinkedStackOptions {
     pub(super) carrier: OnceLock<super::carrier::WeakCarrier>,
     pub(super) resource: OnceLock<zero_core::component::ComponentId>,
     pub(super) spec: ComponentSpec,
-    source_total_limit: Option<usize>,
+    source_total_limit: Option<(usize, usize, usize)>,
     source_worker_limit: Option<usize>,
     source_work_limits: Option<[usize; 4]>,
     tag: String,
@@ -124,9 +124,15 @@ impl LinkedStackOptions {
         {
             return false;
         }
-        let candidate_limit = resources
-            .candidate()
-            .map(|candidate| candidate.runtime.effective_carrier_max_total_originals());
+        let candidate_limit = resources.candidate().map(|candidate| {
+            (
+                candidate.runtime.effective_carrier_max_total_originals(),
+                candidate
+                    .runtime
+                    .effective_carrier_reserved_critical_originals(),
+                candidate.runtime.effective_carrier_fair_rebalance_rounds(),
+            )
+        });
         if self.source_total_limit.is_none() || self.source_total_limit != candidate_limit {
             return false;
         }

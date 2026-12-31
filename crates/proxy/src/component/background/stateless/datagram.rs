@@ -46,7 +46,8 @@ impl Datagram {
         };
         let mut selected = None;
         loop {
-            let transfer = self.owner.reserve_transfer(None)?;
+            let class = super::admission::admission_class_for_context(&context);
+            let transfer = self.owner.reserve_transfer_with_class(None, class)?;
             let opening = Opening(transfer.clone());
             waiting.retain(transfer.adoption.clone())?;
             if selected.is_none() {

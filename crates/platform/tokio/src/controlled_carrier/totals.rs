@@ -49,6 +49,7 @@ struct Original {
     // settlement. Owner Drop or a disappearing observer cannot refund credit.
     owner: Arc<Shared>,
     slot: Arc<Slot>,
+    class: CarrierAdmissionClass,
     waiting: Mutex<Option<BoxFuture<'static, ()>>>,
     polling: AtomicBool,
     repoll: AtomicBool,
@@ -285,13 +286,18 @@ impl CarrierOriginalTotals {
     }
 
     pub(super) fn clear_contender(&self, owner_key: usize) {
-        self.lock().coordinator.clear_contender(owner_key);
+        let mut state = self.lock();
+        let standard_ceiling = state.policy.standard_ceiling();
+        state
+            .coordinator
+            .clear_contender(owner_key, standard_ceiling);
     }
 
-    pub(super) fn reserve(
+    pub(super) fn reserve_with_class(
         &self,
         owner: &Arc<Shared>,
         slot: &Arc<Slot>,
+        request_class: CarrierAdmissionClass,
     ) -> Result<(), ChannelError> {
         // Caller holds the actual owner lock. No witness getter, external wake,
         // source Drop or close operation occurs while this root lock is held.
@@ -300,11 +306,13 @@ impl CarrierOriginalTotals {
         let total_charged = state.charged();
         let policy = state.policy;
         let owner_key = Arc::as_ptr(owner) as usize;
-        if let Err(denial) =
-            state
-                .coordinator
-                .try_admit(owner_key, owner.policy, policy, total_charged)
-        {
+        if let Err(denial) = state.coordinator.try_admit(
+            owner_key,
+            request_class,
+            owner.policy,
+            policy,
+            total_charged,
+        ) {
             state
                 .meter
                 .reject(Rejection::Capacity, Some(owner.instance));
@@ -327,6 +335,7 @@ impl CarrierOriginalTotals {
                 Arc::new(Original {
                     owner: owner.clone(),
                     slot: slot.clone(),
+                    class: request_class,
                     waiting: Mutex::default(),
                     polling: AtomicBool::new(false),
                     repoll: AtomicBool::new(false),
@@ -347,9 +356,10 @@ impl CarrierOriginalTotals {
                 .is_some_and(|actual| Arc::ptr_eq(actual, original))
             {
                 let owner_key = original.owner_identity();
+                let slot_class = original.admission_class();
                 let removed = state.originals.remove(&id);
                 let policy = state.policy;
-                state.coordinator.on_release(owner_key, policy);
+                state.coordinator.on_release(owner_key, slot_class, policy);
                 state.meter.set(state.charged(), None);
                 removed
             } else {

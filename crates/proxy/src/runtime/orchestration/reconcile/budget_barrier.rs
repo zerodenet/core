@@ -21,6 +21,10 @@ pub(in crate::runtime) fn carrier_budget_changed(
 ) -> bool {
     old.runtime.effective_carrier_max_total_originals()
         != next.runtime.effective_carrier_max_total_originals()
+        || old.runtime.effective_carrier_reserved_critical_originals()
+            != next.runtime.effective_carrier_reserved_critical_originals()
+        || old.runtime.effective_carrier_fair_rebalance_rounds()
+            != next.runtime.effective_carrier_fair_rebalance_rounds()
         || old.runtime.effective_component_total_max_tasks()
             != next.runtime.effective_component_total_max_tasks()
         // The metadata-only Root is also used by masked ordinary listeners

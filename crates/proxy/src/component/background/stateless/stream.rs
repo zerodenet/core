@@ -59,7 +59,8 @@ impl StreamOutbound for Outbound {
             ));
         }
         loop {
-            let transfer = self.reserve_transfer(None)?;
+            let class = super::admission::admission_class_for_context(&context);
+            let transfer = self.reserve_transfer_with_class(None, class)?;
             let opening = Opening(transfer.clone());
             if let Some(waiting) = context.upstream.observed_pending_carrier() {
                 waiting.retain(transfer.adoption.clone())?;

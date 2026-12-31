@@ -9,6 +9,7 @@ pub(super) trait CarrierCustody: Send + Sync {
     fn released(&self) -> bool;
     fn preparation_usage(&self) -> [usize; 2];
     fn owner_identity(&self) -> usize;
+    fn admission_class(&self) -> CarrierAdmissionClass;
     fn poll_cancelled_owner(&self, cx: &mut Context<'_>) -> bool;
     fn poll_ack(&self, cx: &mut Context<'_>) -> bool;
     fn failure(&self) -> Option<Arc<ChannelError>>;
@@ -71,6 +72,9 @@ impl CarrierCustody for Original {
     }
     fn owner_identity(&self) -> usize {
         Arc::as_ptr(&self.owner) as usize
+    }
+    fn admission_class(&self) -> CarrierAdmissionClass {
+        self.class
     }
     fn poll_cancelled_owner(&self, cx: &mut Context<'_>) -> bool {
         let (progress, fault) = super::super::CarrierOwnerRegistration::new(&self.owner)

@@ -10,6 +10,7 @@ use zero_platform_tokio::controlled_carrier::{
 };
 
 mod contention;
+mod fairness;
 
 struct CoordinatedNode {
     role: Outbound,
@@ -97,7 +98,15 @@ impl CoordinatedNode {
         OpenContext {
             identity: RequestIdentity::Service(
                 Arc::new(zero_core::request::ServiceRequestFacts {
-                    origin: zero_core::request::ServiceOrigin::Runtime,
+                    origin: zero_core::request::ServiceOrigin::Component(
+                        zero_core::component::RoleInstanceId {
+                            role: zero_core::component::RoleId::Outbound(
+                                zero_core::component::OutboundId(self.owner.instance().component.0),
+                            ),
+                            component: self.owner.instance().component,
+                            generation: self.owner.instance().generation,
+                        },
+                    ),
                     purpose: zero_core::request::ServicePurpose::BackgroundControl,
                 })
                 .into(),
@@ -107,6 +116,34 @@ impl CoordinatedNode {
             upstream: self.transport.clone(),
             observer: None,
         }
+    }
+
+    fn runtime_service(&self, purpose: zero_core::request::ServicePurpose) -> OpenContext {
+        OpenContext {
+            identity: RequestIdentity::Service(
+                Arc::new(zero_core::request::ServiceRequestFacts {
+                    origin: zero_core::request::ServiceOrigin::Runtime,
+                    purpose,
+                })
+                .into(),
+            ),
+            deadline: Some(deadline()),
+            cancel: CancellationToken::new(),
+            upstream: self.transport.clone(),
+            observer: None,
+        }
+    }
+
+    async fn open_runtime_service(
+        &self,
+        purpose: zero_core::request::ServicePurpose,
+    ) -> Result<(StreamLoan, tokio::net::TcpStream), ChannelError> {
+        let loan = self
+            .role
+            .connect_carrier(self.request(), self.runtime_service(purpose))
+            .await?
+            .io;
+        Ok((loan, self.listener.accept().await.unwrap().0))
     }
 
     async fn open(&self) -> (StreamLoan, tokio::net::TcpStream) {

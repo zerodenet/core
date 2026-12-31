@@ -44,7 +44,7 @@ pub(super) struct LinkedEndpointRecipe {
     outer: Option<outer::OuterPathRecipe>,
     io: inbound::EndpointIoRecipe,
     static_identity: Arc<[u8]>,
-    source_total_limit: Option<usize>,
+    source_total_limit: Option<(usize, usize, usize)>,
     source_worker_limit: Option<usize>,
     source_work_limits: Option<[usize; 4]>,
     reuse: Option<std::sync::Weak<LinkedStackOptions>>,
@@ -251,9 +251,17 @@ impl LinkedEndpointRecipe {
             outer: settings.outer,
             io,
             static_identity,
-            source_total_limit: resources
-                .and_then(|resources| resources.candidate())
-                .map(|candidate| candidate.runtime.effective_carrier_max_total_originals()),
+            source_total_limit: resources.and_then(|resources| resources.candidate()).map(
+                |candidate| {
+                    (
+                        candidate.runtime.effective_carrier_max_total_originals(),
+                        candidate
+                            .runtime
+                            .effective_carrier_reserved_critical_originals(),
+                        candidate.runtime.effective_carrier_fair_rebalance_rounds(),
+                    )
+                },
+            ),
             source_work_limits,
             source_worker_limit: resources
                 .and_then(|resources| resources.candidate())

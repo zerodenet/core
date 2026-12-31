@@ -371,13 +371,17 @@ original close/ACK receipt rules:
   `min(64, carrier_max_total_originals / 8)`, must be strictly less than
   `carrier_max_total_originals`) keeps Host carrier headroom for DNS, control,
   health probes, and listener sources even while standard stream traffic is
-  saturated.
+  saturated. Trusted Runtime `Service` requests (`HealthProbe`, `DnsQuery`,
+  `Bootstrap`, `BackgroundControl`) carry per-request critical classification
+  on standard stream outbounds without upgrading the outbound owner itself or
+  bypassing explicit local/Host hard caps.
 - **Fair return-round handover**: Under multi-outbound contention, established
-  connections on hot outbounds are never evicted. After an under-share
-  contending outbound hits saturation, every `carrier_fair_rebalance_rounds`
-  (default `1`, range `1..=64`) confirmed original return protects a handover
-  slot against over-share recapture so the contending outbound receives
-  capacity within bounded return rounds.
+  connections on hot outbounds are never evicted. Under-share contending
+  outbounds enter an ordered FIFO rotation queue; every
+  `carrier_fair_rebalance_rounds` (default `1`, range `1..=64`) confirmed
+  standard return assigns a protected handover slot to the next eligible
+  recipient and rotates it to the tail, blocking non-recipient recapture while
+  reclaiming and redistributing credits on contender expiry or revocation.
 - **Structured local-capacity errors**: Local saturation always returns
   `ChannelError` with `Reason::Capacity` carrying `LocalCapacityDenial`
   (`local_hard_limit`, `opening_burst`, `host_hard_limit`, `critical_reserve`,

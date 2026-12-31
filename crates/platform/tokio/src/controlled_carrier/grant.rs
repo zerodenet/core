@@ -34,7 +34,25 @@ impl CarrierGrants {
         &self,
         local: &crate::resource_metrics::Meter,
     ) -> Result<CarrierGrant, ChannelError> {
-        self.reserve_with_protocol(None, local)
+        self.reserve_observed_with_class(local, self.0.policy.class)
+    }
+
+    /// Reserve one original with an explicit per-request admission class while
+    /// preserving the owner's local hard cap and Host conservation.
+    /// A `Critical` owner retains its critical class; a `Standard` owner uses
+    /// `request_class` per request so trusted Runtime critical services can
+    /// draw from the critical reserve without upgrading the whole owner.
+    pub fn reserve_observed_with_class(
+        &self,
+        local: &crate::resource_metrics::Meter,
+        request_class: super::CarrierAdmissionClass,
+    ) -> Result<CarrierGrant, ChannelError> {
+        let effective_class = if self.0.policy.class == super::CarrierAdmissionClass::Critical {
+            super::CarrierAdmissionClass::Critical
+        } else {
+            request_class
+        };
+        self.reserve_with_protocol_and_class(None, local, effective_class)
             .map_err(|(error, returned)| {
                 drop(returned);
                 error
@@ -46,8 +64,26 @@ impl CarrierGrants {
     )]
     pub(in crate::controlled_carrier) fn reserve_with_protocol(
         &self,
+        protocol: Option<crate::contract::lifecycle::BoxChannelControl>,
+        local: &crate::resource_metrics::Meter,
+    ) -> Result<
+        CarrierGrant,
+        (
+            ChannelError,
+            Option<crate::contract::lifecycle::BoxChannelControl>,
+        ),
+    > {
+        self.reserve_with_protocol_and_class(protocol, local, self.0.policy.class)
+    }
+    #[expect(
+        clippy::result_large_err,
+        reason = "failed admission returns actual originals and retained cleanup custody without an unbudgeted allocation"
+    )]
+    fn reserve_with_protocol_and_class(
+        &self,
         mut protocol: Option<crate::contract::lifecycle::BoxChannelControl>,
         local: &crate::resource_metrics::Meter,
+        request_class: super::CarrierAdmissionClass,
     ) -> Result<
         CarrierGrant,
         (
@@ -130,7 +166,7 @@ impl CarrierGrants {
             });
             // Both finite books own the exact same original before any IO/await.
             if let Some(totals) = self.0.totals.get() {
-                totals.reserve(&self.0, &slot)?;
+                totals.reserve_with_class(&self.0, &slot, request_class)?;
             }
             // The same local declaration and Root original N are now paid. No
             // phase allocation occurs on a refused local or Root reservation.
