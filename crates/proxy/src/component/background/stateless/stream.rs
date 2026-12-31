@@ -17,6 +17,7 @@ pub(super) struct Outbound {
     pub(super) grants: CarrierGrants,
     pub(super) transfers: Transfers,
     pub(super) limit: NonZeroUsize,
+    pub(super) max_opening: NonZeroUsize,
 }
 impl StreamOutbound for Outbound {
     type Stream = BoxStream;

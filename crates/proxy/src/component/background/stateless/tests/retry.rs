@@ -281,6 +281,7 @@ async fn retry_case(literal: bool, reject_handshake: bool) {
             grants: owner.grants(),
             transfers: Transfers::observed(&registry.recorder(), instance, one),
             limit: one,
+            max_opening: one,
         };
         // A bound but unconnected TCP socket can silently drop SYNs on macOS.
         // Give the reserved endpoint an established connection to a different

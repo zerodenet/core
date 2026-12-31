@@ -45,7 +45,7 @@ async fn unpublished_original_waits_for_real_auxiliary_ack_then_same_business_ca
         let role = Outbound { control_only:false, inner: erase_stream(RawRole(endpoint.clone())),
             tasks: Some(scope.registrar()),
             cleanup_network: None, process: None, endpoint: endpoint.clone(), dial: Default::default(),
-            grants: owner.grants(), transfers: transfers.clone(), limit: one };
+            grants: owner.grants(), transfers: transfers.clone(), limit: one, max_opening: one };
         let context = || OpenContext { identity: RequestIdentity::Business(facts.clone()),
             deadline: None, cancel: demand.0.clone(), upstream: transport.clone(), observer: None };
         let request = || ConnectRequest { destination: endpoint.clone() };

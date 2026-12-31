@@ -89,7 +89,15 @@ impl CarrierGrants {
                     Stage::Prepare,
                     Reason::Capacity,
                     DeliveryState::NotSubmitted,
-                ));
+                )
+                .with_source(super::LocalCapacityDenial {
+                    scope: super::CapacityDenialScope::LocalHardLimit,
+                    limit: self.0.limit.get(),
+                    in_use: state.slots.len(),
+                    fair_share: None,
+                    rebalance_rounds: None,
+                    breakdown: None,
+                }));
             }
             let next = state.next.checked_add(1).ok_or_else(|| {
                 error(

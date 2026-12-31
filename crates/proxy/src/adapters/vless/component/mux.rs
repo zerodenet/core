@@ -235,24 +235,21 @@ impl VlessAdapter {
         if mux_concurrency.is_none() && xudp_concurrency.is_none() && !vision(input) {
             // Physical MUX carriers and taskless native/borrowed originals have
             // different actual owners. A MUX setting must not alter this role.
-            let limit = if stream_only {
-                NonZeroUsize::new(
-                    resources
-                        .candidate()
-                        .map(|config| config.runtime.effective_native_stream_max_originals())
-                        .unwrap_or(256),
+            let budget = if stream_only {
+                stateless::stream_budget_from_runtime(
+                    resources.candidate().map(|config| &config.runtime),
                 )
-                .filter(|limit| limit.get() <= 4096)
-                .ok_or_else(|| {
-                    RegistrationError::Options(zero_config::ConfigError::InvalidRuntime(
-                        "invalid taskless Stream original limit".into(),
-                    ))
-                })?
+                .map_err(RegistrationError::Options)?
             } else {
-                limit
+                stateless::StreamBudget {
+                    hard_limit: limit,
+                    soft_limit: limit,
+                    borrowable: false,
+                    max_opening: limit,
+                }
             };
             let options =
-                self.ordinary_options(input, resources, factory.network.clone(), limit)?;
+                self.ordinary_options(input, resources, factory.network.clone(), budget)?;
             return Ok(Options::Ordinary(
                 Arc::new(options),
                 factory.network.clone(),

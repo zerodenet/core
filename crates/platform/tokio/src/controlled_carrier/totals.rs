@@ -36,6 +36,8 @@ pub struct CarrierOriginalTotals {
 struct State {
     meter: Meter,
     limit: NonZeroUsize,
+    policy: CarrierTotalsPolicy,
+    coordinator: coordination::FairCoordinator,
     preparation_limits: [NonZeroUsize; 2],
     originals: HashMap<usize, Arc<fault::Retained<dyn custody::CarrierCustody>>>,
     metadata: Vec<Arc<fault::Retained<dyn MetadataCustody>>>,
@@ -54,10 +56,7 @@ struct Original {
 }
 impl Default for CarrierOriginalTotals {
     fn default() -> Self {
-        Self::with_limit(
-            NonZeroUsize::new(1024).expect("nonzero kernel policy"),
-            true,
-        )
+        Self::with_policy_inner(CarrierTotalsPolicy::default(), true)
     }
 }
 impl std::fmt::Debug for CarrierOriginalTotals {
@@ -69,19 +68,30 @@ impl std::fmt::Debug for CarrierOriginalTotals {
 }
 impl CarrierOriginalTotals {
     pub fn new(limit: NonZeroUsize) -> Arc<Self> {
-        Arc::new(Self::with_limit(limit, true))
+        Arc::new(Self::with_policy_inner(
+            CarrierTotalsPolicy::unreserved(limit),
+            true,
+        ))
+    }
+
+    pub fn with_policy(policy: CarrierTotalsPolicy) -> Arc<Self> {
+        Arc::new(Self::with_policy_inner(policy, true))
     }
 
     #[cfg(feature = "test-support")]
     pub fn unobserved_for_test(limit: NonZeroUsize) -> Arc<Self> {
-        Arc::new(Self::with_limit(limit, false))
+        Arc::new(Self::with_policy_inner(
+            CarrierTotalsPolicy::unreserved(limit),
+            false,
+        ))
     }
 
     pub fn metrics(&self) -> &Registry {
         &self.metrics
     }
 
-    fn with_limit(limit: NonZeroUsize, enabled: bool) -> Self {
+    fn with_policy_inner(policy: CarrierTotalsPolicy, enabled: bool) -> Self {
+        let limit = policy.limit;
         let metrics = Registry::default();
         let meter = if enabled {
             metrics
@@ -97,6 +107,8 @@ impl CarrierOriginalTotals {
             state: Mutex::new(State {
                 meter,
                 limit,
+                policy,
+                coordinator: coordination::FairCoordinator::default(),
                 preparation_limits: [
                     NonZeroUsize::new(64).unwrap(),
                     NonZeroUsize::new(32).unwrap(),
@@ -159,12 +171,36 @@ impl CarrierOriginalTotals {
             .map(|(id, value)| (*id, value.clone()))
             .collect()
     }
+    pub fn policy(&self) -> CarrierTotalsPolicy {
+        self.lock().policy
+    }
+
     /// Only the existing StopOld transaction may install a changed limit.
     /// This native custody check is necessary, never substitute StopOld proof.
     pub fn install_after_retirement(&self, limit: NonZeroUsize) -> std::io::Result<()> {
+        let current = self.policy();
+        let reserved = current.reserved_critical.min(limit.get().saturating_sub(1));
+        self.install_policy_after_retirement(CarrierTotalsPolicy {
+            limit,
+            reserved_critical: reserved,
+            fair_rebalance_rounds: current.fair_rebalance_rounds,
+        })
+    }
+
+    /// Only the existing StopOld transaction may install a changed coordination
+    /// policy. Retained originals/metadata/bound/source debts block mutation.
+    pub fn install_policy_after_retirement(
+        &self,
+        policy: CarrierTotalsPolicy,
+    ) -> std::io::Result<()> {
+        CarrierTotalsPolicy::new(
+            policy.limit,
+            policy.reserved_critical,
+            policy.fair_rebalance_rounds,
+        )?;
         self.reconcile();
         let mut state = self.lock();
-        if state.limit != limit
+        if state.policy != policy
             && (!state.originals.is_empty()
                 || !state.metadata.is_empty()
                 || !state.bound.is_empty()
@@ -175,23 +211,46 @@ impl CarrierOriginalTotals {
                 "original Carrier native/users/registration debts remain retained",
             ));
         }
-        if state.limit != limit {
-            state.meter = self
-                .metrics
-                .recorder()
-                .register(Kind::HostCarrier, None, limit.get());
-            state.limit = limit;
+        if state.policy != policy {
+            if state.limit != policy.limit {
+                state.meter =
+                    self.metrics
+                        .recorder()
+                        .register(Kind::HostCarrier, None, policy.limit.get());
+            }
+            state.limit = policy.limit;
+            state.policy = policy;
+            state.coordinator.reset();
         }
         drop(state);
         self.changed.notify_waiters();
         Ok(())
     }
+
     /// Read-only actual original retirement check; Host must retain its
     /// existing acquisition fence through the later installation.
     pub fn check_install_after_retirement(&self, limit: NonZeroUsize) -> std::io::Result<()> {
+        let current = self.policy();
+        let reserved = current.reserved_critical.min(limit.get().saturating_sub(1));
+        self.check_install_policy_after_retirement(CarrierTotalsPolicy {
+            limit,
+            reserved_critical: reserved,
+            fair_rebalance_rounds: current.fair_rebalance_rounds,
+        })
+    }
+
+    pub fn check_install_policy_after_retirement(
+        &self,
+        policy: CarrierTotalsPolicy,
+    ) -> std::io::Result<()> {
+        CarrierTotalsPolicy::new(
+            policy.limit,
+            policy.reserved_critical,
+            policy.fair_rebalance_rounds,
+        )?;
         self.reconcile();
         let state = self.lock();
-        if state.limit != limit
+        if state.policy != policy
             && (!state.originals.is_empty()
                 || !state.metadata.is_empty()
                 || !state.bound.is_empty()
@@ -204,6 +263,7 @@ impl CarrierOriginalTotals {
         }
         Ok(())
     }
+
     pub fn snapshot(&self) -> CarrierOriginalTotalsSnapshot {
         self.reconcile();
         let state = self.lock();
@@ -212,6 +272,22 @@ impl CarrierOriginalTotals {
             charged: state.charged(),
         }
     }
+
+    pub fn budget_snapshot(&self) -> CarrierBudgetSnapshot {
+        self.reconcile();
+        let state = self.lock();
+        let charged = state.charged();
+        let originals_charged = state.originals.len();
+        let other_charged = charged - originals_charged;
+        state
+            .coordinator
+            .snapshot(state.policy, charged, originals_charged, other_charged)
+    }
+
+    pub(super) fn clear_contender(&self, owner_key: usize) {
+        self.lock().coordinator.clear_contender(owner_key);
+    }
+
     pub(super) fn reserve(
         &self,
         owner: &Arc<Shared>,
@@ -221,7 +297,14 @@ impl CarrierOriginalTotals {
         // source Drop or close operation occurs while this root lock is held.
         let mut state = self.lock();
         let admitted = state.meter.start();
-        if state.charged() >= state.limit.get() {
+        let total_charged = state.charged();
+        let policy = state.policy;
+        let owner_key = Arc::as_ptr(owner) as usize;
+        if let Err(denial) =
+            state
+                .coordinator
+                .try_admit(owner_key, owner.policy, policy, total_charged)
+        {
             state
                 .meter
                 .reject(Rejection::Capacity, Some(owner.instance));
@@ -230,7 +313,8 @@ impl CarrierOriginalTotals {
                 Stage::Prepare,
                 Reason::Capacity,
                 DeliveryState::NotSubmitted,
-            ));
+            )
+            .with_source(denial));
         }
         let id = Arc::as_ptr(slot) as usize;
         assert!(
@@ -262,7 +346,10 @@ impl CarrierOriginalTotals {
                 .get(&id)
                 .is_some_and(|actual| Arc::ptr_eq(actual, original))
             {
+                let owner_key = original.owner_identity();
                 let removed = state.originals.remove(&id);
+                let policy = state.policy;
+                state.coordinator.on_release(owner_key, policy);
                 state.meter.set(state.charged(), None);
                 removed
             } else {
@@ -355,5 +442,10 @@ mod source;
 pub(crate) use source::SourceCustody;
 
 mod capacity;
+mod coordination;
+pub use coordination::{
+    local_capacity_denial, CapacityDenialScope, CarrierAdmissionClass, CarrierBudgetSnapshot,
+    CarrierOwnerPolicy, CarrierTotalsPolicy, LocalCapacityDenial, StreamCapacityBreakdown,
+};
 
 pub(crate) mod preparation;

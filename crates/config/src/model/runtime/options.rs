@@ -109,9 +109,21 @@ pub struct RuntimeOptionsConfig {
     /// On-demand physical carriers per native MUX pool. Omission preserves the exported configuration shape and uses a conservative four-carrier cap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_mux_max_carriers: Option<usize>,
-    /// Actual native or borrowed original slots per taskless Stream role. Default256, shared by its pending and delivered carrier uses; also bounded by carrier_max_total_originals.
+    /// Actual native or borrowed original slots per taskless Stream role.
+    /// Default soft share is 256, shared by its pending and delivered carrier
+    /// uses; also bounded by carrier_max_total_originals. When set explicitly,
+    /// acts as a strict per-role hard cap that cannot be exceeded via borrowing.
+    /// When omitted, a single hot outbound may borrow spare capacity from the
+    /// shared carrier pool up to the non-critical ceiling while yielding fairly
+    /// when sibling outbounds contend.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_stream_max_originals: Option<usize>,
+    /// Maximum concurrent opening/dialing originals per taskless Stream role,
+    /// separating dial burst pressure from long-lived held connections.
+    /// Omission preserves explicit hard caps when `native_stream_max_originals`
+    /// is set, or defaults to 256 when borrowing from the shared carrier pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_stream_max_opening_originals: Option<usize>,
     /// Actual TCP originals per Direct component generation, including pending,
     /// failed and retiring candidates. On demand; default4096.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -129,6 +141,16 @@ pub struct RuntimeOptionsConfig {
     /// process HANDLE. These are not Child jobs or a native FD total.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub carrier_max_total_originals: Option<usize>,
+    /// Shared carrier slots reserved for critical work (DNS, control, health
+    /// probes, and listener sources) so standard stream borrowing cannot starve
+    /// them. Omission reserves `min(64, carrier_max_total_originals / 8)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carrier_reserved_critical_originals: Option<usize>,
+    /// Number of standard-outbound carrier returns required under contention
+    /// before a returned slot is protected for an under-share contending
+    /// outbound. Default 1, range 1..=64.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carrier_fair_rebalance_rounds: Option<usize>,
     /// Actual component/inbound and application event-network/rule-fetch Scope
     /// registrations across this Host, including pre-bind launches and joined-
     /// unACK work. Default4096; not all OS threads.

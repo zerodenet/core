@@ -27,6 +27,7 @@ struct Key {
     identity: Arc<[u8]>,
     packet_metadata_limits: Option<super::recipe::accounting::PacketDriverMetadataLimits>,
     accounting_limit: Option<usize>,
+    carrier_policy: Option<zero_platform_tokio::controlled_carrier::CarrierTotalsPolicy>,
     process_limits: Option<super::recipe::accounting::ProcessLimits>,
     preparation_limits: Option<super::recipe::accounting::PreparationLimits>,
     buffer_limits: Option<zero_platform_tokio::controlled_carrier::CarrierBufferLimits>,
@@ -171,6 +172,7 @@ impl<'a> ResourcePreparation<'a> {
                 || recipe.spec() != old.recipe.spec()
                 || recipe.packet_path_facts() != old.recipe.packet_path_facts()
                 || recipe.carrier_total_limit() != old.recipe.carrier_total_limit()
+                || recipe.carrier_policy() != old.recipe.carrier_policy()
                 || recipe.process_limits() != old.recipe.process_limits()
                 || recipe.preparation_limits() != old.recipe.preparation_limits()
                 || recipe.buffer_limits() != old.recipe.buffer_limits()
@@ -222,6 +224,9 @@ impl<'a> ResourcePreparation<'a> {
         let Ok(accounting_limit) = self.carrier_total_limit_for(spec) else {
             return false;
         };
+        let Ok(carrier_policy) = self.carrier_policy_for(spec) else {
+            return false;
+        };
         let Ok(process_limits) = self.process_limits_for(spec) else {
             return false;
         };
@@ -244,6 +249,7 @@ impl<'a> ResourcePreparation<'a> {
             namespace,
             packet_metadata_limits,
             accounting_limit,
+            carrier_policy,
             process_limits,
             preparation_limits,
             buffer_limits,
@@ -267,6 +273,7 @@ impl<'a> ResourcePreparation<'a> {
         if !old.can_reuse()
             || old.recipe.spec() != spec
             || old.recipe.carrier_total_limit() != accounting_limit
+            || old.recipe.carrier_policy() != carrier_policy
             || old.recipe.process_limits() != process_limits
             || old.recipe.preparation_limits() != preparation_limits
             || old.recipe.buffer_limits() != buffer_limits
@@ -535,6 +542,7 @@ impl<'a> ResourcePreparation<'a> {
         let key = Key {
             namespace,
             accounting_limit: recipe.carrier_total_limit(),
+            carrier_policy: recipe.carrier_policy(),
             process_limits: recipe.process_limits(),
             preparation_limits: recipe.preparation_limits(),
             buffer_limits: recipe.buffer_limits(),

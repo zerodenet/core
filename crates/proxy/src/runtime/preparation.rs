@@ -87,19 +87,12 @@ pub(super) fn install_original_limit(
     protocols: &ProtocolInventory,
     runtime: &zero_config::RuntimeOptionsConfig,
 ) -> Result<(), EngineError> {
-    let limit = std::num::NonZeroUsize::new(runtime.effective_carrier_max_total_originals())
-        .filter(|limit| limit.get() <= 65536)
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "invalid carrier original limit",
-            )
-        })?;
+    let policy = zero_runtime::HostOriginalBudgets::carrier_totals_policy(runtime)?;
     let originals = protocols.runtime_host().original_budgets();
     originals
         .component_tasks
         .check_limit(runtime.effective_component_total_max_tasks())?;
-    originals.carrier.install_after_retirement(limit)?;
+    originals.carrier.install_policy_after_retirement(policy)?;
     originals
         .component_tasks
         .install_limit(runtime.effective_component_total_max_tasks())?;

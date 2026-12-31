@@ -59,6 +59,18 @@ impl ComponentRecipe {
     pub(in crate::component) fn carrier_total_limit(&self) -> Option<usize> {
         self.carrier_total
     }
+    pub(in crate::component) fn with_carrier_policy(
+        mut self,
+        policy: Option<zero_platform_tokio::controlled_carrier::CarrierTotalsPolicy>,
+    ) -> Self {
+        self.carrier_policy = policy;
+        self
+    }
+    pub(in crate::component) fn carrier_policy(
+        &self,
+    ) -> Option<zero_platform_tokio::controlled_carrier::CarrierTotalsPolicy> {
+        self.carrier_policy
+    }
 }
 
 /// The same Host Process budget's actual job and per-instance dimensions.

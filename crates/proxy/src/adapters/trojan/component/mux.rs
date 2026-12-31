@@ -141,21 +141,18 @@ impl TrojanAdapter {
         if mux_concurrency.is_none() {
             // Physical MUX carriers and taskless native/borrowed originals have
             // different actual owners. A MUX setting must not alter this role.
-            let limit = if stream_only {
-                NonZeroUsize::new(
-                    resources
-                        .candidate()
-                        .map(|config| config.runtime.effective_native_stream_max_originals())
-                        .unwrap_or(256),
+            let budget = if stream_only {
+                stateless::stream_budget_from_runtime(
+                    resources.candidate().map(|config| &config.runtime),
                 )
-                .filter(|limit| limit.get() <= 4096)
-                .ok_or_else(|| {
-                    RegistrationError::Options(zero_config::ConfigError::InvalidRuntime(
-                        "invalid taskless Stream original limit".into(),
-                    ))
-                })?
+                .map_err(RegistrationError::Options)?
             } else {
-                limit
+                stateless::StreamBudget {
+                    hard_limit: limit,
+                    soft_limit: limit,
+                    borrowable: false,
+                    max_opening: limit,
+                }
             };
             return Ok(Options::Ordinary(Arc::new(
                 stateless::Options::new(
@@ -169,8 +166,9 @@ impl TrojanAdapter {
                         *port,
                     ),
                     input.dial.to_policy(),
-                    limit,
+                    budget.hard_limit,
                 )
+                .with_budget(budget)
                 .with_cleanup_network(factory.network.clone()),
             )));
         }

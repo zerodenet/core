@@ -642,14 +642,47 @@ fn validate_runtime(
             )));
         }
     }
-    if !(1..=65536).contains(&runtime.effective_carrier_max_total_originals()) {
+    let carrier_total = runtime.effective_carrier_max_total_originals();
+    if !(1..=65536).contains(&carrier_total) {
         return Err(ConfigError::InvalidRuntime(
             "runtime.carrier_max_total_originals must be between 1 and 65536".into(),
         ));
     }
-    if !(1..=4096).contains(&runtime.effective_native_stream_max_originals()) {
+    let critical_reserve = runtime.effective_carrier_reserved_critical_originals();
+    if critical_reserve >= carrier_total {
         return Err(ConfigError::InvalidRuntime(
-            "runtime.native_stream_max_originals must be between 1 and 4096".into(),
+            "runtime.carrier_reserved_critical_originals must be strictly less than runtime.carrier_max_total_originals".into(),
+        ));
+    }
+    if !(1..=64).contains(&runtime.effective_carrier_fair_rebalance_rounds()) {
+        return Err(ConfigError::InvalidRuntime(
+            "runtime.carrier_fair_rebalance_rounds must be between 1 and 64".into(),
+        ));
+    }
+    let stream_limit = runtime.effective_native_stream_max_originals();
+    if !(1..=65536).contains(&stream_limit) {
+        return Err(ConfigError::InvalidRuntime(
+            "runtime.native_stream_max_originals must be between 1 and 65536".into(),
+        ));
+    }
+    let stream_opening = runtime.effective_native_stream_max_opening_originals();
+    let shared_standard_ceiling = carrier_total.saturating_sub(critical_reserve);
+    if !(1..=65536).contains(&stream_opening) {
+        return Err(ConfigError::InvalidRuntime(
+            "runtime.native_stream_max_opening_originals must be between 1 and 65536".into(),
+        ));
+    }
+    if let Some(explicit_hard) = runtime.native_stream_max_originals {
+        if stream_opening > explicit_hard {
+            return Err(ConfigError::InvalidRuntime(
+                "runtime.native_stream_max_opening_originals must not exceed explicit runtime.native_stream_max_originals".into(),
+            ));
+        }
+    } else if runtime.native_stream_max_opening_originals.is_some()
+        && stream_opening > shared_standard_ceiling
+    {
+        return Err(ConfigError::InvalidRuntime(
+            "runtime.native_stream_max_opening_originals must not exceed the shared carrier non-critical ceiling".into(),
         ));
     }
     for (name, limit) in [

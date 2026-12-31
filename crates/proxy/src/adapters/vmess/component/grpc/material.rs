@@ -45,11 +45,10 @@ impl super::super::super::VmessAdapter {
             .candidate()
             .map(|candidate| candidate.runtime.clone())
             .unwrap_or_default();
-        let limit = NonZeroUsize::new(runtime.effective_native_stream_max_originals())
-            .filter(|n| n.get() <= 4096)
-            .ok_or_else(|| {
-                ConfigError::InvalidRuntime("invalid native Stream original limit".into())
-            })?;
+        let budget = stateless::stream_budget_from_runtime(
+            resources.candidate().map(|candidate| &candidate.runtime),
+        )
+        .map_err(RegistrationError::Options)?;
         let max = NonZeroUsize::new(runtime.effective_file_read_max_bytes())
             .ok_or_else(|| ConfigError::InvalidRuntime("zero File reader limit".into()))?;
         let refs =
@@ -96,8 +95,9 @@ impl super::super::super::VmessAdapter {
                     base,
                     crate::inventory::service::endpoint(server, *port),
                     input.dial.to_policy(),
-                    limit,
+                    budget.hard_limit,
                 )
+                .with_budget(budget)
                 .with_cleanup_network(network.clone()),
             ))
         } else {

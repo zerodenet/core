@@ -78,11 +78,18 @@ impl Transfers {
     // The Host already drives cancelled native originals, including actual
     // Scope ACKs. A library may have no Host poller, and the final ACK may
     // race a dial. Only at capacity, try one notified row without waiting.
-    pub(super) fn check_capacity(&self, limit: usize, inline: bool) -> Result<(), ChannelError> {
+    pub(super) fn check_capacity(
+        &self,
+        limit: usize,
+        max_opening: usize,
+        inline: bool,
+    ) -> Result<(), ChannelError> {
         let transfer = {
             let mut book = self.lock();
-            if book.stopped || book.len() < limit || book.closing.is_empty() {
-                return book.check(limit, self.meter());
+            let at_capacity =
+                book.len() >= limit || book.counts[Phase::Opening as usize] >= max_opening;
+            if book.stopped || !at_capacity || book.closing.is_empty() {
+                return book.check(limit, max_opening, self.meter());
             }
             let pos = book.cursor % book.closing.len();
             book.cursor = pos + 1;
@@ -105,7 +112,7 @@ impl Transfers {
         zero_platform_tokio::controlled_carrier::measurement::record(|s| {
             s.cleanup_ns += start.elapsed().as_nanos() as u64;
         });
-        self.lock().check(limit, self.meter())
+        self.lock().check(limit, max_opening, self.meter())
     }
 }
 
@@ -119,7 +126,12 @@ impl Book {
         self.rows.len() - self.free.len()
     }
 
-    pub(super) fn check(&self, limit: usize, meter: &Meter) -> Result<(), ChannelError> {
+    pub(super) fn check(
+        &self,
+        limit: usize,
+        max_opening: usize,
+        meter: &Meter,
+    ) -> Result<(), ChannelError> {
         if self.stopped {
             meter.reject(Rejection::Stopped, None);
             return Err(crate::component::instance::invalid(
@@ -132,11 +144,43 @@ impl Book {
             let [opening, active_published, closing_native, awaiting_caller_ack] = self.counts;
             return Err(crate::component::instance::invalid(
                 Reason::Capacity,
-                format!(
-                    "actual taskless original or caller ACK still occupies capacity (limit={}, in_use={}, active_published={}, opening={}, closing_native={}, awaiting_caller_ack={})",
-                    limit, self.len(), active_published, opening, closing_native, awaiting_caller_ack,
-                ),
-            ));
+                "local stream capacity exhausted",
+            )
+            .with_source(LocalCapacityDenial {
+                scope: CapacityDenialScope::LocalHardLimit,
+                limit,
+                in_use: self.len(),
+                fair_share: None,
+                rebalance_rounds: None,
+                breakdown: Some(StreamCapacityBreakdown {
+                    active_published,
+                    opening,
+                    closing_native,
+                    awaiting_caller_ack,
+                }),
+            }));
+        }
+        let opening = self.counts[Phase::Opening as usize];
+        if opening >= max_opening {
+            meter.reject(Rejection::Capacity, None);
+            let [_, active_published, closing_native, awaiting_caller_ack] = self.counts;
+            return Err(crate::component::instance::invalid(
+                Reason::Capacity,
+                "opening burst capacity exhausted",
+            )
+            .with_source(LocalCapacityDenial {
+                scope: CapacityDenialScope::OpeningBurst,
+                limit: max_opening,
+                in_use: opening,
+                fair_share: None,
+                rebalance_rounds: None,
+                breakdown: Some(StreamCapacityBreakdown {
+                    active_published,
+                    opening,
+                    closing_native,
+                    awaiting_caller_ack,
+                }),
+            }));
         }
         Ok(())
     }

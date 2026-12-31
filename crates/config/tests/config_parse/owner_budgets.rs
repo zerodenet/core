@@ -477,7 +477,7 @@ fn actual_owner_budgets_are_optional_finite_and_preserve_omitted_export_shape() 
             "native_stream_max_originals",
             RuntimeOptionsConfig::effective_native_stream_max_originals,
             256,
-            4096,
+            65536,
         ),
         (
             "mieru_max_carriers",
@@ -707,4 +707,144 @@ fn windows_ring_requested_bytes_preserve_omission_and_the_original_sdk_constrain
             .effective_packet_windows_ring_total_max_bytes()
             < config.runtime.effective_packet_windows_ring_capacity()
     );
+}
+
+#[test]
+fn coordinated_carrier_budget_defaults_compat_and_invalid_combinations() {
+    // Legacy omitted shape preserves existing defaults (calibrated later by #155).
+    let defaults = RuntimeOptionsConfig::default();
+    assert_eq!(defaults.effective_native_stream_max_originals(), 256);
+    assert_eq!(defaults.effective_carrier_max_total_originals(), 1024);
+    assert_eq!(defaults.effective_carrier_reserved_critical_originals(), 64);
+    assert_eq!(defaults.effective_carrier_fair_rebalance_rounds(), 1);
+    assert_eq!(defaults.effective_native_stream_borrow_ceiling(), 1024);
+    assert_eq!(
+        defaults.effective_native_stream_max_opening_originals(),
+        256
+    );
+    let exported = serde_json::to_value(&defaults).unwrap();
+    for field in [
+        "native_stream_max_originals",
+        "native_stream_max_opening_originals",
+        "carrier_max_total_originals",
+        "carrier_reserved_critical_originals",
+        "carrier_fair_rebalance_rounds",
+    ] {
+        assert!(
+            exported.get(field).is_none(),
+            "omitted field {field} leaked"
+        );
+    }
+
+    // Explicit native_stream_max_originals remains a strict hard cap (no borrowing).
+    let explicit = RuntimeConfig::parse(
+        r#"{"runtime":{"native_stream_max_originals":128,"carrier_max_total_originals":4096},"route":{"final":{"type":"direct"}}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        explicit.runtime.effective_native_stream_borrow_ceiling(),
+        128
+    );
+    assert_eq!(
+        explicit
+            .runtime
+            .effective_native_stream_max_opening_originals(),
+        128
+    );
+
+    // High-tier explicit values aligned with carrier_max_total_originals (8192 / 32768).
+    for tier in [1024usize, 8192, 32768, 65536] {
+        let cfg = RuntimeConfig::parse(
+            &serde_json::json!({
+                "runtime": {
+                    "carrier_max_total_originals": tier,
+                    "native_stream_max_originals": tier
+                },
+                "route": {"final": {"type": "direct"}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(cfg.runtime.effective_native_stream_max_originals(), tier);
+        assert_eq!(cfg.runtime.effective_native_stream_borrow_ceiling(), tier);
+    }
+
+    // Omitted native_stream_max_originals scales its borrow ceiling with shared pool.
+    let desktop = RuntimeConfig::parse(
+        r#"{"runtime":{"carrier_max_total_originals":8192,"native_stream_max_opening_originals":512,"carrier_reserved_critical_originals":128,"carrier_fair_rebalance_rounds":2},"route":{"final":{"type":"direct"}}}"#,
+    )
+    .unwrap();
+    assert_eq!(desktop.runtime.effective_native_stream_max_originals(), 256);
+    assert_eq!(
+        desktop
+            .runtime
+            .effective_carrier_reserved_critical_originals(),
+        128
+    );
+    assert_eq!(desktop.runtime.effective_carrier_fair_rebalance_rounds(), 2);
+    assert_eq!(
+        desktop.runtime.effective_native_stream_borrow_ceiling(),
+        8192
+    );
+    assert_eq!(
+        desktop
+            .runtime
+            .effective_native_stream_max_opening_originals(),
+        512
+    );
+
+    // Small carrier_max_total_originals keeps critical reserve at 0 when omitted.
+    let tiny = parse("carrier_max_total_originals", 2).unwrap();
+    assert_eq!(
+        tiny.runtime.effective_carrier_reserved_critical_originals(),
+        0
+    );
+    assert_eq!(tiny.runtime.effective_native_stream_borrow_ceiling(), 256);
+
+    // Invalid combinations must be rejected cleanly.
+    let invalid_cases = [
+        (
+            serde_json::json!({"carrier_max_total_originals": 16, "carrier_reserved_critical_originals": 16}),
+            "carrier_reserved_critical_originals",
+        ),
+        (
+            serde_json::json!({"carrier_max_total_originals": 16, "carrier_reserved_critical_originals": 32}),
+            "carrier_reserved_critical_originals",
+        ),
+        (
+            serde_json::json!({"carrier_fair_rebalance_rounds": 0}),
+            "carrier_fair_rebalance_rounds",
+        ),
+        (
+            serde_json::json!({"carrier_fair_rebalance_rounds": 65}),
+            "carrier_fair_rebalance_rounds",
+        ),
+        (
+            serde_json::json!({"native_stream_max_opening_originals": 0}),
+            "native_stream_max_opening_originals",
+        ),
+        (
+            serde_json::json!({"native_stream_max_opening_originals": 65537}),
+            "native_stream_max_opening_originals",
+        ),
+        (
+            serde_json::json!({"native_stream_max_originals": 64, "native_stream_max_opening_originals": 65}),
+            "native_stream_max_opening_originals",
+        ),
+        (
+            serde_json::json!({"carrier_max_total_originals": 1024, "carrier_reserved_critical_originals": 64, "native_stream_max_opening_originals": 961}),
+            "native_stream_max_opening_originals",
+        ),
+    ];
+    for (runtime_json, expected_field) in invalid_cases {
+        let raw = serde_json::json!({
+            "runtime": runtime_json,
+            "route": {"final": {"type": "direct"}}
+        });
+        let err = RuntimeConfig::parse(&raw.to_string()).unwrap_err();
+        assert!(
+            err.to_string().contains(expected_field),
+            "expected error mentioning {expected_field}, got: {err}"
+        );
+    }
 }

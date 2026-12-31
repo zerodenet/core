@@ -31,7 +31,7 @@ async fn actual_business_deadline_expires_with_deferred_auxiliary_host_ack_witho
             caller:witness.clone(),demand:demand.clone(),facts:facts.clone()}));
         let transfers=Transfers::default();
         let role=Outbound{control_only:false,inner:erase_stream(RawRole(endpoint.clone())),tasks:Some(scope.registrar()),
-            cleanup_network:None,process:None,endpoint:endpoint.clone(),dial:Default::default(),grants:owner.grants(),transfers:transfers.clone(),limit:one};
+            cleanup_network:None,process:None,endpoint:endpoint.clone(),dial:Default::default(),grants:owner.grants(),transfers:transfers.clone(),limit:one,max_opening:one};
         let opening=role.connect(ConnectRequest{destination:endpoint},OpenContext{identity:RequestIdentity::Business(facts),
             deadline:Some(end),cancel:demand.0.clone(),upstream:transport,observer:None});
         tokio::pin!(opening);

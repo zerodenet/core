@@ -118,11 +118,38 @@ impl RuntimeOptionsConfig {
     pub fn effective_carrier_max_total_originals(&self) -> usize {
         self.carrier_max_total_originals.unwrap_or(1024)
     }
+    pub fn effective_carrier_reserved_critical_originals(&self) -> usize {
+        self.carrier_reserved_critical_originals
+            .unwrap_or_else(|| (self.effective_carrier_max_total_originals() / 8).min(64))
+    }
+    pub fn effective_carrier_fair_rebalance_rounds(&self) -> usize {
+        self.carrier_fair_rebalance_rounds.unwrap_or(1)
+    }
     pub fn effective_component_total_max_tasks(&self) -> usize {
         self.component_total_max_tasks.unwrap_or(4096)
     }
     pub fn effective_native_stream_max_originals(&self) -> usize {
         self.native_stream_max_originals.unwrap_or(256)
+    }
+    /// Effective local owner ceiling for a taskless Stream role.
+    /// An explicit `native_stream_max_originals` is a strict hard cap that
+    /// cannot be exceeded via borrowing. When omitted, the local ceiling aligns
+    /// with the shared Host carrier cap (preserving at least the 256 baseline)
+    /// while `CarrierOriginalTotals` enforces critical-work reserve and fair
+    /// handover directly so saturation attributes accurately to the Host root.
+    pub fn effective_native_stream_borrow_ceiling(&self) -> usize {
+        if let Some(explicit) = self.native_stream_max_originals {
+            return explicit;
+        }
+        self.effective_native_stream_max_originals()
+            .max(self.effective_carrier_max_total_originals())
+            .min(65536)
+    }
+    /// Effective concurrent opening/dial burst ceiling for a taskless Stream
+    /// role, independent of long-lived borrowed originals.
+    pub fn effective_native_stream_max_opening_originals(&self) -> usize {
+        self.native_stream_max_opening_originals
+            .unwrap_or_else(|| self.effective_native_stream_max_originals())
     }
     pub fn effective_packet_return_max_frames(&self) -> usize {
         self.packet_return_max_frames.unwrap_or(256)

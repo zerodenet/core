@@ -7,6 +7,7 @@ impl ResourcePreparation<'_> {
         recipe: ComponentRecipe,
     ) -> Result<ComponentRecipe, BuildError> {
         let limit = self.carrier_total_limit_for(recipe.spec())?;
+        let policy = self.carrier_policy_for(recipe.spec())?;
         let process = self.process_limits_for(recipe.spec())?;
         let preparation = self.preparation_limits_for(recipe.spec())?;
         let buffers = self.buffer_limits_for(recipe.spec())?;
@@ -15,12 +16,30 @@ impl ResourcePreparation<'_> {
         let rings = self.packet_windows_ring_limits_for(recipe.spec())?;
         Ok(recipe
             .with_carrier_total_limit(limit)
+            .with_carrier_policy(policy)
             .with_process_limits(process)
             .with_preparation_limits(preparation)
             .with_buffer_limits(buffers)
             .with_packet_metadata_limits(metadata)
             .with_component_task_total(tasks)
             .with_packet_windows_ring_limits(rings))
+    }
+    pub(super) fn carrier_policy_for(
+        &self,
+        spec: &ComponentSpec,
+    ) -> Result<Option<zero_platform_tokio::controlled_carrier::CarrierTotalsPolicy>, BuildError>
+    {
+        let Some(candidate) = self.candidate() else {
+            return Ok(None);
+        };
+        let policy = crate::HostOriginalBudgets::carrier_totals_policy(&candidate.runtime)
+            .map_err(|_| {
+                invalid(
+                    Reason::InvalidConfig,
+                    "invalid actual carrier coordination policy",
+                )
+            })?;
+        Ok(crate::component::recipe::accounting::owns_carrier_custody(spec).then_some(policy))
     }
     pub(super) fn carrier_total_limit_for(
         &self,

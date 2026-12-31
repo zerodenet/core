@@ -80,6 +80,7 @@ impl Loopback {
                 Transfers::default()
             },
             limit,
+            max_opening: limit,
         };
         Self {
             role,

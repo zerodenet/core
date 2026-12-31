@@ -62,12 +62,40 @@ impl HostOriginalBudgets {
         ))
     }
 
+    pub fn carrier_totals_policy(
+        runtime: &zero_config::RuntimeOptionsConfig,
+    ) -> std::io::Result<zero_platform_tokio::controlled_carrier::CarrierTotalsPolicy> {
+        let limit = std::num::NonZeroUsize::new(runtime.effective_carrier_max_total_originals())
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "invalid carrier original limit",
+                )
+            })?;
+        let rounds = std::num::NonZeroUsize::new(runtime.effective_carrier_fair_rebalance_rounds())
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "invalid carrier fair rebalance rounds",
+                )
+            })?;
+        zero_platform_tokio::controlled_carrier::CarrierTotalsPolicy::new(
+            limit,
+            runtime.effective_carrier_reserved_critical_originals(),
+            rounds,
+        )
+    }
+
     pub(crate) fn limits_changed(
         current: &zero_config::RuntimeOptionsConfig,
         target: &zero_config::RuntimeOptionsConfig,
     ) -> bool {
         if current.effective_carrier_max_total_originals()
             != target.effective_carrier_max_total_originals()
+            || current.effective_carrier_reserved_critical_originals()
+                != target.effective_carrier_reserved_critical_originals()
+            || current.effective_carrier_fair_rebalance_rounds()
+                != target.effective_carrier_fair_rebalance_rounds()
             || current.effective_component_total_max_tasks()
                 != target.effective_component_total_max_tasks()
             || current.effective_navigation_max_jobs() != target.effective_navigation_max_jobs()
@@ -124,14 +152,13 @@ impl HostOriginalBudgets {
         &self,
         runtime: &zero_config::RuntimeOptionsConfig,
     ) -> Result<(), zero_platform_tokio::contract::ChannelError> {
-        let limit = runtime.effective_carrier_max_total_originals();
-        if !(1..=65536).contains(&limit) {
-            return Err(zero_platform_tokio::contract::ChannelError::new(
+        let target_carrier = Self::carrier_totals_policy(runtime).map_err(|_| {
+            zero_platform_tokio::contract::ChannelError::new(
                 zero_platform_tokio::contract::Stage::Prepare,
                 zero_platform_tokio::contract::Reason::InvalidConfig,
                 zero_platform_tokio::contract::Impact::Component,
-            ));
-        }
+            )
+        })?;
         // The owning transition retains every actual source/caller admission
         // fence here. Check all concrete lanes before changing any policy;
         // pending/failed/retiring originals remain in their existing roots.
@@ -173,9 +200,7 @@ impl HostOriginalBudgets {
             .check_preparation_limits_after_retirement(preparation[0], preparation[1])
             .map_err(prepare_error)?;
         self.carrier
-            .check_install_after_retirement(
-                std::num::NonZeroUsize::new(limit).expect("validated positive cap"),
-            )
+            .check_install_policy_after_retirement(target_carrier)
             .map_err(prepare_error)?;
         #[cfg(any(unix, windows))]
         self.process
@@ -223,12 +248,11 @@ impl HostOriginalBudgets {
         // half-applied policy across shared Host roots.
         let prev_tasks = self.component_tasks.usage().limit;
         let prev_prep = self.carrier.preparation_snapshot();
-        let prev_carrier = self.carrier.snapshot().limit;
+        let prev_carrier = self.carrier.policy();
         #[cfg(any(unix, windows))]
         let prev_process = self.process.snapshot().limits;
         let prev_buffers = self.carrier.buffer_budget().limits();
 
-        let target_carrier = std::num::NonZeroUsize::new(limit).expect("validated positive cap");
         #[cfg(any(unix, windows))]
         let target_process = zero_platform_tokio::owned_process::ProcessBudgetLimits {
             max_jobs: runtime.effective_process_max_jobs(),
@@ -248,7 +272,7 @@ impl HostOriginalBudgets {
             let _ = self.component_tasks.install_limit(prev_tasks);
             return Err(prepare_error(source));
         }
-        if let Err(source) = self.carrier.install_after_retirement(target_carrier) {
+        if let Err(source) = self.carrier.install_policy_after_retirement(target_carrier) {
             let _ = self.carrier.install_preparation_limits_after_retirement(
                 prev_prep.max_jobs,
                 prev_prep.max_requests,
@@ -263,7 +287,7 @@ impl HostOriginalBudgets {
         }
         #[cfg(any(unix, windows))]
         if let Err(source) = self.process.install(target_process) {
-            let _ = self.carrier.install_after_retirement(prev_carrier);
+            let _ = self.carrier.install_policy_after_retirement(prev_carrier);
             let _ = self.carrier.install_preparation_limits_after_retirement(
                 prev_prep.max_jobs,
                 prev_prep.max_requests,
@@ -279,7 +303,7 @@ impl HostOriginalBudgets {
         if let Err(source) = self.carrier.install_buffer_limits_after_retirement(buffers) {
             #[cfg(any(unix, windows))]
             let _ = self.process.install(prev_process);
-            let _ = self.carrier.install_after_retirement(prev_carrier);
+            let _ = self.carrier.install_policy_after_retirement(prev_carrier);
             let _ = self.carrier.install_preparation_limits_after_retirement(
                 prev_prep.max_jobs,
                 prev_prep.max_requests,
@@ -299,7 +323,7 @@ impl HostOriginalBudgets {
                 .install_buffer_limits_after_retirement(prev_buffers);
             #[cfg(any(unix, windows))]
             let _ = self.process.install(prev_process);
-            let _ = self.carrier.install_after_retirement(prev_carrier);
+            let _ = self.carrier.install_policy_after_retirement(prev_carrier);
             let _ = self.carrier.install_preparation_limits_after_retirement(
                 prev_prep.max_jobs,
                 prev_prep.max_requests,

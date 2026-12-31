@@ -10,7 +10,9 @@ impl Outbound {
         let meter = self.transfers.meter();
         let admitted = meter.start();
         let limit = self.limit.get();
-        self.transfers.check_capacity(limit, self.tasks.is_none())?;
+        let max_opening = self.max_opening.get().min(limit);
+        self.transfers
+            .check_capacity(limit, max_opening, self.tasks.is_none())?;
         // The Host book may wake unrelated owners. Never call grant admission
         // or drop a refused reservation under the Transfer book lock.
         let mut grant = self.grants.reserve_observed(meter)?;
@@ -27,7 +29,7 @@ impl Outbound {
             (None, None) => (grant.claim_transferred_view()?, None),
         };
         let mut book = self.transfers.lock();
-        book.check(limit, meter)?;
+        book.check(limit, max_opening, meter)?;
         let transfer = Arc::new(Transfer {
             ticket: self.transfers.ticket(&book),
             driver_input: Mutex::new(None),

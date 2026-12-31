@@ -12,6 +12,7 @@ use zero_core::component::ComponentInstanceId;
 pub(super) struct Shared {
     pub(super) instance: ComponentInstanceId,
     pub(super) limit: NonZeroUsize,
+    pub(super) policy: super::CarrierOwnerPolicy,
     pub(super) cancel: CancellationToken,
     pub(super) state: Mutex<State>,
     pub(super) totals: std::sync::OnceLock<Arc<super::CarrierOriginalTotals>>,
@@ -60,9 +61,23 @@ impl CarrierOwner {
         limit: NonZeroUsize,
         parent: &CancellationToken,
     ) -> Self {
+        Self::with_policy(
+            instance,
+            limit,
+            super::CarrierOwnerPolicy::critical(limit),
+            parent,
+        )
+    }
+    pub fn with_policy(
+        instance: ComponentInstanceId,
+        limit: NonZeroUsize,
+        policy: super::CarrierOwnerPolicy,
+        parent: &CancellationToken,
+    ) -> Self {
         Self(Arc::new(Shared {
             instance,
             limit,
+            policy,
             cancel: parent.child_token(),
             state: Mutex::new(State::default()),
             totals: Default::default(),
@@ -90,6 +105,9 @@ impl CarrierOwner {
             state.stopped = true;
             state.slots.clone()
         };
+        if let Some(totals) = self.0.totals.get() {
+            totals.clear_contender(Arc::as_ptr(&self.0) as usize);
+        }
         self.0.cancel.cancel();
         for slot in slots {
             slot.cancel.cancel();

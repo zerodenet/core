@@ -30,16 +30,17 @@ use zero_platform_tokio::{
     },
     controlled_carrier::{
         loan::{LoanOwner, StreamLoan},
-        CarrierAdoption, CarrierGrant, CarrierGrants, CarrierOwner,
+        CapacityDenialScope, CarrierAdoption, CarrierGrant, CarrierGrants, CarrierOwner,
+        CarrierOwnerPolicy, LocalCapacityDenial, StreamCapacityBreakdown,
     },
 };
 
 #[cfg(any(test, feature = "managed-stream-runtime"))]
 mod options;
 #[cfg(any(test, feature = "managed-stream-runtime"))]
-pub(crate) use options::Options;
-#[cfg(any(test, feature = "managed-stream-runtime"))]
 use options::WrappedRoles;
+#[cfg(any(test, feature = "managed-stream-runtime"))]
+pub(crate) use options::{stream_budget_from_runtime, Options, StreamBudget};
 #[cfg(any(test, feature = "managed-stream-runtime"))]
 pub(crate) struct Factory<F>(pub(crate) F);
 #[cfg(any(test, feature = "managed-stream-runtime"))]
@@ -82,6 +83,15 @@ impl<F: ComponentFactory> ComponentFactory for Factory<F> {
             identity.extend_from_slice(b"same-retained-catalog-source-v1");
         }
         identity.extend_from_slice(&options.limit.get().to_le_bytes());
+        identity.extend_from_slice(&options.soft_limit.get().to_le_bytes());
+        identity.push(u8::from(options.borrowable));
+        identity.extend_from_slice(
+            &options
+                .max_opening
+                .unwrap_or(options.limit)
+                .get()
+                .to_le_bytes(),
+        );
         identity.extend_from_slice(format!("{:?}{:?}", options.endpoint, options.dial).as_bytes());
         if let Some(node) = options.node_dns {
             identity.extend_from_slice(b"taskless.actual-node-dns");
@@ -151,7 +161,12 @@ impl<F: ComponentFactory> ComponentFactory for Factory<F> {
             .filter(|id| original.dependencies.contains(&id.component))
             .collect::<Vec<_>>()
             .into();
-        let carrier = CarrierOwner::new(context.instance(), options.limit, &context.cancel);
+        let carrier = CarrierOwner::with_policy(
+            context.instance(),
+            options.limit,
+            CarrierOwnerPolicy::standard(options.soft_limit, options.borrowable),
+            &context.cancel,
+        );
         let resources = context.resources.clone();
         let tasks = context.tasks.clone();
         let endpoint = options.endpoint.clone();
@@ -184,6 +199,7 @@ impl<F: ComponentFactory> ComponentFactory for Factory<F> {
             grants: carrier.grants(),
             transfers: transfers.clone(),
             limit: options.limit,
+            max_opening: options.max_opening.unwrap_or(options.limit),
         };
         // Existing native Datagram owners (SS, association/UDP providers) keep
         // their own exact role. Only framing with File-only resources borrows

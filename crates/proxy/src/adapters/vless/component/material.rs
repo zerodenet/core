@@ -60,7 +60,7 @@ impl super::super::VlessAdapter {
         input: &OutboundConfig,
         resources: &mut ResourcePreparation<'_>,
         network: Arc<BackgroundNetwork>,
-        limit: NonZeroUsize,
+        budget: stateless::StreamBudget,
     ) -> Result<stateless::Options<::vless::component::Options>, RegistrationError> {
         let OutboundProtocolConfig::Vless {
             server, port, tls, ..
@@ -111,8 +111,9 @@ impl super::super::VlessAdapter {
             options,
             crate::inventory::service::endpoint(server, *port),
             input.dial.to_policy(),
-            limit,
+            budget.hard_limit,
         )
+        .with_budget(budget)
         .with_cleanup_network(network.clone());
         if preparation_jobs {
             result = result.with_preparation_jobs();

@@ -37,16 +37,10 @@ pub(super) fn compose(
     };
     *tcp = None;
     *udp = None;
-    let capacity = NonZeroUsize::new(
-        resources
-            .candidate()
-            .map(|config| config.runtime.effective_native_stream_max_originals())
-            .unwrap_or(256),
-    )
-    .filter(|limit| limit.get() <= 4096)
-    .ok_or_else(|| ConfigError::InvalidRuntime("invalid ordinary original limit".into()))?;
-    let ordinary =
-        adapter.ordinary_options(&plain, resources, factory.network.clone(), capacity)?;
+    let budget =
+        stateless::stream_budget_from_runtime(resources.candidate().map(|config| &config.runtime))
+            .map_err(RegistrationError::Options)?;
+    let ordinary = adapter.ordinary_options(&plain, resources, factory.network.clone(), budget)?;
     let combined = ordinary.map_inner(|ordinary| options.with_ordinary(ordinary));
     let combined = if mux_concurrency.is_some() && xudp_concurrency.is_some() {
         combined.for_control_only()

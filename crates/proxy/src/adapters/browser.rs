@@ -117,7 +117,7 @@ pub(crate) fn prepare(
             .map(|c| c.runtime.effective_native_stream_max_originals())
             .unwrap_or(256),
     )
-    .filter(|v| v.get() <= 4096)
+    .filter(|v| v.get() <= 65536)
     .ok_or_else(|| ConfigError::InvalidRuntime("invalid Browser original limit".into()))?;
     Ok(Arc::new(carrier::Options {
         endpoint: zero_core::request::Destination::new(

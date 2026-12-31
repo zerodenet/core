@@ -54,6 +54,7 @@ pub(super) fn order_with_loans(
                     || slot.recipe.lifecycle_owner() != previous.recipe.lifecycle_owner()
                     || slot.recipe.packet_path_facts() != previous.recipe.packet_path_facts()
                     || slot.recipe.carrier_total_limit() != previous.recipe.carrier_total_limit()
+                    || slot.recipe.carrier_policy() != previous.recipe.carrier_policy()
                     || slot.recipe.process_limits() != previous.recipe.process_limits()
                     || slot.recipe.preparation_limits() != previous.recipe.preparation_limits()
                     || slot.recipe.buffer_limits() != previous.recipe.buffer_limits()

@@ -343,3 +343,63 @@ slots. Runtime snapshots and mutations have independent denominators.
 The second command forces a final-event gap, resubscribes, loses an apply
 reply and observes actual process exit and restart. Neither script attaches
 to a user instance or changes the host route.
+
+## Coordinated stream budgets and fair admission (#158)
+
+Taskless stream outbounds (Shadowsocks, HTTP, ShadowTLS, Trojan, VLESS, VMess)
+and the shared Host carrier custody root (`CarrierOriginalTotals`) coordinate
+admission without adding protocol-local allocators or changing the existing
+original close/ACK receipt rules:
+
+- **Defaults preserved pending #155 calibration**: Omitting
+  `native_stream_max_originals` keeps the baseline soft share of `256`, and
+  omitting `carrier_max_total_originals` keeps the shared Host ceiling of
+  `1,024`. Uncalibrated higher tiers (such as `8,192` or `32,768`) are not
+  default commitments until verified under #155.
+- **Explicit hard caps vs. spare-capacity borrowing**:
+  - Setting `native_stream_max_originals` explicitly (valid range `1..=65536`,
+    aligned with `carrier_max_total_originals`) enforces a strict per-role hard
+    cap that cannot be exceeded via borrowing.
+  - Omitting `native_stream_max_originals` lets a single hot outbound borrow
+    spare shared slots past `256` up to
+    `carrier_max_total_originals - carrier_reserved_critical_originals`.
+- **Dial burst vs. long-lived holds**: `native_stream_max_opening_originals`
+  bounds concurrent `Opening` dials separately from long-lived `Published`
+  originals (defaults to explicit `native_stream_max_originals` when set, or
+  `256` when omitted).
+- **Critical work reserve**: `carrier_reserved_critical_originals` (default
+  `min(64, carrier_max_total_originals / 8)`, must be strictly less than
+  `carrier_max_total_originals`) keeps Host carrier headroom for DNS, control,
+  health probes, and listener sources even while standard stream traffic is
+  saturated.
+- **Fair return-round handover**: Under multi-outbound contention, established
+  connections on hot outbounds are never evicted. After an under-share
+  contending outbound hits saturation, every `carrier_fair_rebalance_rounds`
+  (default `1`, range `1..=64`) confirmed original return protects a handover
+  slot against over-share recapture so the contending outbound receives
+  capacity within bounded return rounds.
+- **Structured local-capacity errors**: Local saturation always returns
+  `ChannelError` with `Reason::Capacity` carrying `LocalCapacityDenial`
+  (`local_hard_limit`, `opening_burst`, `host_hard_limit`, `critical_reserve`,
+  or `fair_rebalance`), preserving URLTest's `environment_unavailable` /
+  `inconclusive` classification instead of marking remote nodes unhealthy.
+
+### Profile guidance and migration notes
+
+| Profile | `carrier_max_total_originals` | `native_stream_max_originals` | `native_stream_max_opening_originals` | `carrier_reserved_critical_originals` | `carrier_fair_rebalance_rounds` | Notes |
+| --- | ---: | --- | ---: | ---: | ---: | --- |
+| Lightweight / constrained | `512` | `128` (or omit) | `128` | `32` | `1` | Keeps FD/memory footprint tight; set explicit `native_stream_max_originals` only when a strict per-node hard ceiling is desired. |
+| Desktop (default baseline) | omit (`1024`) | omit (soft `256`, borrows to `960`) | omit (`256`) | omit (`64`) | omit (`1`) | Zero config migration required; legacy configs keep existing JSON export shape while allowing single-proxy bursts past `256`. |
+| High-concurrency server (opt-in pending #155) | `8192` or `32768` | omit (borrows) or explicit ceiling `<= 65536` | `512` - `1024` | `128` - `256` | `1` - `2` | Pair with matching OS `ulimit -n`, `inbound_max_accepted_sockets`, `direct_max_originals`, and `component_total_max_tasks`. Validate on target host before committing as default. |
+
+Migration notes:
+1. Legacy configs with omitted fields parse identically and keep their exact
+   exported JSON shape (`skip_serializing_if = "Option::is_none"`).
+2. Configs that explicitly set `native_stream_max_originals` retain hard-cap
+   semantics; remove that field only if borrowing from the shared carrier pool
+   is desired.
+3. Hot-reload shrinks of global carrier coordination fields follow the existing
+   atomic `HostOriginalBudgets` retirement fence: active originals block
+   mutation without dropping established users, and a failure in any later
+   Host lane rolls back earlier lanes atomically.
+

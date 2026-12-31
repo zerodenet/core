@@ -1,7 +1,6 @@
 //! Cold configuration projection for ShadowTLS v3 outbound.
 
 use std::{
-    num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -104,24 +103,16 @@ pub(crate) fn stateless_options(
         .map(|config| config.runtime.effective_file_read_max_bytes())
         .unwrap_or_else(|| defaults.effective_file_read_max_bytes());
     let inner = component_options(input, resources.source_dir(), max_file_bytes)?;
-    let limit = NonZeroUsize::new(
-        resources
-            .candidate()
-            .map(|config| config.runtime.effective_native_stream_max_originals())
-            .unwrap_or(256),
-    )
-    .filter(|limit| limit.get() <= 4096)
-    .ok_or_else(|| {
-        RegistrationError::Options(ConfigError::InvalidRuntime(
-            "invalid ShadowTLS stream original limit".into(),
-        ))
-    })?;
+    let budget =
+        stateless::stream_budget_from_runtime(resources.candidate().map(|config| &config.runtime))
+            .map_err(RegistrationError::Options)?;
     let mut options = stateless::Options::new(
         inner,
         destination(server, *port),
         input.dial.to_policy(),
-        limit,
+        budget.hard_limit,
     )
+    .with_budget(budget)
     .with_cleanup_network(network.clone());
     if resources.candidate().is_some() && zero_core::address::parse_ip_literal(server).is_none() {
         let dns = crate::component::native_dns::prepare_node(resources, network)?;

@@ -87,6 +87,7 @@ async fn same_taskless_record_keeps_n1_through_real_business_join_and_deferred_h
             grants: owner.grants(),
             transfers: transfers.clone(),
             limit: one,
+            max_opening: one,
         };
         let invalid = role.connect(
             ConnectRequest { destination: Destination::new(Address::Ipv4([127,0,0,1]), 0) },

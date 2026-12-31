@@ -14,8 +14,12 @@ pub use accepted::{
     AcceptedCarrierProvider, AcceptedCarrierUse, AcceptedCarrierUses, AcceptedSourcesReturned,
 };
 pub use totals::preparation::{CarrierPreparationRequest, CarrierPreparationTotalsSnapshot};
+pub use totals::{
+    local_capacity_denial, CapacityDenialScope, CarrierAdmissionClass, CarrierBudgetSnapshot,
+    CarrierOriginalFailure, CarrierOriginalTotals, CarrierOriginalTotalsSnapshot,
+    CarrierOwnerPolicy, CarrierTotalsPolicy, LocalCapacityDenial, StreamCapacityBreakdown,
+};
 pub(crate) use totals::{BoundCustody, MetadataCustody, SourceCustody};
-pub use totals::{CarrierOriginalFailure, CarrierOriginalTotals, CarrierOriginalTotalsSnapshot};
 mod auxiliary;
 mod binding;
 mod business;

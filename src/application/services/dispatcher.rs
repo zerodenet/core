@@ -51,6 +51,14 @@ pub(super) fn shared_network_budget_changed(
 ) -> bool {
     previous.runtime.effective_carrier_max_total_originals()
         != target.runtime.effective_carrier_max_total_originals()
+        || previous
+            .runtime
+            .effective_carrier_reserved_critical_originals()
+            != target
+                .runtime
+                .effective_carrier_reserved_critical_originals()
+        || previous.runtime.effective_carrier_fair_rebalance_rounds()
+            != target.runtime.effective_carrier_fair_rebalance_rounds()
         || previous.runtime.effective_component_total_max_tasks()
             != target.runtime.effective_component_total_max_tasks()
 }

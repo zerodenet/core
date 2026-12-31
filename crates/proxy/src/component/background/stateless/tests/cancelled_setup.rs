@@ -205,6 +205,7 @@ async fn cancelled_setup(outcome: WaitOutcome) {
             grants: owner.grants(),
             transfers: transfers.clone(),
             limit: one,
+            max_opening: one,
         };
 
         let first_cancel = CancellationToken::new();

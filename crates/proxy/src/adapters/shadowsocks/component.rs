@@ -158,6 +158,10 @@ impl ShadowsocksAdapter {
                 options = options.with_udp_pool(&pool, owner).map_err(options_error)?;
             }
         }
+        let budget = stateless::stream_budget_from_runtime(
+            resources.candidate().map(|config| &config.runtime),
+        )
+        .map_err(options_error)?;
         let options = stateless::Options::new(
             options,
             zero_core::request::Destination::new(
@@ -169,15 +173,9 @@ impl ShadowsocksAdapter {
                 *port,
             ),
             input.dial.to_policy(),
-            std::num::NonZeroUsize::new(
-                resources
-                    .candidate()
-                    .map(|config| config.runtime.effective_native_stream_max_originals())
-                    .unwrap_or(256),
-            )
-            .filter(|limit| limit.get() <= 4096)
-            .ok_or_else(|| options_error("invalid taskless Stream original limit"))?,
-        );
+            budget.hard_limit,
+        )
+        .with_budget(budget);
         let options = if let Some(network) = node_network.clone() {
             options.with_cleanup_network(network)
         } else {
