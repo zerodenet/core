@@ -104,6 +104,27 @@ impl MacosHelperOwner {
             None => result,
         }
     }
+    // The outer retry loops feed errors back into Shutdown. Deliver the
+    // retained aggregate so an earlier RPC fault cannot mask an exit fault,
+    // and the same failure is not recorded again as a shutdown failure.
+    fn exit_failure(&self, index: usize, source: io::Error) -> io::Error {
+        self.0.retain(index, Phase::HelperExit, source);
+        failures::retained(self.0.failures.clone().into_error())
+    }
+
+    pub(super) fn wait_helper_exit(&self, index: usize, epoch: &mut Epoch) -> io::Result<()> {
+        let started = std::time::Instant::now();
+        let result = wait_helper_exit_bounded(epoch);
+        tracing::debug!(
+            stage = "macos_helper_exit",
+            epoch = index,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            error_kind = ?result.as_ref().err().map(io::Error::kind),
+            "Helper exit wait finished"
+        );
+        result.map_err(|source| self.exit_failure(index, source))
+    }
+
     fn finish_initial(&self) -> io::Result<()> {
         self.finish_registered_epoch(0)
     }
@@ -158,7 +179,10 @@ impl MacosHelperOwner {
         }
         if epoch.native.child.is_some()
             && !epoch.native.cancelled
-            && !epoch.native.observe_exit()?
+            && !epoch
+                .native
+                .observe_exit()
+                .map_err(|source| self.exit_failure(index, source))?
         {
             if epoch.rpc.pending() {
                 match epoch
@@ -176,7 +200,7 @@ impl MacosHelperOwner {
                             if let Err(source) = epoch.native.close_control() {
                                 self.0.retain(index, Phase::Control, source);
                             }
-                            wait_helper_exit_bounded(&mut epoch)?;
+                            self.wait_helper_exit(index, &mut epoch)?;
                             return self.0.finish_epoch(index, &mut epoch);
                         }
                     }
@@ -212,7 +236,7 @@ impl MacosHelperOwner {
             if let Err(source) = epoch.native.close_control() {
                 self.0.retain(index, Phase::Control, source);
             }
-            wait_helper_exit_bounded(&mut epoch)?;
+            self.wait_helper_exit(index, &mut epoch)?;
         }
         self.0.finish_epoch(index, &mut epoch)?;
         match self.failure() {

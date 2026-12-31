@@ -163,3 +163,45 @@ fn a_foreign_paid_payload_is_retained_as_an_actual_original_instead_of_being_dis
     drop(read);
     assert_eq!(root.driver_metadata().occupied, baseline);
 }
+
+#[test]
+fn exit_failure_survives_shutdown_fault_and_retry_feedback_for_both_epochs() {
+    let root = Arc::new(crate::packet_memory::PacketReturnTotals::default());
+    let read = root.native_grant(64).unwrap();
+    let owner =
+        MacosHelperOwner::prepare(&read.memory_view().unwrap(), 65536, false, rpc::CAPACITY)
+            .unwrap();
+    for index in 0..2 {
+        let slots = &owner.0.failures.slots[index * 10..];
+        let exit = &slots[Phase::HelperExit as usize];
+        let shutdown = &slots[Phase::Shutdown as usize];
+        if index == 0 {
+            owner.0.retain(
+                index,
+                Phase::Shutdown,
+                io::Error::from_raw_os_error(libc::EPIPE),
+            );
+        }
+        // Close our own registration before observing exit. This makes the
+        // real observer fail deterministically without starting a helper.
+        let mut epoch = owner.0.epochs[index].lock().unwrap();
+        let id = epoch.id;
+        epoch
+            .native
+            .helper
+            .register(std::process::id() as libc::pid_t, id)
+            .unwrap();
+        epoch.native.helper.close_event().unwrap();
+        let delivery = owner.wait_helper_exit(index, &mut epoch).unwrap_err();
+        owner.0.retain(index, Phase::Shutdown, delivery);
+        assert_eq!(
+            exit.get().unwrap().to_string(),
+            "process event close outcome is unknown"
+        );
+        if index == 0 {
+            assert_eq!(shutdown.get().unwrap().raw_os_error(), Some(libc::EPIPE));
+        } else {
+            assert!(shutdown.get().is_none());
+        }
+    }
+}
